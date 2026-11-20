@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { openStore } from "../../src/storage/store.ts";
+import { admitUse } from "../../src/policy/admit-use.ts";
+import { pilot } from "../fixtures/pilot.ts";
+
+test("concurrent rotation selects one version and disabling the item stops later admissions", { timeout: 10000 }, async t => {
+  const h = await pilot();
+  t.after(h.close);
+  const { itemId, versionId, grantId } = await h.enrollAndGrant();
+  const itemPath = `/v1/operator/items/${itemId}`;
+  const next = "synthetic-concurrent-" + randomUUID();
+  h.upstream.allowToken(next);
+  const run = (secret: string) => h.operator(itemPath + "/rotations", "POST", { expected_version_id: versionId, secret });
+  const [r1, r2] = await Promise.all([run(next), run(h.replacement)]);
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 409]);
+  const selected = (r1.status === 200 ? r1 : r2).json().active_version_id;
+  assert.notEqual(selected, versionId);
+  assert.equal((await h.use(itemId, grantId)).status, 200);
+  assert.equal((await h.operator(itemPath + "/disable", "POST")).status, 200);
+  const attempts = h.upstream.attempts.length;
+  const reads = h.custody.readAttempts.length;
+  assert.equal((await h.use(itemId, grantId)).status, 403);
+  assert.equal(h.upstream.attempts.length, attempts);
+  assert.equal(h.custody.readAttempts.length, reads);
+});
+
+test("a committed admission survives abrupt process exit and cannot dispatch again", { timeout: 10000 }, async t => {
+  const h = await pilot();
+  t.after(h.close);
+  const { itemId, grantId, issuerGrantId } = await h.enrollAndGrant();
+  const { ids } = h.identities;
+  const requestId = randomUUID();
+  const context = { tenant: ids.tenantId, actor: ids.holderRef, requestId, itemId, grantId };
+  const grant = { holderRef: ids.holderRef, compositionId: ids.compositionId, issuerGrantId };
+  const program = `
+    import { openStore } from ${JSON.stringify(new URL("../../src/storage/store.ts", import.meta.url).href)};
+    import { admitUse } from ${JSON.stringify(new URL("../../src/policy/admit-use.ts", import.meta.url).href)};
+    const [path, context, grant] = process.argv.slice(1);
+    const db = openStore(path);
+    admitUse(db, {...JSON.parse(context),clock:Date.now}, JSON.parse(grant), [Date.now()+25000]);
+    process.kill(process.pid, "SIGKILL");
+  `;
+  const started = h.upstream.attempts.length;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", program,
+    h.dbPath, JSON.stringify(context), JSON.stringify(grant)], { timeout: 4000, encoding: "utf8" });
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  const reopened = openStore(h.dbPath);
+  try {
+    const status = reopened.prepare("SELECT state FROM uses WHERE tenant=? AND request_id=?").get(ids.tenantId, requestId);
+    assert.equal(status?.state, "unknown");
+    assert.throws(() => admitUse(reopened, { ...context, clock: Date.now }, grant, [Date.now() + 25000]), {
+      message: "conflict",
+    });
+    const audit = reopened.prepare("SELECT outcome FROM audit WHERE tenant=? AND request_id=? ORDER BY seq")
+      .all(ids.tenantId, requestId);
+    assert.deepEqual(audit.map(event => event.outcome), ["admitted", "unknown", "denied"]);
+  } finally {
+    reopened.close();
+  }
+  assert.equal(h.upstream.attempts.length, started);
+});
+
+test("stored connector binding survives reopen and rejects a changed destination", async t => {
+  const h = await pilot();
+  t.after(h.close);
+  assert.throws(() => openStore(h.dbPath, Date.now, "https://different.invalid/v1/status"), {
+    message: "Connector binding differs from the stored destination",
+  });
+  openStore(h.dbPath, Date.now, h.upstream.destination).close();
+});
+
+test("an unresolved custody write retains the selected version and a correlated audit record", async t => {
+  const h = await pilot();
+  t.after(h.close);
+  const { itemId, versionId, grantId } = await h.enrollAndGrant();
+  h.custody.setWriteUnavailable(true);
+  const result = await h.operator(`/v1/operator/items/${itemId}/rotations`, "POST", {
+    expected_version_id: versionId, secret: h.replacement,
+  });
+  assert.equal(result.status, 503);
+  h.custody.setWriteUnavailable(false);
+  assert.equal((await h.use(itemId, grantId)).status, 200);
+  const audit = (await h.operator("/v1/operator/audit?item_id=" + itemId)).json().items as Record<string, unknown>[];
+  const unresolved = audit.find(event => event.action === "rotate" && event.outcome === "unknown");
+  const stage = audit.find(event => event.action === "rotate" && event.outcome === "admitted");
+  assert.equal(typeof unresolved?.version_id, "string");
+  assert.equal(unresolved?.version_id, stage?.version_id);
+  assert.notEqual(unresolved?.version_id, versionId);
+});

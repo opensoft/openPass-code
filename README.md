@@ -1,27 +1,49 @@
 # openPass-code
 
-The **code leg** of the `openpass` project: the implementation and its
-tests. The requirements it implements live in
-[`opensoft/openPass-spec`](https://github.com/opensoft/openPass-spec).
-
-**Clone the assembly root, not this repository.** This leg is mounted as a
-submodule at `code/` inside
-[`opensoft/openPass`](https://github.com/opensoft/openPass), which
-is what pins the commit of this repository that the project currently is:
+This repository contains the openPass credential broker and operator vault. The
+[openPass assembly](https://github.com/opensoft/openPass) pins this repository
+alongside its [specification](https://github.com/opensoft/openPass-spec).
 
 ```sh
 git clone --recurse-submodules https://github.com/opensoft/openPass.git
 cd openPass
 make bootstrap
+cd code
 ```
 
-Working here directly is fine — it is an ordinary repository with an ordinary
-branch. What advancing this leg does NOT do is advance the project: that is a
-commit in the assembly root moving the gitlink, `contracts/code-pin.yaml` and
-any workflow `@<sha>` reference together.
+## Develop and verify locally
 
-Being the code leg confers no authority over the implementation. The split is
-navigation; authority travels in grants, and a project that keeps spec and
-code in one repository is reviewed identically.
+Use Node.js 24.21.0 from `.node-version`, npm 11.19.0 and OpenSSL 3 on your
+path. The service and tests run TypeScript directly on Node.js. Use explicit
+`.ts` extensions for relative imports.
+
+```sh
+npm ci
+npm run typecheck
+npm test
+```
+
+The tests create separate operator, workload, grant issuer and wallet signing
+keys, an in-memory versioned custody adapter, and a loopback HTTPS status
+service on an OS-assigned port. The fixture passes its temporary certificate to
+clients as the trust anchor and records request counts and header names. The
+test suite uses disposable tokens and can run without Azure or an upstream
+account.
+
+For local process settings, copy `.env.example` to `.env` and supply any
+required values outside Git. `OPENPASS_HOST`, `OPENPASS_PORT`, and
+`OPENPASS_DB_PATH` configure the listener and metadata storage. The synthetic
+suite wires its own isolated dependencies. See the feature [acceptance
+quickstart](https://github.com/opensoft/openPass-spec/blob/main/specs/001-agent-credential-broker/quickstart.md)
+for the scenario matrix and the dedicated Key Vault qualification.
 
 Topic: `xf-project-openpass`.
+
+## Implementation status
+
+The synthetic feature can be exercised with `npm test`. The operator vault
+uses an authenticated same-origin session. The test harness creates that
+session with a disposable signed assertion, enrolls the test token, and
+exercises the configured read through the Key Vault adapter with local
+clients. See [pilot operations](docs/pilot-operations.md) for the workflow
+and the separate environment qualification.

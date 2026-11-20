@@ -1,0 +1,155 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { pathToFileURL } from "node:url";
+import { executeAgentUse } from "./api/agent-uses.ts";
+import { sendJson, sendProblem } from "./api/http.ts";
+import { listAudit } from "./api/operator-audit.ts";
+import { assignGrant, enrollItem, listGrants, listItems } from "./api/operator-items.ts";
+import type { OperatorServices } from "./api/operator-items.ts";
+import { disableOperatorItem, revokeOperatorGrant, rotateItem } from "./api/operator-lifecycle.ts";
+import { Problem } from "./api/problems.ts";
+import type { IdentityVerifier } from "./auth/index.ts";
+import type { StatusConnector } from "./connector/status.ts";
+import type { SecretReader, SecretWriter } from "./custody/index.ts";
+import { openStore } from "./storage/store.ts";
+import { serveOperatorPage } from "./web/index.ts";
+
+interface Session {
+  subject: string;
+  tenantId: string;
+  expiresAt: number;
+  csrf: string;
+}
+
+export interface OpenPassOptions {
+  dbPath: string;
+  operatorOrigin: string;
+  clock?: () => number;
+  identity?: IdentityVerifier;
+  custody?: { reader: SecretReader; writer: SecretWriter };
+  connector?: StatusConnector;
+}
+
+const cookieName = "__Host-openpass-session";
+
+function validOrigin(raw: string): boolean {
+  const url = new URL(raw);
+  return raw === url.origin && (url.protocol === "https:" || url.protocol === "http:"
+    && (url.hostname === "127.0.0.1" || url.hostname === "[::1]"));
+}
+
+export function createOpenPass(options: OpenPassOptions) {
+  if (!validOrigin(options.operatorOrigin)) throw new Error("Invalid operator origin");
+  const clock = options.clock ?? Date.now;
+  const db = openStore(options.dbPath, clock, options.connector?.destination);
+  const sessions = new Map<string, Session>();
+  const { identity, custody, connector } = options;
+
+  async function openOperatorSession(assertion: string, expectedNonce: string) {
+    if (!identity || !expectedNonce) throw new Problem(503);
+    const actor = await identity.verifyOperator(assertion, expectedNonce);
+    const now = clock();
+    for (const [key, session] of sessions) if (session.expiresAt <= now) sessions.delete(key);
+    if (sessions.size >= 128) throw new Problem(503);
+    const token = randomBytes(32).toString("base64url");
+    const csrfToken = randomBytes(32).toString("base64url");
+    sessions.set(token, { ...actor, csrf: csrfToken, expiresAt: Math.min(actor.expiresAt, now + 900000) });
+    const cookie = `${cookieName}=${token}`;
+    return { cookie, csrfToken, setCookie: `${cookie}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.max(0, Math.floor((Math.min(actor.expiresAt, now + 900000) - now) / 1000))}` };
+  }
+
+  function currentSession(request: IncomingMessage): Session {
+    const candidates = request.headers.cookie?.split(";").map(x => x.trim())
+      .filter(x => x.startsWith(`${cookieName}=`)) ?? [];
+    const token = candidates[0]?.slice(cookieName.length + 1) ?? "";
+    const session = candidates.length === 1 ? sessions.get(token) : undefined;
+    if (!session || session.expiresAt <= clock()) {
+      if (session) sessions.delete(token);
+      throw new Problem(401);
+    }
+    if (request.method !== "GET") {
+      const proof = request.headers["x-csrf-token"];
+      if (request.headers.origin !== options.operatorOrigin || typeof proof !== "string"
+        || !/^[a-zA-Z0-9_-]{43}$/.test(proof)
+        || !timingSafeEqual(Buffer.from(proof), Buffer.from(session.csrf))) throw new Problem(403);
+    }
+    return session;
+  }
+
+  async function handle(request: IncomingMessage, response: ServerResponse) {
+    let id: string = randomUUID();
+    try {
+      const target = request.url ?? "";
+      if (!target.startsWith("/") || target.startsWith("//")) throw new Problem(400);
+      const path = target.split("?", 1)[0] ?? "";
+      const params = new URLSearchParams(target.slice(path.length + 1));
+      const method = request.method;
+      if (method === "GET" && path === "/healthz") {
+        sendJson(response, 200, { status: "ready" });
+        return;
+      }
+      if (method === "GET" && (path === "/assets/operator.js" || path === "/assets/operator.css")
+        && serveOperatorPage(request, response, "")) return;
+      if (method === "POST" && path === "/v1/agent/uses") {
+        if (!identity || !custody || !connector) throw new Problem(503);
+        const result = await executeAgentUse({ db, identity, reader: custody.reader, connector, clock }, request, newId => {
+          id = newId;
+        });
+        sendJson(response, 200, result);
+        return;
+      }
+      const session = currentSession(request);
+      if (method === "GET" && path === "/" && serveOperatorPage(request, response, session.csrf)) return;
+      if (!identity || !custody || !connector) throw new Problem(503);
+      const services: OperatorServices = { db, identity, ...custody, connector };
+      const actor = { tenant: session.tenantId, actor: session.subject, clock };
+      const resource = /^\/v1\/operator\/items\/([A-Za-z0-9:_-]{1,128})\/(grants|disable|rotations)(?:\/([A-Za-z0-9:_-]{1,128})\/revoke)?$/.exec(path);
+      const [, itemId, subresource, grantId] = resource ?? [];
+      let result: unknown;
+      let status = 200;
+      if (method === "GET" && path === "/v1/operator/items") result = listItems(db, actor, params);
+      else if (method === "GET" && path === "/v1/operator/audit") result = listAudit(db, actor, params);
+      else if (method === "POST" && path === "/v1/operator/items") {
+        result = await enrollItem(services, actor, request);
+        status = 201;
+      } else if (method === "GET" && itemId && subresource === "grants" && !grantId) {
+        result = listGrants(db, actor, itemId, params);
+      } else if (method === "POST" && itemId && subresource === "grants") {
+        if (grantId) result = revokeOperatorGrant(services, actor, itemId, grantId);
+        else {
+          result = await assignGrant(services, actor, itemId, request);
+          status = 201;
+        }
+      } else if (method === "POST" && itemId && !grantId && subresource === "rotations") {
+        result = await rotateItem(services, actor, itemId, request);
+      } else if (method === "POST" && itemId && !grantId && subresource === "disable") {
+        result = disableOperatorItem(services, actor, itemId);
+      } else throw new Problem(400);
+      sendJson(response, status, result);
+    } catch (error) {
+      if (!response.writableEnded && !response.destroyed) sendProblem(response, error, id);
+    }
+  }
+
+  const server = createServer({ requestTimeout: 15000, headersTimeout: 5000, maxHeaderSize: 24576 }, (request, response) => {
+    void handle(request, response);
+  });
+  server.once("close", () => {
+    sessions.clear();
+    db.close();
+  });
+  return { server, openOperatorSession };
+}
+
+const invoked = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (invoked) {
+  const host = process.env.OPENPASS_HOST ?? "127.0.0.1";
+  const port = Number(process.env.OPENPASS_PORT ?? 8047);
+  const dbPath = process.env.OPENPASS_DB_PATH;
+  if (host !== "127.0.0.1" || !dbPath || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Explicit loopback port and local metadata path required");
+  }
+  const { server } = createOpenPass({ dbPath, operatorOrigin: `http://${host}:${port}` });
+  server.listen(port, host);
+}
