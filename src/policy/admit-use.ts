@@ -14,8 +14,14 @@ export function admitUse(db: Store, context: UseContext, grant: {
   issuerGrantId: string;
   holderRef: string;
   compositionId: string;
+  eligibilityExpiresAt?: number;
 }, deadlines: readonly number[]): SelectedVersion {
-  const result = transaction<SelectedVersion | { status: 403 | 409 }>(db, () => {
+  const result = transaction<SelectedVersion | { status: 403 | 409 | 503 }>(db, () => {
+    const now = context.clock();
+    if (grant.eligibilityExpiresAt !== undefined && grant.eligibilityExpiresAt <= now) {
+      useAudit(db, context, "denied", "grant_source_unavailable");
+      return { status: 503 };
+    }
     const { tenant, requestId, itemId, grantId } = context;
     const item = db.prepare(`SELECT i.name,i.version,v.backend_version FROM items i
       JOIN versions v ON v.tenant=i.tenant AND v.item_id=i.id AND v.id=i.version
@@ -24,9 +30,9 @@ export function admitUse(db: Store, context: UseContext, grant: {
         AND g.id=? AND g.state='active' AND g.issuer_ref=?
         AND g.holder=? AND g.composition=? AND g.expires_at>?`).get(
       tenant, itemId, grantId, grant.issuerGrantId, grant.holderRef, grant.compositionId,
-      new Date(context.clock()).toISOString(),
+      new Date(now).toISOString(),
     );
-    if (!item || deadlines.some(deadline => !Number.isFinite(deadline) || deadline <= context.clock())) {
+    if (!item || deadlines.some(deadline => !Number.isFinite(deadline) || deadline <= now)) {
       useAudit(db, context, "denied", "authorization_changed");
       return { status: 403 } as const;
     }

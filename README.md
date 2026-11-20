@@ -47,3 +47,11 @@ session with a disposable signed assertion, enrolls the test token, and
 exercises the configured read through the Key Vault adapter with local
 clients. See [pilot operations](docs/pilot-operations.md) for the workflow
 and the separate environment qualification.
+
+## Configured runtime
+
+Set `OPENPASS_CONFIG_FILE` to an absolute protected JSON file to enable
+the HTTPS operator login and managed Key Vault adapters. When omitted,
+startup remains a loopback service with agent and operator actions disabled.
+See [pilot operations](docs/pilot-operations.md) for the configuration fields,
+public OIDC client restrictions, grant source, and qualification boundary.

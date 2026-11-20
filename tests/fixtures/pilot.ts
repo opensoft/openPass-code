@@ -15,7 +15,10 @@ import { startStatusUpstream } from "./status-upstream.ts";
 
 export const asJson = (body: unknown) => ({ body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
 
-export async function pilot({ useKeyVaultAdapter = false } = {}) {
+export async function pilot({ useKeyVaultAdapter = false, keyVaultClients }: {
+  useKeyVaultAdapter?: boolean;
+  keyVaultClients?: Parameters<typeof createKeyVaultCustody>[1];
+} = {}) {
   const directory = await mkdtemp(join(tmpdir(), "openpass-pilot-"));
   const dbPath = join(directory, "pilot.db");
   const identities = await createIdentityFixture();
@@ -39,7 +42,7 @@ export async function pilot({ useKeyVaultAdapter = false } = {}) {
   const versions = new Map<string, string>();
   const keyVault = createKeyVaultCustody({
     vaultUrl, readerClientId: randomUUID(), writerClientId: randomUUID(),
-  }, {
+  }, keyVaultClients ?? {
     reader: {
       async getSecret(name, options) {
         const version = options?.version ?? "";
@@ -66,7 +69,7 @@ export async function pilot({ useKeyVaultAdapter = false } = {}) {
   await new Promise<void>((resolve, reject) => reservation.close(err => err ? reject(err) : resolve()));
   const origin = `http://127.0.0.1:${port}`;
   const app = createOpenPass({ dbPath, operatorOrigin: origin, identity,
-    custody: useKeyVaultAdapter ? keyVault : custody, connector });
+    custody: useKeyVaultAdapter || keyVaultClients ? keyVault : custody, connector });
   app.server.listen(port, "127.0.0.1");
   await once(app.server, "listening");
   const nonce = randomUUID();

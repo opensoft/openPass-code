@@ -39,7 +39,8 @@ export interface IdentityConfig {
 
 // The trusted adapter resolves current state anew for assignment and every exercise.
 // A revoked/missing reference returns null. Temporary failure rejects.
-export type GrantResolver = (reference: string, signal: AbortSignal) => Promise<string | null>;
+export type GrantResolver = (reference: string, signal: AbortSignal) =>
+  Promise<string | { assertion: string; eligibilityExpiresAt: number } | null>;
 
 export interface ExerciseBinding {
   grantId: string;
@@ -143,7 +144,8 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
     async verifyOperator(assertion: string, expectedNonce?: string) {
       const { payload, expiresAt } = await verify(assertion, operatorKey, ids.operatorIssuer,
         ids.operatorSubject, ids.operatorAudience, "identity_invalid");
-      if (payload.role !== ids.operatorRole || (expectedNonce !== undefined
+      if ((payload.azp !== undefined && payload.azp !== ids.operatorAudience)
+        || payload.role !== ids.operatorRole || (expectedNonce !== undefined
         && (!boundedText(expectedNonce, 256) || payload.nonce !== expectedNonce))) {
         throw new IdentityError("identity_invalid");
       }
@@ -168,16 +170,18 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
         deadline.reject(new IdentityError("grant_source_unavailable"));
         controller.abort();
       }, grantLookupTimeoutMs);
-      let token;
+      let resolved;
       try {
-        token = await Promise.race([resolveGrant(reference, controller.signal), deadline.promise]);
+        resolved = await Promise.race([resolveGrant(reference, controller.signal), deadline.promise]);
       } catch {
         throw new IdentityError("grant_source_unavailable");
       } finally {
         clearTimeout(timer);
       }
-      if (!token) throw new IdentityError("grant_invalid");
-      const verified = await verify(token, grantKey, ids.grantIssuer, ids.holderRef,
+      if (!resolved) throw new IdentityError("grant_invalid");
+      const eligibilityExpiresAt = typeof resolved === "string" ? undefined : resolved.eligibilityExpiresAt;
+      const assertion = typeof resolved === "string" ? resolved : resolved.assertion;
+      const verified = await verify(assertion, grantKey, ids.grantIssuer, ids.holderRef,
         ids.brokerAudience, "grant_invalid");
       const { grant, composition_id, environment } = verified.payload;
       if (composition_id !== ids.compositionId || environment !== ids.environment
@@ -194,10 +198,16 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
         throw new IdentityError("grant_invalid");
       }
       const expiresAt = Math.min(expiry(grant.expires_at), verified.expiresAt);
-      if (!Number.isFinite(expiresAt) || expiresAt <= clock()) throw new IdentityError("grant_invalid");
+      const now = clock();
+      if (typeof resolved !== "string" && (!Number.isSafeInteger(eligibilityExpiresAt)
+        || eligibilityExpiresAt === undefined || eligibilityExpiresAt <= now)) {
+        throw new IdentityError("grant_source_unavailable");
+      }
+      if (!Number.isFinite(expiresAt) || expiresAt <= now) throw new IdentityError("grant_invalid");
       return { issuerGrantId: grant.grant_id, tenantId: ids.tenantId, holderRef: ids.holderRef,
         walletRef: ids.walletRef, compositionId: ids.compositionId, operation, itemId, destination,
-        environment: ids.environment, audience: ids.brokerAudience, expiresAt };
+        environment: ids.environment, audience: ids.brokerAudience, expiresAt,
+        ...(eligibilityExpiresAt === undefined ? {} : { eligibilityExpiresAt }) };
     },
 
     async verifyExercise(proof: string | undefined, request: ExerciseBinding) {

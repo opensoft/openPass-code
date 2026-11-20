@@ -4,7 +4,39 @@
 
 Use Node 24.21.0 and npm 11.19.0. In the code feature worktree, run `npm ci`, `npm run typecheck`, and `npm test`. To run the end-to-end case alone, use `node --test tests/acceptance/pilot.test.ts`.
 
-The fixture generates disposable keys, starts one HTTPS status service on loopback, and creates a temporary SQLite store. It opens an operator session from a nonce-bound signed assertion through the trusted application seam. It injects local clients into the production Key Vault adapter. The fixture needs OpenSSL for an ephemeral TLS certificate. No Azure authentication or external service is required. `npm start` starts an unconfigured loopback service with its connector and identity integrations disabled. The production operator OIDC callback, workload issuer, and current grant resolver still need environment integration.
+The fixture generates disposable keys, starts one HTTPS status service on loopback, and creates a temporary SQLite store. It opens an operator session from a nonce-bound signed assertion through the trusted application seam. It injects local clients into the production Key Vault adapter. The fixture needs OpenSSL for an ephemeral TLS certificate. No Azure authentication or external service is required. `npm start` without `OPENPASS_CONFIG_FILE` starts a loopback service with its connector and identity integrations disabled. The configured HTTPS runtime has distinct OIDC, workload, grant and Key Vault dependencies. Those dependencies are qualified separately from synthetic tests.
+
+
+## Configure an approved runtime
+
+Use absolute protected file paths and keep all environment data outside
+the worktree. `OPENPASS_DB_PATH` selects the single-instance SQLite file.
+`OPENPASS_PORT` selects the loopback listener. `OPENPASS_CONFIG_FILE`
+names a JSON object with exactly these top-level fields.
+
+| Field | Contents |
+|---|---|
+| `operatorOrigin` | The exact HTTPS browser origin. The HTTP Host must match it, and the configured browser origin must reach the loopback TLS listener. |
+| `tlsCertFile`, `tlsKeyFile` | Protected PEM file paths for the HTTPS listener. |
+| `identity` | The enrolled identity and separate trusted public key sets from `IdentityConfig` in `src/auth/index.ts`. Deploy the configuration and issuer signing key changes together. |
+| `oidc` | `issuer`, `clientId`, `authorizationEndpoint`, and `tokenEndpoint`. Issuer and client must match the operator enrollment. Endpoints are fixed HTTPS URLs at the trusted issuer origin. |
+| `keyVault` | `vaultUrl`, `readerClientId`, `writerClientId`, and optional `timeoutMs`. The two client IDs select different Azure managed identities. |
+| `upstreamOrigin` | The one trusted HTTPS upstream. The operation remains `GET /v1/status`. |
+| `grantsFile` | Path to a protected JSON object with `publishedAt` in Unix milliseconds and `grants` mapping issuer IDs to active signed records. The issuer adapter replaces the file atomically, removes revoked grants, and publishes a fresh snapshot even when nothing changes. The broker rereads it and rejects future timestamps or snapshots aged 30 seconds or more. Admission and assignment recheck the snapshot deadline within their transaction. Use synchronized clocks and account for the issuer-to-snapshot propagation interval. |
+
+Register a public OIDC client for the authorization code flow with S256 PKCE
+and the exact `operatorOrigin + /auth/callback` redirect. A confidential
+client is outside the current adapter's scope. Verify the provider's
+ES256 signing configuration, exact client audience and issuer, configured
+operator subject, tenant and role before the environment check. Start
+sign-in from `/auth/login` or the vault sign-in link.
+
+The process constructs separate Key Vault SDK clients. The Azure environment
+must already provide the identities and their approved data-plane roles.
+The runtime does not assign roles or create resources. An issuer, runtime
+configuration, or vault backed by live services requires separate approved
+qualification. To run the local T023 suites, use
+`node --test tests/qualification/*.test.ts`.
 
 ## Revoke and rotate
 

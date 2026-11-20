@@ -1,18 +1,24 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
+import type { ServerOptions as TlsOptions } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { pathToFileURL } from "node:url";
 import { executeAgentUse } from "./api/agent-uses.ts";
-import { sendJson, sendProblem } from "./api/http.ts";
+import { baseHeaders, sendJson, sendProblem } from "./api/http.ts";
 import { listAudit } from "./api/operator-audit.ts";
 import { assignGrant, enrollItem, listGrants, listItems } from "./api/operator-items.ts";
 import type { OperatorServices } from "./api/operator-items.ts";
 import { disableOperatorItem, revokeOperatorGrant, rotateItem } from "./api/operator-lifecycle.ts";
 import { Problem } from "./api/problems.ts";
+import { IdentityError } from "./auth/index.ts";
 import type { IdentityVerifier } from "./auth/index.ts";
+import { createOperatorOidc } from "./auth/operator-oidc.ts";
+import type { OperatorOidcConfig } from "./auth/operator-oidc.ts";
 import type { StatusConnector } from "./connector/status.ts";
 import type { SecretReader, SecretWriter } from "./custody/index.ts";
 import { openStore } from "./storage/store.ts";
+import { loadRuntimeOptions } from "./runtime.ts";
 import { serveOperatorPage } from "./web/index.ts";
 
 interface Session {
@@ -26,6 +32,9 @@ export interface OpenPassOptions {
   dbPath: string;
   operatorOrigin: string;
   clock?: () => number;
+  tls?: TlsOptions;
+  oidc?: Omit<OperatorOidcConfig, "operatorOrigin">;
+  oidcFetch?: typeof globalThis.fetch;
   identity?: IdentityVerifier;
   custody?: { reader: SecretReader; writer: SecretWriter };
   connector?: StatusConnector;
@@ -42,14 +51,24 @@ function validOrigin(raw: string): boolean {
 export function createOpenPass(options: OpenPassOptions) {
   if (!validOrigin(options.operatorOrigin)) throw new Error("Invalid operator origin");
   const clock = options.clock ?? Date.now;
-  const db = openStore(options.dbPath, clock, options.connector?.destination);
   const sessions = new Map<string, Session>();
   const { identity, custody, connector } = options;
+  const publicUrl = new URL(options.operatorOrigin);
+  if (options.oidc && (!identity || !options.tls || publicUrl.protocol !== "https:")) {
+    throw new TypeError("Operator OIDC requires configured identity and HTTPS");
+  }
 
   async function openOperatorSession(assertion: string, expectedNonce: string) {
     if (!identity || !expectedNonce) throw new Problem(503);
-    const actor = await identity.verifyOperator(assertion, expectedNonce);
+    let actor;
+    try {
+      actor = await identity.verifyOperator(assertion, expectedNonce);
+    } catch (error) {
+      if (error instanceof IdentityError && options.oidc) throw new Problem(401);
+      throw error;
+    }
     const now = clock();
+    if (actor.expiresAt <= now) throw new Problem(401);
     for (const [key, session] of sessions) if (session.expiresAt <= now) sessions.delete(key);
     if (sessions.size >= 128) throw new Problem(503);
     const token = randomBytes(32).toString("base64url");
@@ -77,6 +96,12 @@ export function createOpenPass(options: OpenPassOptions) {
     return session;
   }
 
+  const oidc = options.oidc && createOperatorOidc(
+    { ...options.oidc, operatorOrigin: options.operatorOrigin }, openOperatorSession,
+    { clock, fetch: options.oidcFetch },
+  );
+  const db = openStore(options.dbPath, clock, connector?.destination);
+
   async function handle(request: IncomingMessage, response: ServerResponse) {
     let id: string = randomUUID();
     try {
@@ -85,6 +110,24 @@ export function createOpenPass(options: OpenPassOptions) {
       const path = target.split("?", 1)[0] ?? "";
       const params = new URLSearchParams(target.slice(path.length + 1));
       const method = request.method;
+      if (oidc && request.headers.host !== publicUrl.host) throw new Problem(400);
+      if (oidc && method === "GET" && path === "/auth/login") {
+        oidc.start(request, response);
+        return;
+      }
+      if (oidc && method === "GET" && path === "/auth/callback") {
+        await oidc.finish(request, response, params);
+        return;
+      }
+      // A browser arriving from an issuer document can withhold the Strict
+      // session cookie during the redirect chain. Navigate from this document.
+      if (oidc && method === "GET" && path === "/auth/complete") {
+        baseHeaders(response);
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        response.end('<!doctype html><html lang="en"><meta charset="utf-8"><title>Continue to openPass</title>'
+          + '<meta http-equiv="refresh" content="0;url=/"><main><a href="/">Continue to the vault</a></main></html>');
+        return;
+      }
       if (method === "GET" && path === "/healthz") {
         sendJson(response, 200, { status: "ready" });
         return;
@@ -128,15 +171,22 @@ export function createOpenPass(options: OpenPassOptions) {
       } else throw new Problem(400);
       sendJson(response, status, result);
     } catch (error) {
-      if (!response.writableEnded && !response.destroyed) sendProblem(response, error, id);
+      if (response.writableEnded || response.destroyed) return;
+      if (oidc && error instanceof Problem && error.status === 401
+        && request.method === "GET" && request.url === "/") {
+        baseHeaders(response);
+        response.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+        response.end('<!doctype html><html lang="en"><meta charset="utf-8"><title>openPass sign in</title>'
+          + '<main><h1>openPass</h1><a href="/auth/login">Sign in to the vault</a></main></html>');
+      } else sendProblem(response, error, id);
     }
   }
 
-  const server = createServer({ requestTimeout: 15000, headersTimeout: 5000, maxHeaderSize: 24576 }, (request, response) => {
-    void handle(request, response);
-  });
+  const limits = { requestTimeout: 15000, headersTimeout: 5000, maxHeaderSize: 24576 };
+  const server = options.tls ? createTlsServer({ ...options.tls, ...limits }, handle) : createServer(limits, handle);
   server.once("close", () => {
     sessions.clear();
+    oidc?.clear();
     db.close();
   });
   return { server, openOperatorSession };
@@ -150,6 +200,9 @@ if (invoked) {
   if (host !== "127.0.0.1" || !dbPath || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("Explicit loopback port and local metadata path required");
   }
-  const { server } = createOpenPass({ dbPath, operatorOrigin: `http://${host}:${port}` });
+  const configPath = process.env.OPENPASS_CONFIG_FILE;
+  const options = configPath ? loadRuntimeOptions(configPath, dbPath)
+    : { dbPath, operatorOrigin: `http://${host}:${port}` };
+  const { server } = createOpenPass(options);
   server.listen(port, host);
 }

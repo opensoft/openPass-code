@@ -98,7 +98,9 @@ export async function assignGrant(
   const id = randomUUID();
   transaction(services.db, () => {
     const item = getItem(services.db, actor, itemId);
-    if (item.status !== "active" || grant.expiresAt <= actor.clock()) throw new Problem(403);
+    const now = actor.clock();
+    if (grant.eligibilityExpiresAt !== undefined && grant.eligibilityExpiresAt <= now) throw new Problem(503);
+    if (item.status !== "active" || grant.expiresAt <= now) throw new Problem(403);
     const inserted = services.db.prepare(`INSERT INTO grants(tenant,id,item_id,issuer_ref,holder,composition,expires_at,state)
       VALUES(?,?,?,?,?,?,?,'active') ON CONFLICT(tenant,issuer_ref) DO NOTHING`).run(
       actor.tenant, id, itemId, grant.issuerGrantId, grant.holderRef, grant.compositionId, new Date(grant.expiresAt).toISOString(),
