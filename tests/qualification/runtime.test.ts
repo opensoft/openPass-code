@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { admitUse } from "../../src/policy/admit-use.ts";
 import { openStore } from "../../src/storage/store.ts";
+import { failVersion, stageVersion } from "../../src/storage/versions.ts";
 import { pilot } from "../fixtures/pilot.ts";
 import { loadRuntimeOptions } from "../../src/runtime.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
@@ -36,7 +37,7 @@ test("T023 runtime composes exact-version Key Vault, OIDC and the current signed
     upstreamOrigin: "https://fixed-upstream.invalid", grantsFile, tlsCertFile, tlsKeyFile,
   };
   const { operation: _fixtureOperation, ...enrollment } = config.identity;
-  const valid = { ...config, identity: enrollment };
+  const valid = { ...config, identity: enrollment, enrollmentSecretName: "openpass-qualification-fixture" };
   const token = "runtime-synthetic-" + randomUUID();
   const version = randomUUID().replaceAll("-", "");
   const attempts: string[] = [];
@@ -68,6 +69,7 @@ test("T023 runtime composes exact-version Key Vault, OIDC and the current signed
   ]);
   const runtime = loadRuntimeOptions(configPath, dbPath, { vaultClients: clients, clock });
   assert.equal(runtime.dbPath, dbPath);
+  assert.equal(runtime.enrollmentSecretName, valid.enrollmentSecretName);
   assert.ok(runtime.tls);
   assert.equal(runtime.oidc?.clientId, ids.operatorAudience);
   assert.equal(runtime.connector?.destination, destination);
@@ -93,6 +95,10 @@ test("T023 runtime composes exact-version Key Vault, OIDC and the current signed
     { ...valid, oidc: { ...valid.oidc, clientId: "unrelated" } },
     { ...valid, keyVault: { ...valid.keyVault, writerClientId: valid.keyVault.readerClientId } },
     { ...valid, grantsFile: "untrusted-relative-path" },
+    { ...valid, upstreamCaFile: "untrusted-relative-path" },
+    { ...valid, enrollmentSecretName: "CaseSensitiveAlias" },
+    { ...valid, enrollmentSecretName: "secrets/another-name" },
+    { ...valid, enrollmentSecretName: null },
   ]) {
     await writeFile(configPath, JSON.stringify(config));
     assert.throws(() => loadRuntimeOptions(configPath, dbPath, { vaultClients: clients }), {
@@ -118,5 +124,31 @@ test("T023 refuses an eligibility lease that expires before the admission transa
     assert.equal(db.prepare("SELECT detail FROM audit WHERE request_id=?").get(context.requestId)?.detail, "grant_source_unavailable");
   } finally {
     db.close();
+  }
+});
+
+test("T023 retains the fixture reservation after an unconfirmed write and restart", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-fixture-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const dbPath = join(directory, "pilot.sqlite");
+  const actor = { tenant: "fixture-tenant", actor: "fixture-operator", itemId: randomUUID(), clock: Date.now };
+  const item = { label: "Disposable status credential", name: "openpass-qualification-fixture" };
+  const db = openStore(dbPath);
+  try {
+    const staged = stageVersion(db, actor, item);
+    failVersion(db, actor, staged, "write_unconfirmed");
+  } finally {
+    db.close();
+  }
+
+  const reopened = openStore(dbPath);
+  try {
+    assert.throws(() => stageVersion(reopened, { ...actor, itemId: randomUUID() }, item), { message: "conflict" });
+    assert.throws(() => stageVersion(reopened, {
+      ...actor, tenant: "other-fixture-tenant", itemId: randomUUID(),
+    }, item), { message: "conflict" });
+    assert.deepEqual(reopened.prepare("SELECT id FROM items").all().map(row => row.id), [actor.itemId]);
+  } finally {
+    reopened.close();
   }
 });

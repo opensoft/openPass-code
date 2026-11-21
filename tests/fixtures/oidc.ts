@@ -14,7 +14,7 @@ const host = "127.0.0.1";
 export const sessionCookieName = "__Host-openpass-session";
 export const transactionCookieName = "__Host-openpass-oidc";
 
-async function reservePort() {
+export async function reservePort() {
   const server = createServer().listen(0, host);
   await once(server, "listening");
   const address = server.address();

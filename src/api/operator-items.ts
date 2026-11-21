@@ -22,6 +22,7 @@ export interface OperatorServices {
   reader: SecretReader;
   writer: SecretWriter;
   connector: StatusConnector;
+  enrollmentSecretName?: string;
 }
 
 const ITEM_COLUMNS = "id AS item_id,label,state AS status,version AS active_version_id,last_used_at";
@@ -74,7 +75,9 @@ export async function enrollItem(services: OperatorServices, actor: OperatorCont
     throw new Problem(400);
   }
   const itemId = randomUUID();
-  await installVersion(services, { ...actor, itemId }, { label: label.trim() }, secret);
+  await installVersion(services, { ...actor, itemId }, {
+    label: label.trim(), name: services.enrollmentSecretName,
+  }, secret);
   return getItem(services.db, actor, itemId);
 }
 

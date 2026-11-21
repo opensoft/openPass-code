@@ -2,13 +2,13 @@ import { Problem } from "../api/problems.ts";
 import type { StatusConnector } from "../connector/status.ts";
 import type { Store } from "../storage/store.ts";
 import { activateVersion, failVersion, recordBackendVersion, stageVersion } from "../storage/versions.ts";
-import type { ChangeContext } from "../storage/versions.ts";
+import type { ChangeContext, VersionChange } from "../storage/versions.ts";
 import type { SecretReader, SecretWriter } from "./index.ts";
 
 export async function installVersion(
   services: { db: Store; reader: SecretReader; writer: SecretWriter; connector: StatusConnector },
   actor: ChangeContext,
-  item: { label: string } | { expectedVersion: string },
+  item: VersionChange,
   secret: string,
 ): Promise<void> {
   if (!/^[A-Za-z0-9._~+/=-]{1,4096}$/.test(secret)) throw new Problem(400);

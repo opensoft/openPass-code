@@ -17,17 +17,20 @@ export interface StagedVersion {
   priorVersionId: string | null;
 }
 
+export type VersionChange = { label: string; name?: string } | { expectedVersion: string };
+
 export function stageVersion(
-  db: Store, context: ChangeContext, options: { label: string } | { expectedVersion: string },
+  db: Store, context: ChangeContext, options: VersionChange,
 ): StagedVersion {
   return transaction(db, () => {
     let name: string;
     let priorVersionId: string | null;
     if ("label" in options) {
-      name = `openpass-${randomUUID()}`;
+      name = options.name ?? `openpass-${randomUUID()}`;
       priorVersionId = null;
-      db.prepare("INSERT INTO items(tenant,id,label,name,state) VALUES(?,?,?,?,'staged')")
-        .run(context.tenant, context.itemId, options.label, name);
+      const reserved = db.prepare(`INSERT INTO items(tenant,id,label,name,state) VALUES(?,?,?,?,'staged')
+        ON CONFLICT(name) DO NOTHING`).run(context.tenant, context.itemId, options.label, name);
+      if (reserved.changes !== 1) throw new Problem(409);
     } else {
       const item = db.prepare("SELECT name,version FROM items WHERE tenant=? AND id=? AND state='active'")
         .get(context.tenant, context.itemId);

@@ -37,6 +37,7 @@ export interface OpenPassOptions {
   oidcFetch?: typeof globalThis.fetch;
   identity?: IdentityVerifier;
   custody?: { reader: SecretReader; writer: SecretWriter };
+  enrollmentSecretName?: string;
   connector?: StatusConnector;
 }
 
@@ -145,7 +146,7 @@ export function createOpenPass(options: OpenPassOptions) {
       const session = currentSession(request);
       if (method === "GET" && path === "/" && serveOperatorPage(request, response, session.csrf)) return;
       if (!identity || !custody || !connector) throw new Problem(503);
-      const services: OperatorServices = { db, identity, ...custody, connector };
+      const services: OperatorServices = { db, identity, ...custody, connector, enrollmentSecretName: options.enrollmentSecretName };
       const actor = { tenant: session.tenantId, actor: session.subject, clock };
       const resource = /^\/v1\/operator\/items\/([A-Za-z0-9:_-]{1,128})\/(grants|disable|rotations)(?:\/([A-Za-z0-9:_-]{1,128})\/revoke)?$/.exec(path);
       const [, itemId, subresource, grantId] = resource ?? [];

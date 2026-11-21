@@ -15,6 +15,28 @@ import { startStatusUpstream } from "./status-upstream.ts";
 
 export const asJson = (body: unknown) => ({ body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
 
+export function pilotVaultClients(vaultUrl: string, custody = createCustodyFixture()): NonNullable<Parameters<typeof createKeyVaultCustody>[1]> {
+  const versions = new Map<string, string>();
+  return {
+    reader: {
+      async getSecret(name, options) {
+        const version = options?.version ?? "";
+        const stored = versions.get(version);
+        if (!stored) throw Object.assign(new Error("missing fixture version"), { statusCode: 404 });
+        const value = await custody.reader.read(name, stored);
+        return { name, value, properties: { name, vaultUrl, version, enabled: true } };
+      },
+    },
+    writer: {
+      async setSecret(name, value) {
+        const version = randomUUID().replaceAll("-", "");
+        versions.set(version, await custody.writer.write(name, value));
+        return { name, properties: { name, vaultUrl, version, enabled: true } };
+      },
+    },
+  };
+}
+
 export async function pilot({ useKeyVaultAdapter = false, keyVaultClients }: {
   useKeyVaultAdapter?: boolean;
   keyVaultClients?: Parameters<typeof createKeyVaultCustody>[1];
@@ -39,27 +61,8 @@ export async function pilot({ useKeyVaultAdapter = false, keyVaultClients }: {
   const connector = createStatusConnector(upstream.origin, { ca: upstream.ca, timeoutMs: 500 });
   const custody = createCustodyFixture();
   const vaultUrl = "https://openpass-test.vault.azure.net";
-  const versions = new Map<string, string>();
-  const keyVault = createKeyVaultCustody({
-    vaultUrl, readerClientId: randomUUID(), writerClientId: randomUUID(),
-  }, keyVaultClients ?? {
-    reader: {
-      async getSecret(name, options) {
-        const version = options?.version ?? "";
-        const stored = versions.get(version);
-        if (!stored) throw Object.assign(new Error("missing fixture version"), { statusCode: 404 });
-        const value = await custody.reader.read(name, stored);
-        return { name, value, properties: { name, vaultUrl, version, enabled: true } };
-      },
-    },
-    writer: {
-      async setSecret(name, value) {
-        const version = randomUUID().replaceAll("-", "");
-        versions.set(version, await custody.writer.write(name, value));
-        return { name, properties: { name, vaultUrl, version, enabled: true } };
-      },
-    },
-  });
+  const keyVault = createKeyVaultCustody({ vaultUrl, readerClientId: randomUUID(), writerClientId: randomUUID() },
+    keyVaultClients ?? pilotVaultClients(vaultUrl, custody));
 
   const reservation = createServer().listen(0, "127.0.0.1");
   await once(reservation, "listening");

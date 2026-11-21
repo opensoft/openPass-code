@@ -21,7 +21,9 @@ names a JSON object with exactly these top-level fields.
 | `identity` | The enrolled identity and separate trusted public key sets from `IdentityConfig` in `src/auth/index.ts`. Deploy the configuration and issuer signing key changes together. |
 | `oidc` | `issuer`, `clientId`, `authorizationEndpoint`, and `tokenEndpoint`. Issuer and client must match the operator enrollment. Endpoints are fixed HTTPS URLs at the trusted issuer origin. |
 | `keyVault` | `vaultUrl`, `readerClientId`, `writerClientId`, and optional `timeoutMs`. The two client IDs select different Azure managed identities. |
+| `enrollmentSecretName` | Optional canonical lowercase name of the pre-created disposable Key Vault secret. When set, one enrolled item may use that name in the store. Omit it to generate an independent name for each item. |
 | `upstreamOrigin` | The one trusted HTTPS upstream. The operation remains `GET /v1/status`. |
+| `upstreamCaFile` | Optional absolute path to a protected PEM CA bundle used only by the status connector for a test upstream with private trust. Omit it to use the runtime’s default CA trust. |
 | `grantsFile` | Path to a protected JSON object with `publishedAt` in Unix milliseconds and `grants` mapping issuer IDs to active signed records. The issuer adapter replaces the file atomically, removes revoked grants, and publishes a fresh snapshot even when nothing changes. The broker rereads it and rejects future timestamps or snapshots aged 30 seconds or more. Admission and assignment recheck the snapshot deadline within their transaction. Use synchronized clocks and account for the issuer-to-snapshot propagation interval. |
 
 Register a public OIDC client for the authorization code flow with S256 PKCE
@@ -52,4 +54,6 @@ Restore metadata and audit together. Reconcile grants and revocation state again
 
 ## Qualify Key Vault
 
-Use a dedicated non-production vault with soft delete and purge protection. Give distinct user-assigned managed identities the necessary exact-version read and secret-write permissions. Give the agent and operator clients no vault data-plane roles. Run the separate checks in [Key Vault qualification](key-vault-qualification.md) before considering a real-account pilot.
+Use a non-production vault with soft delete and purge protection. For a shared QA vault, scope the two managed identities to the single disposable secret object and set `enrollmentSecretName` to its name. Use one broker store and one runner for that fixture. Duplicate enrollment returns a conflict before writing. If the first write is unconfirmed, reconcile its staged record and the vault before attempting recovery.
+
+Give distinct user-assigned managed identities the necessary exact-version read and secret-write permissions. Give the agent and operator clients no vault data-plane roles. Run the separate checks in [Key Vault qualification](key-vault-qualification.md) before considering a real-account pilot.

@@ -48,6 +48,25 @@ exercises the configured read through the Key Vault adapter with local
 clients. See [pilot operations](docs/pilot-operations.md) for the workflow
 and the separate environment qualification.
 
+## Run the configured synthetic pilot
+
+```sh
+node tests/qualification/run-pilot.ts
+```
+
+The command boots the configured HTTPS broker with a disposable issuer,
+in-memory Key Vault SDK fixtures, one signed openWallet grant, a temporary
+SQLite store, and the fixed local HTTPS status API. It exercises the OIDC
+callback, write-only enrollment, grant assignment, signed agent read, and
+matching audit outcome before shutting down. It requires Node and OpenSSL only.
+
+Pass `--serve` to leave the seeded operator vault available for up to four
+minutes. Use a disposable browser profile in the same network namespace and
+trust the temporary certificate printed by the command in that profile.
+Open the displayed vault URL and follow **Sign in to the vault**, then
+**Continue as disposable operator**. Ctrl+C stops the pilot and removes its
+temporary configuration, keys and database.
+
 ## Configured runtime
 
 Set `OPENPASS_CONFIG_FILE` to an absolute protected JSON file to enable

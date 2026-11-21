@@ -46,7 +46,13 @@ test("a committed admission survives abrupt process exit and cannot dispatch aga
   const started = h.upstream.attempts.length;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", program,
     h.dbPath, JSON.stringify(context), JSON.stringify(grant)], { timeout: 4000, encoding: "utf8" });
-  assert.equal(child.signal, "SIGKILL", child.stderr);
+  assert.ifError(child.error);
+  if (process.platform === "win32") {
+    // Windows reports forced process termination as an exit code.
+    assert.equal(child.status, 1, child.stderr);
+  } else {
+    assert.equal(child.signal, "SIGKILL", child.stderr);
+  }
   const reopened = openStore(h.dbPath);
   try {
     const status = reopened.prepare("SELECT state FROM uses WHERE tenant=? AND request_id=?").get(ids.tenantId, requestId);

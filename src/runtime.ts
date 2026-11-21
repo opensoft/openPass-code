@@ -98,7 +98,8 @@ export function loadRuntimeOptions(
 ): OpenPassOptions {
   try {
     const config = record(JSON.parse(readBounded(configuredPath(configPath)).toString("utf8")));
-    exact(config, ["operatorOrigin", "tlsCertFile", "tlsKeyFile", "identity", "oidc", "keyVault", "upstreamOrigin", "grantsFile"]);
+    const { upstreamCaFile, enrollmentSecretName, ...required } = config;
+    exact(required, ["operatorOrigin", "tlsCertFile", "tlsKeyFile", "identity", "oidc", "keyVault", "upstreamOrigin", "grantsFile"]);
     const identityConfig = record(config.identity);
     exact(identityConfig, ["tenantId", "environment", "operatorIssuer", "operatorSubject", "operatorAudience", "operatorRole",
       "workloadIssuer", "workloadSubject", "brokerAudience", "grantIssuer", "holderRef", "walletRef", "compositionId",
@@ -110,11 +111,17 @@ export function loadRuntimeOptions(
     }
     const tls = { cert: readBounded(configuredPath(config.tlsCertFile)), key: readBounded(configuredPath(config.tlsKeyFile)) };
     createSecureContext(tls);
+    const upstreamTrust = upstreamCaFile === undefined ? undefined : { ca: readBounded(configuredPath(upstreamCaFile)) };
+    if (enrollmentSecretName !== undefined
+      && (typeof enrollmentSecretName !== "string" || !/^[a-z0-9][a-z0-9-]{0,126}$/.test(enrollmentSecretName))) {
+      throw new TypeError("Expected a canonical Key Vault secret name");
+    }
     const clock = overrides?.clock ?? Date.now;
     return {
+      enrollmentSecretName,
       dbPath, operatorOrigin: string(config.operatorOrigin), tls, clock,
       identity: createIdentityVerifier(identityConfig as unknown as IdentityConfig, grantResolver(configuredPath(config.grantsFile), clock), clock),
-      connector: createStatusConnector(string(config.upstreamOrigin)),
+      connector: createStatusConnector(string(config.upstreamOrigin), upstreamTrust),
       custody: createKeyVaultCustody(record(config.keyVault) as unknown as KeyVaultConfig, overrides?.vaultClients),
       oidc: { issuer: string(oidc.issuer), clientId: string(oidc.clientId),
         authorizationEndpoint: string(oidc.authorizationEndpoint), tokenEndpoint: string(oidc.tokenEndpoint) },
