@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { executeAgentUse } from "./api/agent-uses.ts";
 import { baseHeaders, sendJson, sendProblem } from "./api/http.ts";
 import { listAudit } from "./api/operator-audit.ts";
-import { assignGrant, enrollItem, listGrants, listItems } from "./api/operator-items.ts";
+import { assignGrant, enrollItem, getItem, listGrants, listItems } from "./api/operator-items.ts";
 import type { OperatorServices } from "./api/operator-items.ts";
 import { disableOperatorItem, revokeOperatorGrant, rotateItem } from "./api/operator-lifecycle.ts";
 import { Problem } from "./api/problems.ts";
@@ -148,6 +148,13 @@ export function createOpenPass(options: OpenPassOptions) {
       if (!identity || !custody || !connector) throw new Problem(503);
       const services: OperatorServices = { db, identity, ...custody, connector, enrollmentSecretName: options.enrollmentSecretName };
       const actor = { tenant: session.tenantId, actor: session.subject, clock };
+      if (method === "GET") {
+        const selectedItemId = /^\/operator\/items\/([A-Za-z0-9:_-]{1,128})$/.exec(path)?.[1];
+        if (selectedItemId) {
+          sendJson(response, 200, getItem(db, actor, selectedItemId));
+          return;
+        }
+      }
       const resource = /^\/v1\/operator\/items\/([A-Za-z0-9:_-]{1,128})\/(grants|disable|rotations)(?:\/([A-Za-z0-9:_-]{1,128})\/revoke)?$/.exec(path);
       const [, itemId, subresource, grantId] = resource ?? [];
       let result: unknown;

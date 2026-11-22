@@ -255,8 +255,8 @@ function takeSecret(id) {
   return value;
 }
 
-function itemPath() {
-  return itemsPath + "/" + encodeURIComponent(selected.item_id);
+function itemPath(base = itemsPath) {
+  return base + "/" + encodeURIComponent(selected.item_id);
 }
 
 function formatDate(value) {
@@ -402,6 +402,7 @@ function selectItem(item) {
 
 async function refreshSelection() {
   await loadItems();
+  if (selected) selectItem(await request(itemPath("/operator/items")));
   await loadDetails();
 }
 
