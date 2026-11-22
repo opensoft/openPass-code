@@ -40,11 +40,11 @@ export function openStore(path: string, clock: () => number = Date.now, destinat
         });
       }
       const pending = db.prepare(`UPDATE uses SET state = 'unknown' WHERE state = 'admitted'
-        RETURNING tenant,request_id,item_id,grant_id,actor`).all();
+        RETURNING tenant,request_id,item_id,grant_id,version,actor`).all();
       for (const use of pending) {
         appendAudit(db, {
           tenant: String(use.tenant), actor: String(use.actor), requestId: String(use.request_id),
-          itemId: String(use.item_id), grantId: String(use.grant_id),
+          itemId: String(use.item_id), grantId: String(use.grant_id), versionId: String(use.version),
           action: "use", outcome: "unknown", detail: "interrupted", clock,
         });
       }

@@ -160,7 +160,7 @@ test("KV-05", async t => {
   for (const method of ["log", "info", "warn", "error", "debug"] as const) {
     t.mock.method(console, method, (...args: unknown[]) => { logs.push(format(...args)); });
   }
-  const { sdk, h, first, itemId, grantId } = await setup(t);
+  const { sdk, h, first, itemId, grantId, versionId } = await setup(t);
   const requestId = randomUUID();
   const workload = await h.identities.signWorkload();
   const proof = await h.identities.signExercise({ requestId, itemId, grantId, destination: h.upstream.destination });
@@ -176,15 +176,18 @@ test("KV-05", async t => {
   assert.ok(reads[0]!.at >= start && reads[0]!.at <= end);
 
   h.upstream.setMode("echo");
-  assert.equal((await h.use(itemId, grantId)).status, 502);
+  const failedRequestId = randomUUID();
+  assert.equal((await h.use(itemId, grantId, { requestId: failedRequestId })).status, 502);
   const unsafeText = "fixture-unsafe-sdk-" + randomUUID();
   sdk.faults.readError = unsafeText + h.secret;
   assert.equal((await h.use(itemId, grantId)).status, 503);
   const audit = (await h.operator("/v1/operator/audit?item_id=" + itemId)).json().items as Record<string, unknown>[];
   const events = audit.filter(e => e.request_id === requestId).reverse();
-  assert.deepEqual(events.map(e => [e.action, e.outcome, e.grant_id]), [
-    ["use", "admitted", grantId], ["use", "succeeded", grantId],
+  assert.deepEqual(events.map(e => [e.action, e.outcome, e.grant_id, e.version_id]), [
+    ["use", "admitted", grantId, versionId], ["use", "succeeded", grantId, versionId],
   ]);
+  const failed = audit.find(event => event.request_id === failedRequestId && event.outcome === "failed");
+  assert.equal(failed?.version_id, versionId);
   assert.ok(Date.parse(String(events[0]?.occurred_at)) <= reads[0]!.at);
   assert.ok(Date.parse(String(events[1]?.occurred_at)) >= reads[0]!.at);
   const db = new DatabaseSync(h.dbPath, { readOnly: true });

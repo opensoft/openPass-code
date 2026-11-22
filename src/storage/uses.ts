@@ -12,7 +12,9 @@ export interface UseContext {
   clock: () => number;
 }
 
-export function useAudit(db: Store, context: UseContext, outcome: "denied" | "admitted" | "failed" | "succeeded", detail: string): void {
+export function useAudit(
+  db: Store, context: UseContext, outcome: "denied" | "admitted" | "failed" | "succeeded", detail: string, versionId?: string,
+): void {
   const { tenant, itemId, grantId } = context;
   const storedItem = db.prepare("SELECT id FROM items WHERE tenant=? AND id=?").get(tenant, itemId);
   const storedGrant = storedItem
@@ -20,7 +22,7 @@ export function useAudit(db: Store, context: UseContext, outcome: "denied" | "ad
     : undefined;
   appendAudit(db, {
     ...context, itemId: storedItem ? String(storedItem.id) : undefined,
-    grantId: storedGrant ? String(storedGrant.id) : undefined, action: "use", outcome, detail,
+    grantId: storedGrant ? String(storedGrant.id) : undefined, versionId, action: "use", outcome, detail,
   });
 }
 
@@ -28,13 +30,13 @@ export function finishUse(
   db: Store, context: UseContext, state: "succeeded" | "failed", detail: string,
 ): void {
   transaction(db, () => {
-    const updated = db.prepare(`UPDATE uses SET state=? WHERE tenant=? AND request_id=? AND state='admitted'`)
-      .run(state, context.tenant, context.requestId);
-    if (updated.changes !== 1) throw new Problem(503);
+    const updated = db.prepare(`UPDATE uses SET state=? WHERE tenant=? AND request_id=? AND state='admitted' RETURNING version`)
+      .get(state, context.tenant, context.requestId);
+    if (!updated) throw new Problem(503);
     if (state === "succeeded") {
       db.prepare("UPDATE items SET last_used_at=? WHERE tenant=? AND id=?")
         .run(new Date(context.clock()).toISOString(), context.tenant, context.itemId);
     }
-    useAudit(db, context, state, detail);
+    useAudit(db, context, state, detail, String(updated.version));
   });
 }

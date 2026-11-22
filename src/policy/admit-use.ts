@@ -37,16 +37,17 @@ export function admitUse(db: Store, context: UseContext, grant: {
       return { status: 403 } as const;
     }
     if (typeof item.backend_version !== "string") throw new Problem(503);
+    const versionId = String(item.version);
     const inserted = db.prepare(`INSERT INTO uses(tenant,request_id,item_id,grant_id,version,actor,state)
       VALUES(?,?,?,?,?,?,'admitted') ON CONFLICT(tenant,request_id) DO NOTHING`).run(
-      tenant, requestId, itemId, grantId, String(item.version), context.actor,
+      tenant, requestId, itemId, grantId, versionId, context.actor,
     );
     if (inserted.changes !== 1) {
       useAudit(db, context, "denied", "duplicate_request");
       return { status: 409 } as const;
     }
-    useAudit(db, context, "admitted", "authorized");
-    return { name: String(item.name), versionId: String(item.version), backendVersion: item.backend_version };
+    useAudit(db, context, "admitted", "authorized", versionId);
+    return { name: String(item.name), versionId, backendVersion: item.backend_version };
   });
   if ("status" in result) throw new Problem(result.status);
   return result;

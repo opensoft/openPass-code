@@ -37,7 +37,8 @@ export function pilotVaultClients(vaultUrl: string, custody = createCustodyFixtu
   };
 }
 
-export async function pilot({ useKeyVaultAdapter = false, keyVaultClients }: {
+export async function pilot({ useKeyVaultAdapter = false, keyVaultClients, enrollmentSecretName }: {
+  enrollmentSecretName?: string;
   useKeyVaultAdapter?: boolean;
   keyVaultClients?: Parameters<typeof createKeyVaultCustody>[1];
 } = {}) {
@@ -71,7 +72,7 @@ export async function pilot({ useKeyVaultAdapter = false, keyVaultClients }: {
   const { port } = address;
   await new Promise<void>((resolve, reject) => reservation.close(err => err ? reject(err) : resolve()));
   const origin = `http://127.0.0.1:${port}`;
-  const app = createOpenPass({ dbPath, operatorOrigin: origin, identity,
+  const app = createOpenPass({ dbPath, operatorOrigin: origin, identity, enrollmentSecretName,
     custody: useKeyVaultAdapter || keyVaultClients ? keyVault : custody, connector });
   app.server.listen(port, "127.0.0.1");
   await once(app.server, "listening");

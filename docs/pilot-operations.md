@@ -54,6 +54,6 @@ Restore metadata and audit together. Reconcile grants and revocation state again
 
 ## Qualify Key Vault
 
-Use a non-production vault with soft delete and purge protection. For a shared QA vault, scope the two managed identities to the single disposable secret object and set `enrollmentSecretName` to its name. Use one broker store and one runner for that fixture. Duplicate enrollment returns a conflict before writing. If the first write is unconfirmed, reconcile its staged record and the vault before attempting recovery.
+Use a non-production vault with soft delete and purge protection. For a shared QA vault, scope the two managed identities to the single disposable secret object and set `enrollmentSecretName` to its name. Use one broker store and one runner for that fixture. A confirmed first validation failure leaves the staged item available for retry with a corrected value. Retry uses the same item and preserves the failed version in the audit. Concurrent attempts and enrollment of an active item return a conflict before writing. If the first write is unconfirmed, reconcile its staged record and the vault before attempting recovery.
 
 Give distinct user-assigned managed identities the necessary exact-version read and secret-write permissions. Give the agent and operator clients no vault data-plane roles. Run the separate checks in [Key Vault qualification](key-vault-qualification.md) before considering a real-account pilot.

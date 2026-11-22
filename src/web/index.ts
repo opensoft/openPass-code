@@ -34,7 +34,7 @@ function operatorPage(csrfToken: string): string {
           <form id="search">
             <label for="query">Search by label</label>
             <div class="form-row">
-              <input id="query" type="search" maxlength="256">
+              <input id="query" type="search" maxlength="128">
               <button type="submit">Search</button>
             </div>
           </form>
@@ -62,7 +62,7 @@ function operatorPage(csrfToken: string): string {
             <form id="assign">
               <label for="issuer-reference">Issuer grant reference</label>
               <div class="form-row">
-                <input id="issuer-reference" required maxlength="256" spellcheck="false" autocomplete="off">
+                <input id="issuer-reference" required maxlength="128" spellcheck="false" autocomplete="off">
                 <button id="assign-button" type="submit">Assign grant</button>
               </div>
             </form>

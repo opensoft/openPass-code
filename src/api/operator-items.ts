@@ -74,8 +74,7 @@ export async function enrollItem(services: OperatorServices, actor: OperatorCont
     || /[\u0000-\u001f\u007f]/.test(label) || typeof secret !== "string" || label.includes(secret)) {
     throw new Problem(400);
   }
-  const itemId = randomUUID();
-  await installVersion(services, { ...actor, itemId }, {
+  const itemId = await installVersion(services, { ...actor, itemId: randomUUID() }, {
     label: label.trim(), name: services.enrollmentSecretName,
   }, secret);
   return getItem(services.db, actor, itemId);

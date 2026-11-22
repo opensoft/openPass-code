@@ -10,7 +10,7 @@ export async function installVersion(
   actor: ChangeContext,
   item: VersionChange,
   secret: string,
-): Promise<void> {
+): Promise<string> {
   if (!/^[A-Za-z0-9._~+/=-]{1,4096}$/.test(secret)) throw new Problem(400);
   const stage = stageVersion(services.db, actor, item);
   let detail = "write_unconfirmed";
@@ -22,6 +22,7 @@ export async function installVersion(
     await services.connector.read(candidate);
     detail = "activation_conflict";
     activateVersion(services.db, actor, stage);
+    return stage.itemId;
   } catch (error) {
     failVersion(services.db, actor, stage, detail);
     throw error;
