@@ -1,6 +1,8 @@
 # Key Vault qualification
 
-Status: pending environment acceptance.
+The approved disposable QA qualification passed on [code commit 7066284](https://github.com/opensoft/openPass-code/commit/70662846fe082c0f169d8cc0666d2213b34041ec). The [qualification receipt](https://github.com/opensoft/openPass-spec/blob/41afa325aced828ee2804bda8a6f3ba63db8d611/specs/001-agent-credential-broker/receipts/key-vault-test.md#kv-05-disposable-azure-audit-correlation-after-ingestion-resumed) records the Key Vault audit correlation and links it to the live operator and custody evidence.
+
+Qualify each target environment separately before a real-account pilot.
 
 In an explicitly approved non-production environment with disposable credentials, verify:
 
