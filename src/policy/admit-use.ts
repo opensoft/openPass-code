@@ -1,6 +1,7 @@
 import { Problem } from "../api/problems.ts";
 import { transaction } from "../storage/store.ts";
 import type { Store } from "../storage/store.ts";
+import { grantSourceIsCurrent } from "../staging/snapshot.ts";
 import { useAudit } from "../storage/uses.ts";
 import type { UseContext } from "../storage/uses.ts";
 
@@ -15,10 +16,11 @@ export function admitUse(db: Store, context: UseContext, grant: {
   holderRef: string;
   compositionId: string;
   eligibilityExpiresAt?: number;
+  sourceRevision?: number;
 }, deadlines: readonly number[]): SelectedVersion {
   const result = transaction<SelectedVersion | { status: 403 | 409 | 503 }>(db, () => {
     const now = context.clock();
-    if (grant.eligibilityExpiresAt !== undefined && grant.eligibilityExpiresAt <= now) {
+    if (!grantSourceIsCurrent(db, grant, now)) {
       useAudit(db, context, "denied", "grant_source_unavailable");
       return { status: 503 };
     }

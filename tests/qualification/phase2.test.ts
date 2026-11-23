@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { once } from "node:events";
+import { Server as HttpsServer } from "node:https";
+import { createServer } from "node:net";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
+import type { JWTPayload } from "jose";
+import { createGitHubWorkloadVerifier, GITHUB_WORKLOAD_ISSUER } from "../../src/auth/github-workload.ts";
+import { createGitHubRepositoryConnector } from "../../src/connector/github-repository.ts";
+import { loadRuntimeOptions } from "../../src/runtime.ts";
+import { createOpenPass } from "../../src/server.ts";
+import { openStagingIssuer, publishGrantSnapshot } from "../../src/staging/issuer.ts";
+import { createKeyVaultSigningKey, signStagingJwt } from "../../src/staging/key-signing.ts";
+import type { StagingSigningKey } from "../../src/staging/key-signing.ts";
+import { BROKER_AUDIENCE, SIGNER_AUDIENCE, STAGING_DESTINATION, STAGING_ENVIRONMENT,
+  SNAPSHOT_TYPE, STAGING_GRANT_ISSUER, STAGING_OPERATION } from "../../src/staging/profile.ts";
+import { createStagingWalletSigner } from "../../src/staging/wallet-signer.ts";
+import { openStore } from "../../src/storage/store.ts";
+import { createCustodyFixture } from "../fixtures/custody.ts";
+import { createIdentityFixture } from "../fixtures/identity.ts";
+import { closeHttpsServer, createOidcTls, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { asJson, pilotVaultClients } from "../fixtures/pilot.ts";
+
+const repository = {
+  id: 1464967714, private: true, archived: false, disabled: false, full_name: "opensoft/openPass-spec",
+};
+
+function fixtureSigningKey(kid: string) {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  let calls = 0;
+  const key: StagingSigningKey = {
+    kid,
+    async sign(input) {
+      calls += 1;
+      return sign("sha256", input, { key: privateKey, dsaEncoding: "ieee-p1363" });
+    },
+  };
+  return { key, jwks: { keys: [{ ...publicKey.export({ format: "jwk" }), kid, alg: "ES256" }] },
+    calls: () => calls };
+}
+
+async function githubFixture(clock: () => number) {
+  const { privateKey, publicKey } = await generateKeyPair("RS256");
+  const kid = "github-fixture";
+  const pins = { subject: "repo:opensoft/openPass-code:environment:openpass-phase2-qa",
+    workflowSha: "a".repeat(40), executionSha: "b".repeat(40) };
+  const jwks = createLocalJWKSet({ keys: [{ ...await exportJWK(publicKey), kid, alg: "RS256" }] });
+  return {
+    pins,
+    jwks,
+    sign(audience: string, overrides: JWTPayload = {}) {
+      const iat = Math.floor(clock() / 1000);
+      return new SignJWT({
+        iss: GITHUB_WORKLOAD_ISSUER, aud: audience, sub: pins.subject, iat, nbf: iat, exp: iat + 300,
+        repository_owner_id: "638385", repository_id: "1464967780", repository: "opensoft/openPass-code",
+        ref: "refs/heads/main", workflow_ref: "opensoft/openPass-code/.github/workflows/phase2-staging.yml@refs/heads/main",
+        workflow_sha: pins.workflowSha, sha: pins.executionSha, environment: STAGING_ENVIRONMENT,
+        event_name: "workflow_dispatch", runner_environment: "self-hosted", ...overrides,
+      }).setProtectedHeader({ alg: "RS256", kid }).sign(privateKey);
+    },
+  };
+}
+
+test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, revoked and rolled-back grants", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-phase2-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  const clock = () => now;
+  const [operator, github, tls] = await Promise.all([createIdentityFixture(clock), githubFixture(clock), createOidcTls()]);
+  const issuerKey = fixtureSigningKey("issuer-fixture");
+  const walletKey = fixtureSigningKey("wallet-fixture");
+  const { tenantId, compositionId, holderRef, walletRef, operation: _fixtureOperation, ...operatorIds } = operator.ids;
+  const identity = {
+    ...operatorIds, tenantId, compositionId, holderRef, walletRef, environment: STAGING_ENVIRONMENT,
+    operatorJwks: operator.operatorJwks, workloadJwks: { keys: [] }, workloadIssuer: GITHUB_WORKLOAD_ISSUER,
+    workloadSubject: github.pins.subject, grantIssuer: STAGING_GRANT_ISSUER, brokerAudience: BROKER_AUDIENCE,
+    grantJwks: issuerKey.jwks, walletJwks: walletKey.jwks,
+  };
+
+  const reservation = createServer().listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const address = reservation.address();
+  assert.ok(address && typeof address !== "string");
+  const { port } = address;
+  await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  const operatorOrigin = "https://127.0.0.1:" + port;
+  const configFile = join(directory, "runtime.json");
+  const dbPath = join(directory, "broker.db");
+  const grantsFile = join(directory, "grant.jwt");
+  const tlsKeyFile = join(directory, "key.pem");
+  const tlsCertFile = join(directory, "cert.pem");
+  const vaultUrl = "https://openpass-phase2-fixture.vault.azure.net";
+  const config = {
+    operatorOrigin, tlsKeyFile, tlsCertFile, grantsFile, identity,
+    staging: { workflowSha: github.pins.workflowSha, executionSha: github.pins.executionSha },
+    oidc: { issuer: identity.operatorIssuer, clientId: identity.operatorAudience,
+      authorizationEndpoint: identity.operatorIssuer + "/authorize", tokenEndpoint: identity.operatorIssuer + "/token" },
+    keyVault: { vaultUrl, readerClientId: randomUUID(), writerClientId: randomUUID() },
+    upstreamOrigin: "https://api.github.com",
+  };
+  await Promise.all([
+    writeFile(configFile, JSON.stringify(config), { mode: 0o600 }),
+    writeFile(tlsKeyFile, tls.key, { mode: 0o600 }),
+    writeFile(tlsCertFile, tls.cert, { mode: 0o600 }),
+  ]);
+
+  const custody = createCustodyFixture();
+  const secret = "github-fixture-" + randomUUID();
+  let upstreamCalls = 0;
+  const runtime = loadRuntimeOptions(configFile, dbPath, {
+    clock, vaultClients: pilotVaultClients(vaultUrl, custody), stagingWorkloadKey: github.jwks,
+    async stagingUpstreamFetch(url, options) {
+      upstreamCalls += 1;
+      assert.equal(url, STAGING_DESTINATION);
+      assert.equal(options?.method, "GET");
+      assert.equal(options?.redirect, "manual");
+      assert.equal(options?.body, undefined);
+      assert.equal(new Headers(options?.headers).get("Authorization"), "Bearer " + secret);
+      return Response.json({ ...repository, internal_note: "do not return upstream content" });
+    },
+  });
+  const client = trustedLoopbackFetch(tls.cert, [operatorOrigin]);
+  async function start() {
+    const app = createOpenPass(runtime);
+    const { server } = app;
+    assert.ok(server instanceof HttpsServer);
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => { if (server.listening) await closeHttpsServer(server); });
+    return { ...app, server };
+  }
+  async function post(path: string, body: unknown, headers: Record<string, string>) {
+    const json = asJson(body);
+    const response = await client(operatorOrigin + path, {
+      ...json, method: "POST", headers: { ...json.headers, ...headers }, signal: AbortSignal.timeout(3000),
+    });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  }
+  const app = await start();
+  const nonce = randomUUID();
+  const session = await app.openOperatorSession(await operator.signOperator({ nonce }), nonce);
+  const asOperator = { Cookie: session.cookie, Origin: operatorOrigin, "X-CSRF-Token": session.csrfToken };
+  const enrolled = await post("/v1/operator/items", { label: "QA repository metadata", secret }, asOperator);
+  assert.equal(enrolled.status, 201);
+  assert.equal(custody.readAttempts.length, 1);
+  assert.equal(upstreamCalls, 1);
+  const enrollmentRead = custody.readAttempts[0];
+  const itemId = String(enrolled.body.item_id);
+  const grantId = "issuer-" + randomUUID();
+  const issuerPath = join(directory, "issuer.db");
+  const binding = { tenantId, holderRef, walletRef, compositionId, itemId };
+  const issuerConfig = { ...binding, grantId, issuedBy: "fixture-operator" };
+  const issuer = openStagingIssuer(issuerPath, issuerConfig, issuerKey.key, clock);
+  t.after(() => issuer.close());
+  issuer.issue(now + 300_000);
+  await publishGrantSnapshot(grantsFile, issuer);
+  const originalSnapshot = await readFile(grantsFile, "utf8");
+
+  const assigned = await post("/v1/operator/items/" + itemId + "/grants", { issuer_grant_reference: grantId }, asOperator);
+  assert.equal(assigned.status, 201);
+  const assignmentId = String(assigned.body.grant_id);
+  const proofFor = createStagingWalletSigner(github.pins, async () => ({ ...binding, assignmentId }), walletKey.key,
+    clock, createGitHubWorkloadVerifier(github.pins, SIGNER_AUDIENCE, clock, github.jwks));
+  const signerToken = await github.sign(SIGNER_AUDIENCE);
+  const brokerToken = await github.sign(BROKER_AUDIENCE);
+  const exercise = () => ({ request_id: randomUUID(), item_id: itemId, grant_id: assignmentId, operation: STAGING_OPERATION });
+  const use = (body: ReturnType<typeof exercise>, proof: string, token = brokerToken) => post("/v1/agent/uses", body, {
+    Authorization: "Bearer " + token, "X-OpenPass-Wallet-Proof": proof,
+  });
+  const permitted = exercise();
+  await assert.rejects(proofFor(brokerToken, permitted));
+  await assert.rejects(proofFor(signerToken, { ...permitted, destination: "https://elsewhere.invalid" }));
+  await assert.rejects(proofFor(signerToken, { ...permitted, grant_id: randomUUID() }));
+  assert.equal(walletKey.calls(), 0);
+  const proof = await proofFor(signerToken, permitted);
+  assert.equal((await use(permitted, proof, signerToken)).status, 401);
+  for (const wrongClaim of [{ sha: "c".repeat(40) }, { workflow_sha: "d".repeat(40) },
+    { runner_environment: "github-hosted" }, { repository_id: "1" }, { environment: "openpass-phase2-rehearsal" }]) {
+    assert.equal((await use(permitted, proof, await github.sign(BROKER_AUDIENCE, wrongClaim))).status, 401);
+  }
+  assert.equal((await use(exercise(), proof)).status, 403);
+  const wrongKey = await createStagingWalletSigner(github.pins, async () => ({ ...binding, assignmentId }), issuerKey.key,
+    clock, createGitHubWorkloadVerifier(github.pins, SIGNER_AUDIENCE, clock, github.jwks))(signerToken, permitted);
+  assert.equal((await use(permitted, wrongKey)).status, 403);
+  assert.deepEqual(custody.readAttempts, [enrollmentRead]);
+  assert.equal(upstreamCalls, 1);
+
+  assert.deepEqual(await use(permitted, proof), { status: 200, body: { request_id: permitted.request_id, status: "ready" } });
+  assert.equal((await use(permitted, proof)).status, 409);
+  assert.deepEqual(custody.readAttempts, [enrollmentRead, enrollmentRead]);
+  assert.equal(upstreamCalls, 2);
+
+  const denied = exercise();
+  const deniedProof = await proofFor(signerToken, denied);
+  const wrongSnapshotKey = await signStagingJwt(walletKey.key, decodeJwt(originalSnapshot), SNAPSHOT_TYPE);
+  await writeFile(grantsFile, wrongSnapshotKey);
+  assert.equal((await use(denied, deniedProof)).status, 503);
+
+  now += 1_000;
+  const futureSnapshot = await issuer.snapshot();
+  now -= 1_000;
+  await writeFile(grantsFile, futureSnapshot);
+  assert.equal((await use(denied, deniedProof)).status, 503);
+  await writeFile(grantsFile, originalSnapshot);
+  now += 25_000;
+  assert.equal((await use(denied, deniedProof)).status, 503);
+
+  await publishGrantSnapshot(grantsFile, issuer);
+  const recentActive = await readFile(grantsFile);
+  now += 1_000;
+  issuer.revoke();
+  await publishGrantSnapshot(grantsFile, issuer);
+  assert.equal((await use(denied, deniedProof)).status, 403);
+  await closeHttpsServer(app.server);
+  await writeFile(grantsFile, recentActive);
+  await start();
+  assert.equal((await use(denied, deniedProof)).status, 503);
+  assert.deepEqual(custody.readAttempts, [enrollmentRead, enrollmentRead]);
+  assert.equal(upstreamCalls, 2);
+
+  const reopenedIssuer = openStagingIssuer(issuerPath, issuerConfig, issuerKey.key, clock);
+  try {
+    assert.throws(() => reopenedIssuer.issue(now + 300_000), { message: "Root grant is already issued" });
+    await publishGrantSnapshot(grantsFile, reopenedIssuer);
+    assert.equal((await use(denied, deniedProof)).status, 403);
+  } finally {
+    reopenedIssuer.close();
+  }
+});
+
+test("Phase 2 metadata connector refuses redirects, oversized JSON and unexpected repository state", async () => {
+  const results = [
+    new Response(null, { status: 302, headers: { Location: "https://elsewhere.invalid" } }),
+    Response.json({ ...repository, id: 1 }),
+    Response.json({ ...repository, archived: true }),
+    Response.json({ ...repository, padding: "x".repeat(32768) }),
+    new Response(JSON.stringify(repository), { headers: { "Content-Type": "text/plain" } }),
+  ];
+  for (const result of results) {
+    const connector = createGitHubRepositoryConnector(async () => result);
+    await assert.rejects(connector.read("fixture-token"), { status: 502 });
+  }
+});
+
+test("Phase 2 Key Vault signs a digest with the pinned key version and rejects an unexpected key", async () => {
+  const keyId = "https://openpass-qa-fixture.vault.azure.net/keys/issuer/" + "1".repeat(32);
+  const input = Buffer.from("compact.header-and-payload");
+  const signature = Buffer.alloc(64, 7);
+  let returnedKey = keyId;
+  const key = createKeyVaultSigningKey(keyId, "fixture-key", randomUUID(), {
+    credential: { async getToken(scope) {
+      assert.equal(scope, "https://vault.azure.net/.default");
+      return { token: "fixture-identity-token", expiresOnTimestamp: Date.now() + 30000 };
+    } },
+    async fetcher(url, options) {
+      assert.equal(url, keyId + "/sign?api-version=2025-07-01");
+      assert.equal(options?.method, "POST");
+      assert.equal(options?.redirect, "manual");
+      assert.equal(new Headers(options?.headers).get("Authorization"), "Bearer fixture-identity-token");
+      assert.deepEqual(JSON.parse(String(options?.body)), {
+        alg: "ES256", value: createHash("sha256").update(input).digest("base64url"),
+      });
+      return Response.json({ kid: returnedKey, value: signature.toString("base64url") });
+    },
+  });
+  assert.deepEqual(await key.sign(input), signature);
+  returnedKey = keyId.slice(0, -1) + "2";
+  await assert.rejects(key.sign(input), { message: "Signing service unavailable" });
+});
+
+test("a pre-Phase 2 connector database keeps its original synthetic operation", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-legacy-binding-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "legacy.db");
+  const destination = "https://synthetic.invalid/v1/status";
+  const legacy = new DatabaseSync(path);
+  legacy.exec("CREATE TABLE connector_binding (singleton INTEGER PRIMARY KEY CHECK(singleton=1), destination TEXT NOT NULL) STRICT");
+  legacy.prepare("INSERT INTO connector_binding(singleton,destination) VALUES (1,?)").run(destination);
+  legacy.close();
+  openStore(path, Date.now, destination).close();
+  assert.throws(() => openStore(path, Date.now, destination, STAGING_OPERATION), {
+    message: "Connector binding differs from the stored operation",
+  });
+});

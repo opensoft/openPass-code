@@ -1,6 +1,11 @@
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS connector_binding (
-  singleton INTEGER PRIMARY KEY CHECK(singleton=1), destination TEXT NOT NULL
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), destination TEXT NOT NULL,
+  operation TEXT NOT NULL DEFAULT 'service-status'
+) STRICT;
+CREATE TABLE IF NOT EXISTS phase2_grant_watermark (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), authority TEXT NOT NULL,
+  revision INTEGER NOT NULL, observed_at INTEGER NOT NULL, digest TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS items (
   tenant TEXT NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL, name TEXT NOT NULL UNIQUE,

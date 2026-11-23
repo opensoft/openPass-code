@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { IdentityError } from "../auth/index.ts";
 import type { IdentityVerifier } from "../auth/index.ts";
+import { STATUS_OPERATION } from "../connector/status.ts";
+import { grantSourceIsCurrent } from "../staging/snapshot.ts";
 import type { StatusConnector } from "../connector/status.ts";
 import type { SecretReader, SecretWriter } from "../custody/index.ts";
 import { installVersion } from "../custody/rotate.ts";
@@ -15,6 +17,7 @@ export interface OperatorContext {
   tenant: string;
   actor: string;
   clock: () => number;
+  operation?: string;
 }
 export interface OperatorServices {
   db: Store;
@@ -51,7 +54,7 @@ export function getGrant(db: Store, actor: OperatorContext, itemId: string, id: 
     new Date(actor.clock()).toISOString(), actor.tenant, itemId, id,
   );
   if (!result) throw new Problem(403);
-  return { ...result, operation: "service-status" };
+  return { ...result, operation: actor.operation ?? STATUS_OPERATION };
 }
 
 export function listGrants(db: Store, actor: OperatorContext, itemId: string, params: URLSearchParams) {
@@ -63,7 +66,7 @@ export function listGrants(db: Store, actor: OperatorContext, itemId: string, pa
     FROM grants WHERE tenant=? AND item_id=? AND id>? ORDER BY id LIMIT 51`)
     .all(new Date(actor.clock()).toISOString(), actor.tenant, itemId, cursor);
   return {
-    items: rows.slice(0, 50).map(grant => ({ ...grant, operation: "service-status" })),
+    items: rows.slice(0, 50).map(grant => ({ ...grant, operation: actor.operation ?? STATUS_OPERATION })),
     next_cursor: rows.length > 50 ? rows[49]?.grant_id : null,
   };
 }
@@ -101,7 +104,7 @@ export async function assignGrant(
   transaction(services.db, () => {
     const item = getItem(services.db, actor, itemId);
     const now = actor.clock();
-    if (grant.eligibilityExpiresAt !== undefined && grant.eligibilityExpiresAt <= now) throw new Problem(503);
+    if (!grantSourceIsCurrent(services.db, grant, now)) throw new Problem(503);
     if (item.status !== "active" || grant.expiresAt <= now) throw new Problem(403);
     const inserted = services.db.prepare(`INSERT INTO grants(tenant,id,item_id,issuer_ref,holder,composition,expires_at,state)
       VALUES(?,?,?,?,?,?,?,'active') ON CONFLICT(tenant,issuer_ref) DO NOTHING`).run(
