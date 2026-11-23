@@ -1,0 +1,23 @@
+name: Phase 2 staging approval rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  rehearse-approval:
+    name: Rehearse staging approval
+    if: >-
+      ${{ github.repository == 'opensoft/openPass-code' &&
+          github.ref == 'refs/heads/main' &&
+          github.actor != 'brettheap' &&
+          github.triggering_actor != 'brettheap' }}
+    environment: openpass-phase2-qa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record approval rehearsal
+        run: |
+          printf '%s\n' 'The Phase 2 staging approval gate released this job.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'This rehearsal performed no credential or service operations.' >> "$GITHUB_STEP_SUMMARY"
