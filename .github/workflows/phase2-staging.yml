@@ -11,9 +11,9 @@ jobs:
     if: >-
       ${{ github.repository == 'opensoft/openPass-code' &&
           github.ref == 'refs/heads/main' &&
-          github.actor != 'brettheap' &&
-          github.triggering_actor != 'brettheap' }}
-    environment: openpass-phase2-qa
+          github.actor == 'brettheap' &&
+          github.triggering_actor == 'brettheap' }}
+    environment: openpass-phase2-rehearsal
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
