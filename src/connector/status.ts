@@ -8,6 +8,7 @@ export type Status = "ready" | "degraded";
 
 export interface StatusConnector {
   readonly destination: string;
+  readonly operation?: string;
   read(secret: string): Promise<Status>;
 }
 

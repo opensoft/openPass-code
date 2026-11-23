@@ -57,3 +57,43 @@ Restore metadata and audit together. Reconcile grants and revocation state again
 Use a non-production vault with soft delete and purge protection. For a shared QA vault, scope the two managed identities to the single disposable secret object and set `enrollmentSecretName` to its name. Use one broker store and one runner for that fixture. A confirmed first validation failure leaves the staged item available for retry with a corrected value. Retry uses the same item and preserves the failed version in the audit. Concurrent attempts and enrollment of an active item return a conflict before writing. If the first write is unconfirmed, reconcile its staged record and the vault before attempting recovery.
 
 Give distinct user-assigned managed identities the necessary exact-version read and secret-write permissions. Give the agent and operator clients no vault data-plane roles. Run the separate checks in [Key Vault qualification](key-vault-qualification.md) before considering a real-account pilot.
+
+## Phase 2 private QA service profile
+
+Run the issuer, wallet signer, broker and ephemeral runner under separate host
+and service identities. The workflow on protected `main` offers a hosted
+rehearsal, a private OIDC preflight and an exercise. The two private modes
+require Brett's approval and the dedicated runner group. Preflight displays
+the opaque workload subject and exact revisions. Start a fresh single-job
+runner for the later exercise.
+
+Set `OPENPASS_QA_SERVICE_CONFIG` to an absolute protected JSON file for each
+issuer and signer. Common fields are `role`, `host`, `port`, `tlsCertFile`,
+`tlsKeyFile`, `keyId`, `keyKid`, and `clientId`. Use a versioned Azure
+signing key URI and the client ID of that service's dedicated sign-only
+identity. Keep configuration, trust, and credentials outside the repo.
+
+- For `role: issuer`, use `dbFile`, `grantBindingFile`, and `clientCaFile`.
+  The binding has `tenantId`, `holderRef`, `walletRef`, `compositionId`,
+  `itemId`, `grantId`, and `issuedBy`. Run
+  `node src/staging/service.ts serve` to provide a fresh signed snapshot per
+  broker lookup over mutual TLS. Use a dedicated client CA or pin the broker
+  client certificate. The authorized local issuer operator can run
+  `node src/staging/service.ts issue <expiry-epoch-ms>` and
+  `node src/staging/service.ts revoke` against the same persistent state.
+- For `role: signer`, use `workloadPins` with the exact `subject`,
+  `workflowSha`, and `executionSha`, plus `assignmentBindingFile`. The file
+  has the same tenant, holder, wallet, composition and item fields and the
+  live `assignmentId`. Run `node src/staging/service.ts serve`. Remove the
+  binding from the signer during teardown.
+- For the broker, add `staging.workflowSha`, `staging.executionSha`, and
+  `staging.snapshotFeed` with `origin`, `caFile`, `clientCertFile`, and
+  `clientKeyFile`. Omit `grantsFile` when using the feed. Pin the issuer
+  endpoint certificate trust and retain ES256 snapshot and grant verification
+  on every lookup. Provision a distinct staging database and scoped secret.
+
+Provide the runner's local QA CA file and set the approved endpoint and
+assignment references as variables on the live GitHub environment. Verify
+TLS, GitHub OIDC pins, Key Vault scope, and the operator route before anyone
+dispatches an exercise. The run uses one provisioned assignment and returns
+the request ID for the independently observed QA receipt.

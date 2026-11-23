@@ -1,5 +1,6 @@
 import { createLocalJWKSet, jwtVerify } from "jose";
 import type { JSONWebKeySet } from "jose";
+import { STATUS_OPERATION } from "../connector/status.ts";
 
 export type IdentityReason = "identity_invalid" | "grant_invalid" | "grant_source_unavailable"
   | "proof_missing" | "proof_invalid";
@@ -40,7 +41,7 @@ export interface IdentityConfig {
 // The trusted adapter resolves current state anew for assignment and every exercise.
 // A revoked/missing reference returns null. Temporary failure rejects.
 export type GrantResolver = (reference: string, signal: AbortSignal) =>
-  Promise<string | { assertion: string; eligibilityExpiresAt: number } | null>;
+  Promise<string | { assertion: string; eligibilityExpiresAt: number; sourceRevision?: number } | null>;
 
 export interface ExerciseBinding {
   grantId: string;
@@ -50,7 +51,6 @@ export interface ExerciseBinding {
   destination: string;
 }
 
-const operation = "service-status";
 const maxTokenLength = 16_384;
 const grantLookupTimeoutMs = 2_000;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -105,11 +105,16 @@ function expiry(value: unknown): number {
   return Date.parse(value);
 }
 
-export function createIdentityVerifier(config: IdentityConfig, resolveGrant: GrantResolver, clock = Date.now) {
+export function createIdentityVerifier(
+  config: IdentityConfig, resolveGrant: GrantResolver, clock = Date.now,
+  { operation = STATUS_OPERATION, stagingWorkload }: {
+    operation?: string; stagingWorkload?: (token: string) => Promise<number>;
+  } = {},
+) {
   const ids = { ...config };
   const keys = new Set<string>();
   const operatorKey = configureKeys(ids.operatorJwks, keys);
-  const workloadKey = configureKeys(ids.workloadJwks, keys);
+  const workloadKey = stagingWorkload ? undefined : configureKeys(ids.workloadJwks, keys);
   const grantKey = configureKeys(ids.grantJwks, keys);
   const walletKey = configureKeys(ids.walletJwks, keys);
   for (const value of [ids.tenantId, ids.environment, ids.operatorIssuer, ids.operatorSubject,
@@ -141,6 +146,7 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
   }
 
   return {
+    operation,
     async verifyOperator(assertion: string, expectedNonce?: string) {
       const { payload, expiresAt } = await verify(assertion, operatorKey, ids.operatorIssuer,
         ids.operatorSubject, ids.operatorAudience, "identity_invalid");
@@ -153,9 +159,21 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
     },
 
     async verifyWorkload(token: string) {
-      const { payload, expiresAt } = await verify(token, workloadKey, ids.workloadIssuer,
-        ids.workloadSubject, ids.brokerAudience, "identity_invalid");
-      if (payload.composition_id !== ids.compositionId) throw new IdentityError("identity_invalid");
+      let expiresAt: number;
+      if (stagingWorkload) {
+        try {
+          expiresAt = await stagingWorkload(token);
+          if (!Number.isSafeInteger(expiresAt) || expiresAt <= clock()) throw new Error("Workload expired");
+        } catch {
+          throw new IdentityError("identity_invalid");
+        }
+      } else {
+        if (!workloadKey) throw new IdentityError("identity_invalid");
+        const verified = await verify(token, workloadKey, ids.workloadIssuer,
+          ids.workloadSubject, ids.brokerAudience, "identity_invalid");
+        if (verified.payload.composition_id !== ids.compositionId) throw new IdentityError("identity_invalid");
+        expiresAt = verified.expiresAt;
+      }
       return { tenantId: ids.tenantId, subject: ids.workloadSubject, holderRef: ids.holderRef,
         walletRef: ids.walletRef, compositionId: ids.compositionId, expiresAt };
     },
@@ -180,6 +198,7 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
       }
       if (!resolved) throw new IdentityError("grant_invalid");
       const eligibilityExpiresAt = typeof resolved === "string" ? undefined : resolved.eligibilityExpiresAt;
+      const sourceRevision = typeof resolved === "string" ? undefined : resolved.sourceRevision;
       const assertion = typeof resolved === "string" ? resolved : resolved.assertion;
       const verified = await verify(assertion, grantKey, ids.grantIssuer, ids.holderRef,
         ids.brokerAudience, "grant_invalid");
@@ -207,7 +226,8 @@ export function createIdentityVerifier(config: IdentityConfig, resolveGrant: Gra
       return { issuerGrantId: grant.grant_id, tenantId: ids.tenantId, holderRef: ids.holderRef,
         walletRef: ids.walletRef, compositionId: ids.compositionId, operation, itemId, destination,
         environment: ids.environment, audience: ids.brokerAudience, expiresAt,
-        ...(eligibilityExpiresAt === undefined ? {} : { eligibilityExpiresAt }) };
+        ...(eligibilityExpiresAt === undefined ? {} : { eligibilityExpiresAt }),
+        ...(sourceRevision === undefined ? {} : { sourceRevision }) };
     },
 
     async verifyExercise(proof: string | undefined, request: ExerciseBinding) {

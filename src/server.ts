@@ -15,8 +15,10 @@ import { IdentityError } from "./auth/index.ts";
 import type { IdentityVerifier } from "./auth/index.ts";
 import { createOperatorOidc } from "./auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "./auth/operator-oidc.ts";
+import { STATUS_OPERATION } from "./connector/status.ts";
 import type { StatusConnector } from "./connector/status.ts";
 import type { SecretReader, SecretWriter } from "./custody/index.ts";
+import type { Store } from "./storage/store.ts";
 import { openStore } from "./storage/store.ts";
 import { loadRuntimeOptions } from "./runtime.ts";
 import { serveOperatorPage } from "./web/index.ts";
@@ -36,6 +38,7 @@ export interface OpenPassOptions {
   oidc?: Omit<OperatorOidcConfig, "operatorOrigin">;
   oidcFetch?: typeof globalThis.fetch;
   identity?: IdentityVerifier;
+  identityForStore?: (db: Store) => IdentityVerifier;
   custody?: { reader: SecretReader; writer: SecretWriter };
   enrollmentSecretName?: string;
   connector?: StatusConnector;
@@ -53,10 +56,21 @@ export function createOpenPass(options: OpenPassOptions) {
   if (!validOrigin(options.operatorOrigin)) throw new Error("Invalid operator origin");
   const clock = options.clock ?? Date.now;
   const sessions = new Map<string, Session>();
-  const { identity, custody, connector } = options;
+  const { custody, connector } = options;
+  const operation = connector?.operation ?? STATUS_OPERATION;
   const publicUrl = new URL(options.operatorOrigin);
-  if (options.oidc && (!identity || !options.tls || publicUrl.protocol !== "https:")) {
+  if (options.oidc && (!(options.identity || options.identityForStore) || !options.tls || publicUrl.protocol !== "https:")) {
     throw new TypeError("Operator OIDC requires configured identity and HTTPS");
+  }
+
+  const db = openStore(options.dbPath, clock, connector?.destination, operation);
+  let identity: IdentityVerifier | undefined;
+  try {
+    identity = options.identityForStore ? options.identityForStore(db) : options.identity;
+    if (identity && connector && identity.operation !== operation) throw new Error("Identity and connector operations differ");
+  } catch (error) {
+    db.close();
+    throw error;
   }
 
   async function openOperatorSession(assertion: string, expectedNonce: string) {
@@ -101,7 +115,6 @@ export function createOpenPass(options: OpenPassOptions) {
     { ...options.oidc, operatorOrigin: options.operatorOrigin }, openOperatorSession,
     { clock, fetch: options.oidcFetch },
   );
-  const db = openStore(options.dbPath, clock, connector?.destination);
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     let id: string = randomUUID();
@@ -147,7 +160,7 @@ export function createOpenPass(options: OpenPassOptions) {
       if (method === "GET" && path === "/" && serveOperatorPage(request, response, session.csrf)) return;
       if (!identity || !custody || !connector) throw new Problem(503);
       const services: OperatorServices = { db, identity, ...custody, connector, enrollmentSecretName: options.enrollmentSecretName };
-      const actor = { tenant: session.tenantId, actor: session.subject, clock };
+      const actor = { tenant: session.tenantId, actor: session.subject, clock, operation };
       if (method === "GET") {
         const selectedItemId = /^\/operator\/items\/([A-Za-z0-9:_-]{1,128})$/.exec(path)?.[1];
         if (selectedItemId) {

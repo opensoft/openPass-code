@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { STATUS_OPERATION } from "../connector/status.ts";
 import { appendAudit } from "./audit.ts";
 
 const migration = readFileSync(new URL("./migrations/001-pilot.sql", import.meta.url), "utf8");
@@ -18,16 +19,22 @@ export function transaction<T>(db: Store, operation: () => T): T {
   }
 }
 
-export function openStore(path: string, clock: () => number = Date.now, destination?: string): Store {
+export function openStore(path: string, clock: () => number = Date.now, destination?: string, operation: string = STATUS_OPERATION): Store {
   const db = new DatabaseSync(path, { timeout: 5000 });
   try {
     db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
     transaction(db, () => {
       db.exec(migration);
       if (destination !== undefined) {
-        db.prepare("INSERT OR IGNORE INTO connector_binding(singleton,destination) VALUES(1,?)").run(destination);
-        const binding = db.prepare("SELECT destination FROM connector_binding WHERE singleton=1").get();
+        const columns = db.prepare("PRAGMA table_info(connector_binding)").all();
+        if (!columns.some(column => column.name === "operation")) {
+          db.exec("ALTER TABLE connector_binding ADD COLUMN operation TEXT NOT NULL DEFAULT 'service-status'");
+        }
+        db.prepare("INSERT OR IGNORE INTO connector_binding(singleton,destination,operation) VALUES(1,?,?)")
+          .run(destination, operation);
+        const binding = db.prepare("SELECT destination, operation FROM connector_binding WHERE singleton=1").get();
         if (binding?.destination !== destination) throw new Error("Connector binding differs from the stored destination");
+        if (binding.operation !== operation) throw new Error("Connector binding differs from the stored operation");
       }
       const staged = db.prepare(`UPDATE versions SET state='write_unconfirmed' WHERE state='staged'
         RETURNING tenant,item_id,id,backend_version,

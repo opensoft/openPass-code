@@ -27,11 +27,12 @@ function identityStatus(error: IdentityError): 401 | 403 | 503 {
 export async function executeAgentUse(
   s: AgentServices, request: IncomingMessage, setRequestId: (id: string) => void,
 ) {
+  const operation = s.identity.operation;
   const body = await readObject(request, ["request_id", "item_id", "grant_id", "operation"], 2048);
   if (typeof body.request_id !== "string" || !UUID_PATTERN.test(body.request_id)
     || typeof body.item_id !== "string" || !ID_PATTERN.test(body.item_id)
     || typeof body.grant_id !== "string" || !ID_PATTERN.test(body.grant_id)
-    || body.operation !== "service-status") throw new Problem(400);
+    || body.operation !== operation) throw new Problem(400);
   const requestId = body.request_id.toLowerCase();
   setRequestId(requestId);
   const proof = request.headers["x-openpass-wallet-proof"];
@@ -45,7 +46,7 @@ export async function executeAgentUse(
       grantId: body.grant_id, clock: s.clock,
     };
     const exercise = await s.identity.verifyExercise(typeof proof === "string" ? proof : undefined, {
-      grantId: body.grant_id, requestId: body.request_id, itemId: body.item_id, operation: "service-status",
+      grantId: body.grant_id, requestId: body.request_id, itemId: body.item_id, operation,
       destination: s.connector.destination,
     });
     const row = s.db.prepare(`SELECT issuer_ref FROM grants
