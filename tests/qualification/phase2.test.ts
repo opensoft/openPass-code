@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { once } from "node:events";
-import { Server as HttpsServer } from "node:https";
+import { createServer as createHttpsServer, Server as HttpsServer } from "node:https";
 import { createServer } from "node:net";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { promisify } from "node:util";
 import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { JWTPayload } from "jose";
 import { createGitHubWorkloadVerifier, GITHUB_WORKLOAD_ISSUER } from "../../src/auth/github-workload.ts";
@@ -19,6 +21,8 @@ import { createKeyVaultSigningKey, signStagingJwt } from "../../src/staging/key-
 import type { StagingSigningKey } from "../../src/staging/key-signing.ts";
 import { BROKER_AUDIENCE, SIGNER_AUDIENCE, STAGING_DESTINATION, STAGING_ENVIRONMENT,
   SNAPSHOT_TYPE, STAGING_GRANT_ISSUER, STAGING_OPERATION } from "../../src/staging/profile.ts";
+import { issuerSnapshotHandler, walletProofHandler } from "../../src/staging/service.ts";
+import { createSnapshotFeedReader } from "../../src/staging/snapshot-feed.ts";
 import { createStagingWalletSigner } from "../../src/staging/wallet-signer.ts";
 import { openStore } from "../../src/storage/store.ts";
 import { createCustodyFixture } from "../fixtures/custody.ts";
@@ -286,4 +290,63 @@ test("a pre-Phase 2 connector database keeps its original synthetic operation", 
   assert.throws(() => openStore(path, Date.now, destination, STAGING_OPERATION), {
     message: "Connector binding differs from the stored operation",
   });
+});
+
+test("private staging services require mTLS for snapshots and the exact signer HTTP request", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-phase2-tls-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const tls = await createOidcTls();
+  const caFile = join(directory, "server-trust.pem");
+  const clientCertFile = join(directory, "client.pem");
+  const clientKeyFile = join(directory, "client-key.pem");
+  await Promise.all([
+    writeFile(caFile, tls.cert),
+    promisify(execFile)("openssl", [
+      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+      "-days", "1", "-subj", "/CN=openpass-broker-fixture",
+      "-addext", "extendedKeyUsage=clientAuth", "-keyout", clientKeyFile, "-out", clientCertFile,
+    ], { timeout: 10_000 }),
+  ]);
+  async function start(server: HttpsServer) {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => closeHttpsServer(server));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    return "https://127.0.0.1:" + address.port;
+  }
+  let snapshots = 0;
+  const issuer = await start(createHttpsServer({
+    ...tls, ca: await readFile(clientCertFile), requestCert: true, rejectUnauthorized: true,
+  }, issuerSnapshotHandler(async () => {
+    snapshots += 1;
+    return "snapshot-fixture";
+  })));
+  const issuerFetch = trustedLoopbackFetch(tls.cert, [issuer]);
+  await assert.rejects(issuerFetch(issuer + "/v1/grant-snapshot"));
+  assert.equal(snapshots, 0);
+  const read = createSnapshotFeedReader({ origin: issuer, caFile, clientCertFile, clientKeyFile });
+  assert.equal(await read(AbortSignal.timeout(1000)), "snapshot-fixture");
+  assert.equal(snapshots, 1);
+
+  let proofs = 0;
+  const signer = await start(createHttpsServer(tls, walletProofHandler(async token => {
+    assert.equal(token, "fixture-workload-token");
+    proofs += 1;
+    return "fixture-proof";
+  })));
+  const signerFetch = trustedLoopbackFetch(tls.cert, [signer]);
+  const body = { request_id: randomUUID(), item_id: "fixture-item", grant_id: "fixture-grant", operation: STAGING_OPERATION };
+  async function post(value: unknown, authorization?: string) {
+    const json = asJson(value);
+    const response = await signerFetch(signer + "/v1/wallet/proofs", {
+      ...json, method: "POST", headers: { ...json.headers, ...authorization && { Authorization: authorization } },
+    });
+    return { status: response.status, body: await response.json() };
+  }
+  assert.equal((await post(body)).status, 401);
+  assert.equal((await post({ ...body, allow: true }, "Bearer fixture-workload-token")).status, 400);
+  assert.equal(proofs, 0);
+  assert.deepEqual(await post(body, "Bearer fixture-workload-token"), { status: 200, body: { proof: "fixture-proof" } });
+  assert.equal(proofs, 1);
 });

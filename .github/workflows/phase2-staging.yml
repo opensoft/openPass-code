@@ -1,7 +1,17 @@
-name: Phase 2 staging approval rehearsal
+name: Phase 2 staging
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Phase 2 QA mode
+        required: true
+        type: choice
+        default: rehearsal
+        options:
+          - rehearsal
+          - preflight
+          - exercise
 
 permissions: {}
 
@@ -12,7 +22,8 @@ jobs:
       ${{ github.repository == 'opensoft/openPass-code' &&
           github.ref == 'refs/heads/main' &&
           github.actor == 'brettheap' &&
-          github.triggering_actor == 'brettheap' }}
+          github.triggering_actor == 'brettheap' &&
+          inputs.mode == 'rehearsal' }}
     environment: openpass-phase2-rehearsal
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -21,3 +32,132 @@ jobs:
         run: |
           printf '%s\n' 'The Phase 2 staging approval gate released this job.' >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' 'This rehearsal performed no credential or service operations.' >> "$GITHUB_STEP_SUMMARY"
+
+  live-qa:
+    name: Phase 2 private QA
+    if: >-
+      ${{ github.repository == 'opensoft/openPass-code' &&
+          github.ref == 'refs/heads/main' &&
+          github.actor == 'brettheap' &&
+          github.triggering_actor == 'brettheap' &&
+          github.run_attempt == 1 &&
+          (inputs.mode == 'preflight' || inputs.mode == 'exercise') }}
+    environment: openpass-phase2-qa
+    permissions:
+      id-token: write
+    concurrency:
+      group: openpass-phase2-live-qa
+      cancel-in-progress: false
+    runs-on:
+      group: openpass-phase2-qa
+      labels: openpass-phase2-jit
+    timeout-minutes: 4
+    env:
+      QA_MODE: ${{ inputs.mode }}
+      QA_BROKER_ORIGIN: ${{ vars.OPENPASS_BROKER_ORIGIN }}
+      QA_SIGNER_ORIGIN: ${{ vars.OPENPASS_SIGNER_ORIGIN }}
+      QA_ITEM_ID: ${{ vars.OPENPASS_ITEM_ID }}
+      QA_ASSIGNMENT_ID: ${{ vars.OPENPASS_ASSIGNMENT_ID }}
+    steps:
+      - name: Observe workload pins or exercise the approved assignment
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import base64
+          import ipaddress
+          import json
+          import os
+          import re
+          import ssl
+          import sys
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          BROKER_AUDIENCE = "urn:openpass:opensoft:qa:github-actions"
+          SIGNER_AUDIENCE = "urn:openpass:opensoft:qa:wallet-signer"
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def request(url, token, opener, body=None, proof=None):
+              headers = {"Authorization": "Bearer " + token}
+              payload = None
+              if body is not None:
+                  payload = json.dumps(body).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              if proof is not None:
+                  headers["X-OpenPass-Wallet-Proof"] = proof
+              with opener.open(urllib.request.Request(url, data=payload, headers=headers), timeout=8) as response:
+                  data = response.read(16385)
+                  if response.status != 200 or len(data) > 16384:
+                      raise ValueError("Unexpected QA response")
+                  return json.loads(data)
+
+          def oidc(audience):
+              url = urllib.parse.urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+              if url.scheme != "https" or url.username or url.password or url.fragment:
+                  raise ValueError("Invalid Actions OIDC URL")
+              query = urllib.parse.parse_qsl(url.query)
+              if any(name == "audience" for name, _ in query):
+                  raise ValueError("Unexpected Actions OIDC audience")
+              target = url._replace(query=urllib.parse.urlencode(query + [("audience", audience)]))
+              opener = urllib.request.build_opener(NoRedirect())
+              token = request(target.geturl(), os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], opener)["value"]
+              if not re.fullmatch(r"[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+", token) or len(token) > 8192:
+                  raise ValueError("Invalid OIDC response")
+              return token
+
+          def private_origin(name):
+              origin = os.environ[name]
+              parsed = urllib.parse.urlsplit(origin)
+              if (parsed.scheme != "https" or parsed.username or parsed.password or
+                  not parsed.port or parsed.path or parsed.query or parsed.fragment or
+                  ipaddress.ip_address(parsed.hostname) not in ipaddress.ip_network("10.0.0.0/8")):
+                  raise ValueError("Expected an exact private QA origin")
+              return origin
+
+          def observe(token):
+              payload = token.split(".")[1]
+              claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+              subject = "repo:opensoft/openPass-code:environment:openpass-phase2-qa"
+              if claims["sub"] != subject:
+                  raise ValueError("Unexpected GitHub workload subject")
+              print("Workload subject", subject)
+              for key in ("sha", "workflow_sha"):
+                  value = claims[key]
+                  if not re.fullmatch(r"[0-9a-f]{40}", value):
+                      raise ValueError("Invalid workload revision")
+                  print(key, value)
+
+          def main():
+              broker_token = oidc(BROKER_AUDIENCE)
+              signer_token = oidc(SIGNER_AUDIENCE)
+              if os.environ["QA_MODE"] == "preflight":
+                  observe(broker_token)
+                  observe(signer_token)
+                  return
+              if os.environ["QA_MODE"] != "exercise":
+                  raise ValueError("Invalid QA mode")
+              opener = urllib.request.build_opener(
+                  NoRedirect(), urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(
+                      context=ssl.create_default_context(cafile="/etc/openpass-phase2/ca.pem")))
+              broker = private_origin("QA_BROKER_ORIGIN")
+              signer = private_origin("QA_SIGNER_ORIGIN")
+              body = {"request_id": str(uuid.uuid4()), "item_id": os.environ["QA_ITEM_ID"],
+                      "grant_id": os.environ["QA_ASSIGNMENT_ID"], "operation": "github-repository-metadata-read"}
+              for name in ("item_id", "grant_id"):
+                  if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}", body[name]):
+                      raise ValueError("Invalid staged assignment binding")
+              proof = request(signer + "/v1/wallet/proofs", signer_token, opener, body)["proof"]
+              result = request(broker + "/v1/agent/uses", broker_token, opener, body, proof)
+              if result != {"request_id": body["request_id"], "status": "ready"}:
+                  raise ValueError("Unexpected broker projection")
+              print("Phase 2 exercise succeeded", result["request_id"])
+
+          try:
+              main()
+          except Exception:
+              sys.exit("Phase 2 QA step failed. Inspect the matching protected service audit.")
+          PYTHON
