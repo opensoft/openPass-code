@@ -39,6 +39,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Test the Phase 2 acceptance client
+        run: python3 tests/qualification/phase2-workflow.test.py
+
       - name: Run tests
         run: npm test
 
