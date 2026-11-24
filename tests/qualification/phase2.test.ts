@@ -51,7 +51,7 @@ function fixtureSigningKey(kid: string) {
 async function githubFixture(clock: () => number) {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const kid = "github-fixture";
-  const pins = { subject: "repo:opensoft/openPass-code:environment:openpass-phase2-qa",
+  const pins = { subject: "repo:opensoft@638385/openPass-code@1464967780:environment:openpass-phase2-qa",
     workflowSha: "a".repeat(40), executionSha: "b".repeat(40) };
   const jwks = createLocalJWKSet({ keys: [{ ...await exportJWK(publicKey), kid, alg: "RS256" }] });
   return {
@@ -172,6 +172,10 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
     clock, createGitHubWorkloadVerifier(github.pins, SIGNER_AUDIENCE, clock, github.jwks));
   const signerToken = await github.sign(SIGNER_AUDIENCE);
   const brokerToken = await github.sign(BROKER_AUDIENCE);
+  const legacySubject = "repo:opensoft/openPass-code:environment:openpass-phase2-qa";
+  const legacyToken = await github.sign(BROKER_AUDIENCE, { sub: legacySubject });
+  const verifier = createGitHubWorkloadVerifier(github.pins, BROKER_AUDIENCE, clock, github.jwks);
+  await assert.rejects(verifier(legacyToken), { code: "ERR_JWT_CLAIM_VALIDATION_FAILED" });
   const exercise = () => ({ request_id: randomUUID(), item_id: itemId, grant_id: assignmentId, operation: STAGING_OPERATION });
   const use = (body: ReturnType<typeof exercise>, proof: string, token = brokerToken) => post("/v1/agent/uses", body, {
     Authorization: "Bearer " + token, "X-OpenPass-Wallet-Proof": proof,

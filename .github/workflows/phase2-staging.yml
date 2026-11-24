@@ -70,12 +70,17 @@ jobs:
           import re
           import ssl
           import sys
+          import urllib.error
           import urllib.parse
           import urllib.request
           import uuid
 
           BROKER_AUDIENCE = "urn:openpass:opensoft:qa:github-actions"
           SIGNER_AUDIENCE = "urn:openpass:opensoft:qa:wallet-signer"
+          WORKLOAD_SUBJECT = "repo:opensoft@638385/openPass-code@1464967780:environment:openpass-phase2-qa"
+
+          class ClaimMismatch(Exception):
+              pass
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
@@ -102,7 +107,8 @@ jobs:
               query = urllib.parse.parse_qsl(url.query)
               if any(name == "audience" for name, _ in query):
                   raise ValueError("Unexpected Actions OIDC audience")
-              target = url._replace(query=urllib.parse.urlencode(query + [("audience", audience)]))
+              separator = "&" if url.query else ""
+              target = url._replace(query=url.query + separator + "audience=" + urllib.parse.quote(audience, safe=""))
               opener = urllib.request.build_opener(NoRedirect())
               token = request(target.geturl(), os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], opener)["value"]
               if not re.fullmatch(r"[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+", token) or len(token) > 8192:
@@ -118,28 +124,48 @@ jobs:
                   raise ValueError("Expected an exact private QA origin")
               return origin
 
-          def observe(token):
+          def observe(token, audience):
               payload = token.split(".")[1]
               claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-              subject = "repo:opensoft/openPass-code:environment:openpass-phase2-qa"
-              if claims["sub"] != subject:
-                  raise ValueError("Unexpected GitHub workload subject")
-              print("Workload subject", subject)
+              expected = {
+                  "iss": "https://token.actions.githubusercontent.com",
+                  "sub": WORKLOAD_SUBJECT,
+                  "aud": audience,
+                  "repository_owner_id": "638385",
+                  "repository_id": "1464967780",
+                  "environment": "openpass-phase2-qa",
+                  "sha": os.environ["GITHUB_SHA"],
+                  "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+              }
+              for key, value in expected.items():
+                  if claims.get(key) != value:
+                      raise ClaimMismatch(key)
               for key in ("sha", "workflow_sha"):
-                  value = claims[key]
-                  if not re.fullmatch(r"[0-9a-f]{40}", value):
-                      raise ValueError("Invalid workload revision")
-                  print(key, value)
+                  if not re.fullmatch(r"[0-9a-f]{40}", claims[key]):
+                      raise ClaimMismatch(key)
+              return {key: claims[key] for key in ("sub", "sha", "workflow_sha")}
 
-          def main():
-              broker_token = oidc(BROKER_AUDIENCE)
-              signer_token = oidc(SIGNER_AUDIENCE)
-              if os.environ["QA_MODE"] == "preflight":
-                  observe(broker_token)
-                  observe(signer_token)
-                  return
-              if os.environ["QA_MODE"] != "exercise":
+          stage = "validating the selected mode"
+          try:
+              mode = os.environ["QA_MODE"]
+              if mode not in ("preflight", "exercise"):
                   raise ValueError("Invalid QA mode")
+              stage = "requesting the broker OIDC token"
+              broker_token = oidc(BROKER_AUDIENCE)
+              stage = "requesting the signer OIDC token"
+              signer_token = oidc(SIGNER_AUDIENCE)
+              if mode == "preflight":
+                  stage = "checking the broker OIDC claims"
+                  broker_pins = observe(broker_token, BROKER_AUDIENCE)
+                  stage = "checking the signer OIDC claims"
+                  signer_pins = observe(signer_token, SIGNER_AUDIENCE)
+                  if broker_pins != signer_pins:
+                      raise ClaimMismatch("workload pins")
+                  print("Workload subject", broker_pins["sub"])
+                  print("sha", broker_pins["sha"])
+                  print("workflow_sha", broker_pins["workflow_sha"])
+                  sys.exit(0)
+              stage = "loading the private endpoints and assignment"
               opener = urllib.request.build_opener(
                   NoRedirect(), urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(
                       context=ssl.create_default_context(cafile="/etc/openpass-phase2/ca.pem")))
@@ -150,14 +176,18 @@ jobs:
               for name in ("item_id", "grant_id"):
                   if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}", body[name]):
                       raise ValueError("Invalid staged assignment binding")
+              stage = "requesting the wallet proof"
               proof = request(signer + "/v1/wallet/proofs", signer_token, opener, body)["proof"]
+              stage = "exercising the broker assignment"
               result = request(broker + "/v1/agent/uses", broker_token, opener, body, proof)
               if result != {"request_id": body["request_id"], "status": "ready"}:
                   raise ValueError("Unexpected broker projection")
               print("Phase 2 exercise succeeded", result["request_id"])
 
-          try:
-              main()
+          except ClaimMismatch as error:
+              sys.exit(f"Phase 2 QA failed while {stage}. Unexpected claim: {error}.")
+          except urllib.error.HTTPError as error:
+              sys.exit(f"Phase 2 QA failed while {stage}. HTTP {error.code}.")
           except Exception:
-              sys.exit("Phase 2 QA step failed. Inspect the matching protected service audit.")
+              sys.exit(f"Phase 2 QA failed while {stage}.")
           PYTHON
