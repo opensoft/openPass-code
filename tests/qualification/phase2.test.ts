@@ -129,8 +129,10 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
     },
   });
   const client = trustedLoopbackFetch(tls.cert, [operatorOrigin]);
+  const useEvidence: Array<{ request_id: string; custody_reads: number; connector_calls: number }> = [];
+  assert.equal(typeof runtime.observeAgentUse, "function");
   async function start() {
-    const app = createOpenPass(runtime);
+    const app = createOpenPass({ ...runtime, observeAgentUse: trace => useEvidence.push(trace) });
     const { server } = app;
     assert.ok(server instanceof HttpsServer);
     server.listen(port, "127.0.0.1");
@@ -187,6 +189,7 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
   assert.equal(walletKey.calls(), 0);
   const proof = await proofFor(signerToken, permitted);
   assert.equal((await use(permitted, proof, signerToken)).status, 401);
+  assert.deepEqual(useEvidence.at(-1), { request_id: permitted.request_id, custody_reads: 0, connector_calls: 0 });
   for (const wrongClaim of [{ sha: "c".repeat(40) }, { workflow_sha: "d".repeat(40) },
     { runner_environment: "github-hosted" }, { repository_id: "1" }, { environment: "openpass-phase2-rehearsal" }]) {
     assert.equal((await use(permitted, proof, await github.sign(BROKER_AUDIENCE, wrongClaim))).status, 401);
@@ -199,6 +202,7 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
   assert.equal(upstreamCalls, 1);
 
   assert.deepEqual(await use(permitted, proof), { status: 200, body: { request_id: permitted.request_id, status: "ready" } });
+  assert.deepEqual(useEvidence.at(-1), { request_id: permitted.request_id, custody_reads: 1, connector_calls: 1 });
   assert.equal((await use(permitted, proof)).status, 409);
   assert.deepEqual(custody.readAttempts, [enrollmentRead, enrollmentRead]);
   assert.equal(upstreamCalls, 2);
@@ -224,6 +228,7 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
   issuer.revoke();
   await publishGrantSnapshot(grantsFile, issuer);
   assert.equal((await use(denied, deniedProof)).status, 403);
+  assert.deepEqual(useEvidence.at(-1), { request_id: denied.request_id, custody_reads: 0, connector_calls: 0 });
   await closeHttpsServer(app.server);
   await writeFile(grantsFile, recentActive);
   await start();

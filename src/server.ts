@@ -42,6 +42,13 @@ export interface OpenPassOptions {
   custody?: { reader: SecretReader; writer: SecretWriter };
   enrollmentSecretName?: string;
   connector?: StatusConnector;
+  observeAgentUse?: (evidence: AgentUseEvidence) => void;
+}
+
+export interface AgentUseEvidence {
+  request_id: string;
+  custody_reads: number;
+  connector_calls: number;
 }
 
 const cookieName = "__Host-openpass-session";
@@ -150,10 +157,34 @@ export function createOpenPass(options: OpenPassOptions) {
         && serveOperatorPage(request, response, "")) return;
       if (method === "POST" && path === "/v1/agent/uses") {
         if (!identity || !custody || !connector) throw new Problem(503);
-        const result = await executeAgentUse({ db, identity, reader: custody.reader, connector, clock }, request, newId => {
-          id = newId;
-        });
-        sendJson(response, 200, result);
+        const observe = options.observeAgentUse;
+        let requestId: string | undefined;
+        let custodyReads = 0;
+        let connectorCalls = 0;
+        try {
+          const reader = observe ? {
+            read: (name: string, version: string) => {
+              custodyReads += 1;
+              return custody.reader.read(name, version);
+            },
+          } : custody.reader;
+          const useConnector = observe ? {
+            destination: connector.destination,
+            operation: connector.operation,
+            read: (secret: string) => {
+              connectorCalls += 1;
+              return connector.read(secret);
+            },
+          } : connector;
+          const result = await executeAgentUse({ db, identity, reader, connector: useConnector, clock }, request, newId => {
+            id = requestId = newId;
+          });
+          sendJson(response, 200, result);
+        } finally {
+          if (observe && requestId) {
+            observe({ request_id: requestId, custody_reads: custodyReads, connector_calls: connectorCalls });
+          }
+        }
         return;
       }
       const session = currentSession(request);

@@ -126,6 +126,9 @@ export function loadRuntimeOptions(
       dbPath, operatorOrigin: string(config.operatorOrigin), tls, clock,
       ...identity,
       connector,
+      observeAgentUse: staging === undefined ? undefined : evidence => {
+        console.info("openPass agent use", JSON.stringify(evidence));
+      },
       custody: createKeyVaultCustody(record(config.keyVault) as unknown as KeyVaultConfig, overrides?.vaultClients),
       oidc: { issuer: string(oidc.issuer), clientId: string(oidc.clientId),
         authorizationEndpoint: string(oidc.authorizationEndpoint), tokenEndpoint: string(oidc.tokenEndpoint) },

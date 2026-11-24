@@ -12,6 +12,16 @@ on:
           - rehearsal
           - preflight
           - exercise
+          - acceptance
+      acceptance_case:
+        description: Protected transition for acceptance mode
+        required: true
+        type: choice
+        default: issuer-revocation
+        options:
+          - issuer-revocation
+          - feed-loss
+          - local-revocation
 
 permissions: {}
 
@@ -41,7 +51,7 @@ jobs:
           github.actor == 'brettheap' &&
           github.triggering_actor == 'brettheap' &&
           github.run_attempt == 1 &&
-          (inputs.mode == 'preflight' || inputs.mode == 'exercise') }}
+          (inputs.mode == 'preflight' || inputs.mode == 'exercise' || inputs.mode == 'acceptance') }}
     environment: openpass-phase2-qa
     permissions:
       id-token: write
@@ -54,6 +64,7 @@ jobs:
     timeout-minutes: 4
     env:
       QA_MODE: ${{ inputs.mode }}
+      QA_ACCEPTANCE_CASE: ${{ inputs.acceptance_case }}
       QA_BROKER_ORIGIN: ${{ vars.OPENPASS_BROKER_ORIGIN }}
       QA_SIGNER_ORIGIN: ${{ vars.OPENPASS_SIGNER_ORIGIN }}
       QA_ITEM_ID: ${{ vars.OPENPASS_ITEM_ID }}
@@ -70,6 +81,7 @@ jobs:
           import re
           import ssl
           import sys
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -145,16 +157,76 @@ jobs:
                       raise ClaimMismatch(key)
               return {key: claims[key] for key in ("sub", "sha", "workflow_sha")}
 
+          def use_body(binding):
+              return {**binding, "request_id": str(uuid.uuid4())}
+
+          def require_ready(body, result):
+              if result != {"request_id": body["request_id"], "status": "ready"}:
+                  raise ValueError("Unexpected broker projection")
+
+          def acceptance_probe(label, binding, opener, broker, token, get_proof, *, different_request=False):
+              body = use_body(binding)
+              proof_body = use_body(binding) if different_request else body
+              proof = get_proof(proof_body)
+              started = time.time_ns() // 1_000_000
+              try:
+                  result = request(broker + "/v1/agent/uses", token, opener, body, proof)
+              except urllib.error.HTTPError as error:
+                  status = error.code
+                  with error:
+                      data = error.read(4097)
+                  codes = {401: "unauthenticated", 403: "access_refused", 503: "dependency_unavailable"}
+                  if (status not in codes or len(data) > 4096 or json.loads(data) !=
+                          {"code": codes[status], "request_id": body["request_id"]}):
+                      raise ValueError("Unexpected or uncorrelated broker refusal") from None
+              else:
+                  require_ready(body, result)
+                  status = 200
+              print("OPENPASS_QA_SAMPLE", json.dumps({
+                  "probe": label, "request_id": body["request_id"], "status": status,
+                  "started_at_ms": started, "finished_at_ms": time.time_ns() // 1_000_000,
+              }), flush=True)
+              return status
+
+          def run_acceptance(case, binding, opener, broker, broker_token, signer_token, get_proof):
+              expected_status = {"issuer-revocation": 403, "feed-loss": 503, "local-revocation": 403}[case]
+
+              def probe(label, token=broker_token, *, different_request=False):
+                  return acceptance_probe(label, binding, opener, broker, token, get_proof,
+                                          different_request=different_request)
+
+              if probe("baseline") != 200:
+                  raise ValueError("The new QA fixture did not admit the baseline")
+              if probe("wrong-audience", signer_token) != 401:
+                  raise ValueError("The broker did not refuse the signer-audience token")
+              if probe("wrong-request-proof", different_request=True) != 403:
+                  raise ValueError("The broker did not refuse the unrelated request proof")
+
+              print("OPENPASS_QA_READY", case, flush=True)
+              deadline = time.monotonic() + 120
+              refusals = 0
+              while time.monotonic() < deadline:
+                  status = probe(case)
+                  if status == expected_status:
+                      refusals += 1
+                      if refusals == 3:
+                          print("OPENPASS_QA_CLIENT_COMPLETE", case, flush=True)
+                          return
+                  elif status != 200 or refusals:
+                      raise ValueError("The broker did not sustain the expected refusal")
+                  time.sleep(1)
+              raise TimeoutError("The private operator transition was not observed")
+
           stage = "validating the selected mode"
           try:
               mode = os.environ["QA_MODE"]
-              if mode not in ("preflight", "exercise"):
+              if mode not in ("preflight", "exercise", "acceptance"):
                   raise ValueError("Invalid QA mode")
               stage = "requesting the broker OIDC token"
               broker_token = oidc(BROKER_AUDIENCE)
               stage = "requesting the signer OIDC token"
               signer_token = oidc(SIGNER_AUDIENCE)
-              if mode == "preflight":
+              if mode in ("preflight", "acceptance"):
                   stage = "checking the broker OIDC claims"
                   broker_pins = observe(broker_token, BROKER_AUDIENCE)
                   stage = "checking the signer OIDC claims"
@@ -164,25 +236,38 @@ jobs:
                   print("Workload subject", broker_pins["sub"])
                   print("sha", broker_pins["sha"])
                   print("workflow_sha", broker_pins["workflow_sha"])
-                  sys.exit(0)
+                  if mode == "preflight":
+                      sys.exit(0)
               stage = "loading the private endpoints and assignment"
               opener = urllib.request.build_opener(
                   NoRedirect(), urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(
                       context=ssl.create_default_context(cafile="/etc/openpass-phase2/ca.pem")))
               broker = private_origin("QA_BROKER_ORIGIN")
               signer = private_origin("QA_SIGNER_ORIGIN")
-              body = {"request_id": str(uuid.uuid4()), "item_id": os.environ["QA_ITEM_ID"],
+              binding = {"item_id": os.environ["QA_ITEM_ID"],
                       "grant_id": os.environ["QA_ASSIGNMENT_ID"], "operation": "github-repository-metadata-read"}
               for name in ("item_id", "grant_id"):
-                  if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}", body[name]):
+                  if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}", binding[name]):
                       raise ValueError("Invalid staged assignment binding")
-              stage = "requesting the wallet proof"
-              proof = request(signer + "/v1/wallet/proofs", signer_token, opener, body)["proof"]
-              stage = "exercising the broker assignment"
-              result = request(broker + "/v1/agent/uses", broker_token, opener, body, proof)
-              if result != {"request_id": body["request_id"], "status": "ready"}:
-                  raise ValueError("Unexpected broker projection")
-              print("Phase 2 exercise succeeded", result["request_id"])
+              def get_proof(body):
+                  proof = request(signer + "/v1/wallet/proofs", signer_token, opener, body)["proof"]
+                  if (not isinstance(proof, str) or len(proof) > 8192 or
+                          not re.fullmatch(r"[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+", proof)):
+                      raise ValueError("Invalid wallet proof response")
+                  return proof
+
+              if mode == "acceptance":
+                  stage = "collecting the attended acceptance samples"
+                  run_acceptance(os.environ["QA_ACCEPTANCE_CASE"], binding, opener,
+                                 broker, broker_token, signer_token, get_proof)
+              else:
+                  body = use_body(binding)
+                  stage = "requesting the wallet proof"
+                  proof = get_proof(body)
+                  stage = "exercising the broker assignment"
+                  result = request(broker + "/v1/agent/uses", broker_token, opener, body, proof)
+                  require_ready(body, result)
+                  print("Phase 2 exercise succeeded", result["request_id"])
 
           except ClaimMismatch as error:
               sys.exit(f"Phase 2 QA failed while {stage}. Unexpected claim: {error}.")
