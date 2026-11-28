@@ -10,7 +10,6 @@ import uuid
 
 BROKER_AUDIENCE = "urn:openpass:opensoft:pilot:github-actions"
 SIGNER_AUDIENCE = "urn:openpass:opensoft:pilot:wallet-signer"
-PRIVATE_V4 = ipaddress.ip_network("10.0.0.0/8")
 TOKEN = re.compile(r"[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}")
 
@@ -25,7 +24,7 @@ def private_origin(name):
     url = urllib.parse.urlsplit(origin)
     if (url.scheme != "https" or not url.hostname or not url.port
             or origin != f"https://{url.hostname}:{url.port}"
-            or ipaddress.ip_address(url.hostname) not in PRIVATE_V4):
+            or ipaddress.IPv4Address(url.hostname).packed[0] != 10):
         raise ValueError("Expected an exact private origin")
     return origin
 
@@ -69,7 +68,7 @@ def oidc(audience):
 def exercise(request_id):
     broker = private_origin("PILOT_BROKER_ORIGIN")
     signer = private_origin("PILOT_SIGNER_ORIGIN")
-    if broker == signer:
+    if len({broker, signer}) != 2:
         raise ValueError("Expected separate broker and signer origins")
     item = os.environ["PILOT_ITEM_ID"]
     assignment = os.environ["PILOT_ASSIGNMENT_ID"]

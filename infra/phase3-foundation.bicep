@@ -41,8 +41,6 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     networkAcls: {
       bypass: 'None'
       defaultAction: 'Deny'
-      ipRules: []
-      virtualNetworkRules: []
     }
   }
 }
