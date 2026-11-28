@@ -414,7 +414,7 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
     keyVault: { vaultUrl: "https://openpass-pilot-test.vault.azure.net", readerClientId: randomUUID(), writerClientId: randomUUID() },
     upstreamOrigin: "https://api.github.com",
     pilot: { workflowSha: pins.workflowSha, executionSha: pins.executionSha, snapshotFeed: {
-      origin: "https://10.43.16.68:8443", caFile: certPath, clientCertFile: certPath, clientKeyFile: keyPath,
+      origin: "https://10.192.0.10:8443", caFile: certPath, clientCertFile: certPath, clientKeyFile: keyPath,
     } },
   };
   const dbPath = join(directory, "configured-broker.db");
