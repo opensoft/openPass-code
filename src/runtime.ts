@@ -10,7 +10,7 @@ import { createStatusConnector } from "./connector/status.ts";
 import { createKeyVaultCustody } from "./custody/key-vault.ts";
 import type { KeyVaultConfig } from "./custody/key-vault.ts";
 import type { OpenPassOptions } from "./server.ts";
-import { BROKER_AUDIENCE, STAGING_ENVIRONMENT, STAGING_GRANT_ISSUER, STAGING_OPERATION } from "./staging/profile.ts";
+import { PILOT_TRUST, QA_TRUST, STAGING_OPERATION } from "./staging/profile.ts";
 import { createSnapshotFeedReader } from "./staging/snapshot-feed.ts";
 import { signedSnapshotResolver } from "./staging/snapshot.ts";
 
@@ -69,7 +69,7 @@ export function loadRuntimeOptions(
 ): OpenPassOptions {
   try {
     const config = record(JSON.parse(readBounded(configuredPath(configPath)).toString("utf8")));
-    const { upstreamCaFile, enrollmentSecretName, staging, grantsFile, ...required } = config;
+    const { upstreamCaFile, enrollmentSecretName, staging, pilot, grantsFile, ...required } = config;
     exact(required, ["operatorOrigin", "tlsCertFile", "tlsKeyFile", "identity", "oidc", "keyVault", "upstreamOrigin"]);
     const identityConfig = record(config.identity);
     exact(identityConfig, ["tenantId", "environment", "operatorIssuer", "operatorSubject", "operatorAudience", "operatorRole",
@@ -92,21 +92,29 @@ export function loadRuntimeOptions(
     const upstream = string(config.upstreamOrigin);
     let identity: Pick<OpenPassOptions, "identity" | "identityForStore">;
     let connector: OpenPassOptions["connector"];
-    if (staging !== undefined) {
-      const pins = record(staging);
+    if (staging !== undefined && pilot !== undefined) throw new TypeError("Select one metadata profile");
+    const metadata = pilot === undefined ? staging : pilot;
+    if (metadata !== undefined) {
+      const trust = pilot === undefined ? QA_TRUST : PILOT_TRUST;
+      if (trust === PILOT_TRUST) {
+        configuredPath(dbPath);
+        if (enrollmentSecretName === undefined) throw new TypeError("Pilot requires one dedicated custody secret");
+      }
+      const pins = record(metadata);
       const { snapshotFeed, ...expectedPins } = pins;
       exact(expectedPins, ["workflowSha", "executionSha"]);
-      if (ids.workloadIssuer !== GITHUB_WORKLOAD_ISSUER || ids.brokerAudience !== BROKER_AUDIENCE
-        || ids.environment !== STAGING_ENVIRONMENT || ids.grantIssuer !== STAGING_GRANT_ISSUER
+      if (ids.workloadIssuer !== GITHUB_WORKLOAD_ISSUER || ids.brokerAudience !== trust.brokerAudience
+        || ids.environment !== trust.environment || ids.grantIssuer !== trust.grantIssuer
         || upstream !== "https://api.github.com" || upstreamTrust
         || !Array.isArray(ids.workloadJwks?.keys) || ids.workloadJwks.keys.length !== 0) {
-        throw new TypeError("Invalid staging profile");
+        throw new TypeError("Invalid metadata profile");
       }
       const stagingWorkload = createGitHubWorkloadVerifier({
         subject: ids.workloadSubject, workflowSha: string(pins.workflowSha), executionSha: string(pins.executionSha),
-      }, BROKER_AUDIENCE, clock, overrides?.stagingWorkloadKey);
+      }, trust.brokerAudience, clock, overrides?.stagingWorkloadKey, trust);
       let readSnapshot: (signal: AbortSignal) => Promise<string>;
       if (snapshotFeed === undefined) {
+        if (trust === PILOT_TRUST) throw new TypeError("Pilot requires a private snapshot feed");
         const path = configuredPath(grantsFile);
         readSnapshot = signal => readGrantFile(path, signal);
       } else {
@@ -114,7 +122,7 @@ export function loadRuntimeOptions(
         readSnapshot = createSnapshotFeedReader(snapshotFeed);
       }
       identity = { identityForStore: db => createIdentityVerifier(ids,
-        signedSnapshotResolver(db, ids, readSnapshot, clock), clock,
+        signedSnapshotResolver(db, ids, readSnapshot, clock, trust), clock,
         { operation: STAGING_OPERATION, stagingWorkload }) };
       connector = createGitHubRepositoryConnector(overrides?.stagingUpstreamFetch);
     } else {
@@ -126,7 +134,7 @@ export function loadRuntimeOptions(
       dbPath, operatorOrigin: string(config.operatorOrigin), tls, clock,
       ...identity,
       connector,
-      observeAgentUse: staging === undefined ? undefined : evidence => {
+      observeAgentUse: metadata === undefined ? undefined : evidence => {
         console.info("openPass agent use", JSON.stringify(evidence));
       },
       custody: createKeyVaultCustody(record(config.keyVault) as unknown as KeyVaultConfig, overrides?.vaultClients),

@@ -6,7 +6,7 @@ import { ID_PATTERN } from "../api/http.ts";
 import { transaction } from "../storage/store.ts";
 import type { StagingSigningKey } from "./key-signing.ts";
 import { signStagingJwt } from "./key-signing.ts";
-import { BROKER_AUDIENCE, SNAPSHOT_AGE_MS, SNAPSHOT_TYPE, STAGING_DESTINATION, STAGING_ENVIRONMENT, STAGING_GRANT_ISSUER, STAGING_OPERATION } from "./profile.ts";
+import { QA_TRUST, SNAPSHOT_AGE_MS, SNAPSHOT_TYPE, STAGING_DESTINATION, STAGING_OPERATION } from "./profile.ts";
 import type { StagingBinding } from "./profile.ts";
 
 interface IssuerBinding extends StagingBinding {
@@ -21,9 +21,9 @@ interface IssuerState {
   revoked_at: number | null;
 }
 
-export function openStagingIssuer(path: string, config: IssuerBinding, key: StagingSigningKey, clock = Date.now) {
+export function openStagingIssuer(path: string, config: IssuerBinding, key: StagingSigningKey, clock = Date.now, trust = QA_TRUST) {
   const binding = {
-    issuer: STAGING_GRANT_ISSUER, grantId: config.grantId, issuedBy: config.issuedBy,
+    issuer: trust.grantIssuer, grantId: config.grantId, issuedBy: config.issuedBy,
     tenantId: config.tenantId, holderRef: config.holderRef, walletRef: config.walletRef,
     compositionId: config.compositionId, itemId: config.itemId,
   };
@@ -81,9 +81,9 @@ export function openStagingIssuer(path: string, config: IssuerBinding, key: Stag
         return { state, observedAt };
       });
       const claims = {
-        iss: binding.issuer, sub: binding.holderRef, aud: BROKER_AUDIENCE,
+        iss: binding.issuer, sub: binding.holderRef, aud: trust.brokerAudience,
         tenant_id: binding.tenantId, composition_id: binding.compositionId,
-        environment: STAGING_ENVIRONMENT, destination: STAGING_DESTINATION,
+        environment: trust.environment, destination: STAGING_DESTINATION,
       };
       let active: { reference: string; assertion: string } | null = null;
       if (state.revision === 1 && state.issued_at !== null && state.expires_at !== null) {

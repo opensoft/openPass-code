@@ -19,10 +19,11 @@ import { createOpenPass } from "../../src/server.ts";
 import { openStagingIssuer, publishGrantSnapshot } from "../../src/staging/issuer.ts";
 import { createKeyVaultSigningKey, signStagingJwt } from "../../src/staging/key-signing.ts";
 import type { StagingSigningKey } from "../../src/staging/key-signing.ts";
-import { BROKER_AUDIENCE, SIGNER_AUDIENCE, STAGING_DESTINATION, STAGING_ENVIRONMENT,
+import { BROKER_AUDIENCE, PILOT_TRUST, SIGNER_AUDIENCE, STAGING_DESTINATION, STAGING_ENVIRONMENT,
   SNAPSHOT_TYPE, STAGING_GRANT_ISSUER, STAGING_OPERATION } from "../../src/staging/profile.ts";
 import { issuerSnapshotHandler, walletProofHandler } from "../../src/staging/service.ts";
 import { createSnapshotFeedReader } from "../../src/staging/snapshot-feed.ts";
+import { signedSnapshotResolver } from "../../src/staging/snapshot.ts";
 import { createStagingWalletSigner } from "../../src/staging/wallet-signer.ts";
 import { openStore } from "../../src/storage/store.ts";
 import { createCustodyFixture } from "../fixtures/custody.ts";
@@ -358,4 +359,100 @@ test("private staging services require mTLS for snapshots and the exact signer H
   assert.equal(proofs, 0);
   assert.deepEqual(await post(body, "Bearer fixture-workload-token"), { status: 200, body: { proof: "fixture-proof" } });
   assert.equal(proofs, 1);
+});
+
+test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are isolated", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-pilot-trust-"));
+  const clock = () => 1_800_000_000_000;
+  const github = await githubFixture(clock);
+  const operator = await createIdentityFixture(clock);
+  const issuerKey = fixtureSigningKey("pilot-issuer");
+  const walletKey = fixtureSigningKey("pilot-wallet");
+  const subject = PILOT_TRUST.workloadSubject!;
+  const pins = { ...github.pins, subject };
+  const pilotClaims = { sub: subject, environment: PILOT_TRUST.environment, workflow_ref: PILOT_TRUST.workflowRef };
+  const useVerifier = createGitHubWorkloadVerifier(pins, PILOT_TRUST.brokerAudience, clock, github.jwks, PILOT_TRUST);
+  const qaVerifier = createGitHubWorkloadVerifier(github.pins, BROKER_AUDIENCE, clock, github.jwks);
+  const useToken = await github.sign(PILOT_TRUST.brokerAudience, pilotClaims);
+  assert.equal(await useVerifier(useToken), clock() + 300_000);
+  await assert.rejects(qaVerifier(useToken));
+  await assert.rejects(useVerifier(await github.sign(BROKER_AUDIENCE)));
+  for (const wrong of [
+    { environment: STAGING_ENVIRONMENT }, { workflow_ref: "other" }, { workflow_sha: "c".repeat(40) },
+    { sha: "c".repeat(40) }, { sub: github.pins.subject }, { runner_environment: "github-hosted" },
+  ]) {
+    const token = await github.sign(PILOT_TRUST.brokerAudience, { ...pilotClaims, ...wrong });
+    await assert.rejects(useVerifier(token));
+  }
+
+  const { tenantId, holderRef, walletRef, compositionId } = operator.ids;
+  const itemId = randomUUID();
+  const grantId = randomUUID();
+  const binding = { tenantId, holderRef, walletRef, compositionId, itemId, grantId, issuedBy: "pilot-fixture" };
+  const issuer = openStagingIssuer(join(directory, "issuer.db"), binding, issuerKey.key, clock, PILOT_TRUST);
+  t.after(() => issuer.close());
+  issuer.issue(clock() + 600_000);
+
+  const db = openStore(join(directory, "broker.db"), clock, STAGING_DESTINATION, STAGING_OPERATION);
+  t.after(() => db.close());
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ids = { ...operator.ids, grantIssuer: PILOT_TRUST.grantIssuer, grantJwks: issuerKey.jwks,
+    operatorJwks: operator.operatorJwks, workloadJwks: { keys: [] }, walletJwks: walletKey.jwks,
+    brokerAudience: PILOT_TRUST.brokerAudience, environment: PILOT_TRUST.environment };
+  const tls = await createOidcTls();
+  const certPath = join(directory, "ca.pem");
+  const keyPath = join(directory, "client-key.pem");
+  const configPath = join(directory, "pilot.json");
+  await Promise.all([writeFile(certPath, tls.cert), writeFile(keyPath, tls.key)]);
+  const { operation: _operation, ...enrollment } = ids;
+  const config = {
+    operatorOrigin: "https://127.0.0.1:8047",
+    tlsCertFile: certPath, tlsKeyFile: keyPath, enrollmentSecretName: "dedicated-pilot-secret",
+    identity: { ...enrollment, workloadSubject: subject, workloadIssuer: GITHUB_WORKLOAD_ISSUER },
+    oidc: { issuer: ids.operatorIssuer, clientId: ids.operatorAudience,
+      authorizationEndpoint: ids.operatorIssuer + "/authorize", tokenEndpoint: ids.operatorIssuer + "/token" },
+    keyVault: { vaultUrl: "https://openpass-pilot-test.vault.azure.net", readerClientId: randomUUID(), writerClientId: randomUUID() },
+    upstreamOrigin: "https://api.github.com",
+    pilot: { workflowSha: pins.workflowSha, executionSha: pins.executionSha, snapshotFeed: {
+      origin: "https://127.0.0.1:8443", caFile: certPath, clientCertFile: certPath, clientKeyFile: keyPath,
+    } },
+  };
+  const dbPath = join(directory, "configured-broker.db");
+  await writeFile(configPath, JSON.stringify(config));
+  const options = loadRuntimeOptions(configPath, dbPath);
+  assert.equal(options.connector?.destination, STAGING_DESTINATION);
+  assert.equal(typeof options.identityForStore, "function");
+  assert.throws(() => loadRuntimeOptions(configPath, ":memory:"));
+  for (const invalid of [
+    { ...config, staging: config.pilot },
+    { ...config, grantsFile: join(directory, "legacy-snapshot.json") },
+    { ...config, enrollmentSecretName: undefined },
+    { ...config, pilot: { ...config.pilot, snapshotFeed: undefined } },
+    { ...config, identity: { ...config.identity, workloadSubject: github.pins.subject } },
+    { ...config, identity: { ...config.identity, environment: STAGING_ENVIRONMENT } },
+  ]) {
+    await writeFile(configPath, JSON.stringify(invalid));
+    assert.throws(() => loadRuntimeOptions(configPath, dbPath));
+  }
+
+  const resolver = signedSnapshotResolver(db, ids, () => issuer.snapshot(), clock, PILOT_TRUST);
+  const qaResolver = signedSnapshotResolver(db, ids, () => issuer.snapshot(), clock);
+  const grant = await resolver(grantId, AbortSignal.timeout(2000));
+  assert.ok(grant && typeof grant !== "string");
+  assert.equal(decodeJwt(grant.assertion).environment, PILOT_TRUST.environment);
+  assert.equal(decodeJwt(grant.assertion).aud, PILOT_TRUST.brokerAudience);
+  await assert.rejects(qaResolver(grantId, AbortSignal.timeout(2000)));
+
+  const walletVerifier = createGitHubWorkloadVerifier(pins, PILOT_TRUST.signerAudience, clock, github.jwks, PILOT_TRUST);
+  const signer = createStagingWalletSigner(pins, async () => ({ ...binding, assignmentId: grantId }),
+    walletKey.key, clock, walletVerifier, PILOT_TRUST);
+  const request = { request_id: randomUUID(), item_id: itemId, grant_id: grantId, operation: STAGING_OPERATION };
+  const signerToken = await github.sign(PILOT_TRUST.signerAudience, pilotClaims);
+  const proof = decodeJwt(await signer(signerToken, request));
+  assert.equal(proof.aud, PILOT_TRUST.brokerAudience);
+  assert.equal(proof.request_id, request.request_id);
+  await assert.rejects(signer(useToken, request));
+
+  issuer.revoke();
+  assert.equal(await resolver(grantId, AbortSignal.timeout(2000)), null);
 });

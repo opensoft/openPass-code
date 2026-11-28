@@ -3,15 +3,16 @@ import { createGitHubWorkloadVerifier } from "../auth/github-workload.ts";
 import type { GitHubWorkloadPins } from "../auth/github-workload.ts";
 import { signStagingJwt } from "./key-signing.ts";
 import type { StagingSigningKey } from "./key-signing.ts";
-import { BROKER_AUDIENCE, SIGNER_AUDIENCE, STAGING_DESTINATION, STAGING_OPERATION } from "./profile.ts";
+import { QA_TRUST, STAGING_DESTINATION, STAGING_OPERATION } from "./profile.ts";
 import type { StagingBinding } from "./profile.ts";
 
 export function createStagingWalletSigner(
   pins: GitHubWorkloadPins, getCurrentBinding: () => Promise<(StagingBinding & { assignmentId: string }) | null>,
-  key: StagingSigningKey, clock = Date.now, verify = createGitHubWorkloadVerifier(pins, SIGNER_AUDIENCE, clock),
+  key: StagingSigningKey, clock = Date.now, verify?: ReturnType<typeof createGitHubWorkloadVerifier>, trust = QA_TRUST,
 ) {
+  const verifyWorkload = verify ?? createGitHubWorkloadVerifier(pins, trust.signerAudience, clock, undefined, trust);
   return async (token: string, request: Record<string, unknown>) => {
-    const workloadExpiresAt = await verify(token);
+    const workloadExpiresAt = await verifyWorkload(token);
     const binding = await getCurrentBinding();
     const now = clock();
     const { request_id, item_id, grant_id, operation } = request;
@@ -24,7 +25,7 @@ export function createStagingWalletSigner(
     const exp = Math.min(iat + 60, Math.floor(workloadExpiresAt / 1000));
     if (exp * 1000 <= now) throw new Error("Wallet proof request expired");
     return signStagingJwt(key, {
-      iss: binding.walletRef, sub: binding.holderRef, aud: BROKER_AUDIENCE, iat, exp,
+      iss: binding.walletRef, sub: binding.holderRef, aud: trust.brokerAudience, iat, exp,
       tenant_id: binding.tenantId, composition_id: binding.compositionId, wallet_ref: binding.walletRef,
       grant_id, request_id, item_id, operation, destination: STAGING_DESTINATION,
     });

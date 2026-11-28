@@ -1,0 +1,41 @@
+# Phase 3 single-account pilot operations
+
+The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec` using a fresh GitHub App installation with Metadata read on that repository only. Brett Heap owns the pilot, runtime on-call, security review, repository scope approval, and stop decision. Follow the placement and prerequisites in the [Azure plan](../.azure/plan.md).
+
+## Commission closed
+
+1. Pin the assembly, broker source, protected workflow and execution revisions. Prepare a private Linux broker with one process, an encrypted persistent data mount and a restart policy. Make the service depend on the mount so it cannot start against an empty fallback directory. Use a private route to its loopback TLS endpoint. Restrict the workload route to the separate pilot single-job runner. Keep it closed until the target is qualified.
+2. Provision one dedicated credential secret and separate managed identities for version reads and writes. Give the enrolled operator, GitHub runner, issuer and wallet signer no credential-vault role. Give the issuer and signer different sign-only identities and pinned Key Vault key versions. Do not share host identity endpoints across those roles.
+3. Provide protected runtime files on the broker. Set `OPENPASS_DB_PATH` to the absolute path on the mounted disk and `OPENPASS_CONFIG_FILE` to the protected broker JSON. Use the base [runtime fields](pilot-operations.md#configure-an-approved-runtime), with a dedicated `enrollmentSecretName`, GitHub upstream origin, and no `grantsFile`. Add a `pilot` object with `workflowSha`, `executionSha`, and `snapshotFeed` containing `origin`, `caFile`, `clientCertFile`, and `clientKeyFile`. Enroll the operator's exact OIDC subject, client audience and role. Use the environment, issuer, audiences, and immutable subject from `PILOT_TRUST` in `src/staging/profile.ts`. Use an empty `workloadJwks.keys` array so GitHub OIDC keys come from the fixed issuer.
+4. Start the issuer and signer with `OPENPASS_PILOT_SERVICE_CONFIG` and `node src/staging/service.ts serve`. Use the protected service JSON fields and binding files from the [service setup](pilot-operations.md#phase-2-private-qa-service-profile), with new pilot keys, CA, binding, and issuer database. Use the exact pilot workflow and execution revisions at both the broker and signer.
+5. For the new protected `openpass-phase3-pilot` GitHub environment, configure the `main` branch policy, required reviewer, and the four `OPENPASS_*` variables from the workflow after readback. Restrict the pilot runner group to that repository and protected workflow. Provision the private CA at `/etc/openpass-pilot/runner-ca.pem`. Do not place a GitHub App key, installation token, operator credential or vault credential on the runner.
+
+## Qualify readiness and audit delivery
+
+- Verify the service boots only with the mounted data disk, reaches its private `/healthz` endpoint, and restarts with the same database and stored connector binding. Treat the health response as liveness. Sign in via the actual OIDC callback, check an unauthorized operator is denied, verify issuer mTLS and current signed state, check the signer audiences, and exercise separate exact-version reader and writer permissions with a disposable credential. Test that unauthenticated and wrong-profile uses make no custody read or connector call and verify egress rejects an unapproved destination.
+- Before each qualification run, capture an expected custody operation record with UTC interval, managed identity, operation, and object/version in protected evidence. Map the broker's request and opaque version ID to the exact Key Vault version in the protected store. A successful use needs one admitted and one terminal event and one exact-version read by the reader identity. Validation, rotation, and probes produce distinct events. Compare broker sequence, protected journal and cloud diagnostics. For a denial, check there is no admission, custody read or connector call for the request. Use the protected journal for an unattributed refusal.
+- Confirm the audit destination is ingesting and has capacity. Measure normal lag and agree on a maximum with the on-call owner before the run. From a separate monitoring path, alert if an expected custody event is missing at that deadline, query access fails, or the source-to-sink checkpoint stops moving. Rehearse by withholding an expected event from the comparison or using an approved isolated collector interruption. Restore normal delivery and reconcile every expected event by identity, operation, exact resource and version, and recorded UTC interval. Retain both the gap detection and recovery records. If any expected event is permanently missing, keep admissions closed and repeat qualification once the evidence path is healthy.
+
+## Back up, restore, and replay
+
+1. Preserve the independent protected revocation and disable record, including the last reconciled broker audit sequence. Reconcile in-flight uses and take a consistent SQLite backup to a newly created directory on protected storage. For example, with the host SQLite CLI installed and the broker database on its mounted disk:
+
+   ```sh
+   umask 077
+   mkdir -m 700 -- "$NEW_BACKUP_DIR"
+   sqlite3 -readonly "$OPENPASS_DB_PATH" ".backup '$NEW_BACKUP_DIR/broker.sqlite'"
+   sqlite3 -readonly "$NEW_BACKUP_DIR/broker.sqlite" 'PRAGMA integrity_check; PRAGMA foreign_key_check;'
+   sha256sum -- "$NEW_BACKUP_DIR/broker.sqlite"
+   ```
+
+   Use operator-controlled paths without quotes or newlines. Require the integrity check to return exactly `ok` and the foreign key check to return no rows. Preserve the backup and checksum together under approved access. Copying only the live main SQLite file while WAL is active can miss committed changes.
+
+2. Block the workload route and stop the broker. Verify the backup digest and integrity. Restore into a fresh protected database path on the durable mount. Retain the prior database and its sidecars for incident evidence. Start the broker with operator access only, then replay every post-backup revoke or disable through the operator controls and reconcile current issuer state.
+3. Confirm the active opaque version maps to the expected enabled provider version. Reconcile all unconfirmed writes and interrupted admissions. Use the authoritative issuer state and provider records to resolve ambiguity. An admission marked unknown can have reached the upstream. Never rerun it as a new use without reconciling its recorded request ID.
+4. From a designated protected route, prove the revoked assignment is denied with zero custody reads and connector calls. Restore live workload routing only after the checks pass and the open pilot window is recorded.
+
+## Rotate, stop, and close
+
+- Issue a replacement installation token with the same exact repository and Metadata permission. Use the masked operator rotation form. Enroll before the current token expires. Confirm the active pointer changed only after validation, assert one successful request used the replacement exact version, and explicitly revoke the previous token at GitHub. Verify provider rejection of the retired token and retire its vault version. Apply the same provider-side retirement to the last token at close.
+- Roll back for wrong scope, identity, or version, unexpected upstream traffic, unavailable audit or grant source, unreconciled restored state, or inability to stop. Revoke the broker assignment and disable the item, close the workload route, revoke the issuer grant and retire the GitHub token, and remove temporary credentials, signing access, and runner access. Check broker audit for zero admissions after the committed revoke and reconcile all pre-existing admissions to terminal results or documented unknowns with protected corroboration. Escalate an unresolved unknown before reopening.
+- Keep a sanitized receipt with the exact assembly and leg revisions, workflow run and job, provider scope and protected evidence references, readiness and gap-recovery outcomes, backup and replay result, rotation and retirement result, operating window, stop result, and Brett's decision. Keep tokens, keys, raw cloud events and endpoint configuration in protected storage.

@@ -7,6 +7,7 @@ import { baseHeaders, readObject, sendJson, sendProblem } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { openStagingIssuer } from "./issuer.ts";
+import { PILOT_TRUST, QA_TRUST } from "./profile.ts";
 import { createKeyVaultSigningKey } from "./key-signing.ts";
 import { SNAPSHOT_FEED_PATH, SNAPSHOT_MEDIA_TYPE } from "./snapshot-feed.ts";
 import { createStagingWalletSigner } from "./wallet-signer.ts";
@@ -54,7 +55,11 @@ function binding(config: Record<string, unknown>) {
 }
 
 async function main() {
-  const config = protectedJson(process.env.OPENPASS_QA_SERVICE_CONFIG);
+  const pilotConfig = process.env.OPENPASS_PILOT_SERVICE_CONFIG;
+  const qaConfig = process.env.OPENPASS_QA_SERVICE_CONFIG;
+  if (pilotConfig !== undefined && qaConfig !== undefined) throw new Error("Select one service profile");
+  const trust = pilotConfig === undefined ? QA_TRUST : PILOT_TRUST;
+  const config = protectedJson(pilotConfig ?? qaConfig);
   const { keyId, keyKid, clientId, role, host, port, tlsCertFile, tlsKeyFile, ...settings } = config;
   const key = createKeyVaultSigningKey(string(keyId), string(keyKid), string(clientId));
   const command = process.argv[2];
@@ -74,7 +79,7 @@ async function main() {
     exact(grant, ["tenantId", "holderRef", "walletRef", "compositionId", "itemId", "grantId", "issuedBy"]);
     const issuer = openStagingIssuer(configuredPath(settings.dbFile), {
       ...binding(grant), grantId: string(grant.grantId), issuedBy: string(grant.issuedBy),
-    }, key);
+    }, key, Date.now, trust);
     try {
       if (command === "issue" && process.argv.length === 4) issuer.issue(Number(process.argv[3]));
       else if (command === "revoke" && process.argv.length === 3) issuer.revoke();
@@ -101,7 +106,7 @@ async function main() {
       const assignment = protectedJson(file);
       exact(assignment, ["tenantId", "holderRef", "walletRef", "compositionId", "itemId", "assignmentId"]);
       return { ...binding(assignment), assignmentId: string(assignment.assignmentId) };
-    }, key);
+    }, key, Date.now, undefined, trust);
     await start(createServer(tls, walletProofHandler(sign)), port, ip);
   } else throw new Error("Invalid service role");
 }
@@ -116,7 +121,7 @@ async function start(server: ReturnType<typeof createServer>, port: number, host
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   main().catch(() => {
-    process.stderr.write("Phase 2 QA service failed to start or complete the command.\n");
+    process.stderr.write("openPass metadata service failed to start or complete the command.\n");
     process.exitCode = 1;
   });
 }

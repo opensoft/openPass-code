@@ -4,10 +4,10 @@ import type { GrantResolver, IdentityConfig } from "../auth/index.ts";
 import { ID_PATTERN } from "../api/http.ts";
 import { transaction } from "../storage/store.ts";
 import type { Store } from "../storage/store.ts";
-import { BROKER_AUDIENCE, SNAPSHOT_AGE_MS, SNAPSHOT_TYPE, STAGING_DESTINATION, STAGING_ENVIRONMENT } from "./profile.ts";
+import { QA_TRUST, SNAPSHOT_AGE_MS, SNAPSHOT_TYPE, STAGING_DESTINATION } from "./profile.ts";
 
 export function signedSnapshotResolver(
-  db: Store, ids: IdentityConfig, readSnapshot: (signal: AbortSignal) => Promise<string>, clock = Date.now,
+  db: Store, ids: IdentityConfig, readSnapshot: (signal: AbortSignal) => Promise<string>, clock = Date.now, trust = QA_TRUST,
 ): GrantResolver {
   const key = createLocalJWKSet(ids.grantJwks);
   const authority = JSON.stringify([ids.grantIssuer, ids.holderRef, ids.walletRef, ids.tenantId, ids.compositionId]);
@@ -15,13 +15,13 @@ export function signedSnapshotResolver(
     const token = await readSnapshot(signal);
     if (token.length > 24_576) throw new Error("Snapshot exceeds limit");
     const { payload, protectedHeader } = await jwtVerify(token, key, {
-      algorithms: ["ES256"], issuer: ids.grantIssuer, subject: ids.holderRef, audience: BROKER_AUDIENCE,
+      algorithms: ["ES256"], issuer: ids.grantIssuer, subject: ids.holderRef, audience: trust.brokerAudience,
       requiredClaims: ["exp", "iat"], currentDate: new Date(clock()),
     });
     const { observed_at: observedAt, revision, exp, active } = payload;
-    if (protectedHeader.typ !== SNAPSHOT_TYPE || payload.aud !== BROKER_AUDIENCE
+    if (protectedHeader.typ !== SNAPSHOT_TYPE || payload.aud !== trust.brokerAudience
       || payload.tenant_id !== ids.tenantId || payload.composition_id !== ids.compositionId
-      || payload.environment !== STAGING_ENVIRONMENT || payload.destination !== STAGING_DESTINATION
+      || payload.environment !== trust.environment || payload.destination !== STAGING_DESTINATION
       || typeof observedAt !== "number" || !Number.isSafeInteger(observedAt) || observedAt < 0
       || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0
       || payload.iat !== Math.floor(observedAt / 1000)
