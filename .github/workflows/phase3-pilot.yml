@@ -1,0 +1,39 @@
+name: Phase 3 internal pilot
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  metadata-read:
+    name: Read the approved repository metadata
+    if: >-
+      ${{ github.repository == 'opensoft/openPass-code' &&
+          github.ref == 'refs/heads/main' &&
+          github.actor == 'brettheap' &&
+          github.triggering_actor == 'brettheap' &&
+          github.run_attempt == 1 }}
+    environment: openpass-phase3-pilot
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: openpass-phase3-pilot
+      cancel-in-progress: false
+    runs-on:
+      group: openpass-phase3-pilot
+      labels: openpass-phase3-jit
+    timeout-minutes: 4
+    env:
+      PILOT_BROKER_ORIGIN: ${{ vars.OPENPASS_BROKER_ORIGIN }}
+      PILOT_SIGNER_ORIGIN: ${{ vars.OPENPASS_SIGNER_ORIGIN }}
+      PILOT_ITEM_ID: ${{ vars.OPENPASS_ITEM_ID }}
+      PILOT_ASSIGNMENT_ID: ${{ vars.OPENPASS_ASSIGNMENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Use the single approved assignment
+        run: python3 scripts/phase3-pilot.py

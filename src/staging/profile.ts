@@ -7,6 +7,32 @@ export const SIGNER_AUDIENCE = "urn:openpass:opensoft:qa:wallet-signer";
 export const SNAPSHOT_AGE_MS = 25_000;
 export const SNAPSHOT_TYPE = "openpass-grant-snapshot+jwt";
 
+export interface MetadataTrustProfile {
+  readonly environment: string;
+  readonly grantIssuer: string;
+  readonly brokerAudience: string;
+  readonly signerAudience: string;
+  readonly workflowRef: string;
+  readonly workloadSubject?: string;
+}
+
+export const QA_TRUST: MetadataTrustProfile = Object.freeze({
+  environment: STAGING_ENVIRONMENT,
+  grantIssuer: STAGING_GRANT_ISSUER,
+  brokerAudience: BROKER_AUDIENCE,
+  signerAudience: SIGNER_AUDIENCE,
+  workflowRef: "opensoft/openPass-code/.github/workflows/phase2-staging.yml@refs/heads/main",
+});
+
+export const PILOT_TRUST: MetadataTrustProfile = Object.freeze({
+  environment: "openpass-phase3-pilot",
+  grantIssuer: "urn:openwallet:opensoft:openpass:pilot:grant-issuer:v1",
+  brokerAudience: "urn:openpass:opensoft:pilot:github-actions",
+  signerAudience: "urn:openpass:opensoft:pilot:wallet-signer",
+  workflowRef: "opensoft/openPass-code/.github/workflows/phase3-pilot.yml@refs/heads/main",
+  workloadSubject: "repo:opensoft@638385/openPass-code@1464967780:environment:openpass-phase3-pilot",
+});
+
 export interface StagingBinding {
   tenantId: string;
   holderRef: string;

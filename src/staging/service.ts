@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type { RequestListener } from "node:http";
 import { createServer } from "node:https";
+import type { ServerOptions } from "node:https";
 import { isIP } from "node:net";
 import { pathToFileURL } from "node:url";
 import { baseHeaders, readObject, sendJson, sendProblem } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { openStagingIssuer } from "./issuer.ts";
+import { PILOT_TRUST, QA_TRUST } from "./profile.ts";
 import { createKeyVaultSigningKey } from "./key-signing.ts";
+import type { StagingSigningKey } from "./key-signing.ts";
+import type { MetadataTrustProfile } from "./profile.ts";
 import { SNAPSHOT_FEED_PATH, SNAPSHOT_MEDIA_TYPE } from "./snapshot-feed.ts";
 import { createStagingWalletSigner } from "./wallet-signer.ts";
 
@@ -53,11 +57,65 @@ function binding(config: Record<string, unknown>) {
   };
 }
 
+interface ServiceEndpoint {
+  port: number;
+  host: string;
+  tls: ServerOptions;
+}
+
+async function runIssuer(
+  settings: Record<string, unknown>, endpoint: ServiceEndpoint, trust: MetadataTrustProfile,
+  key: StagingSigningKey, [command, value, extra]: string[],
+) {
+  exact(settings, ["dbFile", "grantBindingFile", "clientCaFile"]);
+  const grant = protectedJson(settings.grantBindingFile);
+  exact(grant, ["tenantId", "holderRef", "walletRef", "compositionId", "itemId", "grantId", "issuedBy"]);
+  const issuer = openStagingIssuer(configuredPath(settings.dbFile), {
+    ...binding(grant), grantId: string(grant.grantId), issuedBy: string(grant.issuedBy),
+  }, key, Date.now, trust);
+  try {
+    if (command === "issue" && value !== undefined && extra === undefined) issuer.issue(Number(value));
+    else if (command === "revoke" && value === undefined) issuer.revoke();
+    else if (command === "serve" && value === undefined) {
+      const server = createServer({ ...endpoint.tls, requestCert: true, rejectUnauthorized: true,
+        ca: readBounded(configuredPath(settings.clientCaFile)) }, issuerSnapshotHandler(() => issuer.snapshot()));
+      server.on("close", () => issuer.close());
+      await start(server, endpoint.port, endpoint.host);
+      return;
+    } else throw new Error("Invalid issuer command");
+  } catch (error) {
+    issuer.close();
+    throw error;
+  }
+  issuer.close();
+}
+
+async function runSigner(
+  settings: Record<string, unknown>, endpoint: ServiceEndpoint, trust: MetadataTrustProfile, key: StagingSigningKey,
+) {
+  exact(settings, ["workloadPins", "assignmentBindingFile"]);
+  const pins = record(settings.workloadPins);
+  exact(pins, ["subject", "workflowSha", "executionSha"]);
+  const file = configuredPath(settings.assignmentBindingFile);
+  const sign = createStagingWalletSigner({
+    subject: string(pins.subject), workflowSha: string(pins.workflowSha), executionSha: string(pins.executionSha),
+  }, async () => {
+    const assignment = protectedJson(file);
+    exact(assignment, ["tenantId", "holderRef", "walletRef", "compositionId", "itemId", "assignmentId"]);
+    return { ...binding(assignment), assignmentId: string(assignment.assignmentId) };
+  }, key, Date.now, undefined, trust);
+  await start(createServer(endpoint.tls, walletProofHandler(sign)), endpoint.port, endpoint.host);
+}
+
 async function main() {
-  const config = protectedJson(process.env.OPENPASS_QA_SERVICE_CONFIG);
+  const pilotConfig = process.env.OPENPASS_PILOT_SERVICE_CONFIG;
+  const qaConfig = process.env.OPENPASS_QA_SERVICE_CONFIG;
+  if (pilotConfig !== undefined && qaConfig !== undefined) throw new Error("Select one service profile");
+  const trust = pilotConfig === undefined ? QA_TRUST : PILOT_TRUST;
+  const config = protectedJson(pilotConfig ?? qaConfig);
   const { keyId, keyKid, clientId, role, host, port, tlsCertFile, tlsKeyFile, ...settings } = config;
   const key = createKeyVaultSigningKey(string(keyId), string(keyKid), string(clientId));
-  const command = process.argv[2];
+  const args = process.argv.slice(2);
   const ip = string(host);
   if (isIP(ip) !== 4 || (!ip.startsWith("10.") && ip !== "127.0.0.1")
     || typeof port !== "number" || !Number.isInteger(port) || port < 1024 || port > 65535) {
@@ -68,42 +126,10 @@ async function main() {
     key: readBounded(configuredPath(tlsKeyFile)),
     minVersion: "TLSv1.2" as const, requestTimeout: 10_000, headersTimeout: 5000, maxHeaderSize: 16_384,
   };
-  if (role === "issuer") {
-    exact(settings, ["dbFile", "grantBindingFile", "clientCaFile"]);
-    const grant = protectedJson(settings.grantBindingFile);
-    exact(grant, ["tenantId", "holderRef", "walletRef", "compositionId", "itemId", "grantId", "issuedBy"]);
-    const issuer = openStagingIssuer(configuredPath(settings.dbFile), {
-      ...binding(grant), grantId: string(grant.grantId), issuedBy: string(grant.issuedBy),
-    }, key);
-    try {
-      if (command === "issue" && process.argv.length === 4) issuer.issue(Number(process.argv[3]));
-      else if (command === "revoke" && process.argv.length === 3) issuer.revoke();
-      else if (command === "serve" && process.argv.length === 3) {
-        const server = createServer({ ...tls, requestCert: true, rejectUnauthorized: true,
-          ca: readBounded(configuredPath(settings.clientCaFile)) }, issuerSnapshotHandler(() => issuer.snapshot()));
-        server.on("close", () => issuer.close());
-        await start(server, port, ip);
-        return;
-      } else throw new Error("Invalid issuer command");
-    } catch (error) {
-      issuer.close();
-      throw error;
-    }
-    issuer.close();
-  } else if (role === "signer" && command === "serve" && process.argv.length === 3) {
-    exact(settings, ["workloadPins", "assignmentBindingFile"]);
-    const pins = record(settings.workloadPins);
-    exact(pins, ["subject", "workflowSha", "executionSha"]);
-    const file = configuredPath(settings.assignmentBindingFile);
-    const sign = createStagingWalletSigner({
-      subject: string(pins.subject), workflowSha: string(pins.workflowSha), executionSha: string(pins.executionSha),
-    }, async () => {
-      const assignment = protectedJson(file);
-      exact(assignment, ["tenantId", "holderRef", "walletRef", "compositionId", "itemId", "assignmentId"]);
-      return { ...binding(assignment), assignmentId: string(assignment.assignmentId) };
-    }, key);
-    await start(createServer(tls, walletProofHandler(sign)), port, ip);
-  } else throw new Error("Invalid service role");
+  const endpoint = { host: ip, port, tls };
+  if (role === "issuer") return runIssuer(settings, endpoint, trust, key, args);
+  if (role === "signer" && args.length === 1 && args[0] === "serve") return runSigner(settings, endpoint, trust, key);
+  throw new Error("Invalid service role");
 }
 
 async function start(server: ReturnType<typeof createServer>, port: number, host: string) {
@@ -116,7 +142,7 @@ async function start(server: ReturnType<typeof createServer>, port: number, host
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   main().catch(() => {
-    process.stderr.write("Phase 2 QA service failed to start or complete the command.\n");
+    process.stderr.write("openPass metadata service failed to start or complete the command.\n");
     process.exitCode = 1;
   });
 }

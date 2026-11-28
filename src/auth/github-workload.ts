@@ -1,10 +1,9 @@
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import { readBoundedResponse } from "../staging/bounded-response.ts";
-import { STAGING_ENVIRONMENT } from "../staging/profile.ts";
+import { QA_TRUST } from "../staging/profile.ts";
 
 export const GITHUB_WORKLOAD_ISSUER = "https://token.actions.githubusercontent.com";
-const WORKFLOW_REF = "opensoft/openPass-code/.github/workflows/phase2-staging.yml@refs/heads/main";
 
 export interface GitHubWorkloadPins {
   subject: string;
@@ -25,10 +24,11 @@ function remoteKeys() {
 }
 
 export function createGitHubWorkloadVerifier(
-  pins: GitHubWorkloadPins, audience: string, clock = Date.now, key: JWTVerifyGetKey = remoteKeys(),
+  pins: GitHubWorkloadPins, audience: string, clock = Date.now, key: JWTVerifyGetKey = remoteKeys(), trust = QA_TRUST,
 ) {
   if (!/^[0-9a-f]{40}$/.test(pins.workflowSha) || !/^[0-9a-f]{40}$/.test(pins.executionSha)
-    || typeof pins.subject !== "string" || !pins.subject || pins.subject.length > 512 || !audience) {
+    || typeof pins.subject !== "string" || !pins.subject || pins.subject.length > 512 || !audience
+    || (trust.workloadSubject !== undefined && pins.subject !== trust.workloadSubject)) {
     throw new TypeError("Invalid staging workload enrollment");
   }
   const expected = {
@@ -36,10 +36,10 @@ export function createGitHubWorkloadVerifier(
     repository_id: "1464967780",
     repository: "opensoft/openPass-code",
     ref: "refs/heads/main",
-    workflow_ref: WORKFLOW_REF,
+    workflow_ref: trust.workflowRef,
     workflow_sha: pins.workflowSha,
     sha: pins.executionSha,
-    environment: STAGING_ENVIRONMENT,
+    environment: trust.environment,
     event_name: "workflow_dispatch",
     runner_environment: "self-hosted",
   };
