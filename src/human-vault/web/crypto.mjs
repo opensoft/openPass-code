@@ -2,12 +2,12 @@ const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
 
 function bytes(value) {
-  return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), character => character.charCodeAt(0));
+  return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), character => character.codePointAt(0));
 }
 
 function encoded(value) {
-  return btoa(String.fromCharCode(...new Uint8Array(value)))
-    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  return btoa(String.fromCodePoint(...new Uint8Array(value))).split("=", 1)[0]
+    .replaceAll("+", "-").replaceAll("/", "_");
 }
 
 function associatedData(...fields) {

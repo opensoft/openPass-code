@@ -9,7 +9,7 @@ nav, .actions { display: flex; gap: .6rem; flex-wrap: wrap; }
 main { max-width: 74rem; padding: 1.25rem; margin: 0 auto; }
 h1, h2 { margin: 0 0 .5rem; line-height: 1.25; overflow-wrap: anywhere; }
 p { line-height: 1.55; }
-#status { margin: 0; }
+#status { display: block; margin: 0; }
 #status:not(:empty) { padding: .7rem .9rem; margin-bottom: 1rem; border-radius: .4rem; background: #dfede8; }
 input, button, .primary { font: inherit; }
 button, .primary { padding: .5rem .85rem; background: #fff; color: #22413d; border: 1px solid #8ca6a0; border-radius: .4rem; cursor: pointer; }
@@ -31,5 +31,5 @@ li button[aria-current] { background: #ddecdf; border-color: #357267; }
 #history li { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 dt { font-weight: 600; margin-top: .85rem; }
 dd { margin: .3rem 0 .8rem; overflow-wrap: anywhere; }
-output { display: block; padding: .6rem 0; font: 1rem ui-monospace, monospace; white-space: pre-wrap; }
+#password { display: block; padding: .6rem 0; font: 1rem ui-monospace, monospace; white-space: pre-wrap; }
 @media (max-width: 38rem) { .workspace { grid-template-columns: 1fr; } }

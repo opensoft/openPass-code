@@ -29,6 +29,18 @@ interface Session {
   csrf: string;
 }
 
+interface RequestAudit {
+  requestId: string;
+  actor?: Actor;
+  action: string;
+  item: string | null;
+}
+
+interface AuthorizedSession {
+  id: string;
+  session: Session;
+}
+
 const cookieName = "__Host-openpass-vault";
 const cookieAttributes = "Path=/; Secure; HttpOnly; SameSite=Strict";
 const codePattern = /^[A-Za-z0-9_-]+$/;
@@ -69,6 +81,7 @@ function loginEnvelope(value: unknown): LoginEnvelope {
   const { summary, secret } = value as Record<string, unknown>;
   return { summary: envelope(summary, 17, 7000), secret: envelope(secret, 17, 4500) };
 }
+
 export function createVaultServer(options: VaultServerOptions) {
   const url = new URL(options.origin);
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
@@ -99,113 +112,141 @@ export function createVaultServer(options: VaultServerOptions) {
 
   const db = openHumanVault(options.dbPath);
 
+  async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
+    switch (path) {
+      case "/healthz":
+        sendJson(response, 200, { status: "ready" });
+        return true;
+      case "/auth/login":
+        oidc.start(request, response);
+        return true;
+      case "/auth/callback":
+        await oidc.finish(request, response, new URLSearchParams(target.slice(path.length + 1)));
+        return true;
+      case "/auth/complete":
+        baseHeaders(response);
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        response.end('<!doctype html><html lang="en"><meta charset="utf-8"><title>Continue to openPass</title>'
+          + '<meta http-equiv="refresh" content="0;url=/"><main><a href="/">Continue to the vault</a></main></html>');
+        return true;
+      default: {
+        const asset = assets.get(path);
+        if (!asset) return false;
+        baseHeaders(response);
+        response.writeHead(200, { "Content-Type": asset.type + "; charset=utf-8" });
+        response.end(asset.body);
+        return true;
+      }
+    }
+  }
+
+  function currentSession(request: IncomingMessage): AuthorizedSession {
+    const prefix = cookieName + "=";
+    const cookies = request.headers.cookie?.split(";").map(value => value.trim())
+      .filter(value => value.startsWith(prefix)) ?? [];
+    const id = cookies.length === 1 ? cookies[0]!.slice(prefix.length) : "";
+    const session = sessions.get(id);
+    if (!session || session.expires <= clock()) {
+      sessions.delete(id);
+      throw new Problem(401);
+    }
+    return { id, session };
+  }
+
+  function requireCsrf(request: IncomingMessage, session: Session) {
+    const proof = request.headers["x-csrf-token"];
+    if (request.headers.origin !== options.origin || typeof proof !== "string" || proof.length !== 43 ||
+        !codePattern.test(proof) || !timingSafeEqual(Buffer.from(proof), Buffer.from(session.csrf))) {
+      throw new Problem(403);
+    }
+  }
+
+  async function readWrite(request: IncomingMessage, access: AuthorizedSession, keys: readonly string[], limit: number) {
+    const body = await readObject(request, keys, limit);
+    if (sessions.get(access.id) !== access.session || access.session.expires <= clock()) throw new Problem(401);
+    return body;
+  }
+
+  async function serveItems(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    const match = /^\/v1\/vault\/([^/]+)\/items(?:\/([^/]+))?$/.exec(path);
+    if (!match) throw new Problem(400);
+    const vault = uuid(match[1]);
+    if (match[2] === undefined && request.method === "GET") {
+      audit.action = "list_items";
+      const rows = db.latest(actor, vault);
+      db.audit(actor, audit.requestId, audit.action, 200, null);
+      return sendJson(response, 200, rows);
+    }
+    const item = uuid(match[2]);
+    audit.item = item;
+    if (request.method === "GET") {
+      audit.action = "read_history";
+      const rows = db.history(actor, vault, item);
+      db.audit(actor, audit.requestId, audit.action, 200, item);
+      return sendJson(response, 200, rows);
+    }
+    if (request.method !== "PUT") throw new Problem(400);
+
+    audit.action = "write_version";
+    const body = await readWrite(request, access, ["expectedVersion", "envelope"], 16_384);
+    const { expectedVersion } = body;
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 || expectedVersion > 100) throw new Problem(400);
+    const sealed = body.envelope === null ? null : loginEnvelope(body.envelope);
+    const version = db.put(actor, vault, item, expectedVersion, sealed, audit.requestId);
+    return sendJson(response, 201, { version });
+  }
+
+  async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor, csrf, expires } = access.session;
+    switch (request.method + " " + path) {
+      case "GET /v1/session":
+        return sendJson(response, 200, { csrf, expires });
+      case "POST /v1/sign-out":
+        sessions.delete(access.id);
+        response.setHeader("Set-Cookie", cookieName + "=; " + cookieAttributes + "; Max-Age=0");
+        return sendJson(response, 200, {});
+      case "GET /v1/vault":
+        return sendJson(response, 200, db.getVault(actor));
+      case "PUT /v1/vault": {
+        audit.action = "create_vault";
+        const { id, salt, wrapped } = await readWrite(request, access, ["id", "salt", "wrapped"], 512);
+        const vault = uuid(id);
+        db.createVault(actor, vault, { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, audit.requestId);
+        return sendJson(response, 201, { id: vault });
+      }
+      default:
+        return serveItems(request, response, path, access, audit);
+    }
+  }
+
+  function recordRefusal(audit: RequestAudit, error: unknown): unknown {
+    if (!audit.actor || !(error instanceof Problem) || ![403, 409].includes(error.status)) return error;
+    try {
+      db.audit(audit.actor, audit.requestId, audit.action, error.status, audit.item);
+      return error;
+    } catch {
+      return new Problem(503);
+    }
+  }
+
   async function handle(request: IncomingMessage, response: ServerResponse) {
-    const requestId = randomUUID();
-    let actor: Actor | undefined;
-    let action = "vault_request";
-    let item: string | null = null;
+    const audit: RequestAudit = { requestId: randomUUID(), action: "vault_request", item: null };
     try {
       const target = request.url ?? "";
       if (request.headers.host !== url.host || !target.startsWith("/") || target.startsWith("//") ||
           target.startsWith("/\\")) throw new Problem(400);
       const path = target.split("?", 1)[0]!;
-      const method = request.method;
-      if (method === "GET") {
-        if (path === "/healthz") return sendJson(response, 200, { status: "ready" });
-        if (path === "/auth/login") return oidc.start(request, response);
-        if (path === "/auth/callback") return await oidc.finish(request, response, new URLSearchParams(target.slice(path.length + 1)));
-        if (path === "/auth/complete") {
-          baseHeaders(response);
-          response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          response.end('<!doctype html><html lang="en"><meta charset="utf-8"><title>Continue to openPass</title>'
-            + '<meta http-equiv="refresh" content="0;url=/"><main><a href="/">Continue to the vault</a></main></html>');
-          return;
-        }
-        const asset = assets.get(path);
-        if (asset) {
-          baseHeaders(response);
-          response.writeHead(200, { "Content-Type": asset.type + "; charset=utf-8" });
-          response.end(asset.body);
-          return;
-        }
-      }
-
-      const prefix = cookieName + "=";
-      const cookies = request.headers.cookie?.split(";").map(value => value.trim())
-        .filter(value => value.startsWith(prefix)) ?? [];
-      const sessionId = cookies.length === 1 ? cookies[0]!.slice(prefix.length) : "";
-      const session = sessions.get(sessionId);
-      if (!session || session.expires <= clock()) {
-        sessions.delete(sessionId);
-        throw new Problem(401);
-      }
-      actor = session.actor;
-      async function readWrite(keys: readonly string[], limit: number) {
-        const body = await readObject(request, keys, limit);
-        if (sessions.get(sessionId) !== session || session!.expires <= clock()) throw new Problem(401);
-        return body;
-      }
-      if (method !== "GET") {
-        const proof = request.headers["x-csrf-token"];
-        if (request.headers.origin !== options.origin || typeof proof !== "string" || proof.length !== 43 ||
-            !codePattern.test(proof) || !timingSafeEqual(Buffer.from(proof), Buffer.from(session.csrf))) throw new Problem(403);
-      }
-      if (method === "GET" && path === "/v1/session") {
-        return sendJson(response, 200, { csrf: session.csrf, expires: session.expires });
-      }
-      if (method === "POST" && path === "/v1/sign-out") {
-        sessions.delete(sessionId);
-        response.setHeader("Set-Cookie", `${cookieName}=; ${cookieAttributes}; Max-Age=0`);
-        return sendJson(response, 200, {});
-      }
-      if (path === "/v1/vault" && method === "GET") {
-        return sendJson(response, 200, db.getVault(actor));
-      }
-      if (path === "/v1/vault" && method === "PUT") {
-        action = "create_vault";
-        const { id, salt, wrapped } = await readWrite(["id", "salt", "wrapped"], 512);
-        const vault = uuid(id);
-        db.createVault(actor, vault, { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, requestId);
-        return sendJson(response, 201, { id: vault });
-      }
-
-      const match = /^\/v1\/vault\/([^/]+)\/items(?:\/([^/]+))?$/.exec(path);
-      if (!match) throw new Problem(400);
-      const vault = uuid(match[1]);
-      if (match[2] === undefined && method === "GET") {
-        action = "list_items";
-        const rows = db.latest(actor, vault);
-        db.audit(actor, requestId, action, 200, null);
-        return sendJson(response, 200, rows);
-      }
-      item = uuid(match[2]);
-      if (method === "GET") {
-        action = "read_history";
-        const rows = db.history(actor, vault, item);
-        db.audit(actor, requestId, action, 200, item);
-        return sendJson(response, 200, rows);
-      }
-      if (method === "PUT") {
-        action = "write_version";
-        const body = await readWrite(["expectedVersion", "envelope"], 16_384);
-        const { expectedVersion } = body;
-        if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
-            expectedVersion < 0 || expectedVersion > 100) throw new Problem(400);
-        const sealed = body.envelope === null ? null : loginEnvelope(body.envelope);
-        const version = db.put(actor, vault, item, expectedVersion, sealed, requestId);
-        return sendJson(response, 201, { version });
-      }
-      throw new Problem(400);
+      if (request.method === "GET" && await servePublic(request, response, path, target)) return;
+      const access = currentSession(request);
+      audit.actor = access.session.actor;
+      if (request.method !== "GET") requireCsrf(request, access.session);
+      await serveVault(request, response, path, access, audit);
     } catch (error) {
-      if (actor && error instanceof Problem && (error.status === 403 || error.status === 409)) {
-        try {
-          db.audit(actor, requestId, action, error.status, item);
-        } catch {
-          sendProblem(response, new Problem(503), requestId);
-          return;
-        }
-      }
-      sendProblem(response, error, requestId);
+      sendProblem(response, recordRefusal(audit, error), audit.requestId);
     }
   }
 

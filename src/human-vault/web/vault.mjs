@@ -19,7 +19,7 @@ class RequestError extends Error {
   }
 }
 
-async function api(path, method = "GET", payload) {
+async function api(path, { method = "GET", payload } = {}) {
   const headers = {};
   if (method !== "GET") headers["x-csrf-token"] = csrf;
   if (payload !== undefined) headers["Content-Type"] = "application/json";
@@ -170,7 +170,7 @@ function edit(entry) {
 async function write(active, id, expectedVersion, login) {
   const envelope = login && await sealLogin(key, vault.id, id, expectedVersion + 1, login);
   if (!active()) return;
-  await api(itemPath(id), "PUT", { expectedVersion, envelope });
+  await api(itemPath(id), { method: "PUT", payload: { expectedVersion, envelope } });
   if (!active()) return;
   await reload(active);
   if (active()) {
@@ -186,7 +186,7 @@ byId("lock").onclick = () => {
   byId("passphrase").focus();
 };
 byId("sign-out").onclick = async () => {
-  const request = api("/v1/sign-out", "POST");
+  const request = api("/v1/sign-out", { method: "POST" });
   signedOut();
   try {
     await request;
@@ -224,7 +224,7 @@ byId("unlock-form").onsubmit = run(async active => {
     const id = crypto.randomUUID();
     const { key: created, ...wrapped } = await createKey(id, passphrase);
     if (!active()) return;
-    await api("/v1/vault", "PUT", { id, ...wrapped });
+    await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped } });
     if (!active()) return;
     vault = { id, key: wrapped };
     configureUnlock();
