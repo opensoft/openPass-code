@@ -1,4 +1,5 @@
-import { createKey, unlockKey, sealLogin, openSummary, openPassword } from "./crypto.mjs";
+import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
+import { itemTypes } from "./item-types.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -11,6 +12,10 @@ let editing;
 let epoch = 0;
 let busy = false;
 let expirationTimer;
+
+for (const [value, { label }] of Object.entries(itemTypes)) {
+  byId("item-type").add(new Option(label, value));
+}
 
 class RequestError extends Error {
   constructor(statusCode) {
@@ -29,19 +34,30 @@ async function api(path, { method = "GET", payload } = {}) {
   return response.json();
 }
 
-function hidePassword() {
-  byId("password").textContent = "";
-  byId("password").hidden = true;
-  byId("show").textContent = "Show password";
+function hideProtected() {
+  const fields = byId("protected-fields");
+  fields.replaceChildren();
+  fields.hidden = true;
+  byId("show").textContent = selected?.summary?.type === "login" ? "Show password" : "Reveal protected fields";
   byId("show").setAttribute("aria-expanded", "false");
 }
 
 function concealDetail() {
-  hidePassword();
-  for (const id of ["item-title", "item-status", "item-username", "item-website"]) byId(id).textContent = "";
+  hideProtected();
+  for (const id of ["item-title", "item-status"]) byId(id).textContent = "";
+  byId("metadata").replaceChildren();
   byId("history").replaceChildren();
   byId("history").hidden = true;
   byId("detail").hidden = true;
+}
+
+function clearEditor() {
+  byId("item-form").reset();
+  byId("visible-editor").replaceChildren();
+  byId("protected-editor").replaceChildren();
+  byId("load-edit-fields").hidden = true;
+  byId("item-form").hidden = true;
+  editing = undefined;
 }
 
 function lock() {
@@ -49,10 +65,8 @@ function lock() {
   key = undefined;
   entries = [];
   selected = undefined;
-  editing = undefined;
   byId("items").replaceChildren();
-  byId("item-form").reset();
-  byId("item-form").hidden = true;
+  clearEditor();
   byId("unlock-form").reset();
   byId("search").value = "";
   concealDetail();
@@ -111,7 +125,7 @@ function renderList() {
   const query = byId("search").value.trim().toLowerCase();
   const buttons = [];
   for (const entry of entries) {
-    const title = entry.summary?.title ?? "Deleted login";
+    const title = entry.summary?.title ?? "Deleted item";
     if (![title, entry.summary?.username, entry.summary?.website]
       .some(field => field?.toLowerCase().includes(query))) continue;
     const li = document.createElement("li");
@@ -130,45 +144,88 @@ async function reload(active) {
   const list = await api(itemPath());
   if (!active()) return;
   const snapshots = await Promise.all(list.map(async row => ({ ...row, summary: row.envelope
-    ? await openSummary(key, vault.id, row.id, row) : null })));
+    ? await openItemSummary(key, vault.id, row.id, row) : null })));
   if (!active()) return;
   entries = snapshots;
   renderList();
 }
 
+function describe(fields) {
+  return fields.flatMap(([label, value]) => {
+    if (!value) return [];
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    return [term, detail];
+  });
+}
+
 function select(entry) {
-  hidePassword();
-  byId("history").replaceChildren();
-  byId("history").hidden = true;
-  byId("item-form").reset();
-  byId("item-form").hidden = true;
-  editing = undefined;
   selected = entry;
+  concealDetail();
+  clearEditor();
+  const summary = entry.summary;
   byId("detail").hidden = false;
-  byId("item-title").textContent = entry.summary?.title ?? "Deleted login";
-  byId("item-status").textContent = entry.summary ? "" : "In trash. Choose a version to restore.";
-  byId("item-username").textContent = entry.summary?.username ?? "";
-  byId("item-website").textContent = entry.summary?.website ?? "";
-  for (const id of ["metadata", "edit", "remove"]) byId(id).hidden = !entry.summary;
+  byId("item-title").textContent = summary?.title ?? "Deleted item";
+  byId("item-status").textContent = summary ? "" : "In trash. Choose a version to restore.";
+  if (summary) {
+    const { label, visible } = itemTypes[summary.type];
+    byId("metadata").replaceChildren(...describe([
+      ["Item type", label], ...visible.map(field => [field.label, summary[field.name]]),
+    ]));
+  }
+  for (const id of ["metadata", "show", "edit", "remove"]) byId(id).hidden = !summary;
   renderList();
+}
+
+const fieldId = name => "item-field-" + name;
+
+function editorField(field, value = "", keepCurrentPassword = false) {
+  const label = document.createElement("label");
+  const input = document.createElement(field.control === "textarea" ? "textarea" : "input");
+  input.id = fieldId(field.name);
+  input.maxLength = field.limit;
+  input.required = Boolean(field.required && !keepCurrentPassword);
+  if (input instanceof HTMLTextAreaElement) {
+    input.rows = 7;
+  } else {
+    input.type = field.control ?? "text";
+  }
+  input.autocomplete = field.control === "password" ? "new-password" : "off";
+  input.value = value;
+  if (keepCurrentPassword) input.placeholder = "Leave blank to keep current password";
+  label.append(field.label, input);
+  return label;
+}
+
+function renderEditorFields(type, entry) {
+  const { visible, protected: protectedFields } = itemTypes[type];
+  byId("visible-editor").replaceChildren(...visible.map(field => editorField(field, entry?.summary[field.name])));
+  const deferProtected = Boolean(entry && type !== "login");
+  byId("protected-editor").replaceChildren(
+    ...(deferProtected ? [] : protectedFields.map(field => editorField(field, "", Boolean(entry)))),
+  );
+  byId("load-edit-fields").hidden = !deferProtected;
 }
 
 function edit(entry) {
   concealDetail();
+  clearEditor();
   editing = entry;
-  byId("item-form").reset();
-  byId("editor-title").textContent = entry ? "Edit login" : "New login";
-  byId("title").value = entry?.summary?.title ?? "";
-  byId("username").value = entry?.summary?.username ?? "";
-  byId("website").value = entry?.summary?.website ?? "";
-  byId("new-password").required = !entry;
-  byId("new-password").placeholder = entry ? "Leave blank to keep current password" : "";
+  const type = entry?.summary.type ?? "login";
+  byId("editor-title").textContent = entry ? "Edit " + itemTypes[type].label.toLowerCase() : "New item";
+  byId("item-type").value = type;
+  byId("item-type-label").hidden = Boolean(entry);
+  byId("item-type").disabled = Boolean(entry);
+  byId("title").value = entry?.summary.title ?? "";
+  renderEditorFields(type, entry);
   byId("item-form").hidden = false;
-  byId("title").focus();
+  byId(entry ? "title" : "item-type").focus();
 }
 
-async function write(active, id, expectedVersion, login) {
-  const envelope = login && await sealLogin(key, vault.id, id, expectedVersion + 1, login);
+async function write(active, id, expectedVersion, record) {
+  const envelope = record && await sealItem(key, vault.id, id, expectedVersion + 1, record);
   if (!active()) return;
   await api(itemPath(id), { method: "PUT", payload: { expectedVersion, envelope } });
   if (!active()) return;
@@ -201,10 +258,9 @@ byId("add").onclick = () => { if (!busy) edit(); };
 byId("edit").onclick = () => { if (!busy && selected?.envelope) edit(selected); };
 byId("cancel").onclick = () => {
   if (busy) return;
-  byId("item-form").reset();
-  byId("item-form").hidden = true;
-  editing = undefined;
+  clearEditor();
   if (selected) select(selected);
+  else byId("add").focus();
 };
 byId("unlock-form").onsubmit = run(async active => {
   const passphrase = byId("passphrase").value;
@@ -245,37 +301,57 @@ byId("unlock-form").onsubmit = run(async active => {
   byId("search").focus();
 }, "Could not unlock the vault. Check your vault passphrase and try again.");
 
+byId("item-type").onchange = () => renderEditorFields(byId("item-type").value);
+byId("load-edit-fields").onclick = run(async active => {
+  const type = editing.summary.type;
+  const secret = await openItemSecret(key, vault.id, editing.id, editing, type);
+  if (!active()) return;
+  const fields = itemTypes[type].protected;
+  byId("protected-editor").replaceChildren(...fields.map(field => editorField(field, secret[field.name])));
+  byId("load-edit-fields").hidden = true;
+  byId(fieldId(fields[0].name)).focus();
+}, "Could not open the protected fields for editing.");
+
 byId("item-form").onsubmit = run(async active => {
-  const login = {
-    title: byId("title").value.trim(), username: byId("username").value.trim(),
-    website: byId("website").value.trim(), password: byId("new-password").value,
-  };
-  if (!login.title || (!login.password && !editing)) {
-    status("Enter a title and password.");
+  const title = byId("title").value.trim();
+  if (!title) {
+    status("Enter an item title.");
     return;
   }
+  const type = byId("item-type").value;
+  const { visible, protected: protectedFields } = itemTypes[type];
+  const summary = { type, title };
+  for (const { name } of visible) summary[name] = byId(fieldId(name)).value.trim();
+
   const id = editing?.id ?? crypto.randomUUID();
   const version = editing?.version ?? 0;
-  if (!login.password) login.password = await openPassword(key, vault.id, id, editing);
-  if (active()) await write(active, id, version, login);
-}, "Could not save this login.");
+  const firstField = byId(fieldId(protectedFields[0].name));
+  const keepProtected = !firstField || (type === "login" && !firstField.value && editing);
+  const secret = keepProtected
+    ? await openItemSecret(key, vault.id, id, editing, type)
+    : Object.fromEntries(protectedFields.map(({ name }) => [name, byId(fieldId(name)).value]));
+  if (active()) await write(active, id, version, { summary, secret });
+}, "Could not save this item.");
 
 byId("show").onclick = run(async active => {
-  if (!byId("password").hidden) return hidePassword();
+  const output = byId("protected-fields");
+  if (!output.hidden) return hideProtected();
   if (!selected?.envelope) return;
-  const password = await openPassword(key, vault.id, selected.id, selected);
+  const type = selected.summary.type;
+  const secret = await openItemSecret(key, vault.id, selected.id, selected, type);
   if (!active()) return;
-  byId("password").textContent = password;
-  byId("password").hidden = false;
-  byId("show").textContent = "Hide password";
+  const fields = itemTypes[type].protected;
+  output.replaceChildren(...describe(fields.map(field => [field.label, secret[field.name] || "Not set"])));
+  output.hidden = false;
+  byId("show").textContent = type === "login" ? "Hide password" : "Hide protected fields";
   byId("show").setAttribute("aria-expanded", "true");
-}, "Could not reveal the password.");
+}, "Could not reveal the protected fields.");
 
 byId("remove").onclick = run(async active => {
-  if (selected?.envelope && window.confirm("Move this login to trash?")) {
+  if (selected?.envelope && window.confirm("Move this item to trash?")) {
     await write(active, selected.id, selected.version, null);
   }
-}, "Could not move this login to trash.");
+}, "Could not move this item to trash.");
 
 byId("history-button").onclick = run(async active => {
   if (!selected) return;
@@ -294,10 +370,10 @@ byId("history-button").onclick = run(async active => {
       restore.type = "button";
       restore.textContent = "Restore version " + revision.version;
       restore.onclick = run(async visible => {
-        const summary = await openSummary(key, vault.id, item.id, revision);
+        const summary = await openItemSummary(key, vault.id, item.id, revision);
         if (!visible()) return;
-        const password = await openPassword(key, vault.id, item.id, revision);
-        if (visible()) await write(visible, item.id, item.version, { ...summary, password });
+        const secret = await openItemSecret(key, vault.id, item.id, revision, summary.type);
+        if (visible()) await write(visible, item.id, item.version, { summary, secret });
       }, "Could not restore this version.");
       li.append(restore);
     }

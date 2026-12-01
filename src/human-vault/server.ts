@@ -10,7 +10,7 @@ import { Problem } from "../api/problems.ts";
 import { createOperatorOidc } from "../auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
 import { openHumanVault } from "./store.ts";
-import type { Actor, Envelope, LoginEnvelope } from "./store.ts";
+import type { Actor, Envelope, ItemEnvelope } from "./store.ts";
 
 export interface VaultServerOptions {
   dbPath: string;
@@ -48,6 +48,7 @@ const assetTypes = {
   "/": ["index.html", "text/html"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
+  "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/vault.css": ["vault.css", "text/css"],
 } as const;
 const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => [
@@ -75,11 +76,11 @@ function envelope(value: unknown, min: number, max = min): Envelope {
   return { iv: encoded(iv, 12), data: encoded(data, min, max) };
 }
 
-function loginEnvelope(value: unknown): LoginEnvelope {
+function itemEnvelope(value: unknown): ItemEnvelope {
   if (!value || typeof value !== "object" || Object.keys(value).length !== 2 ||
     !Object.hasOwn(value, "summary") || !Object.hasOwn(value, "secret")) throw new Problem(400);
   const { summary, secret } = value as Record<string, unknown>;
-  return { summary: envelope(summary, 17, 7000), secret: envelope(secret, 17, 4500) };
+  return { summary: envelope(summary, 17, 7000), secret: envelope(secret, 17, 25000) };
 }
 
 export function createVaultServer(options: VaultServerOptions) {
@@ -190,11 +191,11 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "PUT") throw new Problem(400);
 
     audit.action = "write_version";
-    const body = await readWrite(request, access, ["expectedVersion", "envelope"], 16_384);
+    const body = await readWrite(request, access, ["expectedVersion", "envelope"], 49_152);
     const { expectedVersion } = body;
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion > 100) throw new Problem(400);
-    const sealed = body.envelope === null ? null : loginEnvelope(body.envelope);
+    const sealed = body.envelope === null ? null : itemEnvelope(body.envelope);
     const version = db.put(actor, vault, item, expectedVersion, sealed, audit.requestId);
     return sendJson(response, 201, { version });
   }

@@ -1,3 +1,5 @@
+import { itemTypes } from "./item-types.mjs";
+
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
 
@@ -86,4 +88,54 @@ export function openSummary(key, vault, item, { version, envelope }) {
 export async function openPassword(key, vault, item, { version, envelope }) {
   const { password } = await unseal(key, envelope.secret, associatedData(vault, item, version, "login-secret"));
   return password;
+}
+
+
+function definition(type) {
+  if (typeof type !== "string" || !Object.hasOwn(itemTypes, type)) throw new TypeError("Unknown item type");
+  return itemTypes[type];
+}
+
+function checkFields(values, fields) {
+  if (!values || typeof values !== "object" || Object.keys(values).length !== fields.length) {
+    throw new TypeError("Invalid item fields");
+  }
+  for (const { name, limit, required, control } of fields) {
+    const value = values[name];
+    if (!Object.hasOwn(values, name) || typeof value !== "string" || value.length > limit ||
+        (required && !value) || (control === "date" && value && !/^\d{4}-\d{2}-\d{2}$/.test(value))) {
+      throw new TypeError("Invalid item field");
+    }
+  }
+}
+
+function checkSummary({ type, title, ...visible }) {
+  if (typeof title !== "string" || !title.trim() || title.length > 120) throw new TypeError("Invalid item title");
+  checkFields(visible, definition(type).visible);
+}
+
+export async function sealItem(key, vault, item, version, { summary, secret }) {
+  checkSummary(summary);
+  checkFields(secret, definition(summary.type).protected);
+  if (summary.type === "login") return sealLogin(key, vault, item, version, { ...summary, ...secret });
+  return {
+    // The established summary label keeps the category inside the ciphertext.
+    summary: await seal(key, summary, associatedData(vault, item, version, "login-summary")),
+    secret: await seal(key, secret, associatedData(vault, item, version, summary.type + "-secret")),
+  };
+}
+
+export async function openItemSummary(key, vault, item, revision) {
+  const summary = await openSummary(key, vault, item, revision);
+  // Login summaries saved before typed items have no category field.
+  const typed = Object.hasOwn(summary, "type") ? summary : { ...summary, type: "login" };
+  checkSummary(typed);
+  return typed;
+}
+
+export async function openItemSecret(key, vault, item, { version, envelope }, type) {
+  const fields = definition(type).protected;
+  const secret = await unseal(key, envelope.secret, associatedData(vault, item, version, type + "-secret"));
+  checkFields(secret, fields);
+  return secret;
 }

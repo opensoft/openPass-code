@@ -8,24 +8,33 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createVaultServer } from "../../src/human-vault/server.ts";
-import type { LoginEnvelope, Revision, VaultKey } from "../../src/human-vault/store.ts";
+import type { ItemEnvelope, Revision, VaultKey } from "../../src/human-vault/store.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 type LoginSummary = { title: string; username: string; website: string };
 type Login = LoginSummary & { password: string };
+type ItemSummary = Record<string, string> & { title: string; type: string };
+type ItemSecret = Record<string, string>;
+type VaultItem = { summary: ItemSummary; secret: ItemSecret };
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
-const { createKey, unlockKey, sealLogin, openSummary, openPassword } = await import(cryptoModule.href) as {
+const { createKey, unlockKey, sealLogin, openSummary, openPassword,
+  sealItem, openItemSummary, openItemSecret } = await import(cryptoModule.href) as {
   createKey: (vault: string, passphrase: string) => Promise<VaultKey & { key: webcrypto.CryptoKey }>;
   unlockKey: (vault: string, wrapped: VaultKey, passphrase: string) => Promise<webcrypto.CryptoKey>;
-  sealLogin: (key: webcrypto.CryptoKey, vault: string, item: string, version: number, login: Login) => Promise<LoginEnvelope>;
+  sealLogin: (key: webcrypto.CryptoKey, vault: string, item: string, version: number, login: Login) => Promise<ItemEnvelope>;
   openSummary: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision) => Promise<LoginSummary>;
   openPassword: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision) => Promise<string>;
+  sealItem: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
+    record: VaultItem) => Promise<ItemEnvelope>;
+  openItemSummary: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision) => Promise<ItemSummary>;
+  openItemSecret: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision,
+    type: string) => Promise<ItemSecret>;
 };
 
-test("standalone personal vault works over HTTPS with no wallet and protects versioned login data", async t => {
+test("standalone personal vault works over HTTPS with no wallet and protects versioned item data", async t => {
   const directory = await mkdtemp(join(tmpdir(), "openpass-human-"));
   let closeIssuer: (() => Promise<void>) | undefined;
   let closeVault: (() => Promise<void>) | undefined;
@@ -99,6 +108,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.match(page.headers.get("Content-Security-Policy")!, /frame-ancestors 'none'/);
   assert.match(await page.text(), /src="\/assets\/vault.mjs"/);
   assert.equal((await send("/assets/crypto.mjs")).status, 200);
+  assert.equal((await send("/assets/item-types.mjs")).status, 200);
 
   const signedIn = await signIn(owner);
   assert.equal(await (await signedIn.get("/v1/vault")).json(), null);
@@ -125,7 +135,9 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   })).status, 400);
   assert.equal((await signedIn.write(itemPath, "PUT", { expectedVersion: 0, envelope: first })).status, 201);
   const secondLogin = { ...login, password: "replacement-" + randomUUID() };
-  const second = await sealLogin(key, vault, item, 2, secondLogin);
+  const second = await sealItem(key, vault, item, 2, {
+    summary: { type: "login", title, username, website }, secret: { password: secondLogin.password },
+  });
   const writers = await Promise.all([
     signedIn.write(itemPath, "PUT", { expectedVersion: 1, envelope: second }),
     signedIn.write(itemPath, "PUT", { expectedVersion: 1, envelope: second }),
@@ -143,6 +155,9 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   const prior = { ...await openSummary(reopened, vault, item, history[2]!),
     password: await openPassword(reopened, vault, item, history[2]!) };
   assert.deepEqual(prior, login);
+  assert.deepEqual(await openItemSummary(reopened, vault, item, history[2]!),
+    { type: "login", title, username, website });
+  assert.deepEqual(await openItemSecret(reopened, vault, item, history[2]!, "login"), { password });
   const fourth = await sealLogin(reopened, vault, item, 4, prior);
   assert.equal((await signedIn.write(itemPath, "PUT", { expectedVersion: 3, envelope: fourth })).status, 201);
   const restored = await (await signedIn.get("/v1/vault/" + vault + "/items")).json() as Array<Revision & { id: string }>;
@@ -150,6 +165,61 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.equal(restored[0]!.id, item);
   assert.equal(restored[0]!.version, 4);
   assert.equal(await openPassword(reopened, vault, item, restored[0]!), password);
+
+  const typedItems: VaultItem[] = [
+    {
+      summary: { type: "secure-note", title: "note-title-" + randomUUID() },
+      secret: { note: "Multiline private note " + randomUUID() + "\n" + "漢".repeat(3900) },
+    },
+    {
+      summary: { type: "identity", title: "profile-" + randomUUID() },
+      secret: { firstName: "Test " + randomUUID(), lastName: "Example", birthDate: "2000-02-29",
+        email: "profile-" + randomUUID() + "@example.invalid", phone: "" },
+    },
+    {
+      summary: { type: "software-license", title: "software-title-" + randomUUID() },
+      secret: { licenseKey: "license-" + randomUUID(), productVersion: "01.02.0",
+        registeredEmail: "", downloadPage: "https://example.invalid/" + randomUUID() },
+    },
+  ];
+  const privateValues = [passphrase, title, username, website, password, secondLogin.password];
+  for (const record of typedItems) {
+    const id = randomUUID();
+    const path = "/v1/vault/" + vault + "/items/" + id;
+    const version1 = await sealItem(reopened, vault, id, 1, record);
+    assert.equal((await signedIn.write(path, "PUT", { expectedVersion: 0, envelope: version1 })).status, 201);
+
+    const edited = { ...record, summary: { ...record.summary, title: record.summary.title + " edited" } };
+    const version2 = await sealItem(reopened, vault, id, 2, edited);
+    assert.equal((await signedIn.write(path, "PUT", { expectedVersion: 1, envelope: version2 })).status, 201);
+    assert.equal((await signedIn.write(path, "PUT", { expectedVersion: 2, envelope: null })).status, 201);
+
+    const rows = await (await signedIn.get(path)).json() as Revision[];
+    assert.deepEqual(rows.map(row => row.version), [3, 2, 1]);
+    assert.equal(rows[0]!.envelope, null);
+    assert.deepEqual(await openItemSummary(reopened, vault, id, rows[1]!), edited.summary);
+    const summary = await openItemSummary(reopened, vault, id, rows[2]!);
+    assert.deepEqual(summary, record.summary);
+    const secret = await openItemSecret(reopened, vault, id, rows[2]!, summary.type);
+    assert.deepEqual(secret, record.secret);
+    await assert.rejects(openItemSecret(reopened, vault, id, rows[2]!, "login"));
+    await assert.rejects(openItemSecret(reopened, vault, id, { ...rows[2]!, version: 2 }, summary.type));
+
+    const version4 = await sealItem(reopened, vault, id, 4, { summary, secret });
+    assert.equal((await signedIn.write(path, "PUT", { expectedVersion: 3, envelope: version4 })).status, 201);
+    const listed = await (await signedIn.get("/v1/vault/" + vault + "/items")).json() as Array<Revision & { id: string }>;
+    const current = listed.find(row => row.id === id)!;
+    assert.equal(current.version, 4);
+    assert.deepEqual(await openItemSummary(reopened, vault, id, current), record.summary);
+    assert.deepEqual(await openItemSecret(reopened, vault, id, current, summary.type), record.secret);
+    privateValues.push(summary.type, summary.title, edited.summary.title, ...Object.values(secret).filter(Boolean));
+  }
+  await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
+    summary: { title: "Unsupported", type: "passkey" }, secret: {},
+  }), /Unknown item type/);
+  await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
+    summary: { title: "Unsupported", type: "secure-note" }, secret: { note: "Test", passkey: "extra field" },
+  }), /Invalid item fields/);
 
   for (const subject of ["another-owner", "foreign-owner"]) {
     const other = await signIn(subject);
@@ -166,11 +236,11 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   try {
     const audit = storage.prepare("SELECT tenant, subject, action, status FROM vault_audit").all();
     assert.equal(audit.filter(row => row.action === "read_history" && row.status === 403).length, 2);
-    assert.equal(audit.filter(row => row.action === "write_version" && row.status === 201).length, 4);
+    assert.equal(audit.filter(row => row.action === "write_version" && row.status === 201).length, 4 * (1 + typedItems.length));
     const rows = storage.prepare("SELECT * FROM revisions").all();
-    assert.equal(rows.length, 4);
+    assert.equal(rows.length, 4 * (1 + typedItems.length));
     for (const copy of [JSON.stringify(audit), JSON.stringify(rows), await readFile(path), await readFile(path + "-wal")]) {
-      for (const secret of [passphrase, title, username, website, password, secondLogin.password]) {
+      for (const secret of privateValues) {
         assert.equal(copy.includes(secret), false);
       }
     }
