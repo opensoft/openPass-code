@@ -28,6 +28,7 @@
     </section>
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
+      <p id="checkout-context" aria-live="polite" hidden></p>
       <div class="workspace">
         <aside aria-label="Vault items">
           <label>Search items<input id="search" type="search" autocomplete="off"></label>
@@ -43,6 +44,7 @@
             <div class="actions">
               <button id="edit" type="button">Edit</button><button id="remove" type="button">Move to trash</button>
               <button id="history-button" type="button">Version history</button>
+              <button id="checkout-fill" type="button" hidden>Fill selected page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
           </section>

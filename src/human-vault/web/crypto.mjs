@@ -100,10 +100,10 @@ function checkFields(values, fields) {
   if (!values || typeof values !== "object" || Object.keys(values).length !== fields.length) {
     throw new TypeError("Invalid item fields");
   }
-  for (const { name, limit, required, control } of fields) {
+  for (const { name, limit, required, control, pattern } of fields) {
     const value = values[name];
     if (!Object.hasOwn(values, name) || typeof value !== "string" || value.length > limit ||
-        (required && !value) || (control === "date" && value && !/^\d{4}-\d{2}-\d{2}$/.test(value))) {
+        (required && !value) || (pattern && value && !pattern.test(value)) || (control === "date" && value && !/^\d{4}-\d{2}-\d{2}$/.test(value))) {
       throw new TypeError("Invalid item field");
     }
   }

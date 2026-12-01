@@ -1,0 +1,80 @@
+import { checkoutFields, checkoutFieldsInPage } from "./checkout-fields.mjs";
+
+const vaultOrigin = "https://127.0.0.1:8443";
+const requestKey = "pendingCheckout";
+const lifetimeMs = 120_000;
+let queue = Promise.resolve();
+
+function serialize(operation) {
+  const result = queue.then(operation);
+  queue = result.catch(() => {});
+  return result;
+}
+
+async function beginCheckout(tab) {
+  if (!Number.isInteger(tab.id) || !tab.url) return false;
+  const url = new URL(tab.url);
+  if (url.protocol !== "https:" || url.origin === vaultOrigin) return false;
+  const [document] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: checkoutFieldsInPage,
+    args: [url.origin, checkoutFields, null],
+  });
+  const fields = document?.result?.fields;
+  if (!document?.documentId || !fields || !Object.values(fields).some(names => names.length)) return false;
+
+  const vaultTab = await chrome.tabs.create({ url: "about:blank", windowId: tab.windowId });
+  const nonce = crypto.randomUUID();
+  await chrome.storage.session.set({
+    [requestKey]: { nonce, origin: url.origin, targetTab: tab.id, targetDocument: document.documentId,
+      vaultTab: vaultTab.id, fields, expires: Date.now() + lifetimeMs },
+  });
+  await chrome.tabs.update(vaultTab.id, { url: vaultOrigin + "/#checkout=" + nonce });
+  return true;
+}
+
+function requestFromVault(sender, request, nonce) {
+  return request && request.nonce === nonce && request.expires > Date.now() &&
+    sender.tab?.id === request.vaultTab && sender.frameId === 0 &&
+    sender.origin === vaultOrigin && new URL(sender.url).pathname === "/";
+}
+
+function allowedValues(values, fields) {
+  if (!values || typeof values !== "object" || Array.isArray(values)) return false;
+  const entries = Object.entries(values);
+  return entries.length > 0 && entries.every(([name, value]) =>
+    fields.includes(name) && typeof value === "string" && value.length > 0 && value.length <= 200);
+}
+
+async function respond(message, sender) {
+  const { [requestKey]: request } = await chrome.storage.session.get(requestKey);
+  if (!requestFromVault(sender, request, message?.nonce)) return null;
+  if (message.type === "describe") return { origin: request.origin, fields: request.fields };
+  if (message.type !== "fill" || !Object.hasOwn(request.fields, message.kind) ||
+      !allowedValues(message.values, request.fields[message.kind])) return null;
+
+  // Consume the authorization before attempting to inject any values.
+  await chrome.storage.session.remove(requestKey);
+  const [document] = await chrome.scripting.executeScript({
+    target: { tabId: request.targetTab, documentIds: [request.targetDocument] },
+    func: checkoutFieldsInPage,
+    args: [request.origin, checkoutFields, { kind: message.kind, values: message.values }],
+  });
+  if (!document?.result?.filled) return null;
+  await chrome.tabs.update(request.targetTab, { active: true }).catch(() => {});
+  return document.result;
+}
+
+chrome.action.onClicked.addListener(tab => {
+  void serialize(async () => {
+    const started = await beginCheckout(tab).catch(() => false);
+    if (Number.isInteger(tab.id)) {
+      await chrome.action.setBadgeText({ tabId: tab.id, text: started ? "" : "!" }).catch(() => {});
+    }
+  });
+});
+
+chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
+  void serialize(() => respond(message, sender)).then(reply, () => reply(null));
+  return true;
+});

@@ -37,4 +37,32 @@ export const itemTypes = {
       { name: "downloadPage", label: "Download page", limit: 500 },
     ],
   },
+  "shipping-address": {
+    label: "Shipping address",
+    visible: [],
+    protected: [
+      { name: "recipient", label: "Full name", limit: 160, required: true },
+      { name: "organization", label: "Organization", limit: 160 },
+      { name: "line1", label: "Address line 1", limit: 200, required: true },
+      { name: "line2", label: "Address line 2", limit: 200 },
+      { name: "city", label: "City", limit: 120 },
+      { name: "region", label: "State or region", limit: 120 },
+      { name: "postalCode", label: "Postal code", limit: 32 },
+      { name: "country", label: "Two-letter country code", limit: 2, pattern: /^[A-Za-z]{2}$/, required: true },
+      { name: "phone", label: "Phone number", limit: 80 },
+    ],
+  },
+  "payment-card": {
+    label: "Payment card",
+    visible: [],
+    protected: [
+      { name: "cardholder", label: "Name on card", limit: 160 },
+      { name: "number", label: "Card number", limit: 37, control: "password", inputMode: "numeric",
+        pattern: /^(?:\d[ \-]?){12,18}\d$/, required: true },
+      { name: "expiryMonth", label: "Expiry month (1 to 12)", limit: 2, inputMode: "numeric",
+        pattern: /^(?:0?[1-9]|1[0-2])$/, required: true },
+      { name: "expiryYear", label: "Expiry year (YYYY)", limit: 4, inputMode: "numeric",
+        pattern: /^\d{4}$/, required: true },
+    ],
+  },
 };
