@@ -55,6 +55,13 @@ SQLite database. The first development slice supports a personal vault for
 encrypted login records, search, reveal, edit, trash, and version restore
 without openWallet. See [standalone vault setup](docs/standalone-vault.md).
 
+## Workflow log data
+
+The [public workflow log export](https://github.com/opensoft/openPass-code-public/blob/main/docs/workflow-log-data.json)
+records run outcomes, test counts, and the observed response codes for the
+three attended Phase 2 QA cases.
+
+
 ## Run the configured synthetic pilot
 
 ```sh
