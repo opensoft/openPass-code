@@ -73,7 +73,13 @@ async function githubFixture(clock: () => number) {
 
 test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, revoked and rolled-back grants", async t => {
   const directory = await mkdtemp(join(tmpdir(), "openpass-phase2-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const servers: HttpsServer[] = [];
+  let closeIssuer: (() => void) | undefined;
+  t.after(async () => {
+    await Promise.all(servers.filter(server => server.listening).map(closeHttpsServer));
+    closeIssuer?.();
+    await rm(directory, { recursive: true, force: true });
+  });
   let now = Math.floor(Date.now() / 1000) * 1000;
   const clock = () => now;
   const [operator, github, tls] = await Promise.all([createIdentityFixture(clock), githubFixture(clock), createOidcTls()]);
@@ -136,9 +142,9 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
     const app = createOpenPass({ ...runtime, observeAgentUse: trace => useEvidence.push(trace) });
     const { server } = app;
     assert.ok(server instanceof HttpsServer);
+    servers.push(server);
     server.listen(port, "127.0.0.1");
     await once(server, "listening");
-    t.after(async () => { if (server.listening) await closeHttpsServer(server); });
     return { ...app, server };
   }
   async function post(path: string, body: unknown, headers: Record<string, string>) {
@@ -163,7 +169,7 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
   const binding = { tenantId, holderRef, walletRef, compositionId, itemId };
   const issuerConfig = { ...binding, grantId, issuedBy: "fixture-operator" };
   const issuer = openStagingIssuer(issuerPath, issuerConfig, issuerKey.key, clock);
-  t.after(() => issuer.close());
+  closeIssuer = () => issuer.close();
   issuer.issue(now + 300_000);
   await publishGrantSnapshot(grantsFile, issuer);
   const originalSnapshot = await readFile(grantsFile, "utf8");

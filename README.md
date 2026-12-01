@@ -1,8 +1,8 @@
 # openPass-code
 
-This repository contains the openPass credential broker and operator vault. The
-[openPass assembly](https://github.com/opensoft/openPass) pins this repository
-alongside its [specification](https://github.com/opensoft/openPass-spec).
+This repository contains the openPass credential broker, operator console, and
+standalone human vault. The [openPass assembly](https://github.com/opensoft/openPass) pins this
+repository alongside its [specification](https://github.com/opensoft/openPass-spec).
 
 ```sh
 git clone --recurse-submodules https://github.com/opensoft/openPass.git
@@ -47,6 +47,20 @@ session with a disposable signed assertion, enrolls the test token, and
 exercises the configured read through the Key Vault adapter with local
 clients. See [pilot operations](docs/pilot-operations.md) for the workflow
 and the separate environment qualification.
+
+## Standalone personal vault
+
+Run `npm run vault` with a disposable HTTPS identity provider and a separate
+SQLite database. The first development slice supports a personal vault for
+encrypted login records, search, reveal, edit, trash, and version restore
+without openWallet. See [standalone vault setup](docs/standalone-vault.md).
+
+## Workflow log data
+
+The [public workflow log export](https://github.com/opensoft/openPass-code-public/blob/main/docs/workflow-log-data.json)
+records run outcomes, test counts, and the observed response codes for the
+three attended Phase 2 QA cases.
+
 
 ## Run the configured synthetic pilot
 
