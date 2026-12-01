@@ -431,9 +431,8 @@ try {
   signedOut({ preserveCheckout: needsSignIn });
   if (!needsSignIn) status("Could not open the vault.");
 }
-pendingCheckout.then(request => {
-  if (request && csrf) {
-    checkout = request;
-    renderCheckout();
-  }
-});
+const request = await pendingCheckout;
+if (request && csrf) {
+  checkout = request;
+  renderCheckout();
+}

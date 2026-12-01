@@ -20,14 +20,14 @@ async function beginCheckout(tab) {
     func: checkoutFieldsInPage,
     args: [url.origin, checkoutFields, null],
   });
-  if (!document?.documentId || !document.result ||
-      !Object.values(document.result).some(fields => fields.length)) return false;
+  const fields = document?.result?.fields;
+  if (!document?.documentId || !fields || !Object.values(fields).some(names => names.length)) return false;
 
   const vaultTab = await chrome.tabs.create({ url: "about:blank", windowId: tab.windowId });
   const nonce = crypto.randomUUID();
   await chrome.storage.session.set({
     [requestKey]: { nonce, origin: url.origin, targetTab: tab.id, targetDocument: document.documentId,
-      vaultTab: vaultTab.id, fields: document.result, expires: Date.now() + lifetimeMs },
+      vaultTab: vaultTab.id, fields, expires: Date.now() + lifetimeMs },
   });
   await chrome.tabs.update(vaultTab.id, { url: vaultOrigin + "/#checkout=" + nonce });
   return true;
@@ -60,13 +60,13 @@ async function respond(message, sender) {
     func: checkoutFieldsInPage,
     args: [request.origin, checkoutFields, { kind: message.kind, values: message.values }],
   });
-  if (!document?.result) return null;
+  if (!document?.result?.filled) return null;
   await chrome.tabs.update(request.targetTab, { active: true }).catch(() => {});
-  return { filled: document.result };
+  return document.result;
 }
 
 chrome.action.onClicked.addListener(tab => {
-  serialize(async () => {
+  void serialize(async () => {
     const started = await beginCheckout(tab).catch(() => false);
     if (Number.isInteger(tab.id)) {
       await chrome.action.setBadgeText({ tabId: tab.id, text: started ? "" : "!" }).catch(() => {});
@@ -75,6 +75,6 @@ chrome.action.onClicked.addListener(tab => {
 });
 
 chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
-  serialize(() => respond(message, sender)).then(reply, () => reply(null));
+  void serialize(() => respond(message, sender)).then(reply, () => reply(null));
   return true;
 });

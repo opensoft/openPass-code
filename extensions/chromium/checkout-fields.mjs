@@ -14,11 +14,11 @@ export const checkoutFields = {
 // Chrome serializes this function for the selected top-level document.
 export function checkoutFieldsInPage(origin, maps, fill) {
   if (window !== window.top || location.origin !== origin) return null;
-  const inputTypes = ["text", "tel", "email", "password"];
+  const inputTypes = new Set(["text", "tel", "email", "password"]);
   const prefixTokens = /^(section-\S+|shipping|billing)$/;
 
   function supportedField(field, map, excludedScope) {
-    const isInput = field instanceof HTMLInputElement && inputTypes.includes(field.type);
+    const isInput = field instanceof HTMLInputElement && inputTypes.has(field.type);
     const isSelect = field instanceof HTMLSelectElement && !field.multiple;
     if ((!isInput && !isSelect) || field.value || field.disabled || field.readOnly ||
         field.matches(":disabled") || !field.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return;
@@ -29,35 +29,46 @@ export function checkoutFieldsInPage(origin, maps, fill) {
     return map[token];
   }
 
-  function findFields(kind) {
-    const map = maps[kind];
-    const excludedScope = kind === "shipping-address" ? "billing" : "shipping";
-    const candidates = [];
-    for (const form of document.forms) {
-      if (new URL(form.action).origin !== origin) continue;
-      const fields = new Map();
-      const duplicates = new Set();
-      for (const field of form.elements) {
-        const name = supportedField(field, map, excludedScope);
-        if (!name) continue;
-        if (fields.has(name)) duplicates.add(name);
-        fields.set(name, field);
-      }
-      for (const name of duplicates) fields.delete(name);
-      if (fields.size) candidates.push(fields);
+  function fieldsForForm(form, map, excludedScope) {
+    const fields = new Map();
+    const duplicates = new Set();
+    for (const field of form.elements) {
+      const name = supportedField(field, map, excludedScope);
+      if (!name) continue;
+      if (fields.has(name)) duplicates.add(name);
+      fields.set(name, field);
     }
+    for (const name of duplicates) fields.delete(name);
+    return fields;
+  }
+
+  function findFields(kind) {
+    const excludedScope = kind === "shipping-address" ? "billing" : "shipping";
+    const candidates = Array.from(document.forms)
+      .filter(form => new URL(form.action).origin === origin)
+      .map(form => fieldsForForm(form, maps[kind], excludedScope))
+      .filter(fields => fields.size > 0);
     return candidates.length === 1 ? candidates[0] : new Map();
   }
 
   if (!fill) {
-    return Object.fromEntries(Object.keys(maps).map(kind => [kind, [...findFields(kind).keys()]]));
+    const fields = Object.fromEntries(Object.keys(maps).map(kind => [kind, [...findFields(kind).keys()]]));
+    return { fields };
+  }
+
+  function matchesOption(name, saved, option) {
+    if (name === "expiryMonth" && /^(?:0?[1-9]|1[0-2])$/.test(option)) {
+      return Number(saved) === Number(option);
+    }
+    if (name === "expiryYear" && /^\d{2}$/.test(option)) return saved.endsWith(option);
+    return option.toLowerCase() === saved.toLowerCase();
   }
 
   function valueForField(field, name, value) {
     if (name === "number") value = value.replace(/[ -]/g, "");
     if (field instanceof HTMLSelectElement) {
-      const options = Array.from(field.options).filter(option => !option.disabled &&
-        option.value.toLowerCase() === value.toLowerCase());
+      const options = Array.from(field.options).filter(option => !option.matches(":disabled") &&
+        matchesOption(name, value, option.value));
       return options.length === 1 ? options[0].value : "";
     }
     return field.maxLength >= 0 && value.length > field.maxLength ? "" : value;
@@ -77,5 +88,5 @@ export function checkoutFieldsInPage(origin, maps, fill) {
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
-  return updates.length;
+  return { filled: updates.length };
 }

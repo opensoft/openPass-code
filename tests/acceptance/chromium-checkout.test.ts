@@ -54,10 +54,10 @@ test("checkout approval binds the vault tab and consumes one request for the sel
       async executeScript(options: Injection) {
         operations.push(options);
         if (!options.target.documentIds) {
-          return [{ documentId: currentDocument, result: { "shipping-address": ["line1"], "payment-card": ["number"] } }];
+          return [{ documentId: currentDocument, result: { fields: { "shipping-address": ["line1"], "payment-card": ["number"] } } }];
         }
         if (options.target.documentIds[0] !== currentDocument) throw new Error("Selected document no longer exists");
-        return [{ documentId: currentDocument, result: 1 }];
+        return [{ documentId: currentDocument, result: { filled: 1 } }];
       },
     },
   };

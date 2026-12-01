@@ -15,7 +15,7 @@ export async function checkoutRequest() {
     const pending = nonce ?? sessionStorage.getItem(storageKey);
     if (!pending) return null;
     const description = await globalThis.chrome?.runtime?.sendMessage(extensionId, { type: "describe", nonce: pending });
-    if (!description || !description.fields) {
+    if (!description?.fields) {
       clearCheckout();
       return null;
     }

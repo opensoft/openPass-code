@@ -58,11 +58,11 @@ export const itemTypes = {
     protected: [
       { name: "cardholder", label: "Name on card", limit: 160 },
       { name: "number", label: "Card number", limit: 37, control: "password", inputMode: "numeric",
-        pattern: /^(?:[0-9](?: |-)?){12,18}[0-9]$/, required: true },
+        pattern: /^(?:\d[ \-]?){12,18}\d$/, required: true },
       { name: "expiryMonth", label: "Expiry month (1 to 12)", limit: 2, inputMode: "numeric",
         pattern: /^(?:0?[1-9]|1[0-2])$/, required: true },
       { name: "expiryYear", label: "Expiry year (YYYY)", limit: 4, inputMode: "numeric",
-        pattern: /^[0-9]{4}$/, required: true },
+        pattern: /^\d{4}$/, required: true },
     ],
   },
 };
