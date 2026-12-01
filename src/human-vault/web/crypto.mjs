@@ -1,4 +1,5 @@
 import { itemTypes } from "./item-types.mjs";
+import { validateTotpSetup } from "./totp.mjs";
 
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
@@ -117,6 +118,7 @@ function checkSummary({ type, title, ...visible }) {
 export async function sealItem(key, vault, item, version, { summary, secret }) {
   checkSummary(summary);
   checkFields(secret, definition(summary.type).protected);
+  if (summary.type === "one-time-code") validateTotpSetup(secret);
   if (summary.type === "login") return sealLogin(key, vault, item, version, { ...summary, ...secret });
   return {
     // The established summary label keeps the category inside the ciphertext.

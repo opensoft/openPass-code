@@ -109,6 +109,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.match(await page.text(), /src="\/assets\/vault.mjs"/);
   assert.equal((await send("/assets/crypto.mjs")).status, 200);
   assert.equal((await send("/assets/item-types.mjs")).status, 200);
+  assert.equal((await send("/assets/totp.mjs")).status, 200);
 
   const signedIn = await signIn(owner);
   assert.equal(await (await signedIn.get("/v1/vault")).json(), null);
@@ -192,6 +193,14 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       secret: { cardholder: "Synthetic Cardholder " + randomUUID(),
         number: "0000 0000 0000 0000", expiryMonth: "03", expiryYear: "2035" },
     },
+    {
+      summary: { type: "one-time-code", title: "one-time-code-" + randomUUID() },
+      secret: { setupKey: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", algorithm: "SHA-1", digits: "6", period: "30" },
+    },
+    {
+      summary: { type: "recovery-codes", title: "recovery-" + randomUUID() },
+      secret: { codes: "backup-" + randomUUID() + "\nbackup-" + randomUUID() },
+    },
   ];
   const privateValues = [passphrase, title, username, website, password, secondLogin.password];
   for (const record of typedItems) {
@@ -223,7 +232,8 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(current.version, 4);
     assert.deepEqual(await openItemSummary(reopened, vault, id, current), record.summary);
     assert.deepEqual(await openItemSecret(reopened, vault, id, current, summary.type), record.secret);
-    privateValues.push(summary.type, summary.title, edited.summary.title, ...Object.values(secret).filter(value => value.length >= 8));
+    const markers = Object.values(secret).flatMap(value => value.split(/\r?\n/)).filter(line => line.length >= 8);
+    privateValues.push(summary.type, summary.title, edited.summary.title, ...markers);
   }
   await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
     summary: { title: "Unsupported", type: "passkey" }, secret: {},
@@ -235,6 +245,15 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
     summary: { title: "Invalid month", type: "payment-card" },
     secret: { cardholder: "", number: "0000 0000 0000 0000", expiryMonth: "13", expiryYear: "2035" },
+  }), /Invalid item field/);
+
+  await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
+    summary: { title: "Invalid TOTP setup", type: "one-time-code" },
+    secret: { setupKey: "bad0", algorithm: "SHA-1", digits: "6", period: "30" },
+  }), /Invalid one-time code setup/);
+  await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
+    summary: { title: "Empty recovery list", type: "recovery-codes" },
+    secret: { codes: "   " },
   }), /Invalid item field/);
 
   for (const subject of ["another-owner", "foreign-owner"]) {

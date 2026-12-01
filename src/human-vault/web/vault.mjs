@@ -1,5 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
 import { itemTypes } from "./item-types.mjs";
+import { createTotp, TotpSetupError } from "./totp.mjs";
 import { checkoutRequest, clearCheckout, sendCheckout } from "./checkout-client.mjs";
 
 const byId = id => document.getElementById(id);
@@ -13,6 +14,7 @@ let editing;
 let epoch = 0;
 let busy = false;
 let expirationTimer;
+let stopTotp;
 let checkout;
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
@@ -36,12 +38,22 @@ async function api(path, { method = "GET", payload } = {}) {
   return response.json();
 }
 
+function setRevealButton(expanded) {
+  const noun = itemTypes[selected?.summary?.type]?.revealLabel;
+  const button = byId("show");
+  button.textContent = expanded
+    ? (noun ? "Hide " + noun : "Hide protected fields")
+    : (noun ? "Show " + noun : "Reveal protected fields");
+  button.setAttribute("aria-expanded", String(expanded));
+}
+
 function hideProtected() {
+  stopTotp?.();
+  stopTotp = undefined;
   const fields = byId("protected-fields");
   fields.replaceChildren();
   fields.hidden = true;
-  byId("show").textContent = selected?.summary?.type === "login" ? "Show password" : "Reveal protected fields";
-  byId("show").setAttribute("aria-expanded", "false");
+  setRevealButton(false);
 }
 
 function concealDetail() {
@@ -115,6 +127,8 @@ function run(operation, failure) {
         status("Your session ended. Sign in again to unlock your vault.");
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
+      } else if (error instanceof TotpSetupError) {
+        status("Enter a valid Base32 setup key and the settings supplied by the site.");
       } else {
         status(failure);
       }
@@ -197,21 +211,33 @@ function select(entry) {
 
 const fieldId = name => "item-field-" + name;
 
+function editorControl(field) {
+  if (field.choices) {
+    const select = document.createElement("select");
+    for (const choice of field.choices) select.add(new Option(choice, choice));
+    return select;
+  }
+  if (field.control === "textarea") {
+    const textarea = document.createElement("textarea");
+    textarea.maxLength = field.limit;
+    textarea.rows = 7;
+    return textarea;
+  }
+  const input = document.createElement("input");
+  input.maxLength = field.limit;
+  input.type = field.control ?? "text";
+  if (field.pattern) input.pattern = field.pattern.source;
+  if (field.inputMode) input.inputMode = field.inputMode;
+  return input;
+}
+
 function editorField(field, value = "", keepCurrentPassword = false) {
   const label = document.createElement("label");
-  const input = document.createElement(field.control === "textarea" ? "textarea" : "input");
+  const input = editorControl(field);
   input.id = fieldId(field.name);
-  input.maxLength = field.limit;
   input.required = Boolean(field.required && !keepCurrentPassword);
-  if (input instanceof HTMLTextAreaElement) {
-    input.rows = 7;
-  } else {
-    input.type = field.control ?? "text";
-    if (field.pattern) input.pattern = field.pattern.source;
-    if (field.inputMode) input.inputMode = field.inputMode;
-  }
   input.autocomplete = field.name === "password" ? "new-password" : "off";
-  input.value = value;
+  input.value = value || field.defaultValue || "";
   if (keepCurrentPassword) input.placeholder = "Leave blank to keep current password";
   label.append(field.label, input);
   return label;
@@ -351,6 +377,62 @@ byId("item-form").onsubmit = run(async active => {
   if (active()) await write(active, id, version, { summary, secret });
 }, "Could not save this item.");
 
+
+async function displayOneTimeCode(output, generate) {
+  const term = document.createElement("dt");
+  term.textContent = "One-time code";
+  const detail = document.createElement("dd");
+  const code = document.createElement("code");
+  code.id = "current-otp";
+  const countdown = document.createElement("span");
+  countdown.id = "otp-countdown";
+  detail.replaceChildren(code, countdown);
+  output.replaceChildren(term, detail);
+
+  let current;
+  let timer;
+  let visible = true;
+  stopTotp = () => {
+    visible = false;
+    clearTimeout(timer);
+  };
+
+  function refreshFailed() {
+    if (!visible) return;
+    hideProtected();
+    status("Could not update the one-time code.");
+  }
+
+  async function refresh() {
+    if (!visible) return;
+    const now = Date.now();
+    if (!current || now < current.startsAt || now >= current.expiresAt) {
+      code.textContent = "";
+      countdown.textContent = "";
+      current = await generate(now);
+      if (!visible) return;
+    }
+    const renderedAt = Date.now();
+    const valid = renderedAt >= current.startsAt && renderedAt < current.expiresAt;
+    if (valid) {
+      const seconds = Math.ceil((current.expiresAt - renderedAt) / 1000);
+      code.textContent = current.code;
+      countdown.textContent = "Expires in " + seconds + "s";
+    } else {
+      code.textContent = "";
+      countdown.textContent = "";
+    }
+    timer = setTimeout(() => { void refresh().catch(refreshFailed); }, valid ? 1000 - (renderedAt % 1000) : 1);
+  }
+
+  try {
+    await refresh();
+  } catch (error) {
+    if (visible) hideProtected();
+    throw error;
+  }
+}
+
 byId("show").onclick = run(async active => {
   const output = byId("protected-fields");
   if (!output.hidden) return hideProtected();
@@ -358,11 +440,17 @@ byId("show").onclick = run(async active => {
   const type = selected.summary.type;
   const secret = await openItemSecret(key, vault.id, selected.id, selected, type);
   if (!active()) return;
-  const fields = itemTypes[type].protected;
-  output.replaceChildren(...describe(fields.map(field => [field.label, secret[field.name] || "Not set"])));
+  if (type === "one-time-code") {
+    const generate = await createTotp(secret);
+    if (!active()) return;
+    await displayOneTimeCode(output, generate);
+  } else {
+    const fields = itemTypes[type].protected;
+    output.replaceChildren(...describe(fields.map(field => [field.label, secret[field.name] || "Not set"])));
+  }
+  if (!active()) return;
   output.hidden = false;
-  byId("show").textContent = type === "login" ? "Hide password" : "Hide protected fields";
-  byId("show").setAttribute("aria-expanded", "true");
+  setRevealButton(true);
 }, "Could not reveal the protected fields.");
 
 byId("remove").onclick = run(async active => {
