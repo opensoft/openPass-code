@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createVaultServer } from "../../src/human-vault/server.ts";
-import type { ItemEnvelope, Revision, VaultKey } from "../../src/human-vault/store.ts";
+import { maxAttachmentCiphertext } from "../../src/human-vault/store.ts";
+import type { Envelope, ItemEnvelope, Revision, VaultKey } from "../../src/human-vault/store.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
@@ -21,7 +22,13 @@ type VaultItem = { summary: ItemSummary; secret: ItemSecret };
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
-  sealItem, openItemSummary, openItemSecret } = await import(cryptoModule.href) as {
+  sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment } =
+  await import(cryptoModule.href) as {
+  attachmentFileLimit: number;
+  sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
+    file: { name: string; data: Uint8Array }) => Promise<Envelope>;
+  openAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
+    sealed: Envelope) => Promise<{ name: string; data: Uint8Array }>;
   createKey: (vault: string, passphrase: string) => Promise<VaultKey & { key: webcrypto.CryptoKey }>;
   unlockKey: (vault: string, wrapped: VaultKey, passphrase: string) => Promise<webcrypto.CryptoKey>;
   sealLogin: (key: webcrypto.CryptoKey, vault: string, item: string, version: number, login: Login) => Promise<ItemEnvelope>;
@@ -256,10 +263,85 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     secret: { codes: "   " },
   }), /Invalid item field/);
 
+  const documentId = randomUUID();
+  const documentPath = "/v1/vault/" + vault + "/items/" + documentId;
+  const filePath = (revision: number) => documentPath + "/attachment/" + revision;
+  const filename = "private-" + randomUUID() + ".bin";
+  const fileMarker = "file-bytes-" + randomUUID();
+  const fileData = new Uint8Array(attachmentFileLimit);
+  fileData.set(Buffer.from(fileMarker));
+  fileData[fileData.length - 1] = 255;
+  const document = { summary: { type: "document", title: "file-title-" + randomUUID() },
+    secret: { notes: "file-notes-" + randomUUID() } };
+  privateValues.push(filename, fileMarker, document.summary.title, document.secret.notes);
+  const encrypted = await sealAttachment(reopened, vault, documentId, 1, { name: filename, data: fileData });
+  const documentEnvelope = await sealItem(reopened, vault, documentId, 1, document);
+  await assert.rejects(sealAttachment(reopened, vault, documentId, 1, {
+    name: filename, data: new Uint8Array(attachmentFileLimit + 1),
+  }), /up to 1 MiB/);
+  await assert.rejects(sealAttachment(reopened, vault, documentId, 1, {
+    name: "../hidden.bin", data: fileData,
+  }), /valid filename/);
+  const oversized = { ...encrypted, data: Buffer.alloc(maxAttachmentCiphertext + 1).toString("base64url") };
+  assert.equal((await signedIn.write(documentPath, "PUT", {
+    expectedVersion: 0, envelope: { ...documentEnvelope, attachment: oversized },
+  })).status, 400);
+  const smallFile = await sealAttachment(reopened, vault, documentId, 1, { name: filename, data: fileData.subarray(0, 64) });
+  assert.equal((await signedIn.write(documentPath, "PUT", {
+    expectedVersion: 0, envelope: { ...documentEnvelope, attachment: smallFile },
+  }, "https://wrong.invalid")).status, 403);
+  assert.equal((await signedIn.write(documentPath, "PUT", {
+    expectedVersion: 0, envelope: { ...documentEnvelope, attachment: encrypted },
+  })).status, 201);
+  assert.equal((await send(filePath(1))).status, 401);
+
+  const download = await signedIn.get(filePath(1));
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("cache-control"), "no-store");
+  const sealedFile = await download.json() as Envelope;
+  const file = await openAttachment(reopened, vault, documentId, 1, sealedFile);
+  assert.equal(file.name, filename);
+  assert.deepEqual(file.data, fileData);
+  const wrongKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  await assert.rejects(openAttachment(wrongKey, vault, documentId, 1, sealedFile));
+  const changedBytes = Buffer.from(sealedFile.data, "base64url");
+  changedBytes[0]! ^= 1;
+  await assert.rejects(openAttachment(reopened, vault, documentId, 1,
+    { ...sealedFile, data: changedBytes.toString("base64url") }));
+  await assert.rejects(openAttachment(reopened, vault, documentId, 2, sealedFile));
+  await assert.rejects(openAttachment(reopened, vault, randomUUID(), 1, sealedFile));
+  await assert.rejects(openAttachment(reopened, randomUUID(), documentId, 1, sealedFile));
+
+  const updatedFile = { ...file, data: file.data.slice(0, 64) };
+  const updatedDocument = { ...document, summary: { ...document.summary, title: document.summary.title + " edited" } };
+  const secondFile = await sealAttachment(reopened, vault, documentId, 2, updatedFile);
+  const secondDocument = await sealItem(reopened, vault, documentId, 2, updatedDocument);
+  assert.equal((await signedIn.write(documentPath, "PUT", {
+    expectedVersion: 1, envelope: { ...secondDocument, attachment: secondFile },
+  })).status, 201);
+  assert.equal((await signedIn.write(documentPath, "PUT", { expectedVersion: 2, envelope: null })).status, 201);
+  assert.equal((await signedIn.get(filePath(3))).status, 403);
+  assert.equal((await signedIn.get(filePath(1))).status, 200);
+  const fourthFile = await sealAttachment(reopened, vault, documentId, 4, file);
+  const fourthDocument = await sealItem(reopened, vault, documentId, 4, document);
+  assert.equal((await signedIn.write(documentPath, "PUT", {
+    expectedVersion: 3, envelope: { ...fourthDocument, attachment: fourthFile },
+  })).status, 201);
+  const fileHistory = await (await signedIn.get(documentPath)).json() as Revision[];
+  assert.deepEqual(fileHistory.map(row => [row.version, row.hasAttachment ?? false]),
+    [[4, true], [3, false], [2, true], [1, true]]);
+  const latestWithFile = await (await signedIn.get("/v1/vault/" + vault + "/items")).json() as Array<Revision & { id: string }>;
+  assert.deepEqual(latestWithFile.find(row => row.id === documentId),
+    { id: documentId, version: 4, envelope: fourthDocument, hasAttachment: true });
+  assert.equal(JSON.stringify(fileHistory).includes(encrypted.data), false);
+  const restoredFile = await (await signedIn.get(filePath(4))).json() as Envelope;
+  assert.deepEqual(await openAttachment(reopened, vault, documentId, 4, restoredFile), file);
+
   for (const subject of ["another-owner", "foreign-owner"]) {
     const other = await signIn(subject);
     assert.equal(await (await other.get("/v1/vault")).json(), null);
     assert.equal((await other.get(itemPath)).status, 403);
+    assert.equal((await other.get(filePath(1))).status, 403);
     assert.equal((await other.get("/v1/vault/" + vault + "/items")).status, 403);
     assert.equal((await other.write(itemPath, "PUT", { expectedVersion: 4, envelope: first })).status, 403);
   }
@@ -271,9 +353,17 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   try {
     const audit = storage.prepare("SELECT tenant, subject, action, status FROM vault_audit").all();
     assert.equal(audit.filter(row => row.action === "read_history" && row.status === 403).length, 2);
-    assert.equal(audit.filter(row => row.action === "write_version" && row.status === 201).length, 4 * (1 + typedItems.length));
+    assert.equal(audit.filter(row => row.action === "write_version" && row.status === 201).length, 4 * (2 + typedItems.length));
+    assert.equal(audit.filter(row => row.action === "read_attachment" && row.status === 403).length, 3);
+    const storedFiles = storage.prepare("SELECT data FROM attachments ORDER BY version").all();
+    assert.equal(storedFiles.length, 3);
+    for (const row of storedFiles) {
+      const bytes = Buffer.from(row.data as Uint8Array);
+      assert.equal(bytes.includes(filename), false);
+      assert.equal(bytes.includes(fileMarker), false);
+    }
     const rows = storage.prepare("SELECT * FROM revisions").all();
-    assert.equal(rows.length, 4 * (1 + typedItems.length));
+    assert.equal(rows.length, 4 * (2 + typedItems.length));
     for (const copy of [JSON.stringify(audit), JSON.stringify(rows), await readFile(path), await readFile(path + "-wal")]) {
       for (const secret of privateValues) {
         assert.equal(copy.includes(secret), false);

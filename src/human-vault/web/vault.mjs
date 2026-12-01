@@ -1,4 +1,5 @@
-import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
+import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
+  AttachmentError, attachmentFileLimit, openAttachment, sealAttachment } from "./crypto.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
 import { checkoutRequest, clearCheckout, sendCheckout } from "./checkout-client.mjs";
@@ -127,6 +128,8 @@ function run(operation, failure) {
         status("Your session ended. Sign in again to unlock your vault.");
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
+      } else if (error instanceof AttachmentError) {
+        status(error.message);
       } else if (error instanceof TotpSetupError) {
         status("Enter a valid Base32 setup key and the settings supplied by the site.");
       } else {
@@ -205,6 +208,7 @@ function select(entry) {
     ]));
   }
   for (const id of ["metadata", "show", "edit", "remove"]) byId(id).hidden = !summary;
+  byId("attachment-download").hidden = !entry.hasAttachment;
   renderCheckout();
   renderList();
 }
@@ -264,13 +268,66 @@ function edit(entry) {
   byId("item-type").disabled = Boolean(entry);
   byId("title").value = entry?.summary.title ?? "";
   renderEditorFields(type, entry);
+  renderAttachmentEditor(type, entry);
   byId("item-form").hidden = false;
   byId(entry ? "title" : "item-type").focus();
 }
 
-async function write(active, id, expectedVersion, record) {
-  const envelope = record && await sealItem(key, vault.id, id, expectedVersion + 1, record);
+function renderAttachmentEditor(type, entry) {
+  const existing = entry?.hasAttachment === true;
+  const required = type === "document";
+  byId("attachment").required = required && !existing;
+  byId("remove-attachment-label").hidden = required || !existing;
+  byId("attachment-help").textContent = existing
+    ? "Choose a file up to 1 MiB to replace the current attachment."
+    : "Choose one file up to 1 MiB.";
+}
+
+const attachmentPath = (id, version) => itemPath(id) + "/attachment/" + version;
+
+async function readRevisionAttachment(active, id, version) {
+  const sealed = await api(attachmentPath(id, version));
   if (!active()) return;
+  return openAttachment(key, vault.id, id, version, sealed);
+}
+
+async function sealRevisionAttachment(active, id, version, source) {
+  const local = source instanceof File;
+  if (local && source.size > attachmentFileLimit) throw new AttachmentError("Choose a file up to 1 MiB.");
+  const file = local
+    ? { name: source.name, data: new Uint8Array(await source.arrayBuffer()) }
+    : await readRevisionAttachment(active, id, source.version);
+  if (!file) return;
+  try {
+    if (active()) return await sealAttachment(key, vault.id, id, version, file);
+  } finally {
+    file.data.fill(0);
+  }
+}
+
+async function downloadRevisionAttachment(active, id, version) {
+  const file = await readRevisionAttachment(active, id, version);
+  if (!file) return;
+  try {
+    if (!active()) return;
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([file.data], { type: "application/octet-stream" }));
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    link.href = url;
+    link.download = file.name;
+    link.click();
+  } finally {
+    file.data.fill(0);
+  }
+}
+
+async function write(active, id, expectedVersion, record, attachmentSource) {
+  const version = expectedVersion + 1;
+  const sealed = record && await sealItem(key, vault.id, id, version, record);
+  if (!active()) return;
+  const attachment = attachmentSource && await sealRevisionAttachment(active, id, version, attachmentSource);
+  if (!active()) return;
+  const envelope = attachment ? { ...sealed, attachment } : sealed;
   await api(itemPath(id), { method: "PUT", payload: { expectedVersion, envelope } });
   if (!active()) return;
   await reload(active);
@@ -345,7 +402,17 @@ byId("unlock-form").onsubmit = run(async active => {
   byId("search").focus();
 }, "Could not unlock the vault. Check your vault passphrase and try again.");
 
-byId("item-type").onchange = () => renderEditorFields(byId("item-type").value);
+byId("item-type").onchange = () => {
+  const type = byId("item-type").value;
+  renderEditorFields(type);
+  renderAttachmentEditor(type);
+};
+byId("attachment").onchange = () => {
+  if (byId("attachment").files.length) byId("remove-attachment").checked = false;
+};
+byId("remove-attachment").onchange = () => {
+  if (byId("remove-attachment").checked) byId("attachment").value = "";
+};
 byId("load-edit-fields").onclick = run(async active => {
   const type = editing.summary.type;
   const secret = await openItemSecret(key, vault.id, editing.id, editing, type);
@@ -374,7 +441,12 @@ byId("item-form").onsubmit = run(async active => {
   const secret = keepProtected
     ? await openItemSecret(key, vault.id, id, editing, type)
     : Object.fromEntries(protectedFields.map(({ name }) => [name, byId(fieldId(name)).value]));
-  if (active()) await write(active, id, version, { summary, secret });
+  if (!active()) return;
+  const chosen = byId("attachment").files[0];
+  const retain = editing?.hasAttachment && !byId("remove-attachment").checked;
+  const attachmentSource = chosen ?? (retain ? editing : undefined);
+  if (type === "document" && !attachmentSource) throw new AttachmentError("Choose a file for this document.");
+  await write(active, id, version, { summary, secret }, attachmentSource);
 }, "Could not save this item.");
 
 
@@ -473,6 +545,10 @@ byId("checkout-fill").onclick = run(async active => {
     : "The checkout request is unavailable or the form changed. Start again from the original tab.");
 }, "Could not fill the selected page. Start again from the original tab.");
 
+byId("attachment-download").onclick = run(async active => {
+  if (selected?.hasAttachment) await downloadRevisionAttachment(active, selected.id, selected.version);
+}, "Could not download this attachment.");
+
 byId("history-button").onclick = run(async active => {
   if (!selected) return;
   const item = selected;
@@ -493,9 +569,18 @@ byId("history-button").onclick = run(async active => {
         const summary = await openItemSummary(key, vault.id, item.id, revision);
         if (!visible()) return;
         const secret = await openItemSecret(key, vault.id, item.id, revision, summary.type);
-        if (visible()) await write(visible, item.id, item.version, { summary, secret });
+        if (visible()) await write(visible, item.id, item.version, { summary, secret },
+          revision.hasAttachment ? revision : undefined);
       }, "Could not restore this version.");
       li.append(restore);
+    }
+    if (revision.hasAttachment) {
+      const download = document.createElement("button");
+      download.type = "button";
+      download.textContent = "Download file from version " + revision.version;
+      download.onclick = run(active => downloadRevisionAttachment(active, item.id, revision.version),
+        "Could not download this attachment.");
+      li.append(download);
     }
     list.push(li);
   }

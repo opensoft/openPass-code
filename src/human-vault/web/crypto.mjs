@@ -9,7 +9,13 @@ function bytes(value) {
 }
 
 function encoded(value) {
-  return btoa(String.fromCodePoint(...new Uint8Array(value))).split("=", 1)[0]
+  const data = new Uint8Array(value);
+  const chunk = 16 * 1024;
+  let binary = "";
+  for (let offset = 0; offset < data.length; offset += chunk) {
+    binary += String.fromCharCode(...data.subarray(offset, offset + chunk));
+  }
+  return btoa(binary).split("=", 1)[0]
     .replaceAll("+", "-").replaceAll("/", "_");
 }
 
@@ -140,4 +146,54 @@ export async function openItemSecret(key, vault, item, { version, envelope }, ty
   const secret = await unseal(key, envelope.secret, associatedData(vault, item, version, type + "-secret"));
   checkFields(secret, fields);
   return secret;
+}
+
+
+export const attachmentFileLimit = 1024 * 1024;
+const filenameByteLimit = 255;
+const filenameHeaderSize = 2;
+
+export class AttachmentError extends Error {}
+
+function checkedFilename(name) {
+  const filename = text.encode(name);
+  if (!name.trim() || name === "." || name === ".." || filename.length > filenameByteLimit ||
+      /[\/\\:<>|?*"\p{Cc}\p{Bidi_Control}]/u.test(name)) {
+    throw new AttachmentError("Choose a file with a valid filename of up to 255 UTF-8 bytes.");
+  }
+  return filename;
+}
+
+export async function sealAttachment(key, vault, item, version, { name, data }) {
+  if (data.byteLength > attachmentFileLimit) throw new AttachmentError("Choose a file up to 1 MiB.");
+  const filename = checkedFilename(name);
+  const raw = new Uint8Array(filenameHeaderSize + filename.length + data.byteLength);
+  new DataView(raw.buffer).setUint16(0, filename.length);
+  raw.set(filename, filenameHeaderSize);
+  raw.set(data, filenameHeaderSize + filename.length);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  try {
+    const bind = associatedData(vault, item, version, "item-attachment");
+    return { iv: encoded(iv), data: encoded(await crypto.subtle.encrypt(cipher(iv, bind), key, raw)) };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export async function openAttachment(key, vault, item, version, sealed) {
+  const bind = associatedData(vault, item, version, "item-attachment");
+  const raw = new Uint8Array(await crypto.subtle.decrypt(cipher(bytes(sealed.iv), bind), key, bytes(sealed.data)));
+  try {
+    if (raw.length < filenameHeaderSize) throw new AttachmentError("Invalid attachment data.");
+    const filenameLength = new DataView(raw.buffer).getUint16(0);
+    const start = filenameHeaderSize + filenameLength;
+    if (filenameLength < 1 || start > raw.length || raw.length - start > attachmentFileLimit) {
+      throw new AttachmentError("Invalid attachment data.");
+    }
+    const name = decode.decode(raw.subarray(filenameHeaderSize, start));
+    checkedFilename(name);
+    return { name, data: raw.slice(start) };
+  } finally {
+    raw.fill(0);
+  }
 }

@@ -9,7 +9,7 @@ import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "..
 import { Problem } from "../api/problems.ts";
 import { createOperatorOidc } from "../auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
-import { openHumanVault } from "./store.ts";
+import { maxAttachmentCiphertext, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope } from "./store.ts";
 
 export interface VaultServerOptions {
@@ -78,11 +78,17 @@ function envelope(value: unknown, min: number, max = min): Envelope {
   return { iv: encoded(iv, 12), data: encoded(data, min, max) };
 }
 
-function itemEnvelope(value: unknown): ItemEnvelope {
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 2 ||
-    !Object.hasOwn(value, "summary") || !Object.hasOwn(value, "secret")) throw new Problem(400);
-  const { summary, secret } = value as Record<string, unknown>;
-  return { summary: envelope(summary, 17, 7000), secret: envelope(secret, 17, 25000) };
+const maxItemWrite = 49_152 + Math.ceil(maxAttachmentCiphertext * 4 / 3) + 128;
+
+function itemContent(value: unknown): { sealed: ItemEnvelope | null; attachment?: Envelope } {
+  if (value === null) return { sealed: null };
+  if (!value || typeof value !== "object" || !Object.hasOwn(value, "summary") ||
+      !Object.hasOwn(value, "secret")) throw new Problem(400);
+  const hasAttachment = Object.hasOwn(value, "attachment");
+  if (Object.keys(value).length !== (hasAttachment ? 3 : 2)) throw new Problem(400);
+  const { summary, secret, attachment } = value as Record<string, unknown>;
+  const sealed = { summary: envelope(summary, 17, 7000), secret: envelope(secret, 17, 25000) };
+  return hasAttachment ? { sealed, attachment: envelope(attachment, 19, maxAttachmentCiphertext) } : { sealed };
 }
 
 export function createVaultServer(options: VaultServerOptions) {
@@ -173,7 +179,7 @@ export function createVaultServer(options: VaultServerOptions) {
   async function serveItems(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const { actor } = access.session;
-    const match = /^\/v1\/vault\/([^/]+)\/items(?:\/([^/]+))?$/.exec(path);
+    const match = /^\/v1\/vault\/([^/]+)\/items(?:\/([^/]+)(?:\/attachment\/([1-9]\d{0,2}))?)?$/.exec(path);
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
     if (match[2] === undefined && request.method === "GET") {
@@ -184,6 +190,13 @@ export function createVaultServer(options: VaultServerOptions) {
     }
     const item = uuid(match[2]);
     audit.item = item;
+    if (match[3] !== undefined) {
+      if (request.method !== "GET") throw new Problem(400);
+      audit.action = "read_attachment";
+      const attachment = db.readAttachment(actor, vault, item, Number(match[3]));
+      db.audit(actor, audit.requestId, audit.action, 200, item);
+      return sendJson(response, 200, attachment);
+    }
     if (request.method === "GET") {
       audit.action = "read_history";
       const rows = db.history(actor, vault, item);
@@ -193,12 +206,12 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "PUT") throw new Problem(400);
 
     audit.action = "write_version";
-    const body = await readWrite(request, access, ["expectedVersion", "envelope"], 49_152);
+    const body = await readWrite(request, access, ["expectedVersion", "envelope"], maxItemWrite);
     const { expectedVersion } = body;
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion > 100) throw new Problem(400);
-    const sealed = body.envelope === null ? null : itemEnvelope(body.envelope);
-    const version = db.put(actor, vault, item, expectedVersion, sealed, audit.requestId);
+    const { sealed, attachment } = itemContent(body.envelope);
+    const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId);
     return sendJson(response, 201, { version });
   }
 
