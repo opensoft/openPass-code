@@ -1,6 +1,9 @@
+import { totpAlgorithms, totpDigits } from "./totp.mjs";
+
 export const itemTypes = {
   login: {
     label: "Login",
+    revealLabel: "password",
     visible: [
       { name: "username", label: "Username", limit: 240 },
       { name: "website", label: "Website", limit: 500 },
@@ -63,6 +66,27 @@ export const itemTypes = {
         pattern: /^(?:0?[1-9]|1[0-2])$/, required: true },
       { name: "expiryYear", label: "Expiry year (YYYY)", limit: 4, inputMode: "numeric",
         pattern: /^\d{4}$/, required: true },
+    ],
+  },
+  "one-time-code": {
+    label: "One-time code",
+    revealLabel: "one-time code",
+    visible: [],
+    protected: [
+      { name: "setupKey", label: "Base32 setup key", limit: 256, control: "password", required: true },
+      { name: "algorithm", label: "Algorithm", limit: 7, choices: totpAlgorithms, defaultValue: "SHA-1", required: true },
+      { name: "digits", label: "Code digits", limit: 1, choices: totpDigits, defaultValue: "6", required: true },
+      { name: "period", label: "Time step (seconds)", limit: 3, inputMode: "numeric",
+        defaultValue: "30", required: true },
+    ],
+  },
+  "recovery-codes": {
+    label: "Recovery codes",
+    revealLabel: "recovery codes",
+    visible: [],
+    protected: [
+      { name: "codes", label: "Recovery codes (one per line)", limit: 4000,
+        control: "textarea", pattern: /\S/, required: true },
     ],
   },
 };

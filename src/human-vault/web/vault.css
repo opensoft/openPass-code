@@ -33,5 +33,7 @@ dt { font-weight: 600; margin-top: .85rem; }
 dd { margin: .3rem 0 .8rem; overflow-wrap: anywhere; }
 textarea { resize: vertical; }
 #protected-fields dd { white-space: pre-wrap; }
+#current-otp { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+#otp-countdown { display: block; margin-top: .35rem; }
 #load-edit-fields, #show { margin-bottom: .8rem; }
 @media (max-width: 38rem) { .workspace { grid-template-columns: 1fr; } }

@@ -1,6 +1,6 @@
 # Standalone personal vault
 
-The first Phase 5 slice runs the human vault as a separate HTTPS service. It uses a configured OpenID Connect provider for sign-in and a local vault passphrase for decryption. Create one personal vault per allowed account. Save, search, edit, trash, and restore logins, secure notes, identities, software licenses, shipping addresses, and payment cards. Reveal protected fields on request. These browser flows have no openWallet dependency. The separate openWallet provider owns passkey storage and first-party passkey ceremonies.
+The first Phase 5 slice runs the human vault as a separate HTTPS service. It uses a configured OpenID Connect provider for sign-in and a local vault passphrase for decryption. Create one personal vault per allowed account. Save, search, edit, trash, and restore logins, secure notes, identities, software licenses, shipping addresses, payment cards, one-time codes, and recovery codes. Reveal protected fields on request. These browser flows have no openWallet dependency. The separate openWallet provider owns passkey storage and first-party passkey ceremonies.
 
 ## Start on a development machine
 
@@ -36,6 +36,15 @@ Set `OPENPASS_VAULT_CONFIG_FILE` to the absolute configuration path and run `npm
 Choose **New item** and an item type. Secure notes store up to 4,000 characters of plain text. An identity stores names, a birth date, email, and phone. A software license stores a license key and can also store the product version, registered email, and download page.
 
 Search matches titles and the visible username and website fields of login records. The item view shows a type and title. Select **Reveal protected fields** to read a note or the protected identity or license fields. In the editor, **Edit protected fields** loads saved values for deliberate editing. Changing the title alone preserves the protected values. Use **Version history** to recover a prior version, including after moving an item to trash.
+
+
+## Save one-time codes and service recovery codes
+
+Choose **New item**, then **One-time code**. Paste the site's Base32 setup key and use its algorithm, digit count, and time step. The defaults are SHA-1, six digits, and 30 seconds. The editor accepts SHA-256 and SHA-512, eight-digit codes, and intervals from 1 to 300 seconds. The setup key must contain at least 16 Base32 characters. The vault accepts lower-case, grouped, and correctly padded keys.
+
+Choose **Show one-time code** to generate the current code locally. The displayed code updates when the time step ends. The countdown uses the browser's device clock. The setup key is available only through **Edit protected fields**, where it uses a masked input.
+
+Use **Recovery codes** to save the backup codes issued by a service, one per line. Choose **Show recovery codes** when you need them. Both record types support version history and restoration. Concealing the item, switching items, and locking the vault clear the displayed values. Sign-in to the standalone vault continues to use the configured identity provider.
 
 ## Fill a checkout form in Chromium
 
