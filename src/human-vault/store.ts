@@ -17,14 +17,14 @@ export interface VaultKey {
   wrapped: Envelope;
 }
 
-export interface LoginEnvelope {
+export interface ItemEnvelope {
   summary: Envelope;
   secret: Envelope;
 }
 
 export interface Revision {
   version: number;
-  envelope: LoginEnvelope | null;
+  envelope: ItemEnvelope | null;
 }
 
 export function openHumanVault(path: string) {
@@ -103,7 +103,7 @@ export function openHumanVault(path: string) {
     `).all(vault, vault);
     return rows.map(row => ({
       id: String(row.item), version: Number(row.version),
-      envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as LoginEnvelope,
+      envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as ItemEnvelope,
     }));
   }
 
@@ -115,12 +115,12 @@ export function openHumanVault(path: string) {
     if (rows.length === 0) throw new Problem(403);
     return rows.map(row => ({
       version: Number(row.version),
-      envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as LoginEnvelope,
+      envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as ItemEnvelope,
     }));
   }
 
   function put(actor: Actor, vault: string, item: string, expectedVersion: number,
-    envelope: LoginEnvelope | null, request: string) {
+    envelope: ItemEnvelope | null, request: string) {
     return atomic(() => {
       requireVault(actor, vault);
       const current = db.prepare(`
