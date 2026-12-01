@@ -26,26 +26,41 @@ export function checkoutFieldsInPage(origin, maps, fill) {
     const token = tokens.pop();
     if (!Object.hasOwn(map, token) || tokens.includes(excludedScope) ||
         !tokens.every(part => prefixTokens.test(part))) return;
-    return map[token];
+    return { name: map[token], section: tokens.find(part => part.startsWith("section-")) ?? "" };
   }
 
   function fieldsForForm(form, map, excludedScope) {
     const fields = new Map();
     const duplicates = new Set();
-    for (const field of form.elements) {
-      const name = supportedField(field, map, excludedScope);
-      if (!name) continue;
-      if (fields.has(name)) duplicates.add(name);
-      fields.set(name, field);
+    let section;
+    // A form input named "elements" can shadow the instance property.
+    const controls = Reflect.get(HTMLFormElement.prototype, "elements", form);
+    for (const field of controls) {
+      const match = supportedField(field, map, excludedScope);
+      if (!match) continue;
+      if (section !== undefined && section !== match.section) return new Map();
+      section = match.section;
+      if (fields.has(match.name)) duplicates.add(match.name);
+      fields.set(match.name, field);
     }
     for (const name of duplicates) fields.delete(name);
     return fields;
   }
 
+  function targetsSelectedOrigin(form) {
+    try {
+      const action = Reflect.get(HTMLFormElement.prototype, "action", form);
+      return new URL(action).origin === origin;
+    } catch {
+      return false;
+    }
+  }
+
   function findFields(kind) {
     const excludedScope = kind === "shipping-address" ? "billing" : "shipping";
-    const candidates = Array.from(document.forms)
-      .filter(form => new URL(form.action).origin === origin)
+    const forms = Reflect.get(Document.prototype, "forms", document);
+    const candidates = Array.from(forms)
+      .filter(targetsSelectedOrigin)
       .map(form => fieldsForForm(form, maps[kind], excludedScope))
       .filter(fields => fields.size > 0);
     return candidates.length === 1 ? candidates[0] : new Map();
