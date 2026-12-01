@@ -1,0 +1,95 @@
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+interface Sender {
+  tab: { id: number };
+  frameId: number;
+  origin: string;
+  url: string;
+}
+
+interface Injection {
+  target: { tabId: number; documentIds?: string[] };
+  args: unknown[];
+}
+
+type Action = (tab: { id: number; url: string; windowId: number }) => void;
+type External = (message: unknown, sender: Sender, reply: (result: unknown) => void) => boolean;
+
+test("checkout approval binds the vault tab and consumes one request for the selected document", async t => {
+  let action: Action;
+  let external: External;
+  let routeToVault: () => void;
+  let vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
+  let currentDocument = "selected-document";
+  const checkoutOrigin = "https://shop.example";
+  const vaultOrigin = "https://127.0.0.1:8443";
+  const operations: Injection[] = [];
+  const state = new Map<string, unknown>();
+  const stub = {
+    action: {
+      onClicked: { addListener(listener: Action) { action = listener; } },
+      async setBadgeText() {},
+    },
+    runtime: {
+      onMessageExternal: { addListener(listener: External) { external = listener; } },
+    },
+    storage: {
+      session: {
+        async set(record: Record<string, unknown>) {
+          for (const [key, value] of Object.entries(record)) state.set(key, value);
+        },
+        async get(key: string) { return { [key]: state.get(key) }; },
+        async remove(key: string) { state.delete(key); },
+      },
+    },
+    tabs: {
+      async create() { return { id: 8 }; },
+      async update(_tab: number, options: { url?: string }) {
+        if (options.url) routeToVault();
+      },
+    },
+    scripting: {
+      async executeScript(options: Injection) {
+        operations.push(options);
+        if (!options.target.documentIds) {
+          return [{ documentId: currentDocument, result: { "shipping-address": ["line1"], "payment-card": ["number"] } }];
+        }
+        if (options.target.documentIds[0] !== currentDocument) throw new Error("Selected document no longer exists");
+        return [{ documentId: currentDocument, result: 1 }];
+      },
+    },
+  };
+  Object.defineProperty(globalThis, "chrome", { configurable: true, value: stub });
+  t.after(() => Reflect.deleteProperty(globalThis, "chrome"));
+  await import(new URL("../../extensions/chromium/worker.mjs", import.meta.url).href);
+  const tab = { id: 7, url: checkoutOrigin + "/checkout", windowId: 1 };
+  const sender = { tab: { id: 8 }, frameId: 0, origin: vaultOrigin, url: vaultOrigin + "/" };
+  const request = (message: unknown, from = sender) => new Promise(resolve => external(message, from, resolve));
+  async function start() {
+    action(tab);
+    await vaultOpened;
+    return (state.get("pendingCheckout") as { nonce: string }).nonce;
+  }
+  const nonce = await start();
+  assert.equal(await request({ type: "describe", nonce }, { ...sender, tab: { id: 9 } }), null);
+  assert.equal(await request({ type: "describe", nonce }, { ...sender, frameId: 1 }), null);
+  assert.equal(await request({ type: "describe", nonce }, { ...sender, origin: checkoutOrigin }), null);
+  assert.equal(await request({ type: "describe", nonce }, { ...sender, url: vaultOrigin + "/unrelated" }), null);
+  assert.deepEqual(await request({ type: "describe", nonce }), {
+    origin: checkoutOrigin, fields: { "shipping-address": ["line1"], "payment-card": ["number"] },
+  });
+  assert.equal(await request({ type: "fill", nonce, kind: "payment-card", values: { securityCode: "synthetic" } }), null);
+  assert.equal(operations.length, 1);
+  const fill = { type: "fill", nonce, kind: "shipping-address", values: { line1: "100 Example St" } };
+  assert.deepEqual(await Promise.all([request(fill), request(fill)]), [{ filled: 1 }, null]);
+  assert.deepEqual(operations[1]!.target, { tabId: 7, documentIds: ["selected-document"] });
+  assert.equal(operations[1]!.args[0], checkoutOrigin);
+
+  vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
+  const retry = await start();
+  currentDocument = "different-document";
+  assert.equal(await request({ ...fill, nonce: retry }), null);
+  assert.equal(await request({ type: "describe", nonce: retry }), null);
+});

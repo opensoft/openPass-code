@@ -181,6 +181,17 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       secret: { licenseKey: "license-" + randomUUID(), productVersion: "01.02.0",
         registeredEmail: "", downloadPage: "https://example.invalid/" + randomUUID() },
     },
+    {
+      summary: { type: "shipping-address", title: "address-" + randomUUID() },
+      secret: { recipient: "Shipping Recipient " + randomUUID(), organization: "", line1: "Address " + randomUUID(),
+        line2: "Suite 120", city: "Example City", region: "Example Region",
+        postalCode: "00123", country: "US", phone: "+1 555 0100" },
+    },
+    {
+      summary: { type: "payment-card", title: "card-" + randomUUID() },
+      secret: { cardholder: "Synthetic Cardholder " + randomUUID(),
+        number: "0000 0000 0000 0000", expiryMonth: "03", expiryYear: "2035" },
+    },
   ];
   const privateValues = [passphrase, title, username, website, password, secondLogin.password];
   for (const record of typedItems) {
@@ -212,7 +223,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(current.version, 4);
     assert.deepEqual(await openItemSummary(reopened, vault, id, current), record.summary);
     assert.deepEqual(await openItemSecret(reopened, vault, id, current, summary.type), record.secret);
-    privateValues.push(summary.type, summary.title, edited.summary.title, ...Object.values(secret).filter(Boolean));
+    privateValues.push(summary.type, summary.title, edited.summary.title, ...Object.values(secret).filter(value => value.length >= 8));
   }
   await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
     summary: { title: "Unsupported", type: "passkey" }, secret: {},
@@ -220,6 +231,11 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
     summary: { title: "Unsupported", type: "secure-note" }, secret: { note: "Test", passkey: "extra field" },
   }), /Invalid item fields/);
+
+  await assert.rejects(sealItem(reopened, vault, randomUUID(), 1, {
+    summary: { title: "Invalid month", type: "payment-card" },
+    secret: { cardholder: "", number: "0000 0000 0000 0000", expiryMonth: "13", expiryYear: "2035" },
+  }), /Invalid item field/);
 
   for (const subject of ["another-owner", "foreign-owner"]) {
     const other = await signIn(subject);

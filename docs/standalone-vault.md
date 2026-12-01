@@ -1,6 +1,6 @@
 # Standalone personal vault
 
-The first Phase 5 slice runs the human vault as a separate HTTPS service. It uses a configured OpenID Connect provider for sign-in and a local vault passphrase for decryption. Create one personal vault per allowed account. Save, search, edit, trash, and restore logins, secure notes, identities, and software licenses. Reveal protected fields on request. These browser flows have no openWallet dependency. The separate openWallet provider owns passkey storage and first-party passkey ceremonies.
+The first Phase 5 slice runs the human vault as a separate HTTPS service. It uses a configured OpenID Connect provider for sign-in and a local vault passphrase for decryption. Create one personal vault per allowed account. Save, search, edit, trash, and restore logins, secure notes, identities, software licenses, shipping addresses, and payment cards. Reveal protected fields on request. These browser flows have no openWallet dependency. The separate openWallet provider owns passkey storage and first-party passkey ceremonies.
 
 ## Start on a development machine
 
@@ -37,12 +37,20 @@ Choose **New item** and an item type. Secure notes store up to 4,000 characters 
 
 Search matches titles and the visible username and website fields of login records. The item view shows a type and title. Select **Reveal protected fields** to read a note or the protected identity or license fields. In the editor, **Edit protected fields** loads saved values for deliberate editing. Changing the title alone preserves the protected values. Use **Version history** to recover a prior version, including after moving an item to trash.
 
+## Fill a checkout form in Chromium
+
+For development, load `extensions/chromium` as an unpacked extension in Chromium 120 or newer. Run the standalone vault at `https://127.0.0.1:8443` using the trusted certificate and configured OIDC provider described above. Use a disposable account and synthetic records during development.
+
+Open the checkout page over HTTPS and invoke **openPass: fill this page** in the browser toolbar. The extension opens the vault. Sign in if prompted, unlock, check the destination origin shown in the vault, and select a shipping address or payment card. Use **Fill shipping address** or **Fill payment card** to confirm. The checkout request expires after two minutes and is consumed on the first accepted fill attempt.
+
+The development client fills supported HTML autocomplete fields on a single same-origin form in the original top-level document. It leaves fields with existing values alone and sends only the requested fields from the selected record. Payment forms can use separate month and year fields. Review and submit the form on the checkout page. If the page navigates or the form changes, start again from the checkout tab. The vault can save, search, and restore the same records with the extension absent.
+
 ## Trust boundary and limits
 
 - The configured issuer and exact immutable subject identify and namespace the account. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
 - The browser creates a random AES-256-GCM vault key. A key derived from a separate vault passphrase with PBKDF2-HMAC-SHA-256 and a per-vault salt wraps it. The server stores the wrapped key and encrypted item types and fields. Item ciphertext is tied to the vault, item, version and field group. The browser decrypts display metadata for search. Its protected fields are decrypted for explicit reveal or editing and while saving or restoring an item. Changing selection, hiding fields, or locking clears the displayed values. Existing login items retain their original encrypted format.
 - SQLite exposes account and tenant mappings, item identifiers, revision numbers, ciphertext sizes, deletion markers, and request audit metadata to a storage administrator. It does not hold plaintext login values or usable vault keys. A party with a database copy can attempt offline passphrase guessing. Use a long, unique passphrase. Access to the application code served to clients, a compromised browser, or a malicious client is outside the storage-only threat model.
 - The service listens on IPv4 loopback. It currently supports one vault and up to 100 items with up to 100 revisions per item, counting deleted items and deletion revisions. Its in-memory sessions expire with the provider token or after 15 minutes, whichever comes first. Manual lock clears visible secrets and releases the client key. Server audit records storage access and refused requests. Local password reveal does not have a separate server audit event in this slice.
-- Recovery, enrollment of other devices, key rotation, sharing, offline sync, autofill, additional item templates and real identity-provider passkey acceptance are later work. A forgotten vault passphrase cannot be recovered in this slice. No passkey import or wallet handoff is available here.
+- Recovery, enrollment of other devices, key rotation, sharing, offline sync, login autofill, additional item templates and real identity-provider passkey acceptance are later work. A forgotten vault passphrase cannot be recovered in this slice. No passkey import or wallet handoff is available here.
 
 Run the existing repository checks with `npm run typecheck` and `npm test`. The standalone acceptance test uses a disposable HTTPS issuer and storage and exercises the same versioned API and browser crypto module.

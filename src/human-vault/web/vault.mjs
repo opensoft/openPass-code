@@ -1,5 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
 import { itemTypes } from "./item-types.mjs";
+import { checkoutRequest, clearCheckout, sendCheckout } from "./checkout-client.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -12,6 +13,7 @@ let editing;
 let epoch = 0;
 let busy = false;
 let expirationTimer;
+let checkout;
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -77,11 +79,14 @@ function lock() {
   byId("sign-in").hidden = Boolean(csrf);
 }
 
-function signedOut() {
+function signedOut({ preserveCheckout = false } = {}) {
   clearTimeout(expirationTimer);
   csrf = undefined;
   vault = undefined;
+  checkout = undefined;
+  if (!preserveCheckout) clearCheckout();
   lock();
+  renderCheckout();
 }
 
 function configureUnlock() {
@@ -161,6 +166,16 @@ function describe(fields) {
   });
 }
 
+function renderCheckout() {
+  const context = byId("checkout-context");
+  context.hidden = !checkout;
+  context.textContent = checkout ? "Select an address or card to fill on " + checkout.origin : "";
+  const kind = selected?.summary?.type;
+  const compatible = kind && Array.isArray(checkout?.fields?.[kind]) && checkout.fields[kind].length > 0;
+  byId("checkout-fill").hidden = !compatible;
+  if (compatible) byId("checkout-fill").textContent = "Fill " + itemTypes[kind].label.toLowerCase();
+}
+
 function select(entry) {
   selected = entry;
   concealDetail();
@@ -176,6 +191,7 @@ function select(entry) {
     ]));
   }
   for (const id of ["metadata", "show", "edit", "remove"]) byId(id).hidden = !summary;
+  renderCheckout();
   renderList();
 }
 
@@ -191,8 +207,10 @@ function editorField(field, value = "", keepCurrentPassword = false) {
     input.rows = 7;
   } else {
     input.type = field.control ?? "text";
+    if (field.pattern) input.pattern = field.pattern.source;
+    if (field.inputMode) input.inputMode = field.inputMode;
   }
-  input.autocomplete = field.control === "password" ? "new-password" : "off";
+  input.autocomplete = field.name === "password" ? "new-password" : "off";
   input.value = value;
   if (keepCurrentPassword) input.placeholder = "Leave blank to keep current password";
   label.append(field.label, input);
@@ -353,6 +371,20 @@ byId("remove").onclick = run(async active => {
   }
 }, "Could not move this item to trash.");
 
+byId("checkout-fill").onclick = run(async active => {
+  if (!checkout || !selected?.envelope) return;
+  const request = checkout;
+  const kind = selected.summary.type;
+  const secret = await openItemSecret(key, vault.id, selected.id, selected, kind);
+  if (!active()) return;
+  checkout = undefined;
+  renderCheckout();
+  const result = await sendCheckout(request, kind, secret);
+  if (active()) status(result?.filled
+    ? "Filled the approved fields on " + request.origin + "."
+    : "The checkout request is unavailable or the form changed. Start again from the original tab.");
+}, "Could not fill the selected page. Start again from the original tab.");
+
 byId("history-button").onclick = run(async active => {
   if (!selected) return;
   const item = selected;
@@ -383,6 +415,7 @@ byId("history-button").onclick = run(async active => {
   byId("history").hidden = false;
 }, "Could not load version history.");
 
+const pendingCheckout = checkoutRequest();
 try {
   const session = await api("/v1/session");
   csrf = session.csrf;
@@ -394,6 +427,13 @@ try {
     status("Your session ended. Sign in again to unlock your vault.");
   }, Math.max(0, session.expires - Date.now()));
 } catch (error) {
-  signedOut();
-  if (!(error instanceof RequestError && error.statusCode === 401)) status("Could not open the vault.");
+  const needsSignIn = error instanceof RequestError && error.statusCode === 401;
+  signedOut({ preserveCheckout: needsSignIn });
+  if (!needsSignIn) status("Could not open the vault.");
 }
+pendingCheckout.then(request => {
+  if (request && csrf) {
+    checkout = request;
+    renderCheckout();
+  }
+});
