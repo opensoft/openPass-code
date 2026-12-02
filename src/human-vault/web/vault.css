@@ -22,7 +22,7 @@ header :focus-visible { outline-color: #fff; }
 .skip-link { position: absolute; inset: .75rem auto auto .75rem; z-index: 1; padding: .7rem; background: #fff; color: #183e3a; }
 .skip-link:not(:focus) { clip-path: inset(50%); }
 button, .primary, input, select, summary { min-height: 44px; }
-.inline-option input { min-height: auto; }
+
 summary { padding-block: .65rem; cursor: pointer; }
 fieldset { min-width: 0; }
 label { display: grid; gap: .35rem; margin-bottom: .8rem; font-weight: 500; }
@@ -36,6 +36,7 @@ ul { padding: 0; list-style: none; display: grid; gap: .5rem; }
 li button { text-align: left; max-width: 100%; overflow-wrap: anywhere; }
 li button[aria-current] { background: #ddecdf; border-color: #357267; }
 #items button { width: 100%; }
+#empty-results { display: block; margin-block: .5rem; }
 #collection-controls { margin: .8rem 0; }
 #collection-controls summary { cursor: pointer; margin-bottom: .7rem; }
 #collection-controls .actions { margin-bottom: .8rem; }
@@ -45,7 +46,7 @@ dd { margin: .3rem 0 .8rem; overflow-wrap: anywhere; }
 textarea { resize: vertical; }
 #attachment-help { margin: -.4rem 0 .8rem; }
 .inline-option { display: flex; align-items: center; }
-.inline-option input { width: auto; }
+.inline-option input { width: auto; min-height: auto; }
 #protected-fields dd { white-space: pre-wrap; }
 #current-otp { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
 #otp-countdown { display: block; margin-top: .35rem; }

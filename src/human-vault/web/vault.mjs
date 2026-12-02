@@ -263,8 +263,8 @@ function renderList() {
   byId("items").replaceChildren(...buttons);
 
   const count = byId("empty-results");
-  const message = matching.length === 0 ? "No matching items."
-    : matching.length === 1 ? "1 matching item." : matching.length + " matching items.";
+  const suffix = matching.length === 1 ? "" : "s";
+  const message = matching.length ? matching.length + " matching item" + suffix + "." : "No matching items.";
   if (count.textContent !== message) count.textContent = message;
 }
 
@@ -580,6 +580,35 @@ byId("cancel").onclick = () => {
   if (selected) select(selected, { focus: true });
   else byId("add").focus();
 };
+
+async function unlockOrCreateVault(active, passphrase, confirmation) {
+  if (vault) {
+    try {
+      return await unlockKey(vault.id, vault.key, passphrase);
+    } catch {
+      if (active()) showUnlockError("passphrase", "Could not unlock the vault. Check your vault passphrase and try again.");
+      return;
+    }
+  }
+  if (passphrase.length < 16) {
+    showUnlockError("passphrase", "Use a vault passphrase of at least 16 characters.");
+    return;
+  }
+  if (passphrase !== confirmation) {
+    byId("passphrase").value = passphrase;
+    showUnlockError("confirmation", "Enter the same passphrase in both fields.");
+    return;
+  }
+  const id = crypto.randomUUID();
+  const { key: created, ...wrapped } = await createKey(id, passphrase);
+  if (!active()) return;
+  await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped } });
+  if (!active()) return;
+  vault = { id, key: wrapped };
+  configureUnlock();
+  return created;
+}
+
 byId("unlock-form").onsubmit = run(async active => {
   const passphrase = byId("passphrase").value;
   const confirmation = byId("confirmation").value;
@@ -588,34 +617,8 @@ byId("unlock-form").onsubmit = run(async active => {
   vault = await api("/v1/vault");
   if (!active()) return;
   configureUnlock();
-  let unlocked;
-  if (vault) {
-    try {
-      unlocked = await unlockKey(vault.id, vault.key, passphrase);
-    } catch {
-      if (active()) showUnlockError("passphrase", "Could not unlock the vault. Check your vault passphrase and try again.");
-      return;
-    }
-  } else {
-    if (passphrase.length < 16) {
-      showUnlockError("passphrase", "Use a vault passphrase of at least 16 characters.");
-      return;
-    }
-    if (passphrase !== confirmation) {
-      byId("passphrase").value = passphrase;
-      showUnlockError("confirmation", "Enter the same passphrase in both fields.");
-      return;
-    }
-    const id = crypto.randomUUID();
-    const { key: created, ...wrapped } = await createKey(id, passphrase);
-    if (!active()) return;
-    await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped } });
-    if (!active()) return;
-    vault = { id, key: wrapped };
-    configureUnlock();
-    unlocked = created;
-  }
-  if (!active()) return;
+  const unlocked = await unlockOrCreateVault(active, passphrase, confirmation);
+  if (!active() || !unlocked) return;
   key = unlocked;
   try {
     const [snapshots, saved] = await Promise.all([readEntries(active), readCollections(active)]);

@@ -1,5 +1,6 @@
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -13,9 +14,9 @@ import { createIdentityFixture } from "../fixtures/identity.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 const origin = "https://127.0.0.1:8443";
-const passphrase = "disposable browser acceptance passphrase";
+const passphrase = randomBytes(24).toString("base64url");
 const title = "Keyboard fixture login";
-const password = "Synthetic-Keyboard-Fill-718";
+const password = randomBytes(24).toString("base64url");
 const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 
 async function assertFocus(locator) {
@@ -26,6 +27,7 @@ async function assertFocus(locator) {
 }
 
 async function tabTo(page, locator) {
+  // Each key press changes focus for the next observation.
   for (let step = 0; step < 40; step++) {
     if (await locator.evaluate(element => element === document.activeElement)) return;
     await page.keyboard.press("Tab");
@@ -169,7 +171,7 @@ async function verifyOnlineVault(context, page, loginOrigin) {
   assert.ok((await lock.boundingBox()).height >= 44);
   await activate(page, lock);
   await assertFocus(page.locator("#passphrase"));
-  await enterText(page, page.locator("#passphrase"), "wrong disposable passphrase");
+  await enterText(page, page.locator("#passphrase"), randomBytes(24).toString("base64url"));
   await activate(page, page.locator("#unlock"));
   await page.waitForFunction(() => document.querySelector("#passphrase").getAttribute("aria-invalid") === "true");
   await assertFocus(page.locator("#passphrase"));
