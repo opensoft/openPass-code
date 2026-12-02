@@ -28,7 +28,12 @@
     </section>
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
+
       <p id="checkout-context" aria-live="polite" hidden></p>
+      <div class="actions" id="login-actions" hidden>
+        <button id="capture-login" type="button">Capture login from page</button>
+        <button id="new-site-login" type="button" hidden>New login for this site</button>
+      </div>
       <div class="workspace">
         <aside aria-label="Vault items">
           <label>Search items<input id="search" type="search" maxlength="120" autocomplete="off"></label>
@@ -64,7 +69,9 @@
               <button id="restore-item" type="button" hidden>Restore item</button>
               <button id="history-button" type="button">Version history</button>
               <button id="attachment-download" type="button" hidden>Download attachment</button>
+
               <button id="checkout-fill" type="button" hidden>Fill selected page</button>
+              <button id="checkout-update" type="button" hidden>Update login from page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
           </section>
@@ -75,7 +82,14 @@
             <div id="visible-editor"></div>
             <label>Tags (comma-separated)<input id="item-tags" maxlength="272" autocomplete="off"></label>
             <label class="inline-option"><input id="item-favorite" type="checkbox"> Favorite</label>
+
             <div id="protected-editor"></div>
+            <fieldset id="password-generator" hidden>
+              <legend>Password generator</legend>
+              <label>Length<input id="password-length" type="text" inputmode="numeric" maxlength="3" value="24"></label>
+              <label class="inline-option"><input id="password-symbols" type="checkbox" checked> Include symbols</label>
+              <button id="generate-password" type="button">Generate password</button>
+            </fieldset>
             <button id="load-edit-fields" type="button" hidden>Edit protected fields</button>
             <label>Attachment<input id="attachment" type="file" aria-describedby="attachment-help"></label>
             <p id="attachment-help"></p>

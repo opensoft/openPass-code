@@ -66,11 +66,24 @@ Choose **Show one-time code** to generate the current code locally. The displaye
 
 Use **Recovery codes** to save the backup codes issued by a service, one per line. Choose **Show recovery codes** when you need them. Both record types support version history and restoration. Concealing the item, switching items, and locking the vault clear the displayed values. Sign-in to the standalone vault continues to use the configured identity provider.
 
+
+## Generate, capture, and fill passwords
+
+In a standalone vault login editor, choose a length from 8 to 128, select whether to include symbols, and click **Generate password**. The generator runs locally and includes lowercase letters, uppercase letters, and digits. The value stays masked in the editor until you save the item or discard it.
+
+With the unpacked Chromium extension installed as described below, open the HTTPS page and click **openPass: use vault on this page** in the browser toolbar. Sign in if prompted, unlock the vault, and check the displayed destination.
+
+- On a supported registration form, choose **New login for this site**. The editor starts with the form's supported length range. Generate the password, save the login, and choose **Fill new password**. The extension checks the form's native password pattern before filling. Adjust the generator options or enter a site-compatible password for additional requirements.
+- To capture, populate the form, then choose **Capture login from page** in the unlocked vault. To update, select an active login for that origin and choose **Update login from page**. Review the editor and click **Save item** to commit a new login or version. Cancel or lock the vault to discard the draft.
+- To sign in, select an active saved login whose Website has the exact HTTPS origin, including any non-default port, and choose **Fill login**. Review and submit the form from the site.
+
+This Chromium development slice supports a single unambiguous top-level HTML form with an explicitly labeled current or new password field and an optional labeled username field. It preserves populated passwords and refuses a login fill when the form contains a different username. Cross-origin form submissions, navigated documents, and expired or reused requests are refused. Automatic save prompts, inline suggestions, multi-step or unlabeled forms, embedded frames, and desktop and mobile fill are outside this slice. Passkey storage belongs to openWallet.
+
 ## Fill a checkout form in Chromium
 
 For development, load `extensions/chromium` as an unpacked extension in Chromium 120 or newer. Run the standalone vault at `https://127.0.0.1:8443` using the trusted certificate and configured OIDC provider described above. Use a disposable account and synthetic records during development.
 
-Open the checkout page over HTTPS and invoke **openPass: fill this page** in the browser toolbar. The extension opens the vault. Sign in if prompted, unlock, check the destination origin shown in the vault, and select a shipping address or payment card. Use **Fill shipping address** or **Fill payment card** to confirm. The checkout request expires after two minutes and is consumed on the first accepted fill attempt.
+Open the checkout page over HTTPS and invoke **openPass: use vault on this page** in the browser toolbar. The extension opens the vault. Sign in if prompted, unlock, check the destination origin shown in the vault, and select a shipping address or payment card. Use **Fill shipping address** or **Fill payment card** to confirm. The checkout request expires after two minutes and is consumed on the first accepted fill attempt.
 
 The development client fills supported HTML autocomplete fields on a single same-origin form in the original top-level document. It leaves fields with existing values alone and sends only the requested fields from the selected record. Payment forms can use separate month and year fields. Review and submit the form on the checkout page. If the page navigates or the form changes, start again from the checkout tab. The vault can save, search, and restore the same records with the extension absent.
 

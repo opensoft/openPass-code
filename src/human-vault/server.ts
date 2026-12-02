@@ -52,6 +52,7 @@ const assetTypes = {
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
   "/assets/totp.mjs": ["totp.mjs", "text/javascript"],
   "/assets/checkout-client.mjs": ["checkout-client.mjs", "text/javascript"],
+  "/assets/password-generator.mjs": ["password-generator.mjs", "text/javascript"],
   "/assets/vault.css": ["vault.css", "text/css"],
 } as const;
 const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => [
