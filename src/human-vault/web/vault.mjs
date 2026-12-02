@@ -37,12 +37,26 @@ class RequestError extends Error {
   }
 }
 
+
+async function disableOfflineUnlock() {
+  if (typeof BroadcastChannel === "function") {
+    const offline = new BroadcastChannel("openpass-offline-vault");
+    offline.postMessage("lock");
+    offline.close();
+  }
+  await suspendOfflineUnlock();
+}
+
 async function api(path, { method = "GET", payload } = {}) {
   const headers = {};
   if (method !== "GET") headers["x-csrf-token"] = csrf;
   if (payload !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, { method, headers, cache: "no-store", signal: AbortSignal.timeout(15000),
     body: payload === undefined ? undefined : JSON.stringify(payload) });
+
+  if (response.status === 401 || (response.status === 403 && ["/v1/session", "/v1/vault"].includes(path))) {
+    await disableOfflineUnlock().catch(() => {});
+  }
   if (!response.ok) throw new RequestError(response.status);
   return response.json();
 }
@@ -453,12 +467,7 @@ byId("lock").onclick = () => {
 byId("sign-out").onclick = async () => {
   const request = api("/v1/sign-out", { method: "POST" });
   signedOut();
-  const results = await Promise.allSettled([request, suspendOfflineUnlock()]);
-  if (results[1].status === "fulfilled" && results[1].value) {
-    const offline = new BroadcastChannel("openpass-offline-vault");
-    offline.postMessage("lock");
-    offline.close();
-  }
+  const results = await Promise.allSettled([request, disableOfflineUnlock()]);
   if (results[1].status === "rejected") {
     status("The vault is locked. Offline browser storage could not be checked.");
   } else if (results[0].status === "rejected") {
