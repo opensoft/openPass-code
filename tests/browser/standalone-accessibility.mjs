@@ -47,9 +47,9 @@ async function enterText(page, locator, value) {
   await page.keyboard.insertText(value);
 }
 
-async function unlock(page, create = false) {
-  await enterText(page, page.locator("#passphrase"), passphrase);
-  if (create) await enterText(page, page.locator("#confirmation"), passphrase);
+async function unlock(page, create = false, value = passphrase) {
+  await enterText(page, page.locator("#passphrase"), value);
+  if (create) await enterText(page, page.locator("#confirmation"), value);
   await activate(page, page.locator("#unlock"));
   await page.locator("#unlocked").waitFor();
 }
@@ -286,6 +286,75 @@ async function verifyOfflineVault(context) {
 }
 
 
+
+async function expectOldPassphraseRefused(page) {
+  await enterText(page, page.locator("#passphrase"), passphrase);
+  await activate(page, page.locator("#unlock"));
+  await page.locator('#passphrase[aria-invalid="true"]').waitFor();
+}
+
+async function createOfflineDraft(context) {
+  const page = await context.newPage();
+  await page.goto(origin + "/offline/");
+  await page.getByRole("button", { name: "Enable offline access" }).waitFor();
+  await unlock(page);
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  await context.setOffline(true);
+  await page.reload();
+  await unlock(page);
+  await activate(page, page.getByRole("button", { name: title, exact: true }));
+  await enterText(page, page.getByRole("textbox", { name: "Title" }), "Second profile draft");
+  await activate(page, page.getByRole("button", { name: "Save local edit" }));
+  await page.getByRole("button", { name: "Second profile draft · Pending sync" }).waitFor();
+  return page;
+}
+
+async function changeVaultPassphrase(page, next) {
+  await page.goto(origin);
+  await unlock(page);
+  await activate(page, page.getByText("Change vault passphrase", { exact: true }));
+  await enterText(page, page.locator("#rotation-current"), passphrase);
+  await enterText(page, page.locator("#rotation-next"), next);
+  await enterText(page, page.locator("#rotation-confirmation"), next);
+  await scan(page, "passphrase change");
+  await activate(page, page.getByRole("button", { name: "Save vault passphrase" }));
+  await page.getByText("Vault passphrase changed. Unlock with your new passphrase.", { exact: true }).waitFor();
+  await expectOldPassphraseRefused(page);
+  await unlock(page, false, next);
+  await page.getByRole("button", { name: title, exact: true }).waitFor();
+}
+
+async function verifyRotation(page) {
+  const browser = await chromium.launch({
+    channel: "chromium", headless: true, args: ["--ignore-certificate-errors"],
+  });
+  try {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    const online = await context.newPage();
+    await online.goto(origin);
+    await activate(online, online.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(online);
+    const offline = await createOfflineDraft(context);
+
+    const next = randomBytes(24).toString("base64url");
+    await changeVaultPassphrase(page, next);
+    await context.setOffline(false);
+    await offline.locator("#offline-unlock").waitFor();
+    await expectOldPassphraseRefused(offline);
+    await unlock(offline, false, next);
+    await offline.getByRole("button", { name: "Second profile draft · Pending sync" }).waitFor();
+    await activate(offline, offline.getByRole("button", { name: "Sync with online vault" }));
+    await offline.getByText("Synced with the online vault.", { exact: true }).waitFor();
+
+    await page.reload();
+    await unlock(page, false, next);
+    await page.getByRole("button", { name: "Second profile draft", exact: true }).waitFor();
+  } finally {
+    await browser.close();
+  }
+}
+
 test("Chromium standalone vault supports keyboard, accessible names and narrow layouts", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -317,6 +386,7 @@ test("Chromium standalone vault supports keyboard, accessible names and narrow l
     await verifyOnlineVault(context, page, loginOrigin);
     await verifyFill(context, loginOrigin);
     await verifyOfflineVault(context);
+    await verifyRotation(page);
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

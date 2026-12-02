@@ -20,14 +20,24 @@ type ItemSummary = { title: string; type: string; tags?: string[]; favorite?: bo
 type Collection = { name: string; query: string; tag: string; mode: string };
 type SealedCollections = { version: number; sealed: Envelope };
 type ItemSecret = Record<string, string>;
+
 type VaultItem = { summary: ItemSummary; secret: ItemSecret };
+type Registration = { x: string; y: string; signer: Envelope };
+type Rotation = { expectedGeneration: number; salt: string; wrapped: Envelope; signature: string };
+type VaultClient = {
+  get(path: string): Promise<Response>;
+  write(path: string, method: string, value?: object, requestOrigin?: string): Promise<Response>;
+};
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
-  sealCollections, openCollections } =
+  sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation } =
   await import(cryptoModule.href) as {
+
   attachmentFileLimit: number;
+  enrollVaultRotation: (key: webcrypto.CryptoKey, vault: string) => Promise<Registration>;
+  prepareVaultRotation: (vault: string, key: VaultKey, current: string, next: string) => Promise<Rotation>;
   sealCollections: (key: webcrypto.CryptoKey, vault: string, version: number, saved: Collection[]) => Promise<Envelope>;
   openCollections: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<Collection[]>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
@@ -487,7 +497,58 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   } finally {
     snapshot.close();
   }
+  await verifyRotationApi(await signIn("another-owner"), await signIn("foreign-owner"),
+    await signIn(owner), vault);
 });
+
+
+async function verifyRotationApi(owner: VaultClient, foreign: VaultClient, legacy: VaultClient, legacyId: string) {
+  const id = randomUUID();
+  const passphrase = randomBytes(24).toString("base64url");
+  const accountPassword = randomBytes(24).toString("base64url");
+  const { key, ...wrap } = await createKey(id, passphrase);
+  const rotation = await enrollVaultRotation(key, id);
+  const vaultPath = "/v1/vault";
+  const keyPath = vaultPath + "/" + id + "/key";
+  assert.equal((await owner.write(vaultPath, "PUT", { id, ...wrap, rotation })).status, 201);
+  const created = await (await owner.get(vaultPath)).json() as { id: string; key: VaultKey };
+  assert.equal(created.key.rotation?.generation, 1);
+  await assert.rejects(unlockKey(id, created.key, accountPassword));
+
+  const nextPassphrases = [randomBytes(24).toString("base64url"), randomBytes(24).toString("base64url")];
+  const [first, second] = await Promise.all(nextPassphrases.map(next =>
+    prepareVaultRotation(id, created.key, passphrase, next)));
+  assert.ok(first && second);
+  assert.equal((await owner.write(keyPath, "PUT", {
+    ...first, signature: randomBytes(64).toString("base64url"),
+  })).status, 403);
+  assert.equal((await owner.write(keyPath, "PUT", {
+    ...first, salt: randomBytes(16).toString("base64url"),
+  })).status, 403);
+  assert.equal((await owner.write(keyPath, "PUT", first, "https://wrong.invalid")).status, 403);
+  assert.equal((await foreign.write(keyPath, "PUT", first)).status, 403);
+  assert.equal((await legacy.write(vaultPath + "/" + legacyId + "/key", "PUT", first)).status, 403);
+  assert.deepEqual(await (await owner.get(vaultPath)).json(), created);
+
+  const writes = await Promise.all([owner.write(keyPath, "PUT", first), owner.write(keyPath, "PUT", second)]);
+  assert.deepEqual(writes.map(response => response.status).sort((a, b) => a - b), [200, 409]);
+  const winner = writes.findIndex(response => response.status === 200);
+  const current = await writes[winner]!.json() as { id: string; key: VaultKey };
+  assert.equal(current.key.rotation?.generation, 2);
+  assert.notEqual(current.key.salt, created.key.salt);
+  assert.notEqual(current.key.wrapped.iv, created.key.wrapped.iv);
+  assert.deepEqual(current.key.rotation?.signer, created.key.rotation?.signer);
+  assert.equal((await owner.write(keyPath, "PUT", first)).status, 409);
+  assert.deepEqual(await (await owner.get(vaultPath)).json(), current);
+
+  await assert.rejects(unlockKey(id, current.key, passphrase));
+  await assert.rejects(prepareVaultRotation(id, current.key, accountPassword, passphrase));
+  const reopened = await unlockKey(id, current.key, nextPassphrases[winner]!);
+  const login = { title: "Rotation fixture", username: "", website: "", password: randomBytes(24).toString("base64url") };
+  const item = randomUUID();
+  const envelope = await sealLogin(key, id, item, 1, login);
+  assert.ok(await openPassword(reopened, id, item, { version: 1, envelope }) === login.password);
+}
 
 function fixtureKeyParameters(vault: string, iv: Buffer) {
   return {
