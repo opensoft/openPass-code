@@ -45,5 +45,12 @@ jobs:
       - name: Run tests
         run: npm test
 
+
+      - name: Install Chromium for browser accessibility tests
+        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
+
+      - name: Test standalone vault accessibility in Chromium
+        run: npm run test:a11y
+
       - name: Run configured synthetic pilot
         run: node tests/qualification/run-pilot.ts

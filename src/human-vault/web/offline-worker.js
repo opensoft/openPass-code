@@ -1,5 +1,5 @@
 
-const cacheName = "openpass-offline-shell-v1";
+const cacheName = "openpass-offline-shell-v2";
 const shell = new Set([
   "/offline/",
   "/assets/offline-page.mjs",

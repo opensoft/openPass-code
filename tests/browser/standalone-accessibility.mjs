@@ -1,0 +1,274 @@
+
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import axe from "axe-core";
+import { chromium } from "playwright";
+import { createVaultServer } from "../../src/human-vault/server.ts";
+import { createIdentityFixture } from "../fixtures/identity.ts";
+import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+
+const origin = "https://127.0.0.1:8443";
+const passphrase = "disposable browser acceptance passphrase";
+const title = "Keyboard fixture login";
+const password = "Synthetic-Keyboard-Fill-718";
+const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+
+async function assertFocus(locator) {
+
+  await locator.waitFor();
+  const expected = await locator.evaluate(element => element === document.activeElement);
+  assert.equal(expected, true, "keyboard focus should be on " + locator.toString());
+}
+
+async function tabTo(page, locator) {
+  for (let step = 0; step < 40; step++) {
+    if (await locator.evaluate(element => element === document.activeElement)) return;
+    await page.keyboard.press("Tab");
+  }
+  assert.fail("Keyboard focus could not reach the expected control");
+}
+
+async function activate(page, locator) {
+  await tabTo(page, locator);
+  await page.keyboard.press("Enter");
+}
+
+async function enterText(page, locator, value) {
+  await tabTo(page, locator);
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.insertText(value);
+}
+
+async function unlock(page, create = false) {
+  await enterText(page, page.locator("#passphrase"), passphrase);
+  if (create) await enterText(page, page.locator("#confirmation"), passphrase);
+  await activate(page, page.locator("#unlock"));
+  await page.locator("#unlocked").waitFor();
+}
+
+async function scan(page, state) {
+  await page.evaluate(axe.source);
+  const violations = await page.evaluate(async tags => {
+    const result = await window.axe.run({ runOnly: { type: "tag", values: tags } });
+    return result.violations.map(rule => ({ rule: rule.id, elements: rule.nodes.map(node => node.target) }));
+  }, wcagTags);
+  assert.deepEqual(violations, [], state + " accessibility scan");
+}
+
+async function assertReflow(page) {
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+    "the document should reflow within its 320 CSS pixel viewport");
+}
+
+async function accessibilityTree(context, page) {
+  const devtools = await context.newCDPSession(page);
+  try {
+    const { nodes } = await devtools.send("Accessibility.getFullAXTree");
+    return nodes.filter(node => !node.ignored);
+  } finally {
+    await devtools.detach();
+  }
+}
+
+async function startLoginSite(tls) {
+  const site = createServer(tls, (request, response) => {
+    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    response.end('<!doctype html><html lang="en"><title>Login fixture</title><main><h1>Login fixture</h1>'
+      + '<form method="post"><label>Username<input id="account" autocomplete="username"></label>'
+      + '<label>Password<input id="secret" type="password" autocomplete="current-password"></label>'
+      + '<button type="submit">Sign in</button></form></main></html>');
+  });
+
+  site.listen(0, "127.0.0.2");
+  await once(site, "listening");
+  return site;
+}
+
+async function isolatedExtension(directory) {
+  const extension = join(directory, "extension");
+  await cp(new URL("../../extensions/chromium/", import.meta.url), extension, { recursive: true });
+  const manifestPath = join(extension, "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.equal(manifest.host_permissions, undefined);
+  // Only the disposable loopback site receives this permission so the test can invoke the toolbar handler.
+  manifest.host_permissions = ["https://127.0.0.2/*"];
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await writeFile(join(extension, "worker.mjs"), `
+globalThis.startCheckoutForTest = url => serialize(async () => {
+  const tabs = await chrome.tabs.query({ url });
+  return beginCheckout(tabs[0]);
+});
+`, { flag: "a" });
+  return extension;
+}
+
+async function verifyOnlineVault(context, page, loginOrigin) {
+  await page.goto(origin);
+  await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+  await page.keyboard.press("Tab");
+  await assertFocus(page.getByRole("link", { name: "Skip to main content" }));
+  await page.keyboard.press("Enter");
+  await assertFocus(page.getByRole("main"));
+  await page.keyboard.press("Tab");
+  await assertFocus(page.getByRole("link", { name: "Sign in", exact: true }));
+  await scan(page, "sign in");
+  await page.keyboard.press("Enter");
+  await page.locator("#unlock").waitFor();
+  await scan(page, "initial unlock");
+  await unlock(page, true);
+  await assertFocus(page.getByRole("searchbox", { name: "Search items" }));
+
+  await activate(page, page.getByRole("button", { name: "New item" }));
+  await enterText(page, page.locator("#title"), title);
+  await enterText(page, page.getByRole("textbox", { name: "Username", exact: true }), "keyboard@example.test");
+  await enterText(page, page.getByRole("textbox", { name: "Website", exact: true }), loginOrigin);
+  await enterText(page, page.locator("#item-field-password"), password);
+  await scan(page, "item editor");
+  await activate(page, page.getByRole("button", { name: "Save item" }));
+  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+
+  const search = page.getByRole("searchbox", { name: "Search items" });
+  await enterText(page, search, "no such fixture");
+  const count = page.locator("#empty-results");
+  assert.equal(await count.textContent(), "No matching items.");
+  await enterText(page, search, "keyboard");
+  assert.equal(await count.textContent(), "1 matching item.");
+  const tree = await accessibilityTree(context, page);
+  assert.ok(tree.some(node => node.role?.value === "status" &&
+    node.properties?.some(property => property.name === "live" && property.value?.value === "polite")),
+    "Chromium must expose a polite status region");
+  assert.ok(tree.some(node => node.role?.value === "searchbox" && node.name?.value === "Search items"));
+  await activate(page, page.getByRole("button", { name: title, exact: true }));
+  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+
+  await activate(page, page.getByRole("button", { name: "Edit" }));
+  await activate(page, page.getByRole("button", { name: "Cancel" }));
+  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+  const history = page.getByRole("button", { name: "Version history" });
+  await activate(page, history);
+  await page.getByRole("list", { name: "Versions" }).waitFor();
+  assert.equal(await history.getAttribute("aria-expanded"), "true");
+  await activate(page, history);
+  assert.equal(await history.getAttribute("aria-expanded"), "false");
+
+  page.once("dialog", dialog => dialog.accept());
+  await activate(page, page.getByRole("button", { name: "Move to trash" }));
+  await assertFocus(page.getByRole("heading", { name: "Deleted item" }));
+  await activate(page, page.locator("#restore-item"));
+  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+
+  await page.setViewportSize({ width: 320, height: 750 });
+  await scan(page, "narrow vault");
+  await assertReflow(page);
+  const lock = page.getByRole("button", { name: "Lock vault" });
+  assert.ok((await lock.boundingBox()).height >= 44);
+  await activate(page, lock);
+  await assertFocus(page.locator("#passphrase"));
+  await enterText(page, page.locator("#passphrase"), "wrong disposable passphrase");
+  await activate(page, page.locator("#unlock"));
+  await page.waitForFunction(() => document.querySelector("#passphrase").getAttribute("aria-invalid") === "true");
+  await assertFocus(page.locator("#passphrase"));
+  await scan(page, "unlock error");
+  assert.ok((await accessibilityTree(context, page)).some(node => node.name?.value === "Vault passphrase" &&
+    node.properties?.some(property => property.name === "invalid" && property.value?.value === "true")));
+}
+
+async function verifyFill(context, loginOrigin) {
+  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+
+  const command = await worker.evaluate(async () =>
+    (await chrome.commands.getAll()).find(entry => entry.name === "_execute_action"));
+  assert.ok(command && !command.shortcut, "the toolbar action should offer an assignable shortcut");
+  const target = await context.newPage();
+  await target.goto(loginOrigin);
+  const approvalOpened = context.waitForEvent("page");
+  assert.equal(await worker.evaluate(url => globalThis.startCheckoutForTest(url), target.url()), true);
+  const approval = await approvalOpened;
+  await approval.waitForURL(url => url.origin === origin);
+  await unlock(approval);
+  await assertFocus(approval.locator("#checkout-context"));
+  assert.ok((await approval.locator("#checkout-context").textContent()).includes(loginOrigin));
+  await activate(approval, approval.getByRole("button", { name: title, exact: true }));
+  await scan(approval, "extension approval");
+  await activate(approval, approval.getByRole("button", { name: "Fill login" }));
+  await approval.getByText("Filled the approved fields on " + loginOrigin + ".").waitFor();
+  assert.equal(await target.locator("#account").inputValue(), "keyboard@example.test");
+  assert.ok(await target.locator("#secret").inputValue() === password);
+  await approval.close();
+  await target.close();
+}
+
+async function verifyOfflineVault(context) {
+  const page = await context.newPage();
+  await page.goto(origin + "/offline/");
+  await page.getByRole("button", { name: "Enable offline access" }).waitFor();
+  await scan(page, "offline opt-in");
+  await unlock(page);
+  await assertFocus(page.getByRole("heading", { name: "Saved logins" }));
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  await context.setOffline(true);
+  await page.reload();
+  try {
+    await unlock(page);
+    await activate(page, page.getByRole("button", { name: title, exact: true }));
+    await assertFocus(page.getByRole("textbox", { name: "Title" }));
+    await enterText(page, page.getByRole("textbox", { name: "Title" }), "Accessible offline edit");
+    await activate(page, page.getByRole("button", { name: "Save local edit" }));
+    await page.getByRole("button", { name: "Accessible offline edit · Pending sync" }).waitFor();
+    await assertFocus(page.getByRole("heading", { name: "Local edits" }));
+    await page.setViewportSize({ width: 320, height: 750 });
+    await scan(page, "offline edit list");
+    await assertReflow(page);
+    await activate(page, page.getByRole("button", { name: "Lock offline vault" }));
+    await assertFocus(page.locator("#passphrase"));
+  } finally {
+    await context.setOffline(false);
+    await page.close();
+  }
+}
+
+
+test("Chromium standalone vault supports keyboard, accessible names and narrow layouts", { timeout: 120_000 }, async () => {
+  const tempRoot = resolve(tmpdir());
+  const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
+  assert.equal(dirname(resolve(directory)), tempRoot);
+  let issuer;
+  let vault;
+  let site;
+  let context;
+  try {
+    const tls = await createOidcTls();
+    const identities = await createIdentityFixture();
+    issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+    vault = createVaultServer({
+      dbPath: join(directory, "vault.sqlite"), tls, origin, oidc: issuer, jwks: identities.operatorJwks,
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+      accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" }],
+    });
+    vault.listen(8443, "127.0.0.1");
+    await once(vault, "listening");
+    site = await startLoginSite(tls);
+    const loginOrigin = "https://127.0.0.2:" + site.address().port;
+    const extension = await isolatedExtension(directory);
+    context = await chromium.launchPersistentContext(join(directory, "profile"), {
+      channel: "chromium", headless: true, ignoreHTTPSErrors: true,
+      args: ["--ignore-certificate-errors", "--disable-extensions-except=" + extension, "--load-extension=" + extension],
+    });
+    context.setDefaultTimeout(8000);
+    const page = context.pages()[0] ?? await context.newPage();
+    await verifyOnlineVault(context, page, loginOrigin);
+    await verifyFill(context, loginOrigin);
+    await verifyOfflineVault(context);
+  } finally {
+    await context?.close();
+    if (site?.listening) await closeHttpsServer(site);
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer?.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

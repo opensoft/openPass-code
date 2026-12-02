@@ -7,7 +7,9 @@
   <link rel="stylesheet" href="/assets/vault.css">
   <script type="module" src="/assets/vault.mjs"></script>
 </head>
+
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <header><div><strong>openPass</strong><span>Personal vault</span></div>
     <nav id="session-actions" aria-label="Session" hidden>
 
@@ -16,22 +18,26 @@
       <button id="sign-out" type="button">Sign out</button>
     </nav>
   </header>
-  <main>
-    <output id="status" aria-live="polite"></output>
-    <section id="sign-in" hidden><h1>Open your vault</h1><a class="primary" href="/auth/login">Sign in</a></section>
+  <main id="main" tabindex="-1">
+    <output id="status" role="status" aria-atomic="true"></output>
+    <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a></section>
     <section id="locked" hidden>
       <h1 id="unlock-heading">Unlock your vault</h1>
       <p id="unlock-help"></p>
       <form id="unlock-form">
-        <label>Vault passphrase<input id="passphrase" type="password" maxlength="256" autocomplete="off" required></label>
-        <label id="confirmation-label" hidden>Repeat passphrase<input id="confirmation" type="password" maxlength="256" autocomplete="off"></label>
+        <label>Vault passphrase<input id="passphrase" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off" required></label>
+        <label id="confirmation-label" hidden>Repeat passphrase<input id="confirmation" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off"></label>
         <button class="primary" id="unlock" type="submit">Unlock</button>
       </form>
+      <details id="passphrase-help" hidden>
+        <summary>Forgot your vault passphrase?</summary>
+        <p>This version cannot recover a forgotten vault passphrase. Sign-in through your identity provider is separate from vault unlock.</p>
+      </details>
     </section>
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
-      <p id="checkout-context" aria-live="polite" hidden></p>
+      <p id="checkout-context" tabindex="-1" hidden></p>
       <div class="actions" id="login-actions" hidden>
         <button id="capture-login" type="button">Capture login from page</button>
         <button id="new-site-login" type="button" hidden>New login for this site</button>
@@ -55,12 +61,12 @@
               </div>
             </form>
           </details>
-          <p id="empty-results" hidden>No matching items.</p>
+          <p id="empty-results" role="status" aria-atomic="true"></p>
           <ul id="items"></ul>
         </aside>
         <div id="content">
           <section id="detail" aria-labelledby="item-title" hidden>
-            <h2 id="item-title"></h2>
+            <h2 id="item-title" tabindex="-1"></h2>
             <p id="item-status"></p>
             <dl id="metadata"></dl>
             <button id="show" type="button" aria-controls="protected-fields" aria-expanded="false">Reveal protected fields</button>
@@ -69,7 +75,7 @@
               <button id="edit" type="button">Edit</button><button id="remove" type="button">Move to trash</button>
               <button id="archive-item" type="button" hidden>Archive item</button>
               <button id="restore-item" type="button" hidden>Restore item</button>
-              <button id="history-button" type="button">Version history</button>
+              <button id="history-button" type="button" aria-controls="history" aria-expanded="false">Version history</button>
               <button id="attachment-download" type="button" hidden>Download attachment</button>
 
               <button id="checkout-fill" type="button" hidden>Fill selected page</button>

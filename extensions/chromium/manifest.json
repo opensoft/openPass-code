@@ -17,6 +17,10 @@
   "action": {
     "default_title": "openPass: use vault on this page"
   },
+
+  "commands": {
+    "_execute_action": {}
+  },
   "externally_connectable": {
     "matches": [
       "https://127.0.0.1/*"
