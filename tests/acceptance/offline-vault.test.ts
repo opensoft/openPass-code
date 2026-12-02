@@ -68,6 +68,18 @@ test("offline unlock has an exact deadline and rejects an observed revocation or
 });
 
 
+test("offline browser requests reject IDs containing path or query delimiters before sending a request", async t => {
+  const { listOfflineDevices, removeOfflineDevice } = await import(
+    new URL("../../src/human-vault/web/offline-sync.mjs", import.meta.url).href);
+  const fetch = t.mock.method(globalThis, "fetch");
+  const vault = { id: randomUUID() };
+  for (const id of ["..", "%2f", "a?b=c", "a#b", vault.id + "\n"]) {
+    assert.throws(() => listOfflineDevices(id), { status: 400 });
+    assert.throws(() => removeOfflineDevice({ vault }, id), { status: 400 });
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test("interrupted sync keeps exact ciphertext pending and retains a conflicting draft", async t => {
   const { synchronizeDrafts, OfflineRequestError } = await import(
     new URL("../../src/human-vault/web/offline-sync.mjs", import.meta.url).href);

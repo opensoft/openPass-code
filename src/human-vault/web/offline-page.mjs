@@ -139,10 +139,12 @@ async function configureLocked(active, lockMessage) {
     const enroll = Boolean(online && !enrolled);
     const button = byId("unlock");
     button.dataset.enroll = String(enroll);
-    button.textContent = enroll ? (removed ? "Enroll this browser again" : "Enable offline access") : "Unlock offline vault";
+    const enrollLabel = removed ? "Enroll this browser again" : "Enable offline access";
+    button.textContent = enroll ? enrollLabel : "Unlock offline vault";
     byId("offline-unlock").hidden = !available;
+    const accessMessage = available ? lockMessage : "Connect and sign in to enable or renew offline access.";
     status(removed ? "This browser was removed from trusted offline access. Enroll it again to use its encrypted local edits."
-      : available ? lockMessage : "Connect and sign in to enable or renew offline access.");
+      : accessMessage);
   } catch (error) {
     if (!active()) return;
     if (cached && signInRequired(error)) await suspendOffline();
@@ -304,6 +306,12 @@ async function onlineSnapshot(cached, online, vaultKey, device, active) {
 }
 
 
+async function suspendOutdatedSnapshot(cached, online) {
+  if (!cached || !online || sameVault(cached.vault, online.vault)) return;
+  if (!sameVaultId(cached.vault, online.vault)) throw new OfflineRequestError(403);
+  await saveOffline({ ...cached, checkedAt: null });
+}
+
 byId("passphrase").oninput = () => byId("passphrase").removeAttribute("aria-invalid");
 
 byId("offline-unlock").onsubmit = run(async active => {
@@ -317,10 +325,7 @@ byId("offline-unlock").onsubmit = run(async active => {
     if (!active()) return;
     const vault = online ? online.vault : cached?.vault;
 
-    if (cached && online && !sameVault(cached.vault, vault)) {
-      if (!sameVaultId(cached.vault, vault)) throw new OfflineRequestError(403);
-      await saveOffline({ ...cached, checkedAt: null });
-    }
+    await suspendOutdatedSnapshot(cached, online);
     if (!vault) {
       throw new AccessError("Sign in to the same online vault to continue.");
     }
@@ -369,8 +374,9 @@ function revisionMatches(left, right) {
 
 function assertEditCurrent(snapshot, selection) {
   const pending = snapshot.drafts.find(item => item.id === selection.entry.id);
-  const current = selection.draft && pending && !pending.submitted ? draftVersion(pending)
-    : !selection.draft && !pending ? snapshot.rows.find(item => item.id === selection.entry.id) : null;
+  let current;
+  if (selection.draft && pending && !pending.submitted) current = draftVersion(pending);
+  if (!selection.draft && !pending) current = snapshot.rows.find(item => item.id === selection.entry.id);
   if (!current || !revisionMatches(current, selection.entry)) {
     throw new AccessError("The item changed in another tab. Lock and unlock to refresh it.");
   }
