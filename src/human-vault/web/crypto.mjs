@@ -44,11 +44,11 @@ function cipher(iv, bind) {
 export async function createKey(id, passphrase) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const wrapKey = await derive(passphrase, salt, "wrapKey");
+  const wrapKey = await derive(passphrase, salt, "encrypt");
   const material = crypto.getRandomValues(new Uint8Array(32));
   try {
-    const key = await crypto.subtle.importKey("raw", material, "AES-GCM", true, ["encrypt", "decrypt"]);
-    const wrapped = await crypto.subtle.wrapKey("raw", key, wrapKey, cipher(iv, associatedData(id, "key")));
+    // AES-GCM wrapping seals the raw bytes. Import only the non-extractable working key.
+    const wrapped = await crypto.subtle.encrypt(cipher(iv, associatedData(id, "key")), wrapKey, material);
     return {
       key: await crypto.subtle.importKey("raw", material, "AES-GCM", false, ["encrypt", "decrypt"]),
       salt: encoded(salt), wrapped: { iv: encoded(iv), data: encoded(wrapped) },

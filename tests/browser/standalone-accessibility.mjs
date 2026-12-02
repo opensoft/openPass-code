@@ -16,6 +16,7 @@ import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch 
 const origin = "https://127.0.0.1:8443";
 const passphrase = randomBytes(24).toString("base64url");
 const title = "Keyboard fixture login";
+const offlineTitle = "Accessible offline edit";
 const password = randomBytes(24).toString("base64url");
 const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 
@@ -205,6 +206,46 @@ async function verifyFill(context, loginOrigin) {
   await target.close();
 }
 
+
+function assertSealedField(field) {
+  assert.deepEqual(Object.keys(field).sort(), ["data", "iv"]);
+  assert.ok(/^[A-Za-z0-9_-]+$/.test(field.data), "envelope data should use base64url");
+  assert.equal(Buffer.from(field.iv, "base64url").length, 12);
+}
+
+async function verifyOfflineStorage(page, sensitiveValues) {
+  const { snapshot, browsingStorage, cachedPaths } = await page.evaluate(async () => {
+    const { readOffline } = await import("/assets/offline-cache.mjs");
+    const cachedPaths = [];
+    for (const cacheName of await caches.keys()) {
+      const cache = await caches.open(cacheName);
+      cachedPaths.push(...(await cache.keys()).map(request => new URL(request.url).pathname));
+    }
+    return {
+      snapshot: await readOffline(),
+      browsingStorage: [Object.entries(localStorage), Object.entries(sessionStorage)],
+      cachedPaths,
+    };
+  });
+  assert.deepEqual(Object.keys(snapshot).sort(), ["checkedAt", "drafts", "rows", "vault"]);
+  assert.deepEqual(Object.keys(snapshot.vault).sort(), ["id", "key"]);
+  assert.deepEqual(Object.keys(snapshot.vault.key).sort(), ["salt", "wrapped"]);
+  assertSealedField(snapshot.vault.key.wrapped);
+  assert.equal(Buffer.from(snapshot.vault.key.wrapped.data, "base64url").length, 48);
+  assert.equal(snapshot.rows.length, 1);
+  assert.equal(snapshot.drafts.length, 1);
+  for (const item of [...snapshot.rows, ...snapshot.drafts]) {
+    assert.deepEqual(Object.keys(item.envelope).sort(), ["secret", "summary"]);
+    assertSealedField(item.envelope.summary);
+    assertSealedField(item.envelope.secret);
+  }
+  assert.ok(cachedPaths.includes("/offline/"));
+  assert.ok(cachedPaths.every(path => path === "/offline/" || path.startsWith("/assets/")));
+  const persisted = JSON.stringify({ snapshot, browsingStorage });
+  assert.ok(sensitiveValues.every(value => value.length > 0 && !persisted.includes(value)),
+    "browser vault storage should contain only encrypted values and no session credentials");
+}
+
 async function verifyOfflineVault(context) {
   const page = await context.newPage();
   await page.goto(origin + "/offline/");
@@ -213,16 +254,20 @@ async function verifyOfflineVault(context) {
   await unlock(page);
   await assertFocus(page.getByRole("heading", { name: "Saved logins" }));
   await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  const { csrf } = await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).json());
+  const session = (await context.cookies(origin)).find(cookie => cookie.name === "__Host-openpass-vault");
+  assert.ok(session?.value && csrf);
   await context.setOffline(true);
   await page.reload();
   try {
     await unlock(page);
     await activate(page, page.getByRole("button", { name: title, exact: true }));
     await assertFocus(page.getByRole("textbox", { name: "Title" }));
-    await enterText(page, page.getByRole("textbox", { name: "Title" }), "Accessible offline edit");
+    await enterText(page, page.getByRole("textbox", { name: "Title" }), offlineTitle);
     await activate(page, page.getByRole("button", { name: "Save local edit" }));
     await page.getByRole("button", { name: "Accessible offline edit · Pending sync" }).waitFor();
     await assertFocus(page.getByRole("heading", { name: "Local edits" }));
+    await verifyOfflineStorage(page, [passphrase, title, password, offlineTitle, "keyboard@example.test", csrf, session.value]);
     await page.setViewportSize({ width: 320, height: 750 });
     await scan(page, "offline edit list");
     await assertReflow(page);
