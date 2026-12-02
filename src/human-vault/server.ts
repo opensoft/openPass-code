@@ -12,12 +12,13 @@ import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
 import { maxAttachmentCiphertext, maxItemVersion, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import { rotationPublicKey } from "./rotation.ts";
+import { requireVaultAssurance, requiredAcrValues, vaultAuthenticationMaxAgeSeconds } from "./assurance.ts";
 
 export interface VaultServerOptions {
   dbPath: string;
   tls: ServerOptions;
   origin: string;
-  oidc: Omit<OperatorOidcConfig, "operatorOrigin">;
+  oidc: Omit<OperatorOidcConfig, "operatorOrigin"> & { requiredAcrValues?: readonly string[] };
   jwks: JSONWebKeySet;
   accounts: Omit<Actor, "issuer">[];
   clock?: () => number;
@@ -54,6 +55,7 @@ const assetTypes = {
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
+  "/assets/vault-lock.mjs": ["vault-lock.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
@@ -120,6 +122,7 @@ export function createVaultServer(options: VaultServerOptions) {
   const sessions = new Map<string, Session>();
   const bySubject = new Map(options.accounts.map(actor => [actor.subject, actor]));
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
+  const allowedAcr = requiredAcrValues(options.oidc.requiredAcrValues);
   const jwks = createLocalJWKSet(options.jwks);
   const oidc = createOperatorOidc({ ...options.oidc, operatorOrigin: options.origin }, async (token, nonce) => {
     const now = clock();
@@ -130,6 +133,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const actor = payload.sub === undefined ? undefined : bySubject.get(payload.sub);
     if (!actor || payload.nonce !== nonce || payload.aud !== options.oidc.clientId ||
         (payload.azp !== undefined && payload.azp !== options.oidc.clientId)) throw new Problem(401);
+    requireVaultAssurance(payload, allowedAcr, now);
     const expires = Math.min(payload.exp! * 1000, now + 900_000);
     if (expires <= now) throw new Problem(401);
     for (const [key, session] of sessions) {
@@ -139,7 +143,11 @@ export function createVaultServer(options: VaultServerOptions) {
     const id = randomBytes(32).toString("base64url");
     sessions.set(id, { actor: { ...actor, issuer: options.oidc.issuer }, expires, csrf: randomBytes(32).toString("base64url") });
     return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
-  }, { clock, fetch: options.oidcFetch });
+
+  }, {
+    clock, fetch: options.oidcFetch,
+    authenticationContext: allowedAcr && { acrValues: allowedAcr, maxAgeSeconds: vaultAuthenticationMaxAgeSeconds },
+  });
 
   const db = openHumanVault(options.dbPath, clock);
 

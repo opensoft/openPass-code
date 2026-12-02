@@ -4,6 +4,7 @@ import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowM
   readOffline, removeOffline, saveOffline, suspendOfflineUnlock } from "./offline-cache.mjs";
 import { checkConnection, draftVersion, OfflineRequestError, readOfflineRows,
   sealDraft, synchronizeDrafts } from "./offline-sync.mjs";
+import { createVaultAutoLock } from "./vault-lock.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -15,6 +16,7 @@ let selected;
 let epoch = 0;
 let busy = false;
 let deadline;
+const autoLock = createVaultAutoLock(() => startLocked(true, "Offline vault locked after inactivity."));
 
 class AccessError extends Error {}
 
@@ -29,6 +31,7 @@ function clearEditor() {
 }
 
 function lock() {
+  autoLock.stop();
   epoch++;
   key = undefined;
   profile = undefined;
@@ -61,7 +64,7 @@ async function suspendOffline() {
   if (await suspendOfflineUnlock()) changes.postMessage("lock");
 }
 
-async function configureLocked(active) {
+async function configureLocked(active, lockMessage) {
   byId("offline-unlock").hidden = true;
   byId("sign-in-link").hidden = true;
   const cached = await readOffline();
@@ -85,7 +88,7 @@ async function configureLocked(active) {
     const available = online || canUnlockOffline(cached);
     byId("offline-unlock").hidden = !available;
     byId("unlock").textContent = cached ? "Unlock offline vault" : "Enable offline access";
-    status(available ? "" : "Connect and sign in to enable or renew offline access.");
+    status(available ? lockMessage : "Connect and sign in to enable or renew offline access.");
   } catch (error) {
     if (!active()) return;
     if (cached && signInRequired(error)) await suspendOffline();
@@ -101,11 +104,11 @@ function focusLocked() {
   else byId("offline-heading").focus();
 }
 
-function startLocked(restoreFocus = false) {
+function startLocked(restoreFocus = false, lockMessage = "") {
   lock();
   const started = epoch;
   const active = () => started === epoch;
-  void configureLocked(active)
+  void configureLocked(active, lockMessage)
     .catch(() => { if (active()) status("Offline browser storage is unavailable."); })
     .finally(() => { if (active() && restoreFocus) focusLocked(); });
 }
@@ -116,7 +119,7 @@ function run(operation, failure) {
     if (busy) return;
     busy = true;
     const started = epoch;
-    const active = () => started === epoch;
+    const active = () => started === epoch && autoLock.check();
     status("");
     try {
       await operation(active);
@@ -179,6 +182,7 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   ]);
   if (!active()) return;
   requireAccess(snapshot);
+  if (!key) autoLock.start();
   key = vaultKey;
   profile = snapshot;
   clearEditor();
@@ -379,7 +383,7 @@ byId("recover").onclick = run(async active => {
 
 
 changes.onmessage = event => {
-  if (event.data === "lock" || event.data === "rotation") startLocked(!byId("unlocked").hidden);
+  if (["lock", "rotation", "sign-out"].includes(event.data)) startLocked(!byId("unlocked").hidden);
 };
 window.addEventListener("online", () => startLocked(!byId("unlocked").hidden));
 window.addEventListener("pagehide", lock);

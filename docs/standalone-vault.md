@@ -32,6 +32,15 @@ Save a JSON file outside the repository with these fields. Replace example value
 Set `OPENPASS_VAULT_CONFIG_FILE` to the absolute configuration path and run `npm run vault`. Visit the configured HTTPS origin in a recent browser with Web Crypto support. Use a separate database file and browser origin from the existing workload broker. Use disposable credentials until the foundation design and release acceptance are complete.
 
 
+
+## Require provider MFA and lock the vault
+
+Use the identity provider to configure the approved MFA or passkey sign-in flow and its authentication context class. Set the optional `oidc.requiredAcrValues` array to the exact values this issuer returns for those flows. For example, use `["urn:example:assurance:phishing-resistant"]` only when your provider is explicitly configured to return that value for the approved flow. The array accepts one to eight distinct values. Omit it to use the original OIDC sign-in policy.
+
+With the option set, openPass requests the configured `acr_values` and a `max_age` of 300 seconds. It accepts only a verified ID token with an approved `acr` and a signed `auth_time` inside that window. Confirm the issuer maps each accepted class to the intended method before enabling it. The provider handles registration, MFA prompts, and authentication. Passkeys held by that provider can be used for account sign-in. openWallet remains the storage provider for passkeys managed through the openPass integration.
+
+The online and offline vault views lock after five minutes without keyboard, pointer, or input activity. This clears the working key and visible sensitive fields. Unlock with the vault passphrase again. The online session still has its original absolute expiry. **Sign out** closes the current online session, clears open vault tabs in the same browser profile, and suspends its offline unlock while keeping encrypted drafts. Other profiles have independent sessions. A disconnected browser can only learn about a remote session change on reconnect.
+
 ## What vault storage can see
 
 The browser creates a random AES-256 vault key. It wraps the key using AES-GCM with a key derived from the vault passphrase and a unique salt. The browser imports the working key as non-extractable. The item title, type, fields, tags, favorites, collection contents, attachment filenames, and attachment bytes are encrypted before upload. Authentication binds each ciphertext to its vault, record, revision, and field group as applicable. The configured identity provider handles sign-in, while the vault passphrase unlocks the encrypted records.
