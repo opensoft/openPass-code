@@ -44,6 +44,7 @@
             <div class="actions">
               <button id="edit" type="button">Edit</button><button id="remove" type="button">Move to trash</button>
               <button id="history-button" type="button">Version history</button>
+              <button id="attachment-download" type="button" hidden>Download attachment</button>
               <button id="checkout-fill" type="button" hidden>Fill selected page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
@@ -55,6 +56,11 @@
             <div id="visible-editor"></div>
             <div id="protected-editor"></div>
             <button id="load-edit-fields" type="button" hidden>Edit protected fields</button>
+            <label>Attachment<input id="attachment" type="file" aria-describedby="attachment-help"></label>
+            <p id="attachment-help"></p>
+            <label id="remove-attachment-label" class="inline-option" hidden>
+              <input id="remove-attachment" type="checkbox"> Remove attachment in this version
+            </label>
             <div class="actions"><button class="primary" type="submit">Save item</button><button id="cancel" type="button">Cancel</button></div>
           </form>
         </div>

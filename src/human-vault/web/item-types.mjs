@@ -89,4 +89,9 @@ export const itemTypes = {
         control: "textarea", pattern: /\S/, required: true },
     ],
   },
+  document: {
+    label: "Document",
+    visible: [],
+    protected: [{ name: "notes", label: "Notes", limit: 4000, control: "textarea" }],
+  },
 };

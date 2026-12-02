@@ -25,7 +25,11 @@ export interface ItemEnvelope {
 export interface Revision {
   version: number;
   envelope: ItemEnvelope | null;
+  hasAttachment?: true;
 }
+
+export const maxAttachmentCiphertext = 1024 * 1024 + 2 + 255 + 16;
+export const maxRetainedAttachments = 16 * 1024 * 1024;
 
 export function openHumanVault(path: string) {
   const db = new DatabaseSync(path);
@@ -41,6 +45,11 @@ export function openHumanVault(path: string) {
       CREATE TABLE IF NOT EXISTS revisions (
         vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL,
         version INTEGER NOT NULL, envelope TEXT, PRIMARY KEY (vault, item, version)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS attachments (
+        vault TEXT NOT NULL, item TEXT NOT NULL, version INTEGER NOT NULL, iv TEXT NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY (vault, item, version),
+        FOREIGN KEY (vault, item, version) REFERENCES revisions(vault, item, version)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS vault_audit (
         request TEXT PRIMARY KEY, at TEXT NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL,
@@ -96,35 +105,60 @@ export function openHumanVault(path: string) {
   function latest(actor: Actor, vault: string) {
     requireVault(actor, vault);
     const rows = db.prepare(`
-      SELECT item, version, envelope FROM revisions
-      WHERE vault = ? AND (item, version) IN (
+      SELECT r.item, r.version, r.envelope, a.version IS NOT NULL AS has_attachment
+      FROM revisions r LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
+      WHERE r.vault = ? AND (r.item, r.version) IN (
         SELECT item, MAX(version) FROM revisions WHERE vault = ? GROUP BY item
-      ) ORDER BY item
+      ) ORDER BY r.item
     `).all(vault, vault);
     return rows.map(row => ({
       id: String(row.item), version: Number(row.version),
       envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as ItemEnvelope,
+      ...(row.has_attachment && { hasAttachment: true as const }),
     }));
   }
 
   function history(actor: Actor, vault: string, item: string): Revision[] {
     requireVault(actor, vault);
     const rows = db.prepare(`
-      SELECT version, envelope FROM revisions WHERE vault = ? AND item = ? ORDER BY version DESC
+      SELECT r.version, r.envelope, a.version IS NOT NULL AS has_attachment
+      FROM revisions r LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
+      WHERE r.vault = ? AND r.item = ? ORDER BY r.version DESC
     `).all(vault, item);
     if (rows.length === 0) throw new Problem(403);
     return rows.map(row => ({
       version: Number(row.version),
       envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as ItemEnvelope,
+      ...(row.has_attachment && { hasAttachment: true as const }),
     }));
   }
 
+  function readAttachment(actor: Actor, vault: string, item: string, version: number): Envelope {
+    requireVault(actor, vault);
+    const row = db.prepare("SELECT iv, data FROM attachments WHERE vault = ? AND item = ? AND version = ?")
+      .get(vault, item, version) as { iv: string; data: Uint8Array } | undefined;
+    if (!row) throw new Problem(403);
+    return { iv: row.iv, data: Buffer.from(row.data).toString("base64url") };
+  }
+
+  function insertAttachment(vault: string, item: string, version: number, attachment: Envelope) {
+    const data = Buffer.from(attachment.data, "base64url");
+    if (data.length > maxAttachmentCiphertext) throw new Problem(400);
+    const { total } = db.prepare("SELECT COALESCE(SUM(length(data)), 0) AS total FROM attachments WHERE vault = ?")
+      .get(vault)!;
+    if (Number(total) + data.length > maxRetainedAttachments) throw new Problem(409);
+    db.prepare("INSERT INTO attachments VALUES (?, ?, ?, ?, ?)").run(vault, item, version, attachment.iv, data);
+  }
+
   function put(actor: Actor, vault: string, item: string, expectedVersion: number,
-    envelope: ItemEnvelope | null, request: string) {
+    envelope: ItemEnvelope | null, attachment: Envelope | undefined, request: string) {
+    if (envelope === null && attachment) throw new Problem(400);
     return atomic(() => {
       requireVault(actor, vault);
       const current = db.prepare(`
-        SELECT version, envelope FROM revisions WHERE vault = ? AND item = ? ORDER BY version DESC LIMIT 1
+        SELECT r.version, r.envelope, a.version IS NOT NULL AS has_attachment
+      FROM revisions r LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
+      WHERE r.vault = ? AND r.item = ? ORDER BY r.version DESC LIMIT 1
       `).get(vault, item);
       const version = Number(current?.version ?? 0);
       if (version !== expectedVersion || version >= 100 || envelope === null && (!current || current.envelope === null)) {
@@ -134,10 +168,11 @@ export function openHumanVault(path: string) {
         .get(vault)?.total) >= 100) throw new Problem(409);
       db.prepare("INSERT INTO revisions VALUES (?, ?, ?, ?)")
         .run(vault, item, version + 1, envelope === null ? null : JSON.stringify(envelope));
+      if (attachment) insertAttachment(vault, item, version + 1, attachment);
       audit(actor, request, "write_version", 201, item);
       return version + 1;
     });
   }
 
-  return { getVault, createVault, latest, history, put, audit, close: () => db.close() };
+  return { getVault, createVault, latest, history, readAttachment, put, audit, close: () => db.close() };
 }
