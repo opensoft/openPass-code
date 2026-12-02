@@ -18,6 +18,7 @@ const passphrase = randomBytes(24).toString("base64url");
 const title = "Keyboard fixture login";
 const offlineTitle = "Accessible offline edit";
 const password = randomBytes(24).toString("base64url");
+const providerAcr = "urn:openpass:test:passkey";
 const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 
 async function assertFocus(locator) {
@@ -266,6 +267,7 @@ async function verifyOfflineVault(context) {
   await context.setOffline(true);
   await page.reload();
   try {
+    await page.clock.install();
     await unlock(page);
     await activate(page, page.getByRole("button", { name: title, exact: true }));
     await assertFocus(page.getByRole("textbox", { name: "Title" }));
@@ -277,8 +279,13 @@ async function verifyOfflineVault(context) {
     await page.setViewportSize({ width: 320, height: 750 });
     await scan(page, "offline edit list");
     await assertReflow(page);
-    await activate(page, page.getByRole("button", { name: "Lock offline vault" }));
+
+    await page.clock.fastForward(240_000);
+    await page.evaluate(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+    await page.clock.fastForward(61_000);
+    await page.getByText("Offline vault locked after inactivity.", { exact: true }).waitFor();
     await assertFocus(page.locator("#passphrase"));
+    assert.equal(await page.getByRole("button", { name: "Accessible offline edit · Pending sync" }).count(), 0);
   } finally {
     await context.setOffline(false);
     await page.close();
@@ -350,12 +357,43 @@ async function verifyRotation(page) {
     await page.reload();
     await unlock(page, false, next);
     await page.getByRole("button", { name: "Second profile draft", exact: true }).waitFor();
+    return next;
   } finally {
     await browser.close();
   }
 }
 
-test("Chromium standalone vault supports keyboard, accessible names and narrow layouts", { timeout: 120_000 }, async () => {
+
+async function verifyIdleLockAndSignOut(context, page, value) {
+  const peer = await context.newPage();
+  try {
+    await peer.clock.install();
+    await peer.goto(origin);
+    await unlock(peer, false, value);
+    await activate(peer, peer.getByRole("button", { name: "Second profile draft", exact: true }));
+    await activate(peer, peer.getByRole("button", { name: "Show password", exact: true }));
+    await peer.locator("#protected-fields").waitFor();
+    await peer.clock.fastForward(240_000);
+    await peer.keyboard.press("Tab");
+    await peer.clock.fastForward(240_000);
+    assert.equal(await peer.locator("#unlocked").isVisible(), true);
+    await peer.clock.fastForward(61_000);
+    await peer.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
+    await assertFocus(peer.locator("#passphrase"));
+    assert.equal(await peer.locator("#protected-fields dd").count(), 0);
+
+    await unlock(peer, false, value);
+    await activate(page, page.getByRole("button", { name: "Sign out", exact: true }));
+    await page.getByText("Signed out of openPass.", { exact: true }).waitFor();
+    await peer.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    assert.equal(await peer.locator("#unlocked").isVisible(), false);
+    assert.equal(await peer.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 401);
+  } finally {
+    await peer.close();
+  }
+}
+
+test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
   assert.equal(dirname(resolve(directory)), tempRoot);
@@ -366,9 +404,12 @@ test("Chromium standalone vault supports keyboard, accessible names and narrow l
   try {
     const tls = await createOidcTls();
     const identities = await createIdentityFixture();
+
     issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+    const now = Math.floor(Date.now() / 1000);
+    issuer.setClaims({ acr: providerAcr, auth_time: now, exp: now + 1200 });
     vault = createVaultServer({
-      dbPath: join(directory, "vault.sqlite"), tls, origin, oidc: issuer, jwks: identities.operatorJwks,
+      dbPath: join(directory, "vault.sqlite"), tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" }],
     });
@@ -386,7 +427,8 @@ test("Chromium standalone vault supports keyboard, accessible names and narrow l
     await verifyOnlineVault(context, page, loginOrigin);
     await verifyFill(context, loginOrigin);
     await verifyOfflineVault(context);
-    await verifyRotation(page);
+    const next = await verifyRotation(page);
+    await verifyIdleLockAndSignOut(context, page, next);
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

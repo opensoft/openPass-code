@@ -13,7 +13,9 @@ export interface OperatorOidcConfig {
 
 export interface OperatorOidcOptions {
   clock?: () => number;
+
   fetch?: typeof globalThis.fetch;
+  authenticationContext?: { acrValues: readonly string[]; maxAgeSeconds: number };
 }
 
 type OpenSession = (assertion: string, nonce: string) => Promise<{ setCookie: string }>;
@@ -139,7 +141,13 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       const url = new URL(authorizationEndpoint);
       url.search = new URLSearchParams({ response_type: "code", scope: "openid", client_id: clientId,
         redirect_uri: redirectUri, state: tx.state, nonce: tx.nonce, code_challenge_method: "S256",
+
         code_challenge: createHash("sha256").update(tx.verifier).digest("base64url") }).toString();
+      if (options.authenticationContext) {
+        const { acrValues, maxAgeSeconds } = options.authenticationContext;
+        url.searchParams.set("acr_values", acrValues.join(" "));
+        url.searchParams.set("max_age", String(maxAgeSeconds));
+      }
       response.writeHead(303, { Location: url.href,
         "Set-Cookie": `${cookieName}=${browser}; ${cookieAttributes}; Max-Age=${ttl / 1000}` });
       response.end();

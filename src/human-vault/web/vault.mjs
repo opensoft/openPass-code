@@ -10,6 +10,7 @@ import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from
 
 
 import { suspendOfflineUnlock } from "./offline-cache.mjs";
+import { createVaultAutoLock } from "./vault-lock.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -26,6 +27,7 @@ let busy = false;
 let expirationTimer;
 let stopTotp;
 let checkout;
+const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -99,6 +101,7 @@ function clearEditor() {
 }
 
 function lock() {
+  autoLock.stop();
   epoch++;
   key = undefined;
   entries = [];
@@ -165,7 +168,7 @@ function run(operation, failure) {
     if (busy) return;
     busy = true;
     const started = epoch;
-    const active = () => epoch === started;
+    const active = () => epoch === started && autoLock.check();
     status("");
     try {
       await operation(active);
@@ -488,15 +491,21 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   }
 }
 
-byId("lock").onclick = () => {
+function lockWithMessage(message) {
   lock();
-  status("Vault locked.");
+  checkout = undefined;
+  clearCheckout();
+  renderCheckout();
+  status(message);
   byId("passphrase").focus();
-};
+}
+
+byId("lock").onclick = () => lockWithMessage("Vault locked.");
 byId("sign-out").onclick = async () => {
   const request = api("/v1/sign-out", { method: "POST" });
   signedOut();
   byId("sign-in-link").focus();
+  vaultChanges?.postMessage("sign-out");
   const results = await Promise.allSettled([request, disableOfflineUnlock()]);
   if (results[1].status === "rejected") {
     status("The vault is locked. Offline browser storage could not be checked.");
@@ -642,18 +651,22 @@ byId("unlock-form").onsubmit = run(async active => {
   byId("unlocked").hidden = false;
   byId("vault-key-settings").hidden = !vault.key.rotation;
   byId("lock").hidden = false;
+  autoLock.start();
   byId(checkout ? "checkout-context" : "search").focus();
 }, "Could not open the vault. Try again.");
 
 
-function lockAfterRotation(message) {
-  lock();
-  byId("passphrase").focus();
-  status(message);
-}
-
 vaultChanges?.addEventListener("message", event => {
-  if (event.data === "rotation" && key) lockAfterRotation("Vault passphrase changed. Unlock again to continue.");
+  if (event.data === "sign-out") {
+    const hadSession = Boolean(csrf);
+    signedOut();
+    if (hadSession) {
+      byId("sign-in-link").focus();
+      status("Signed out of openPass.");
+    }
+  } else if (event.data === "rotation" && key) {
+    lockWithMessage("Vault passphrase changed. Unlock again to continue.");
+  }
 });
 
 byId("rotation-form").onsubmit = run(async active => {
@@ -676,7 +689,7 @@ byId("rotation-form").onsubmit = run(async active => {
   const latest = await api("/v1/vault");
   if (!active()) return;
   if (latest?.id !== id || !latest.key.rotation) {
-    lockAfterRotation("Vault access changed. Unlock again before changing the passphrase.");
+    lockWithMessage("Vault access changed. Unlock again before changing the passphrase.");
     return;
   }
   let replacement;
@@ -701,14 +714,14 @@ async function publishVaultRotation(active, id, replacement) {
     updated = await api("/v1/vault/" + id + "/key", { method: "PUT", payload: replacement });
   } catch (error) {
     if (error instanceof RequestError && error.statusCode === 401) throw error;
-    if (active()) lockAfterRotation("The passphrase change could not be confirmed. Unlock again to check the current passphrase.");
+    if (active()) lockWithMessage("The passphrase change could not be confirmed. Unlock again to check the current passphrase.");
     return;
   }
   // A lock or tab change during the request still leaves other open views needing a fresh unlock.
   vaultChanges?.postMessage("rotation");
   if (active()) {
     vault = updated;
-    lockAfterRotation("Vault passphrase changed. Unlock with your new passphrase.");
+    lockWithMessage("Vault passphrase changed. Unlock with your new passphrase.");
   }
 }
 
