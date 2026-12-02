@@ -33,7 +33,7 @@
         <aside aria-label="Vault items">
           <label>Search items<input id="search" type="search" maxlength="120" autocomplete="off"></label>
           <label><span id="view-filter-label">Show</span><select id="view-filter" aria-labelledby="view-filter-label">
-            <option value="items">All items</option><option value="favorites">Favorites</option><option value="trash">Trash</option>
+            <option value="items">All items</option><option value="favorites">Favorites</option><option value="archive">Archive</option><option value="trash">Trash</option>
           </select></label>
           <label><span id="tag-filter-label">Filter by tag</span><select id="tag-filter" aria-labelledby="tag-filter-label"><option value="">All tags</option></select></label>
           <button id="clear-filters" type="button">Clear filters</button>
@@ -60,6 +60,8 @@
             <dl id="protected-fields" hidden></dl>
             <div class="actions">
               <button id="edit" type="button">Edit</button><button id="remove" type="button">Move to trash</button>
+              <button id="archive-item" type="button" hidden>Archive item</button>
+              <button id="restore-item" type="button" hidden>Restore item</button>
               <button id="history-button" type="button">Version history</button>
               <button id="attachment-download" type="button" hidden>Download attachment</button>
               <button id="checkout-fill" type="button" hidden>Fill selected page</button>

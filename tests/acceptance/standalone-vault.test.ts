@@ -381,11 +381,24 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     ...stored, sealed: { ...stored.sealed, data: changedCollection.toString("base64url") },
   }));
 
+  const archivePath = itemPath + "/archive";
+  assert.equal((await send(archivePath, { method: "PUT" })).status, 401);
+  assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 5, archived: true },
+    "https://wrong.invalid")).status, 403);
+  assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 4, archived: true })).status, 409);
+  assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 5, archived: true })).status, 200);
+  const archived = await (await signedIn.get("/v1/vault/" + vault + "/items")).json() as Array<Revision & { id: string; archived?: true }>;
+  assert.deepEqual(archived.find(row => row.id === item), { id: item, version: 5, envelope: fifth, archived: true });
+  assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 5, archived: false })).status, 200);
+  const restoredArchive = await (await signedIn.get("/v1/vault/" + vault + "/items")).json() as typeof archived;
+  assert.deepEqual(restoredArchive.find(row => row.id === item), { id: item, version: 5, envelope: fifth });
+
   for (const subject of ["another-owner", "foreign-owner"]) {
     const other = await signIn(subject);
     assert.equal(await (await other.get("/v1/vault")).json(), null);
     assert.equal((await other.get(itemPath)).status, 403);
     assert.equal((await other.get(filePath(1))).status, 403);
+    assert.equal((await other.write(archivePath, "PUT", { expectedVersion: 5, archived: true })).status, 403);
     assert.equal((await other.get(collectionsPath)).status, 403);
     assert.equal((await other.write(collectionsPath, "PUT", { expectedVersion: 1, sealed })).status, 403);
     assert.equal((await other.get("/v1/vault/" + vault + "/items")).status, 403);
