@@ -8,8 +8,9 @@ export class OfflineRequestError extends Error {
   }
 }
 
-async function request(path, { method = "GET", body, csrf, proof } = {}) {
+async function request(path, { method = "GET", body, csrf, proof, vault } = {}) {
   const headers = new Headers();
+  if (vault) headers.set("x-openpass-vault", vault);
   if (body !== undefined) headers.set("content-type", "application/json");
   if (csrf) headers.set("x-csrf-token", csrf);
   if (proof) headers.set("x-openpass-device", proof);
@@ -39,29 +40,29 @@ export async function checkConnection() {
 }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-function idSegment(id) {
+function requireId(id) {
   if (typeof id !== "string" || id.length !== 36 || !uuidPattern.test(id)) throw new OfflineRequestError(400);
-  return encodeURIComponent(id);
+  return id;
 }
 
-const devicesPath = vault => "/v1/vault/" + idSegment(vault) + "/devices";
-
 export function listOfflineDevices(vault) {
-  return request(devicesPath(vault));
+  return request("/v1/offline-devices", { vault: requireId(vault) });
 }
 
 export function enrollOfflineDevice({ csrf, vault }) {
-  return request(devicesPath(vault.id), { method: "POST", csrf, body: {} });
+  return request("/v1/offline-devices", { method: "POST", csrf, vault: requireId(vault.id), body: {} });
 }
 
 export function removeOfflineDevice({ csrf, vault }, device) {
-  return request(devicesPath(vault.id) + "/" + idSegment(device), { method: "DELETE", csrf });
+  return request("/v1/offline-devices/remove", {
+    method: "POST", csrf, vault: requireId(vault.id), body: { device: requireId(device) },
+  });
 }
 
 export async function checkOfflineDevice(vault, device) {
   if (!device?.proof) return false;
   try {
-    const current = await request(devicesPath(vault) + "/current", { proof: device.proof });
+    const current = await request("/v1/offline-devices/current", { vault: requireId(vault), proof: device.proof });
     return current.id === device.id;
   } catch (error) {
     if (error instanceof OfflineRequestError && error.status === 403) return false;
@@ -69,7 +70,7 @@ export async function checkOfflineDevice(vault, device) {
   }
 }
 
-const itemsPath = vault => "/v1/vault/" + idSegment(vault) + "/items";
+const itemsPath = vault => "/v1/vault/" + encodeURIComponent(requireId(vault)) + "/items";
 
 export async function readOfflineRows(vault, key) {
   const rows = await request(itemsPath(vault));
@@ -95,7 +96,7 @@ export async function synchronizeDrafts(snapshot, connection, save, active) {
     await save(snapshot);
     if (!active()) return;
     try {
-      const { version } = await request(itemsPath(vault) + "/" + idSegment(draft.id), {
+      const { version } = await request(itemsPath(vault) + "/" + encodeURIComponent(requireId(draft.id)), {
         method: "PUT", csrf, proof: snapshot.device.proof,
         body: { expectedVersion: draft.expectedVersion, envelope: draft.envelope },
       });

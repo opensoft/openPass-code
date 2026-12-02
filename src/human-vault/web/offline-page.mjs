@@ -274,27 +274,30 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   byId(focusId).focus();
 }
 
-async function onlineSnapshot(cached, online, vaultKey, device, active) {
+async function refreshDevice(online, device) {
+  if (device) {
+    if (!await checkOfflineDevice(online.vault.id, device)) throw new DeviceRemovedError();
+    return device;
+  }
+  try {
+    return await enrollOfflineDevice(online);
+  } catch (error) {
+    if (error instanceof OfflineRequestError && error.status === 409) {
+      throw new AccessError("Remove a trusted browser before enrolling another.");
+    }
+    throw error;
+  }
+}
+
+async function onlineSnapshot(cached, online, vaultKey, existingDevice, active) {
   if (!online?.vault || (cached && !sameVaultId(cached.vault, online.vault))) {
     throw new AccessError("Sign in to the same online vault to continue.");
   }
-  const rows = await readOfflineRows(online.vault.id, vaultKey);
+  const { id, key: { salt, wrapped } } = online.vault;
+  const rows = await readOfflineRows(id, vaultKey);
   if (!active()) return null;
 
-  const { id, key: { salt, wrapped } } = online.vault;
-  if (device) {
-    if (!await checkOfflineDevice(id, device)) throw new DeviceRemovedError();
-  } else {
-    if (!active()) return null;
-    try {
-      device = await enrollOfflineDevice(online);
-    } catch (error) {
-      if (error instanceof OfflineRequestError && error.status === 409) {
-        throw new AccessError("Remove a trusted browser before enrolling another.");
-      }
-      throw error;
-    }
-  }
+  const device = await refreshDevice(online, existingDevice);
   // Retain an enrollment whose request completed even if the current view locked while waiting.
   // A closed view must not renew offline access, but the owner can unlock it again when connected.
   const snapshot = {

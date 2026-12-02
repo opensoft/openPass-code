@@ -353,13 +353,14 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
     return null;
   }
 
-  function updateTrashState(vault: string, item: string, deleting: boolean, restoring: boolean, now: number) {
-    if (deleting) {
+  function updateTrashState(vault: string, item: string, nextEnvelope: ItemEnvelope | null,
+    previousEnvelope: unknown, now: number) {
+    if (nextEnvelope === null) {
       db.prepare(`
         INSERT INTO item_lifecycle (vault, item, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(vault, item) DO UPDATE SET archived = 0, expires_at = excluded.expires_at
       `).run(vault, item, now + trashRetentionMs);
-    } else if (restoring) {
+    } else if (previousEnvelope === null) {
       db.prepare("DELETE FROM item_lifecycle WHERE vault = ? AND item = ?").run(vault, item);
     }
   }
@@ -396,7 +397,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
       db.prepare("INSERT INTO revisions VALUES (?, ?, ?, ?)")
         .run(vault, item, version + 1, ciphertext);
       if (attachment) insertAttachment(vault, item, version + 1, attachment);
-      updateTrashState(vault, item, envelope === null, restoring, now);
+      updateTrashState(vault, item, envelope, current?.envelope, now);
       audit(actor, request, "write_version", 201, item);
       return version + 1;
     });

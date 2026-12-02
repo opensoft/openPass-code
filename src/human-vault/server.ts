@@ -299,28 +299,30 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, { id: vault, key });
   }
 
-  async function serveOfflineDevices(request: IncomingMessage, response: ServerResponse, vault: string,
-    device: string | undefined, access: AuthorizedSession, audit: RequestAudit) {
+  async function serveOfflineDevices(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
     const { actor } = access.session;
-    if (device === undefined && request.method === "GET") {
-      audit.action = "list_offline_devices";
-      return sendJson(response, 200, db.listOfflineDevices(actor, vault));
+    const vault = uuid(request.headers["x-openpass-vault"]);
+    switch (request.method + " " + path) {
+      case "GET /v1/offline-devices":
+        audit.action = "list_offline_devices";
+        return sendJson(response, 200, db.listOfflineDevices(actor, vault));
+      case "POST /v1/offline-devices":
+        audit.action = "enroll_offline_device";
+        await readWrite(request, access, [], 32);
+        return sendJson(response, 201, db.enrollOfflineDevice(actor, vault, audit.requestId));
+      case "GET /v1/offline-devices/current":
+        audit.action = "check_offline_device";
+        return sendJson(response, 200, db.checkOfflineDevice(actor, vault, offlineDeviceProof(request)));
+      case "POST /v1/offline-devices/remove": {
+        audit.action = "remove_offline_device";
+        const { device } = await readWrite(request, access, ["device"], 128);
+        db.removeOfflineDevice(actor, vault, uuid(device), audit.requestId);
+        return sendJson(response, 200, {});
+      }
+      default:
+        throw new Problem(400);
     }
-    if (device === undefined && request.method === "POST") {
-      audit.action = "enroll_offline_device";
-      await readWrite(request, access, [], 32);
-      return sendJson(response, 201, db.enrollOfflineDevice(actor, vault, audit.requestId));
-    }
-    if (device === "current" && request.method === "GET") {
-      audit.action = "check_offline_device";
-      return sendJson(response, 200, db.checkOfflineDevice(actor, vault, offlineDeviceProof(request)));
-    }
-    if (device !== undefined && request.method === "DELETE") {
-      audit.action = "remove_offline_device";
-      db.removeOfflineDevice(actor, vault, uuid(device), audit.requestId);
-      return sendJson(response, 200, {});
-    }
-    throw new Problem(400);
   }
 
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
@@ -329,8 +331,9 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
-    const devices = /^\/v1\/vault\/([^/]+)\/devices(?:\/([^/]+))?$/.exec(path);
-    if (devices) return serveOfflineDevices(request, response, uuid(devices[1]), devices[2], access, audit);
+    if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
+      return serveOfflineDevices(request, response, path, access, audit);
+    }
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;
