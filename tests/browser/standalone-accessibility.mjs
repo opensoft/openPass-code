@@ -207,35 +207,41 @@ async function verifyFill(context, loginOrigin) {
 }
 
 
+
+function assertFields(value, fields) {
+  assert.equal(Object.keys(value).length, fields.length);
+  assert.ok(fields.every(field => Object.hasOwn(value, field)), "expected only " + fields.join(", "));
+}
+
 function assertSealedField(field) {
-  assert.deepEqual(Object.keys(field).sort(), ["data", "iv"]);
+  assertFields(field, ["data", "iv"]);
   assert.ok(/^[A-Za-z0-9_-]+$/.test(field.data), "envelope data should use base64url");
   assert.equal(Buffer.from(field.iv, "base64url").length, 12);
 }
 
 async function verifyOfflineStorage(page, sensitiveValues) {
   const { snapshot, browsingStorage, cachedPaths } = await page.evaluate(async () => {
-    const { readOffline } = await import("/assets/offline-cache.mjs");
-    const cachedPaths = [];
-    for (const cacheName of await caches.keys()) {
-      const cache = await caches.open(cacheName);
-      cachedPaths.push(...(await cache.keys()).map(request => new URL(request.url).pathname));
-    }
+    const { readOffline } = await import("../assets/offline-cache.mjs");
+    const cacheNames = await caches.keys();
+    const entries = await Promise.all(cacheNames.map(async name => {
+      const cache = await caches.open(name);
+      return cache.keys();
+    }));
     return {
       snapshot: await readOffline(),
       browsingStorage: [Object.entries(localStorage), Object.entries(sessionStorage)],
-      cachedPaths,
+      cachedPaths: entries.flat().map(request => new URL(request.url).pathname),
     };
   });
-  assert.deepEqual(Object.keys(snapshot).sort(), ["checkedAt", "drafts", "rows", "vault"]);
-  assert.deepEqual(Object.keys(snapshot.vault).sort(), ["id", "key"]);
-  assert.deepEqual(Object.keys(snapshot.vault.key).sort(), ["salt", "wrapped"]);
+  assertFields(snapshot, ["checkedAt", "drafts", "rows", "vault"]);
+  assertFields(snapshot.vault, ["id", "key"]);
+  assertFields(snapshot.vault.key, ["salt", "wrapped"]);
   assertSealedField(snapshot.vault.key.wrapped);
   assert.equal(Buffer.from(snapshot.vault.key.wrapped.data, "base64url").length, 48);
   assert.equal(snapshot.rows.length, 1);
   assert.equal(snapshot.drafts.length, 1);
   for (const item of [...snapshot.rows, ...snapshot.drafts]) {
-    assert.deepEqual(Object.keys(item.envelope).sort(), ["secret", "summary"]);
+    assertFields(item.envelope, ["secret", "summary"]);
     assertSealedField(item.envelope.summary);
     assertSealedField(item.envelope.secret);
   }
