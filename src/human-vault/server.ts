@@ -82,6 +82,13 @@ function encoded(value: unknown, min: number, max = min): string {
   return value;
 }
 
+function offlineDeviceProof(request: IncomingMessage) {
+  const proof = request.headers["x-openpass-device"];
+  if (typeof proof !== "string" || proof.length !== 43 || !codePattern.test(proof) ||
+      Buffer.from(proof, "base64url").toString("base64url") !== proof) throw new Problem(403);
+  return proof;
+}
+
 function envelope(value: unknown, min: number, max = min): Envelope {
   if (!value || typeof value !== "object" || Object.keys(value).length !== 2 ||
     !Object.hasOwn(value, "iv") || !Object.hasOwn(value, "data")) throw new Problem(400);
@@ -244,8 +251,8 @@ export function createVaultServer(options: VaultServerOptions) {
         expectedVersion < 0 || expectedVersion > maxItemVersion) throw new Problem(400);
     const { sealed, attachment } = itemContent(body.envelope);
 
-    const offline = request.headers["x-openpass-write"] === "offline";
-    const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId, offline);
+    const proof = request.headers["x-openpass-write"] === "offline" ? offlineDeviceProof(request) : undefined;
+    const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId, proof);
     return sendJson(response, 201, { version });
   }
 
@@ -292,12 +299,41 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, { id: vault, key });
   }
 
+  async function serveOfflineDevices(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    const vault = uuid(request.headers["x-openpass-vault"]);
+    switch (request.method + " " + path) {
+      case "GET /v1/offline-devices":
+        audit.action = "list_offline_devices";
+        return sendJson(response, 200, db.listOfflineDevices(actor, vault));
+      case "POST /v1/offline-devices":
+        audit.action = "enroll_offline_device";
+        await readWrite(request, access, [], 32);
+        return sendJson(response, 201, db.enrollOfflineDevice(actor, vault, audit.requestId));
+      case "GET /v1/offline-devices/current":
+        audit.action = "check_offline_device";
+        return sendJson(response, 200, db.checkOfflineDevice(actor, vault, offlineDeviceProof(request)));
+      case "POST /v1/offline-devices/remove": {
+        audit.action = "remove_offline_device";
+        const { device } = await readWrite(request, access, ["device"], 128);
+        db.removeOfflineDevice(actor, vault, uuid(device), audit.requestId);
+        return sendJson(response, 200, {});
+      }
+      default:
+        throw new Problem(400);
+    }
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
+      return serveOfflineDevices(request, response, path, access, audit);
+    }
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;

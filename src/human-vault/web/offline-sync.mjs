@@ -8,14 +8,18 @@ export class OfflineRequestError extends Error {
   }
 }
 
-async function request(path, { body, csrf } = {}) {
+async function request(path, { method = "GET", body, csrf, proof, vault } = {}) {
+  const headers = new Headers();
+  if (vault) headers.set("x-openpass-vault", vault);
+  if (body !== undefined) headers.set("content-type", "application/json");
+  if (csrf) headers.set("x-csrf-token", csrf);
+  if (proof) headers.set("x-openpass-device", proof);
+  if (method === "PUT") headers.set("x-openpass-write", "offline");
   let response;
   try {
     response = await fetch(path, {
-      cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(5000),
-      ...(body && { method: "PUT", body: JSON.stringify(body), headers: {
-        "content-type": "application/json", "x-csrf-token": csrf, "x-openpass-write": "offline",
-      } }),
+      cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(5000), method, headers,
+      ...(body !== undefined && { body: JSON.stringify(body) }),
     });
   } catch (cause) {
     throw new OfflineRequestError(null, { cause });
@@ -35,7 +39,38 @@ export async function checkConnection() {
   return { csrf: session.csrf, vault: await request("/v1/vault") };
 }
 
-const itemsPath = vault => "/v1/vault/" + vault + "/items";
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+function requireId(id) {
+  if (typeof id !== "string" || id.length !== 36 || !uuidPattern.test(id)) throw new OfflineRequestError(400);
+  return id;
+}
+
+export function listOfflineDevices(vault) {
+  return request("/v1/offline-devices", { vault: requireId(vault) });
+}
+
+export function enrollOfflineDevice({ csrf, vault }) {
+  return request("/v1/offline-devices", { method: "POST", csrf, vault: requireId(vault.id), body: {} });
+}
+
+export function removeOfflineDevice({ csrf, vault }, device) {
+  return request("/v1/offline-devices/remove", {
+    method: "POST", csrf, vault: requireId(vault.id), body: { device: requireId(device) },
+  });
+}
+
+export async function checkOfflineDevice(vault, device) {
+  if (!device?.proof) return false;
+  try {
+    const current = await request("/v1/offline-devices/current", { vault: requireId(vault), proof: device.proof });
+    return current.id === device.id;
+  } catch (error) {
+    if (error instanceof OfflineRequestError && error.status === 403) return false;
+    throw error;
+  }
+}
+
+const itemsPath = vault => "/v1/vault/" + encodeURIComponent(requireId(vault)) + "/items";
 
 export async function readOfflineRows(vault, key) {
   const rows = await request(itemsPath(vault));
@@ -51,7 +86,7 @@ export async function sealDraft(key, vault, id, expectedVersion, record) {
 export const draftVersion = draft => ({ version: draft.expectedVersion + 1, envelope: draft.envelope });
 
 export async function synchronizeDrafts(snapshot, connection, save, active) {
-  if (connection?.vault?.id !== snapshot.vault.id) throw new OfflineRequestError(403);
+  if (connection?.vault?.id !== snapshot.vault.id || !snapshot.device?.proof) throw new OfflineRequestError(403);
   const { csrf, vault: { id: vault } } = connection;
   for (const draft of [...snapshot.drafts]) {
     if (!active()) return;
@@ -61,8 +96,9 @@ export async function synchronizeDrafts(snapshot, connection, save, active) {
     await save(snapshot);
     if (!active()) return;
     try {
-      const { version } = await request(itemsPath(vault) + "/" + draft.id, {
-        csrf, body: { expectedVersion: draft.expectedVersion, envelope: draft.envelope },
+      const { version } = await request(itemsPath(vault) + "/" + encodeURIComponent(requireId(draft.id)), {
+        method: "PUT", csrf, proof: snapshot.device.proof,
+        body: { expectedVersion: draft.expectedVersion, envelope: draft.envelope },
       });
       if (version !== draft.expectedVersion + 1) throw new Error("Unexpected synchronized revision");
 

@@ -44,7 +44,8 @@ export async function suspendOfflineUnlock() {
 }
 
 export function canUnlockOffline(snapshot, now = Date.now()) {
-  return Number.isSafeInteger(snapshot?.checkedAt) && now >= snapshot.checkedAt &&
+  return Boolean(snapshot?.device?.id && snapshot.device.proof) &&
+    Number.isSafeInteger(snapshot.checkedAt) && now >= snapshot.checkedAt &&
     now - snapshot.checkedAt < offlineWindowMs;
 }
 

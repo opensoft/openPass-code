@@ -117,11 +117,12 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(session.status, 200);
     const { csrf } = await session.json() as { csrf: string };
     return {
-      get: (target: string) => send(target, { headers: { Cookie: credentials } }),
-      write: (target: string, method: string, value?: object, requestOrigin = origin) =>
+      get: (target: string, extraHeaders?: Record<string, string>) =>
+        send(target, { headers: { Cookie: credentials, ...extraHeaders } }),
+      write: (target: string, method: string, value?: object, requestOrigin = origin, extraHeaders?: Record<string, string>) =>
         send(target, { method, headers: {
           Cookie: credentials, "x-csrf-token": csrf, Origin: requestOrigin,
-          ...(value && { "Content-Type": "application/json" }),
+          ...(value && { "Content-Type": "application/json" }), ...extraHeaders,
         }, body: value ? JSON.stringify(value) : undefined }),
     };
   }
@@ -194,6 +195,48 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.equal(restored[0]!.id, item);
   assert.equal(restored[0]!.version, 4);
   assert.equal(await openPassword(reopened, vault, item, restored[0]!), password);
+
+  await t.test("offline browser enrollment is scoped and a removed proof cannot refresh or sync", async () => {
+    const devices = "/v1/offline-devices";
+    const current = devices + "/current";
+    const remove = devices + "/remove";
+    const scope = { "x-openpass-vault": vault };
+    const foreign = await signIn("foreign-owner");
+    assert.equal((await send(devices)).status, 401);
+    assert.equal((await signedIn.get(devices)).status, 400);
+    assert.equal((await signedIn.write(devices, "POST", {}, "https://wrong.invalid", scope)).status, 403);
+    assert.equal((await foreign.write(devices, "POST", {}, origin, scope)).status, 403);
+    assert.deepEqual(await (await signedIn.get(devices, scope)).json(), []);
+    async function enroll() {
+      const response = await signedIn.write(devices, "POST", {}, origin, scope);
+      assert.equal(response.status, 201);
+      return await response.json() as { id: string; proof: string; enrolledAt: number };
+    }
+    const [retire, keep] = await Promise.all([enroll(), enroll()]);
+    assert.notEqual(retire.id, keep.id);
+    assert.notEqual(retire.proof, keep.proof);
+    const headers = { ...scope, "x-openpass-device": retire.proof };
+    const syncHeaders = { "x-openpass-device": retire.proof, "x-openpass-write": "offline" };
+    const replay = { expectedVersion: 0, envelope: first };
+    const registry = await (await signedIn.get(devices, scope)).json() as Array<{ id: string; enrolledAt: number }>;
+    assert.deepEqual(registry.find(device => device.id === retire.id), { id: retire.id, enrolledAt: retire.enrolledAt });
+    assert.equal((await foreign.get(devices, scope)).status, 403);
+    assert.equal((await foreign.get(current, headers)).status, 403);
+    assert.equal((await signedIn.get(current, { ...scope, "x-openpass-device": retire.id })).status, 403);
+    assert.equal((await signedIn.write(itemPath, "PUT", replay, origin, { "x-openpass-write": "offline" })).status, 403);
+    assert.deepEqual(await (await signedIn.get(current, headers)).json(), { id: retire.id });
+    assert.deepEqual(await (await signedIn.write(itemPath, "PUT", replay, origin, syncHeaders)).json(), { version: 1 });
+    const target = { device: retire.id };
+    assert.equal((await foreign.write(remove, "POST", target, origin, scope)).status, 403);
+    assert.equal((await signedIn.write(remove, "POST", target, "https://wrong.invalid", scope)).status, 403);
+    assert.equal((await signedIn.write(remove, "POST", target, origin, scope)).status, 200);
+    assert.equal((await signedIn.write(remove, "POST", target, origin, scope)).status, 200);
+    assert.equal((await signedIn.get(current, headers)).status, 403);
+    assert.equal((await signedIn.write(itemPath, "PUT", replay, origin, syncHeaders)).status, 403);
+    assert.deepEqual(await (await signedIn.get(current, { ...scope, "x-openpass-device": keep.proof })).json(), { id: keep.id });
+    assert.equal((await signedIn.get(itemPath)).status, 200, "regular online access still uses the owner session");
+    assert.equal((await readFile(path + "-wal")).includes(Buffer.from(keep.proof)), false);
+  });
 
   const typedItems: VaultItem[] = [
     {
