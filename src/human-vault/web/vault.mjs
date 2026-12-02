@@ -158,10 +158,12 @@ function currentFilters() {
 
 function renderTags(selectedTag = byId("tag-filter").value) {
   const select = byId("tag-filter");
+  const mode = byId("view-filter").value;
+  const scoped = entries.filter(entry => entry.summary && Boolean(entry.archived) === (mode === "archive"));
   select.replaceChildren(new Option("All tags", ""),
-    ...availableTags(entries, selectedTag).map(name => new Option(name, name)));
+    ...availableTags(scoped, selectedTag).map(name => new Option(name, name)));
   select.value = selectedTag;
-  select.disabled = byId("view-filter").value === "trash";
+  select.disabled = mode === "trash";
 }
 
 function renderCollections(selectedName = "") {
@@ -198,7 +200,13 @@ async function saveCollections(active, next, selectedName) {
 }
 
 function renderList() {
-  const matching = filterEntries(entries, currentFilters());
+  const filters = currentFilters();
+  if (selected?.archived && filters.mode !== "archive" && !editing) {
+    selected = undefined;
+    concealDetail();
+    renderCheckout();
+  }
+  const matching = filterEntries(entries, filters);
   const buttons = [];
   for (const entry of matching) {
     const title = entry.summary?.title ?? "Deleted item";
@@ -246,9 +254,17 @@ function renderCheckout() {
   context.hidden = !checkout;
   context.textContent = checkout ? "Select an address or card to fill on " + checkout.origin : "";
   const kind = selected?.summary?.type;
-  const compatible = kind && Array.isArray(checkout?.fields?.[kind]) && checkout.fields[kind].length > 0;
+  const compatible = !selected?.archived && kind &&
+    Array.isArray(checkout?.fields?.[kind]) && checkout.fields[kind].length > 0;
   byId("checkout-fill").hidden = !compatible;
   if (compatible) byId("checkout-fill").textContent = "Fill " + itemTypes[kind].label.toLowerCase();
+}
+
+function lifecycleStatus(entry) {
+  if (entry.archived) return "Archived.";
+  if (entry.summary) return "";
+  if (!entry.trashExpiresAt) return "In trash.";
+  return "In trash. Restore by " + new Date(entry.trashExpiresAt).toLocaleString() + ".";
 }
 
 function select(entry) {
@@ -258,7 +274,7 @@ function select(entry) {
   const summary = entry.summary;
   byId("detail").hidden = false;
   byId("item-title").textContent = summary?.title ?? "Deleted item";
-  byId("item-status").textContent = summary ? "" : "In trash. Choose a version to restore.";
+  byId("item-status").textContent = lifecycleStatus(entry);
   if (summary) {
     const { label, visible } = itemTypes[summary.type];
     byId("metadata").replaceChildren(...describe([
@@ -268,6 +284,8 @@ function select(entry) {
   }
   for (const id of ["metadata", "show", "edit", "remove"]) byId(id).hidden = !summary;
   byId("attachment-download").hidden = !entry.hasAttachment;
+  byId("archive-item").hidden = !summary || Boolean(entry.archived);
+  byId("restore-item").hidden = Boolean(summary && !entry.archived);
   renderCheckout();
   renderList();
 }
@@ -628,16 +646,27 @@ byId("show").onclick = run(async active => {
 }, "Could not reveal the protected fields.");
 
 byId("remove").onclick = run(async active => {
-  if (selected?.envelope && window.confirm("Move this item to trash?")) {
+  if (selected?.envelope && window.confirm("Move this item to trash? It can be restored for 30 days.")) {
     await write(active, selected.id, selected.version, null);
   }
 }, "Could not move this item to trash.");
 
 byId("checkout-fill").onclick = run(async active => {
-  if (!checkout || !selected?.envelope) return;
+  if (!checkout || !selected?.envelope || selected.archived) return;
   const request = checkout;
-  const kind = selected.summary.type;
-  const secret = await openItemSecret(key, vault.id, selected.id, selected, kind);
+  const { id, version, summary: { type: kind } } = selected;
+  const rows = await api(itemPath());
+  if (!active()) return;
+  const current = rows.find(row => row.id === id);
+  if (!current?.envelope || current.version !== version || current.archived) {
+    selected = undefined;
+    concealDetail();
+    renderCheckout();
+    await reload(active);
+    if (active()) status("The checkout item changed or is no longer active. Select an active item to continue.");
+    return;
+  }
+  const secret = await openItemSecret(key, vault.id, id, current, kind);
   if (!active()) return;
   checkout = undefined;
   renderCheckout();
@@ -646,6 +675,44 @@ byId("checkout-fill").onclick = run(async active => {
     ? "Filled the approved fields on " + request.origin + "."
     : "The checkout request is unavailable or the form changed. Start again from the original tab.");
 }, "Could not fill the selected page. Start again from the original tab.");
+
+async function setArchived(active, item, archived) {
+  await api(itemPath(item.id) + "/archive", {
+    method: "PUT", payload: { expectedVersion: item.version, archived },
+  });
+  if (!active()) return;
+  selected = undefined;
+  concealDetail();
+  renderCheckout();
+  await reload(active);
+  if (active()) status(archived ? "Item archived." : "Item restored from archive.");
+}
+
+async function restoreRevision(active, item, revision) {
+  const summary = await openItemSummary(key, vault.id, item.id, revision);
+  if (!active()) return;
+  const secret = await openItemSecret(key, vault.id, item.id, revision, summary.type);
+  if (active()) await write(active, item.id, item.version, { summary, secret },
+    revision.hasAttachment ? revision : undefined);
+}
+
+byId("archive-item").onclick = run(async active => {
+  if (selected?.envelope) await setArchived(active, selected, true);
+}, "Could not archive this item.");
+
+byId("restore-item").onclick = run(async active => {
+  const item = selected;
+  if (!item) return;
+  if (item.archived) {
+    await setArchived(active, item, false);
+    return;
+  }
+  if (item.envelope) return;
+  const revisions = await api(itemPath(item.id));
+  if (!active()) return;
+  const latest = revisions.find(revision => revision.envelope);
+  if (latest) await restoreRevision(active, item, latest);
+}, "Could not restore this item. Refresh the vault to check whether its trash window expired.");
 
 byId("attachment-download").onclick = run(async active => {
   if (selected?.hasAttachment) await downloadRevisionAttachment(active, selected.id, selected.version);
@@ -667,13 +734,7 @@ byId("history-button").onclick = run(async active => {
       const restore = document.createElement("button");
       restore.type = "button";
       restore.textContent = "Restore version " + revision.version;
-      restore.onclick = run(async visible => {
-        const summary = await openItemSummary(key, vault.id, item.id, revision);
-        if (!visible()) return;
-        const secret = await openItemSecret(key, vault.id, item.id, revision, summary.type);
-        if (visible()) await write(visible, item.id, item.version, { summary, secret },
-          revision.hasAttachment ? revision : undefined);
-      }, "Could not restore this version.");
+      restore.onclick = run(visible => restoreRevision(visible, item, revision), "Could not restore this version.");
       li.append(restore);
     }
     if (revision.hasAttachment) {

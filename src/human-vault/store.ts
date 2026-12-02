@@ -31,7 +31,12 @@ export interface Revision {
 export const maxAttachmentCiphertext = 1024 * 1024 + 2 + 255 + 16;
 export const maxRetainedAttachments = 16 * 1024 * 1024;
 
-export function openHumanVault(path: string) {
+export const trashRetentionMs = 30 * 24 * 60 * 60 * 1000;
+const normalRevisionLimit = 100;
+// A tombstone at the normal limit still has one reserved restoration revision.
+export const maxItemVersion = normalRevisionLimit + 1;
+
+export function openHumanVault(path: string, clock: () => number = Date.now) {
   const db = new DatabaseSync(path);
   try {
     db.exec(`
@@ -54,11 +59,19 @@ export function openHumanVault(path: string) {
       CREATE TABLE IF NOT EXISTS collections (
         vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS item_lifecycle (
+        vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, purged INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (vault, item)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS item_lifecycle_due
+        ON item_lifecycle (vault, expires_at) WHERE purged = 0 AND expires_at IS NOT NULL;
       CREATE TABLE IF NOT EXISTS vault_audit (
         request TEXT PRIMARY KEY, at TEXT NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL,
         subject TEXT NOT NULL, item TEXT, action TEXT NOT NULL, status INTEGER NOT NULL
       ) STRICT;
     `);
+    initializeTrash();
   } catch (error) {
     db.close();
     throw error;
@@ -129,11 +142,77 @@ export function openHumanVault(path: string) {
     });
   }
 
-  function latest(actor: Actor, vault: string) {
+  function initializeTrash() {
+    const now = clock();
+    atomic(() => {
+      // Legacy trash revisions have no deletion timestamp. Start their window at migration.
+      db.prepare(`
+        INSERT OR IGNORE INTO item_lifecycle (vault, item, expires_at)
+        SELECT vault, item, ? FROM revisions
+        WHERE envelope IS NULL AND (vault, item, version) IN (
+          SELECT vault, item, MAX(version) FROM revisions GROUP BY vault, item
+        )
+      `).run(now + trashRetentionMs);
+      const due = db.prepare("SELECT DISTINCT vault FROM item_lifecycle WHERE purged = 0 AND expires_at <= ?").all(now);
+      for (const { vault } of due) purgeExpired(String(vault), now);
+    });
+  }
+
+  function purgeExpired(vault: string, now: number) {
+    const expired = db.prepare(`
+      UPDATE item_lifecycle SET purged = 1, archived = 0
+      WHERE vault = ? AND purged = 0 AND expires_at <= ? RETURNING item
+    `).all(vault, now);
+    if (!expired.length) return;
+    const attachments = db.prepare("DELETE FROM attachments WHERE vault = ? AND item = ?");
+    const revisions = db.prepare("DELETE FROM revisions WHERE vault = ? AND item = ?");
+    for (const row of expired) {
+      const item = String(row.item);
+      attachments.run(vault, item);
+      revisions.run(vault, item);
+    }
+  }
+
+  function prepareItems(actor: Actor, vault: string) {
     requireVault(actor, vault);
+    const now = clock();
+    const due = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND purged = 0 AND expires_at <= ? LIMIT 1")
+      .get(vault, now);
+    if (due) atomic(() => purgeExpired(vault, now));
+    return now;
+  }
+
+  function currentRevision(vault: string, item: string) {
+    return db.prepare(`
+      SELECT version, envelope FROM revisions WHERE vault = ? AND item = ? ORDER BY version DESC LIMIT 1
+    `).get(vault, item);
+  }
+
+  function setArchive(actor: Actor, vault: string, item: string, expectedVersion: number, archived: boolean, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const current = currentRevision(vault, item);
+      if (!current || current.envelope === null) throw new Problem(403);
+      if (current.version !== expectedVersion) throw new Problem(409);
+      if (archived) {
+        db.prepare(`
+          INSERT INTO item_lifecycle (vault, item, archived) VALUES (?, ?, 1)
+          ON CONFLICT(vault, item) DO UPDATE SET archived = 1
+        `).run(vault, item);
+      } else {
+        db.prepare("DELETE FROM item_lifecycle WHERE vault = ? AND item = ?").run(vault, item);
+      }
+      audit(actor, request, archived ? "archive_item" : "unarchive_item", 200, item);
+    });
+  }
+
+  function latest(actor: Actor, vault: string) {
+    prepareItems(actor, vault);
     const rows = db.prepare(`
-      SELECT r.item, r.version, r.envelope, a.version IS NOT NULL AS has_attachment
-      FROM revisions r LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
+      SELECT r.item, r.version, r.envelope, a.version IS NOT NULL AS has_attachment, l.archived, l.expires_at
+      FROM revisions r
+      LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
+      LEFT JOIN item_lifecycle l ON l.vault = r.vault AND l.item = r.item
       WHERE r.vault = ? AND (r.item, r.version) IN (
         SELECT item, MAX(version) FROM revisions WHERE vault = ? GROUP BY item
       ) ORDER BY r.item
@@ -141,12 +220,14 @@ export function openHumanVault(path: string) {
     return rows.map(row => ({
       id: String(row.item), version: Number(row.version),
       envelope: row.envelope === null ? null : JSON.parse(String(row.envelope)) as ItemEnvelope,
+      ...(row.archived === 1 && row.envelope !== null && { archived: true as const }),
+      ...(typeof row.expires_at === "number" && { trashExpiresAt: row.expires_at }),
       ...(row.has_attachment && { hasAttachment: true as const }),
     }));
   }
 
   function history(actor: Actor, vault: string, item: string): Revision[] {
-    requireVault(actor, vault);
+    prepareItems(actor, vault);
     const rows = db.prepare(`
       SELECT r.version, r.envelope, a.version IS NOT NULL AS has_attachment
       FROM revisions r LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
@@ -161,7 +242,7 @@ export function openHumanVault(path: string) {
   }
 
   function readAttachment(actor: Actor, vault: string, item: string, version: number): Envelope {
-    requireVault(actor, vault);
+    prepareItems(actor, vault);
     const row = db.prepare("SELECT iv, data FROM attachments WHERE vault = ? AND item = ? AND version = ?")
       .get(vault, item, version) as { iv: string; data: Uint8Array } | undefined;
     if (!row) throw new Problem(403);
@@ -180,15 +261,16 @@ export function openHumanVault(path: string) {
   function put(actor: Actor, vault: string, item: string, expectedVersion: number,
     envelope: ItemEnvelope | null, attachment: Envelope | undefined, request: string) {
     if (envelope === null && attachment) throw new Problem(400);
+    const now = prepareItems(actor, vault);
     return atomic(() => {
-      requireVault(actor, vault);
-      const current = db.prepare(`
-        SELECT r.version, r.envelope, a.version IS NOT NULL AS has_attachment
-      FROM revisions r LEFT JOIN attachments a ON a.vault = r.vault AND a.item = r.item AND a.version = r.version
-      WHERE r.vault = ? AND r.item = ? ORDER BY r.version DESC LIMIT 1
-      `).get(vault, item);
+      const current = currentRevision(vault, item);
+      const expired = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND purged = 1")
+        .get(vault, item);
+      if (expired) throw new Problem(403);
       const version = Number(current?.version ?? 0);
-      if (version !== expectedVersion || version >= 100 || envelope === null && (!current || current.envelope === null)) {
+      const restoring = current?.envelope === null && envelope !== null;
+      const limit = restoring ? maxItemVersion : normalRevisionLimit;
+      if (version !== expectedVersion || version >= limit || envelope === null && (!current || current.envelope === null)) {
         throw new Problem(409);
       }
       if (version === 0 && Number(db.prepare("SELECT COUNT(DISTINCT item) AS total FROM revisions WHERE vault = ?")
@@ -196,10 +278,18 @@ export function openHumanVault(path: string) {
       db.prepare("INSERT INTO revisions VALUES (?, ?, ?, ?)")
         .run(vault, item, version + 1, envelope === null ? null : JSON.stringify(envelope));
       if (attachment) insertAttachment(vault, item, version + 1, attachment);
+      if (envelope === null) {
+        db.prepare(`
+          INSERT INTO item_lifecycle (vault, item, expires_at) VALUES (?, ?, ?)
+          ON CONFLICT(vault, item) DO UPDATE SET expires_at = excluded.expires_at
+        `).run(vault, item, now + trashRetentionMs);
+      } else if (current?.envelope === null) {
+        db.prepare("DELETE FROM item_lifecycle WHERE vault = ? AND item = ?").run(vault, item);
+      }
       audit(actor, request, "write_version", 201, item);
       return version + 1;
     });
   }
 
-  return { getVault, createVault, readCollections, writeCollections, latest, history, readAttachment, put, audit, close: () => db.close() };
+  return { getVault, createVault, readCollections, writeCollections, latest, history, readAttachment, setArchive, put, audit, close: () => db.close() };
 }

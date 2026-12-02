@@ -9,7 +9,7 @@ import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "..
 import { Problem } from "../api/problems.ts";
 import { createOperatorOidc } from "../auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
-import { maxAttachmentCiphertext, openHumanVault } from "./store.ts";
+import { maxAttachmentCiphertext, maxItemVersion, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope } from "./store.ts";
 
 export interface VaultServerOptions {
@@ -120,7 +120,7 @@ export function createVaultServer(options: VaultServerOptions) {
     return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
   }, { clock, fetch: options.oidcFetch });
 
-  const db = openHumanVault(options.dbPath);
+  const db = openHumanVault(options.dbPath, clock);
 
   async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
     switch (path) {
@@ -210,7 +210,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const body = await readWrite(request, access, ["expectedVersion", "envelope"], maxItemWrite);
     const { expectedVersion } = body;
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
-        expectedVersion < 0 || expectedVersion > 100) throw new Problem(400);
+        expectedVersion < 0 || expectedVersion > maxItemVersion) throw new Problem(400);
     const { sealed, attachment } = itemContent(body.envelope);
     const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId);
     return sendJson(response, 201, { version });
@@ -232,10 +232,24 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, result);
   }
 
+  async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    if (request.method !== "PUT") throw new Problem(400);
+    audit.item = item;
+    const { expectedVersion, archived } = await readWrite(request, access, ["expectedVersion", "archived"], 256);
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 1 || expectedVersion > maxItemVersion || typeof archived !== "boolean") throw new Problem(400);
+    audit.action = archived ? "archive_item" : "unarchive_item";
+    db.setArchive(access.session.actor, vault, item, expectedVersion, archived, audit.requestId);
+    return sendJson(response, 200, {});
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
+    if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;
     switch (request.method + " " + path) {
       case "GET /v1/session":

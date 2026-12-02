@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 type Summary = { type: string; title: string; tags?: string[]; favorite?: boolean };
-type Entry = { id: string; summary: Summary | null };
+type Entry = { id: string; summary: Summary | null; archived?: boolean };
 type Filters = { query: string; tag: string; mode: string };
 
 const { availableTags, checkCollections, filterEntries, tagsFromInput } =
@@ -19,6 +19,8 @@ test("local search combines visible metadata, tag and favorite filters while kee
       username: "Synthetic staff", website: "https://hosting.invalid" }, password: "hidden value" },
     { id: "2", summary: { type: "secure-note", title: "Hosting memo", tags: ["CAFÉ"] }, note: "hidden value" },
     { id: "3", summary: null },
+    { id: "4", archived: true, summary: { type: "login", title: "Retired", tags: ["Café"], favorite: true,
+      username: "Synthetic staff", website: "https://hosting.invalid" } },
   ];
   const all = { query: "", tag: "", mode: "items" };
   const match = (filters: Partial<Filters>) => filterEntries(entries, { ...all, ...filters }).map(entry => entry.id);
@@ -30,6 +32,8 @@ test("local search combines visible metadata, tag and favorite filters while kee
   assert.deepEqual(match({ tag: "CAFÉ" }), ["1", "2"]);
   assert.deepEqual(match({ tag: "café", mode: "favorites" }), ["1"]);
   assert.deepEqual(match({ mode: "trash" }), ["3"]);
+  assert.deepEqual(match({ query: "hosting", mode: "archive", tag: "CAFÉ" }), ["4"]);
+  assert.deepEqual(match({ query: "retired" }), []);
   assert.deepEqual(availableTags(entries, "CAFÉ"), ["CAFÉ", "Personal"]);
 });
 

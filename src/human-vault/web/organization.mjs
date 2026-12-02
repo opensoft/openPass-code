@@ -3,7 +3,7 @@ import { itemTypes } from "./item-types.mjs";
 const tagLimit = 8;
 const tagLength = 32;
 const collectionLimit = 16;
-const modes = new Set(["items", "favorites", "trash"]);
+const modes = new Set(["items", "favorites", "archive", "trash"]);
 
 export class OrganizationError extends Error {}
 
@@ -74,9 +74,10 @@ export function availableTags(entries, selectedTag) {
 export function filterEntries(entries, { query, tag, mode }) {
   const terms = fold(query).trim().split(/\s+/).filter(Boolean);
   const tagKey = fold(tag);
-  return entries.filter(({ summary }) => {
+  return entries.filter(({ summary, archived }) => {
     if (!summary) return mode === "trash" && terms.every(term => "deleted item".includes(term));
-    if (mode === "trash" || (mode === "favorites" && !summary.favorite)) return false;
+    if (mode === "trash" || Boolean(archived) !== (mode === "archive")) return false;
+    if (mode === "favorites" && !summary.favorite) return false;
     const tags = summary.tags ?? [];
     if (tagKey && !tags.some(value => fold(value) === tagKey)) return false;
     const type = itemTypes[summary.type];
