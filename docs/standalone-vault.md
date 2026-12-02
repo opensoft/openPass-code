@@ -35,8 +35,14 @@ Set `OPENPASS_VAULT_CONFIG_FILE` to the absolute configuration path and run `npm
 
 Choose **New item** and an item type. Secure notes store up to 4,000 characters of plain text. An identity stores names, a birth date, email, and phone. A software license stores a license key and can also store the product version, registered email, and download page.
 
-Search matches titles and the visible username and website fields of login records. The item view shows a type and title. Select **Reveal protected fields** to read a note or the protected identity or license fields. In the editor, **Edit protected fields** loads saved values for deliberate editing. Changing the title alone preserves the protected values. Use **Version history** to recover a prior version, including after moving an item to trash.
+The item view shows a type and title. Select **Reveal protected fields** to read a note or the protected identity or license fields. In the editor, **Edit protected fields** loads saved values for deliberate editing. Changing the title alone preserves the protected values. Use **Version history** to recover a prior version, including after moving an item to trash.
 
+
+## Organize and find items
+
+Use **Edit** to add up to eight comma-separated tags or mark an item as a favorite. Use **Show** to switch between active items, favorites, and trash, and **Filter by tag** to narrow active items or favorites further. Search combines words across titles, type labels, tags, and the visible username and website fields of logins. Search runs in the unlocked browser. Protected values such as passwords, notes, one-time code setup keys, recovery codes, and attachment contents stay outside search.
+
+Open **Collections** to save the current search and filters as a named view of this personal vault. Selecting the collection restores its filters. To update or rename it, select it, adjust its filters or name, then choose **Save collection**. Collections persist with the vault. Their names and queries, as well as item tags and favorite flags, stay encrypted on the server. Collections spanning multiple vaults require multi-vault support.
 
 ## Save and download a document or attachment
 
