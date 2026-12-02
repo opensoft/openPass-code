@@ -2,8 +2,8 @@
 import { openItemSecret, openItemSummary, unlockKey } from "./crypto.mjs";
 import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowMs,
   readOffline, removeOffline, saveOffline, suspendOfflineUnlock } from "./offline-cache.mjs";
-import { checkConnection, draftVersion, OfflineRequestError, readOfflineRows,
-  sealDraft, synchronizeDrafts } from "./offline-sync.mjs";
+import { checkConnection, checkOfflineDevice, draftVersion, enrollOfflineDevice, listOfflineDevices,
+  OfflineRequestError, readOfflineRows, removeOfflineDevice, sealDraft, synchronizeDrafts } from "./offline-sync.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 
 const byId = id => document.getElementById(id);
@@ -16,9 +16,12 @@ let selected;
 let epoch = 0;
 let busy = false;
 let deadline;
+let deviceCheck;
+const deviceCheckMs = 30_000;
 const autoLock = createVaultAutoLock(() => startLocked(true, "Offline vault locked after inactivity."));
 
 class AccessError extends Error {}
+class DeviceRemovedError extends Error {}
 
 function clearEditor() {
   selected = undefined;
@@ -36,6 +39,7 @@ function lock() {
   key = undefined;
   profile = undefined;
   clearTimeout(deadline);
+  clearInterval(deviceCheck);
   clearEditor();
   byId("offline-unlock").reset();
   byId("passphrase").removeAttribute("aria-invalid");
@@ -64,9 +68,43 @@ async function suspendOffline() {
   if (await suspendOfflineUnlock()) changes.postMessage("lock");
 }
 
+async function suspendAndLock() {
+  lock();
+  const stopped = epoch;
+  try {
+    await suspendOffline();
+  } finally {
+    if (epoch === stopped) startLocked(true);
+  }
+}
+
+function renderDevices(devices, cached, online) {
+  const list = byId("browser-list");
+  list.replaceChildren();
+  for (const device of devices) {
+    const id = device.id.slice(-8);
+    const description = (device.id === cached?.device?.id ? "This browser" : "Browser") + " " + id;
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Remove " + description.toLowerCase();
+    button.onclick = run(async active => {
+      if (!confirm("Remove " + description.toLowerCase() + " from trusted offline access?")) return;
+      await removeOfflineDevice(online, device.id);
+      if (device.id === cached?.device?.id) await suspendAndLock();
+      else if (active()) startLocked(true);
+    }, "Could not remove that trusted browser.");
+    row.append(description + " · Added " + new Date(device.enrolledAt).toLocaleString() + " ", button);
+    list.append(row);
+  }
+  byId("trusted-browsers").hidden = devices.length === 0;
+}
+
 async function configureLocked(active, lockMessage) {
   byId("offline-unlock").hidden = true;
   byId("sign-in-link").hidden = true;
+  byId("trusted-browsers").hidden = true;
+  byId("browser-list").replaceChildren();
   const cached = await readOffline();
   if (!active()) return;
   byId("forget").hidden = !cached;
@@ -85,10 +123,26 @@ async function configureLocked(active, lockMessage) {
       status("Create your personal vault from the online vault to enable offline access.");
       return;
     }
+    const enrolled = online ? await checkOfflineDevice(online.vault.id, cached?.device) : false;
+    if (!active()) return;
+    const removed = Boolean(online && cached?.device && !enrolled);
+    if (removed) {
+      await suspendOffline();
+      if (!active()) return;
+    }
+    if (online) {
+      const devices = await listOfflineDevices(online.vault.id);
+      if (!active()) return;
+      renderDevices(devices, cached, online);
+    }
     const available = online || canUnlockOffline(cached);
+    const enroll = Boolean(online && !enrolled);
+    const button = byId("unlock");
+    button.dataset.enroll = String(enroll);
+    button.textContent = enroll ? (removed ? "Enroll this browser again" : "Enable offline access") : "Unlock offline vault";
     byId("offline-unlock").hidden = !available;
-    byId("unlock").textContent = cached ? "Unlock offline vault" : "Enable offline access";
-    status(available ? lockMessage : "Connect and sign in to enable or renew offline access.");
+    status(removed ? "This browser was removed from trusted offline access. Enroll it again to use its encrypted local edits."
+      : available ? lockMessage : "Connect and sign in to enable or renew offline access.");
   } catch (error) {
     if (!active()) return;
     if (cached && signInRequired(error)) await suspendOffline();
@@ -125,10 +179,8 @@ function run(operation, failure) {
       await operation(active);
     } catch (error) {
       if (!active()) return;
-      if (signInRequired(error)) {
-        startLocked(true);
-        void suspendOffline().catch(() => {});
-        status("Sign in to the same vault to continue. Local edits are still stored.");
+      if (error instanceof DeviceRemovedError || signInRequired(error)) {
+        await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
       } else {
         status(error instanceof AccessError ? error.message : failure);
       }
@@ -174,6 +226,23 @@ async function loginButton(row, draft, snapshot, vaultKey) {
   return li;
 }
 
+async function checkOpenDevice() {
+  if (!navigator.onLine || !profile) return;
+  const snapshot = profile;
+  const opened = epoch;
+  try {
+    const online = await checkConnection();
+    if (!online || opened !== epoch) return;
+    const authorized = sameVault(snapshot.vault, online.vault) &&
+      await checkOfflineDevice(snapshot.vault.id, snapshot.device);
+    if (!authorized && opened === epoch) await suspendAndLock();
+  } catch (error) {
+    if (opened === epoch && signInRequired(error)) {
+      await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
+    }
+  }
+}
+
 async function showUnlocked(active, snapshot, vaultKey, focusId) {
   requireAccess(snapshot);
   const [saved, local] = await Promise.all([
@@ -182,7 +251,10 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   ]);
   if (!active()) return;
   requireAccess(snapshot);
-  if (!key) autoLock.start();
+  if (!key) {
+    autoLock.start();
+    deviceCheck = setInterval(checkOpenDevice, deviceCheckMs);
+  }
   key = vaultKey;
   profile = snapshot;
   clearEditor();
@@ -200,7 +272,7 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   byId(focusId).focus();
 }
 
-async function onlineSnapshot(cached, online, vaultKey, active) {
+async function onlineSnapshot(cached, online, vaultKey, device, active) {
   if (!online?.vault || (cached && !sameVaultId(cached.vault, online.vault))) {
     throw new AccessError("Sign in to the same online vault to continue.");
   }
@@ -208,7 +280,25 @@ async function onlineSnapshot(cached, online, vaultKey, active) {
   if (!active()) return null;
 
   const { id, key: { salt, wrapped } } = online.vault;
-  const snapshot = { vault: { id, key: { salt, wrapped } }, checkedAt: Date.now(), rows, drafts: cached?.drafts ?? [] };
+  if (device) {
+    if (!await checkOfflineDevice(id, device)) throw new DeviceRemovedError();
+  } else {
+    if (!active()) return null;
+    try {
+      device = await enrollOfflineDevice(online);
+    } catch (error) {
+      if (error instanceof OfflineRequestError && error.status === 409) {
+        throw new AccessError("Remove a trusted browser before enrolling another.");
+      }
+      throw error;
+    }
+  }
+  // Retain an enrollment whose request completed even if the current view locked while waiting.
+  // A closed view must not renew offline access, but the owner can unlock it again when connected.
+  const snapshot = {
+    vault: { id, key: { salt, wrapped } }, device: { id: device.id, proof: device.proof },
+    checkedAt: active() ? Date.now() : null, rows, drafts: cached?.drafts ?? [],
+  };
   await saveOffline(snapshot);
   return snapshot;
 }
@@ -219,6 +309,7 @@ byId("passphrase").oninput = () => byId("passphrase").removeAttribute("aria-inva
 byId("offline-unlock").onsubmit = run(async active => {
   byId("passphrase").removeAttribute("aria-invalid");
   const passphrase = byId("passphrase").value;
+  const allowEnrollment = byId("unlock").dataset.enroll === "true";
   byId("offline-unlock").reset();
   await offlineExclusive(async () => {
     const cached = await readOffline();
@@ -234,6 +325,9 @@ byId("offline-unlock").onsubmit = run(async active => {
       throw new AccessError("Sign in to the same online vault to continue.");
     }
     if (!online) requireAccess(cached);
+    const enrolled = online && await checkOfflineDevice(vault.id, cached?.device);
+    if (!active()) return;
+    if (online && !enrolled && !allowEnrollment) throw new DeviceRemovedError();
 
     let unlocked;
     try {
@@ -248,9 +342,9 @@ byId("offline-unlock").onsubmit = run(async active => {
       return;
     }
     if (!active()) return;
-    if (!cached) await installOfflineShell();
+    if (online) await installOfflineShell();
     if (!active()) return;
-    const snapshot = online ? await onlineSnapshot(cached, online, unlocked, active) : cached;
+    const snapshot = online ? await onlineSnapshot(cached, online, unlocked, enrolled ? cached.device : null, active) : cached;
     if (snapshot && active()) await showUnlocked(active, snapshot, unlocked, "saved-logins");
   });
 }, "Could not unlock the offline vault. Check the passphrase and browser storage.");
@@ -264,7 +358,7 @@ byId("forget").onclick = run(async () => {
 }, "Could not remove the offline copy.");
 
 function requireCurrent(snapshot, expected = profile) {
-  if (!snapshot || !expected || !sameVault(snapshot.vault, expected.vault)) {
+  if (!snapshot || !expected || snapshot.device?.id !== expected.device?.id || !sameVault(snapshot.vault, expected.vault)) {
     throw new AccessError("The offline copy changed. Lock and unlock it before continuing.");
   }
 }
@@ -342,10 +436,11 @@ byId("sync").onclick = run(async active => {
       throw new OfflineRequestError(403);
     }
 
+    if (!await checkOfflineDevice(snapshot.vault.id, snapshot.device)) throw new DeviceRemovedError();
     requireAccess(profile);
     await synchronizeDrafts(snapshot, online, saveOffline, active);
     if (!active()) return;
-    const refreshed = await onlineSnapshot(snapshot, online, vaultKey, active);
+    const refreshed = await onlineSnapshot(snapshot, online, vaultKey, snapshot.device, active);
     if (!active() || !refreshed) return;
     const hasConflicts = refreshed.drafts.some(item => item.conflict);
     await showUnlocked(active, refreshed, vaultKey, hasConflicts ? "local-edits" : "sync");

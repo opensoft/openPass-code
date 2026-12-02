@@ -8,14 +8,17 @@ export class OfflineRequestError extends Error {
   }
 }
 
-async function request(path, { body, csrf } = {}) {
+async function request(path, { method = "GET", body, csrf, proof } = {}) {
+  const headers = new Headers();
+  if (body !== undefined) headers.set("content-type", "application/json");
+  if (csrf) headers.set("x-csrf-token", csrf);
+  if (proof) headers.set("x-openpass-device", proof);
+  if (method === "PUT") headers.set("x-openpass-write", "offline");
   let response;
   try {
     response = await fetch(path, {
-      cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(5000),
-      ...(body && { method: "PUT", body: JSON.stringify(body), headers: {
-        "content-type": "application/json", "x-csrf-token": csrf, "x-openpass-write": "offline",
-      } }),
+      cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(5000), method, headers,
+      ...(body !== undefined && { body: JSON.stringify(body) }),
     });
   } catch (cause) {
     throw new OfflineRequestError(null, { cause });
@@ -35,6 +38,31 @@ export async function checkConnection() {
   return { csrf: session.csrf, vault: await request("/v1/vault") };
 }
 
+const devicesPath = vault => "/v1/vault/" + vault + "/devices";
+
+export function listOfflineDevices(vault) {
+  return request(devicesPath(vault));
+}
+
+export function enrollOfflineDevice({ csrf, vault }) {
+  return request(devicesPath(vault.id), { method: "POST", csrf, body: {} });
+}
+
+export function removeOfflineDevice({ csrf, vault }, device) {
+  return request(devicesPath(vault.id) + "/" + device, { method: "DELETE", csrf });
+}
+
+export async function checkOfflineDevice(vault, device) {
+  if (!device?.proof) return false;
+  try {
+    const current = await request(devicesPath(vault) + "/current", { proof: device.proof });
+    return current.id === device.id;
+  } catch (error) {
+    if (error instanceof OfflineRequestError && error.status === 403) return false;
+    throw error;
+  }
+}
+
 const itemsPath = vault => "/v1/vault/" + vault + "/items";
 
 export async function readOfflineRows(vault, key) {
@@ -51,7 +79,7 @@ export async function sealDraft(key, vault, id, expectedVersion, record) {
 export const draftVersion = draft => ({ version: draft.expectedVersion + 1, envelope: draft.envelope });
 
 export async function synchronizeDrafts(snapshot, connection, save, active) {
-  if (connection?.vault?.id !== snapshot.vault.id) throw new OfflineRequestError(403);
+  if (connection?.vault?.id !== snapshot.vault.id || !snapshot.device?.proof) throw new OfflineRequestError(403);
   const { csrf, vault: { id: vault } } = connection;
   for (const draft of [...snapshot.drafts]) {
     if (!active()) return;
@@ -62,7 +90,8 @@ export async function synchronizeDrafts(snapshot, connection, save, active) {
     if (!active()) return;
     try {
       const { version } = await request(itemsPath(vault) + "/" + draft.id, {
-        csrf, body: { expectedVersion: draft.expectedVersion, envelope: draft.envelope },
+        method: "PUT", csrf, proof: snapshot.device.proof,
+        body: { expectedVersion: draft.expectedVersion, envelope: draft.envelope },
       });
       if (version !== draft.expectedVersion + 1) throw new Error("Unexpected synchronized revision");
 

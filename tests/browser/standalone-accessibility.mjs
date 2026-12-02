@@ -234,7 +234,10 @@ async function verifyOfflineStorage(page, sensitiveValues) {
       cachedPaths: entries.flat().map(request => new URL(request.url).pathname),
     };
   });
-  assertFields(snapshot, ["checkedAt", "drafts", "rows", "vault"]);
+  assertFields(snapshot, ["checkedAt", "device", "drafts", "rows", "vault"]);
+  assertFields(snapshot.device, ["id", "proof"]);
+  assert.equal(Buffer.from(snapshot.device.proof, "base64url").length, 32);
+  assert.equal(JSON.stringify(browsingStorage).includes(snapshot.device.proof), false);
   assertFields(snapshot.vault, ["id", "key"]);
   assertFields(snapshot.vault.key, ["salt", "wrapped"]);
   assertSealedField(snapshot.vault.key.wrapped);
@@ -250,7 +253,7 @@ async function verifyOfflineStorage(page, sensitiveValues) {
   assert.ok(cachedPaths.every(path => path === "/offline/" || path.startsWith("/assets/")));
   const persisted = JSON.stringify({ snapshot, browsingStorage });
   assert.ok(sensitiveValues.every(value => value.length > 0 && !persisted.includes(value)),
-    "browser vault storage should contain only encrypted values and no session credentials");
+    "browser vault storage should contain no plaintext vault values or session credentials");
 }
 
 async function verifyOfflineVault(context) {
@@ -364,6 +367,73 @@ async function verifyRotation(page) {
 }
 
 
+async function readCachedVault(page) {
+  return page.evaluate(async () => {
+    const { readOffline } = await import("../assets/offline-cache.mjs");
+    return readOffline();
+  });
+}
+
+async function verifyTrustedBrowsers(ownerContext, value) {
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const manager = await ownerContext.newPage();
+  try {
+    const isolated = await browser.newContext({ ignoreHTTPSErrors: true });
+    isolated.setDefaultTimeout(8000);
+    const device = await isolated.newPage();
+    await device.goto(origin);
+    await activate(device, device.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(device, false, value);
+    await device.goto(origin + "/offline/");
+    await device.getByRole("button", { name: "Enable offline access" }).waitFor();
+    await expectOldPassphraseRefused(device);
+    assert.equal(await readCachedVault(device), undefined);
+    await unlock(device, false, value);
+    await device.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    const { device: enrolled } = await readCachedVault(device);
+
+    await isolated.setOffline(true);
+    await device.reload();
+    await unlock(device, false, value);
+    await activate(device, device.getByRole("button", { name: "Second profile draft", exact: true }));
+    await enterText(device, device.getByRole("textbox", { name: "Title" }), "Draft before removal");
+    await activate(device, device.getByRole("button", { name: "Save local edit" }));
+    await device.getByRole("button", { name: "Draft before removal · Pending sync" }).waitFor();
+
+    await manager.goto(origin + "/offline/");
+    const remove = manager.getByRole("button", { name: "Remove browser " + enrolled.id.slice(-8), exact: true });
+    await remove.waitFor();
+    await scan(manager, "trusted browser list");
+    manager.once("dialog", dialog => { void dialog.accept(); });
+    await activate(manager, remove);
+    await remove.waitFor({ state: "hidden" });
+    await manager.getByRole("button", { name: /^Remove this browser / }).waitFor();
+    assert.equal((await readCachedVault(device)).device.id, enrolled.id);
+    await device.getByRole("button", { name: "Draft before removal · Pending sync" }).waitFor();
+
+    await isolated.setOffline(false);
+    await device.getByRole("button", { name: "Enroll this browser again" }).waitFor();
+    assert.equal(await device.locator("#unlocked").isVisible(), false);
+    const suspended = await readCachedVault(device);
+    assert.equal(suspended.checkedAt, null);
+    assert.equal(suspended.drafts.length, 1);
+
+    await isolated.setOffline(true);
+    await device.reload();
+    await device.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+    assert.equal(await device.locator("#offline-unlock").isVisible(), false);
+
+    await isolated.setOffline(false);
+    await device.getByRole("button", { name: "Enroll this browser again" }).waitFor();
+    await unlock(device, false, value);
+    assert.notEqual((await readCachedVault(device)).device.id, enrolled.id);
+    await device.getByRole("button", { name: "Draft before removal · Pending sync" }).waitFor();
+  } finally {
+    await manager.close();
+    await browser.close();
+  }
+}
+
 async function verifyIdleLockAndSignOut(context, page, value) {
   const peer = await context.newPage();
   try {
@@ -428,6 +498,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyFill(context, loginOrigin);
     await verifyOfflineVault(context);
     const next = await verifyRotation(page);
+    await verifyTrustedBrowsers(context, next);
     await verifyIdleLockAndSignOut(context, page, next);
   } finally {
     await context?.close();

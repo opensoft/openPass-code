@@ -1,3 +1,4 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import { verifyRotation } from "./rotation.ts";
@@ -44,6 +45,11 @@ export const maxRetainedAttachments = 16 * 1024 * 1024;
 
 export const trashRetentionMs = 30 * 24 * 60 * 60 * 1000;
 const normalRevisionLimit = 100;
+const maxOfflineDevices = 32;
+
+function deviceProofHash(proof: string) {
+  return createHash("sha256").update(proof).digest();
+}
 // A tombstone at the normal limit still has one reserved restoration revision.
 export const maxItemVersion = normalRevisionLimit + 1;
 
@@ -77,6 +83,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS item_lifecycle_due
         ON item_lifecycle (vault, expires_at) WHERE purged = 0 AND expires_at IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS offline_devices (
+        vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, proof_hash BLOB NOT NULL,
+        enrolled_at INTEGER NOT NULL, PRIMARY KEY (vault, id), UNIQUE (vault, proof_hash)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS vault_audit (
         request TEXT PRIMARY KEY, at TEXT NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL,
         subject TEXT NOT NULL, item TEXT, action TEXT NOT NULL, status INTEGER NOT NULL
@@ -112,6 +122,47 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
   function audit(actor: Actor, request: string, action: string, status: number, item: string | null) {
     db.prepare("INSERT INTO vault_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
       .run(request, new Date().toISOString(), actor.issuer, actor.tenant, actor.subject, item, action, status);
+  }
+
+  function listOfflineDevices(actor: Actor, vault: string) {
+    requireVault(actor, vault);
+    return db.prepare("SELECT id, enrolled_at AS enrolledAt FROM offline_devices WHERE vault = ? ORDER BY enrolled_at, id")
+      .all(vault);
+  }
+
+  function enrollOfflineDevice(actor: Actor, vault: string, request: string) {
+    return atomic(() => {
+      requireVault(actor, vault);
+      const count = db.prepare("SELECT COUNT(*) AS total FROM offline_devices WHERE vault = ?").get(vault);
+      if (Number(count?.total) >= maxOfflineDevices) throw new Problem(409);
+      const id = randomUUID();
+      const proof = randomBytes(32).toString("base64url");
+      const enrolledAt = clock();
+      db.prepare("INSERT INTO offline_devices VALUES (?, ?, ?, ?)")
+        .run(vault, id, deviceProofHash(proof), enrolledAt);
+      audit(actor, request, "enroll_offline_device", 201, null);
+      return { id, proof, enrolledAt };
+    });
+  }
+
+  function requireOfflineDevice(vault: string, proof: string) {
+    const device = db.prepare("SELECT id FROM offline_devices WHERE vault = ? AND proof_hash = ?")
+      .get(vault, deviceProofHash(proof));
+    if (!device) throw new Problem(403);
+    return device;
+  }
+
+  function checkOfflineDevice(actor: Actor, vault: string, proof: string) {
+    requireVault(actor, vault);
+    return requireOfflineDevice(vault, proof);
+  }
+
+  function removeOfflineDevice(actor: Actor, vault: string, device: string, request: string) {
+    atomic(() => {
+      requireVault(actor, vault);
+      db.prepare("DELETE FROM offline_devices WHERE vault = ? AND id = ?").run(vault, device);
+      audit(actor, request, "remove_offline_device", 200, null);
+    });
   }
 
   function getVault(actor: Actor) {
@@ -303,14 +354,15 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
   }
 
   function put(actor: Actor, vault: string, item: string, expectedVersion: number,
-    envelope: ItemEnvelope | null, attachment: Envelope | undefined, request: string, offline = false) {
-
+    envelope: ItemEnvelope | null, attachment: Envelope | undefined, request: string, deviceProof?: string) {
+    const offline = deviceProof !== undefined;
     if (envelope === null && attachment) throw new Problem(400);
 
     if (offline && (envelope === null || attachment)) throw new Problem(400);
     const ciphertext = envelope === null ? null : JSON.stringify(envelope);
     const now = prepareItems(actor, vault);
     return atomic(() => {
+      if (offline) requireOfflineDevice(vault, deviceProof);
       const current = currentRevision(vault, item);
       const expired = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND purged = 1")
         .get(vault, item);
@@ -346,5 +398,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
     });
   }
 
-  return { getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put, audit, close: () => db.close() };
+  return {
+    getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
+    listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, audit, close: () => db.close(),
+  };
 }

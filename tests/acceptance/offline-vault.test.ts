@@ -17,12 +17,13 @@ test("offline sync retains remote changes and retries an exact committed ciphert
   const vault = randomUUID();
   const item = randomUUID();
   db.createVault(actor, vault, { salt: "salt", wrapped: first.secret }, randomUUID());
+  const { proof } = db.enrollOfflineDevice(actor, vault, randomUUID());
   assert.equal(db.put(actor, vault, item, 0, first, undefined, randomUUID()), 1);
-  assert.equal(db.put(actor, vault, item, 1, offline, undefined, randomUUID(), true), 2);
+  assert.equal(db.put(actor, vault, item, 1, offline, undefined, randomUUID(), proof), 2);
   assert.equal(db.put(actor, vault, item, 2, online, undefined, randomUUID()), 3);
-  assert.equal(db.put(actor, vault, item, 1, offline, undefined, randomUUID(), true), 2);
-  assert.throws(() => db.put(actor, vault, item, 1, online, undefined, randomUUID(), true), stale);
-  assert.throws(() => db.put({ ...actor, subject: "other" }, vault, item, 1, offline, undefined, randomUUID(), true),
+  assert.equal(db.put(actor, vault, item, 1, offline, undefined, randomUUID(), proof), 2);
+  assert.throws(() => db.put(actor, vault, item, 1, online, undefined, randomUUID(), proof), stale);
+  assert.throws(() => db.put({ ...actor, subject: "other" }, vault, item, 1, offline, undefined, randomUUID(), proof),
     (error: unknown) => error instanceof Problem && error.status === 403);
   assert.deepEqual(db.history(actor, vault, item).map(row => row.envelope), [online, offline, first]);
 });
@@ -36,6 +37,7 @@ test("offline sync does not overwrite an archived, attached, trashed, or purged 
   const attached = randomUUID();
   const trashed = randomUUID();
   db.createVault(actor, vault, { salt: "salt", wrapped: first.secret }, randomUUID());
+  const { proof } = db.enrollOfflineDevice(actor, vault, randomUUID());
   const attachment = { iv: "opaque", data: Buffer.from("fixture").toString("base64url") };
   db.put(actor, vault, attached, 0, first, attachment, randomUUID());
   db.put(actor, vault, archived, 0, first, undefined, randomUUID());
@@ -43,10 +45,10 @@ test("offline sync does not overwrite an archived, attached, trashed, or purged 
   db.put(actor, vault, trashed, 0, first, undefined, randomUUID());
   db.put(actor, vault, trashed, 1, null, undefined, randomUUID());
   for (const id of [archived, attached, trashed]) {
-    assert.throws(() => db.put(actor, vault, id, 1, offline, undefined, randomUUID(), true), stale);
+    assert.throws(() => db.put(actor, vault, id, 1, offline, undefined, randomUUID(), proof), stale);
   }
   now += trashRetentionMs;
-  assert.throws(() => db.put(actor, vault, trashed, 1, offline, undefined, randomUUID(), true), stale);
+  assert.throws(() => db.put(actor, vault, trashed, 1, offline, undefined, randomUUID(), proof), stale);
   assert.equal(db.history(actor, vault, archived).length, 1);
   assert.equal(db.history(actor, vault, attached).length, 1);
 });
@@ -55,11 +57,14 @@ test("offline unlock has an exact deadline and rejects an observed revocation or
   const { canUnlockOffline, offlineWindowMs } = await import(
     new URL("../../src/human-vault/web/offline-cache.mjs", import.meta.url).href);
   const checkedAt = Date.UTC(2026, 11, 2);
-  assert.equal(canUnlockOffline({ checkedAt }, checkedAt), true);
-  assert.equal(canUnlockOffline({ checkedAt }, checkedAt + offlineWindowMs - 1), true);
-  assert.equal(canUnlockOffline({ checkedAt }, checkedAt + offlineWindowMs), false);
-  assert.equal(canUnlockOffline({ checkedAt }, checkedAt - 1), false);
-  assert.equal(canUnlockOffline({ checkedAt: null }, checkedAt + 10), false);
+  const device = { id: randomUUID(), proof: "fixture-proof" };
+  const snapshot = { checkedAt, device };
+  assert.equal(canUnlockOffline(snapshot, checkedAt), true);
+  assert.equal(canUnlockOffline(snapshot, checkedAt + offlineWindowMs - 1), true);
+  assert.equal(canUnlockOffline(snapshot, checkedAt + offlineWindowMs), false);
+  assert.equal(canUnlockOffline(snapshot, checkedAt - 1), false);
+  assert.equal(canUnlockOffline({ ...snapshot, checkedAt: null }, checkedAt + 10), false);
+  assert.equal(canUnlockOffline({ checkedAt }, checkedAt), false, "legacy copies must enroll online");
 });
 
 
@@ -69,9 +74,12 @@ test("interrupted sync keeps exact ciphertext pending and retains a conflicting 
   const vault = { id: randomUUID() };
   const a = { id: randomUUID(), expectedVersion: 1, envelope: offline };
   const b = { id: randomUUID(), expectedVersion: 3, envelope: first };
-  const snapshot = { vault, rows: [], drafts: [a, b] };
+  const device = { id: randomUUID(), proof: "fixture-proof" };
+  const snapshot = { vault, device, rows: [], drafts: [a, b] };
   const bodies: string[] = [];
   t.mock.method(globalThis, "fetch", async (_path: string, options: RequestInit) => {
+    assert.equal(options.method, "PUT");
+    assert.equal(new Headers(options.headers).get("x-openpass-device"), device.proof);
     bodies.push(String(options.body));
     if (bodies.length === 1) throw new Error("Connection lost");
     if (bodies.length === 2) return Response.json({ version: 2 }, { status: 201 });

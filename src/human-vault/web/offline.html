@@ -18,13 +18,17 @@
     <h1 id="offline-heading" tabindex="-1">Offline vault</h1>
     <output id="status" aria-atomic="true">Checking vault access…</output>
     <section id="locked">
-      <p id="offline-help">Use your vault passphrase to unlock an encrypted copy of active logins without attachments. Enable this only in a browser profile you control.</p>
+      <p id="offline-help">Use your vault passphrase to unlock an encrypted copy of active logins without attachments. Enroll only browser profiles you control.</p>
       <a id="sign-in-link" class="primary" href="/auth/login" hidden>Sign in</a>
       <form id="offline-unlock" hidden>
         <label>Vault passphrase<input id="passphrase" type="password" aria-describedby="offline-help" maxlength="256" autocomplete="off" required></label>
         <button id="unlock" class="primary" type="submit">Unlock offline vault</button>
       </form>
       <button id="forget" type="button" hidden>Remove offline copy</button>
+      <section id="trusted-browsers" aria-labelledby="trusted-browsers-heading" hidden>
+        <h2 id="trusted-browsers-heading">Trusted browsers</h2>
+        <ul id="browser-list"></ul>
+      </section>
     </section>
     <section id="unlocked" hidden>
       <div class="actions">
