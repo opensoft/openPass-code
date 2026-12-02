@@ -1,0 +1,42 @@
+
+const cacheName = "openpass-offline-shell-v1";
+const shell = new Set([
+  "/offline/",
+  "/assets/offline-page.mjs",
+  "/assets/offline-cache.mjs",
+  "/assets/offline-sync.mjs",
+  "/assets/crypto.mjs",
+  "/assets/item-types.mjs",
+  "/assets/organization.mjs",
+  "/assets/totp.mjs",
+  "/assets/vault.css",
+]);
+
+self.addEventListener("install", event => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(cacheName);
+    await cache.addAll([...shell].map(path => new Request(path, {
+      cache: "reload", credentials: "omit", redirect: "error",
+    })));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener("activate", event => {
+  event.waitUntil((async () => {
+    for (const name of await caches.keys()) {
+      if (name.startsWith("openpass-offline-shell-") && name !== cacheName) await caches.delete(name);
+    }
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener("fetch", event => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== "GET" || url.origin !== self.location.origin || url.search ||
+      !shell.has(url.pathname)) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(cacheName);
+    return await cache.match(url.pathname) ?? fetch(event.request);
+  })());
+});

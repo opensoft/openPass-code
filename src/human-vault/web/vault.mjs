@@ -7,6 +7,9 @@ import { createTotp, TotpSetupError } from "./totp.mjs";
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
 
+
+import { suspendOfflineUnlock } from "./offline-cache.mjs";
+
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
 let csrf;
@@ -450,11 +453,18 @@ byId("lock").onclick = () => {
 byId("sign-out").onclick = async () => {
   const request = api("/v1/sign-out", { method: "POST" });
   signedOut();
-  try {
-    await request;
-    status("Signed out of openPass.");
-  } catch {
+  const results = await Promise.allSettled([request, suspendOfflineUnlock()]);
+  if (results[1].status === "fulfilled" && results[1].value) {
+    const offline = new BroadcastChannel("openpass-offline-vault");
+    offline.postMessage("lock");
+    offline.close();
+  }
+  if (results[1].status === "rejected") {
+    status("The vault is locked. Offline browser storage could not be checked.");
+  } else if (results[0].status === "rejected") {
     status("The vault is locked. The server did not confirm sign-out.");
+  } else {
+    status("Signed out of openPass.");
   }
 };
 window.addEventListener("pagehide", lock);

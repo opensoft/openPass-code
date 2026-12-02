@@ -258,15 +258,41 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
     db.prepare("INSERT INTO attachments VALUES (?, ?, ?, ?, ?)").run(vault, item, version, attachment.iv, data);
   }
 
+
+  function offlineReplay(vault: string, item: string, expectedVersion: number, ciphertext: string, active: boolean) {
+    const prior = db.prepare("SELECT envelope FROM revisions WHERE vault = ? AND item = ? AND version = ?")
+      .get(vault, item, expectedVersion + 1);
+    if (prior?.envelope === ciphertext) return expectedVersion + 1;
+    if (expectedVersion === 0) return null;
+    const unavailable = db.prepare(`
+      SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND archived = 1
+      UNION ALL
+      SELECT 1 FROM attachments WHERE vault = ? AND item = ? AND version = ?
+    `).get(vault, item, vault, item, expectedVersion);
+    if (unavailable || !active) throw new Problem(409);
+    return null;
+  }
+
   function put(actor: Actor, vault: string, item: string, expectedVersion: number,
-    envelope: ItemEnvelope | null, attachment: Envelope | undefined, request: string) {
+    envelope: ItemEnvelope | null, attachment: Envelope | undefined, request: string, offline = false) {
+
     if (envelope === null && attachment) throw new Problem(400);
+
+    if (offline && (envelope === null || attachment)) throw new Problem(400);
+    const ciphertext = envelope === null ? null : JSON.stringify(envelope);
     const now = prepareItems(actor, vault);
     return atomic(() => {
       const current = currentRevision(vault, item);
       const expired = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND purged = 1")
         .get(vault, item);
-      if (expired) throw new Problem(403);
+      if (expired) throw new Problem(offline ? 409 : 403);
+      const replay = offline && ciphertext !== null
+        ? offlineReplay(vault, item, expectedVersion, ciphertext, Boolean(current?.envelope))
+        : null;
+      if (replay !== null) {
+        audit(actor, request, "replay_offline_version", 200, item);
+        return replay;
+      }
       const version = Number(current?.version ?? 0);
       const restoring = current?.envelope === null && envelope !== null;
       const limit = restoring ? maxItemVersion : normalRevisionLimit;
@@ -276,7 +302,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
       if (version === 0 && Number(db.prepare("SELECT COUNT(DISTINCT item) AS total FROM revisions WHERE vault = ?")
         .get(vault)?.total) >= 100) throw new Problem(409);
       db.prepare("INSERT INTO revisions VALUES (?, ?, ?, ?)")
-        .run(vault, item, version + 1, envelope === null ? null : JSON.stringify(envelope));
+        .run(vault, item, version + 1, ciphertext);
       if (attachment) insertAttachment(vault, item, version + 1, attachment);
       if (envelope === null) {
         db.prepare(`

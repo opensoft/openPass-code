@@ -1,0 +1,71 @@
+
+const databaseName = "openpass-offline-v1";
+const storeName = "vault";
+const profileKey = "personal";
+export const offlineWindowMs = 24 * 60 * 60 * 1000;
+
+let database;
+function openDatabase() {
+  database ??= new Promise((resolve, reject) => {
+    const request = indexedDB.open(databaseName, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(storeName);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return database;
+}
+
+async function transaction(mode, operation) {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, mode);
+    const request = operation(tx.objectStore(storeName));
+    tx.oncomplete = () => resolve(request.result);
+    tx.onabort = () => reject(tx.error ?? request.error);
+  });
+}
+
+export const readOffline = () => transaction("readonly", store => store.get(profileKey));
+export const saveOffline = snapshot => transaction("readwrite", store => store.put(snapshot, profileKey));
+export const removeOffline = () => transaction("readwrite", store => store.delete(profileKey));
+export const offlineExclusive = operation => navigator.locks.request(databaseName, operation);
+
+
+
+export async function suspendOfflineUnlock() {
+  if (!navigator.locks) return false;
+  return offlineExclusive(async () => {
+    const snapshot = await readOffline();
+    if (!Number.isSafeInteger(snapshot?.checkedAt)) return false;
+    snapshot.checkedAt = null;
+    await saveOffline(snapshot);
+    return true;
+  });
+}
+
+export function canUnlockOffline(snapshot, now = Date.now()) {
+  return Number.isSafeInteger(snapshot?.checkedAt) && now >= snapshot.checkedAt &&
+    now - snapshot.checkedAt < offlineWindowMs;
+}
+
+export async function installOfflineShell() {
+  const registration = await navigator.serviceWorker.register("/offline-worker.js", {
+    scope: "/offline/", updateViaCache: "none",
+  });
+  if (registration.active) return;
+  const worker = registration.installing ?? registration.waiting;
+  if (!worker) throw new Error("Offline app could not be installed.");
+  await new Promise((resolve, reject) => {
+    const check = () => {
+      if (worker.state === "activating" || worker.state === "activated") {
+        worker.removeEventListener("statechange", check);
+        resolve();
+      } else if (worker.state === "redundant") {
+        worker.removeEventListener("statechange", check);
+        reject(new Error("Offline app could not be installed."));
+      }
+    };
+    worker.addEventListener("statechange", check);
+    check();
+  });
+}

@@ -67,6 +67,17 @@ Choose **Show one-time code** to generate the current code locally. The displaye
 Use **Recovery codes** to save the backup codes issued by a service, one per line. Choose **Show recovery codes** when you need them. Both record types support version history and restoration. Concealing the item, switching items, and locking the vault clear the displayed values. Sign-in to the standalone vault continues to use the configured identity provider.
 
 
+
+## Enable offline access and sync edits
+
+In a Chromium browser profile you control, sign in to the online vault and open **Offline vault**. Enter your vault passphrase and choose **Enable offline access**. Bookmark the offline page so you can reopen it when the vault service is unreachable. The browser stores its offline page and an encrypted snapshot of active logins without attachments. The offline view can read passwords and edit those logins. The online vault has the full set of item types and actions.
+
+Choose **Save local edit** to queue the encrypted update. Reconnect, unlock the offline page, and choose **Sync with online vault**. Sync uses your normal authenticated session for the same vault. The server accepts the edit only for the expected revision and recognizes an exact retry if it already saved the edit. A rejected revision stays under **Local edits** as a conflict. Select it to inspect the preserved edit and choose **Keep as separate login** if you want to sync it as a new item. The online item retains its own history.
+
+Offline unlock expires 24 hours after the last online snapshot refresh, using the browser clock. The client suspends offline unlock when it observes sign-out, an authentication denial, or a different vault. A disconnected browser cannot observe server-side revocation until it reconnects. The passphrase protects cached ciphertext. The timer is a client-side limit for an ordinary browser profile and can be bypassed by someone who controls that profile or its storage. Sign-out preserves encrypted local edits so the same account can recover them after signing in. **Remove offline copy** clears the saved profile and discards unsynced edits after confirmation.
+
+This development slice covers one standalone personal vault in Chromium. Browser storage eviction can remove the snapshot and pending edits. Offline attachments, other item types, vault history, native clients, and browser-extension autofill qualification remain open. Passkey storage stays in openWallet.
+
 ## Generate, capture, and fill passwords
 
 In a standalone vault login editor, choose a length from 8 to 128, select whether to include symbols, and click **Generate password**. The generator runs locally and includes lowercase letters, uppercase letters, and digits. The value stays masked in the editor until you save the item or discard it.

@@ -45,7 +45,13 @@ const cookieName = "__Host-openpass-vault";
 const cookieAttributes = "Path=/; Secure; HttpOnly; SameSite=Strict";
 const codePattern = /^[A-Za-z0-9_-]+$/;
 const assetTypes = {
+
   "/": ["index.html", "text/html"],
+  "/offline/": ["offline.html", "text/html"],
+  "/offline-worker.js": ["offline-worker.js", "text/javascript"],
+  "/assets/offline-page.mjs": ["offline-page.mjs", "text/javascript"],
+  "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
+  "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
@@ -213,7 +219,9 @@ export function createVaultServer(options: VaultServerOptions) {
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion > maxItemVersion) throw new Problem(400);
     const { sealed, attachment } = itemContent(body.envelope);
-    const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId);
+
+    const offline = request.headers["x-openpass-write"] === "offline";
+    const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId, offline);
     return sendJson(response, 201, { version });
   }
 
