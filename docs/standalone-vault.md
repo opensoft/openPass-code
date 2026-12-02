@@ -31,6 +31,13 @@ Save a JSON file outside the repository with these fields. Replace example value
 
 Set `OPENPASS_VAULT_CONFIG_FILE` to the absolute configuration path and run `npm run vault`. Visit the configured HTTPS origin in a recent browser with Web Crypto support. Use a separate database file and browser origin from the existing workload broker. Use disposable credentials until the foundation design and release acceptance are complete.
 
+
+## What vault storage can see
+
+The browser creates a random AES-256 vault key. It wraps the key using AES-GCM with a key derived from the vault passphrase and a unique salt. The browser imports the working key as non-extractable. The item title, type, fields, tags, favorites, collection contents, attachment filenames, and attachment bytes are encrypted before upload. Authentication binds each ciphertext to its vault, record, revision, and field group as applicable. The configured identity provider handles sign-in, while the vault passphrase unlocks the encrypted records.
+
+The service and its SQLite copies retain wrapped keys, ciphertext, and the metadata needed to authorize and manage stored records. This includes owner and tenant identifiers, item identifiers, revision and lifecycle state, ciphertext sizes, and audit events. The storage-only test checks the live database, its write-ahead log, and a consistent SQLite snapshot, and opens a representative snapshot with the owner passphrase as a control. The Chromium test also checks offline storage and the service worker cache. These development checks cover access to stored data. A compromised client or someone who can change the JavaScript delivered to it can observe data when the client unlocks it.
+
 ## Work with typed items
 
 Choose **New item** and an item type. Secure notes store up to 4,000 characters of plain text. An identity stores names, a birth date, email, and phone. A software license stores a license key and can also store the product version, registered email, and download page.

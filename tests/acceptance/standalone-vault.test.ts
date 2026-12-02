@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { dirname, join, resolve } from "node:path";
+import { backup, DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { maxAttachmentCiphertext } from "../../src/human-vault/store.ts";
@@ -47,7 +47,10 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
 };
 
 test("standalone personal vault works over HTTPS with no wallet and protects versioned item data", async t => {
-  const directory = await mkdtemp(join(tmpdir(), "openpass-human-"));
+
+  const temporaryRoot = resolve(tmpdir());
+  const directory = await mkdtemp(join(temporaryRoot, "openpass-human-"));
+  assert.equal(dirname(resolve(directory)), temporaryRoot);
   let closeIssuer: (() => Promise<void>) | undefined;
   let closeVault: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -140,7 +143,10 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   const { key: savedKey } = await (await signedIn.get("/v1/vault")).json() as { key: VaultKey };
   await assert.rejects(unlockKey(vault, savedKey, "wrong passphrase"));
   await assert.rejects(unlockKey(randomUUID(), savedKey, passphrase));
+
   const reopened = await unlockKey(vault, savedKey, passphrase);
+  await assert.rejects(crypto.subtle.exportKey("raw", key));
+  await assert.rejects(crypto.subtle.exportKey("raw", reopened));
   const itemPath = "/v1/vault/" + vault + "/items/" + item;
   const first = await sealLogin(key, vault, item, 1, login);
   assert.equal((await signedIn.write(itemPath, "PUT", {
@@ -234,6 +240,8 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.deepEqual(summary, record.summary);
     const secret = await openItemSecret(reopened, vault, id, rows[2]!, summary.type);
     assert.deepEqual(secret, record.secret);
+
+    await assert.rejects(openItemSummary(reopened, randomUUID(), id, rows[2]!));
     await assert.rejects(openItemSecret(reopened, vault, id, rows[2]!, "login"));
     await assert.rejects(openItemSecret(reopened, vault, id, { ...rows[2]!, version: 2 }, summary.type));
 
@@ -278,7 +286,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   fileData[fileData.length - 1] = 255;
   const document = { summary: { type: "document", title: "file-title-" + randomUUID() },
     secret: { notes: "file-notes-" + randomUUID() } };
-  privateValues.push(filename, fileMarker, document.summary.title, document.secret.notes);
+  privateValues.push(filename, fileMarker, document.summary.type, document.summary.title, document.secret.notes);
   const encrypted = await sealAttachment(reopened, vault, documentId, 1, { name: filename, data: fileData });
   const documentEnvelope = await sealItem(reopened, vault, documentId, 1, document);
   await assert.rejects(sealAttachment(reopened, vault, documentId, 1, {
@@ -319,6 +327,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
 
   const updatedFile = { ...file, data: file.data.slice(0, 64) };
   const updatedDocument = { ...document, summary: { ...document.summary, title: document.summary.title + " edited" } };
+  privateValues.push(updatedDocument.summary.title);
   const secondFile = await sealAttachment(reopened, vault, documentId, 2, updatedFile);
   const secondDocument = await sealItem(reopened, vault, documentId, 2, updatedDocument);
   assert.equal((await signedIn.write(documentPath, "PUT", {
@@ -408,6 +417,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.equal((await signedIn.write("/v1/sign-out", "POST")).status, 200);
   assert.equal((await signedIn.get("/v1/vault")).status, 401);
 
+  const snapshotPath = join(directory, "storage-only-snapshot.sqlite");
   const storage = new DatabaseSync(path, { readOnly: true });
   try {
     const audit = storage.prepare("SELECT tenant, subject, action, status FROM vault_audit").all();
@@ -426,12 +436,103 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(storedCollections[0]?.version, 1);
     const rows = storage.prepare("SELECT * FROM revisions").all();
     assert.equal(rows.length, 4 * (2 + typedItems.length) + 1);
-    for (const copy of [JSON.stringify(audit), JSON.stringify(rows), JSON.stringify(storedCollections), await readFile(path), await readFile(path + "-wal")]) {
-      for (const secret of privateValues) {
-        assert.equal(copy.includes(secret), false);
-      }
-    }
+
+    assert.equal(await backup(storage, snapshotPath) > 0, true);
   } finally {
     storage.close();
   }
+  const snapshot = new DatabaseSync(snapshotPath, { readOnly: true });
+  try {
+
+    assert.equal(snapshot.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
+    assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM revisions").get()?.count, 4 * (2 + typedItems.length) + 1);
+    assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM attachments").get()?.count, 3);
+    assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM collections").get()?.count, 1);
+    const wrap = snapshot.prepare("SELECT key FROM vaults WHERE id = ?").get(vault);
+    assert.ok(wrap && typeof wrap.key === "string");
+    const snapshotKey = JSON.parse(wrap.key) as VaultKey;
+    assert.deepEqual(snapshotKey, wrapped);
+    const summary = snapshot.prepare("SELECT envelope FROM revisions WHERE vault = ? AND item = ? AND version = 5")
+      .get(vault, item);
+    assert.ok(summary && typeof summary.envelope === "string");
+    const fromSnapshot: Revision = { version: 5, envelope: JSON.parse(summary.envelope) as ItemEnvelope };
+    const collection = snapshot.prepare("SELECT version, sealed FROM collections WHERE vault = ?").get(vault);
+    assert.ok(collection && typeof collection.sealed === "string");
+    const savedSnapshotCollections = { version: Number(collection.version), sealed: JSON.parse(collection.sealed) as Envelope };
+    const attachment = snapshot.prepare("SELECT iv, data FROM attachments WHERE vault = ? AND item = ? AND version = 4")
+      .get(vault, documentId);
+    assert.ok(attachment && typeof attachment.iv === "string" && attachment.data instanceof Uint8Array);
+    const fromSnapshotFile = { iv: attachment.iv, data: Buffer.from(attachment.data).toString("base64url") };
+
+    // The snapshot contains encrypted data that the same client can reopen with its passphrase.
+    const ownerKey = await unlockKey(vault, snapshotKey, passphrase);
+    assert.deepEqual(await openItemSummary(ownerKey, vault, item, fromSnapshot), organized.summary);
+    assert.deepEqual(await openItemSecret(ownerKey, vault, item, fromSnapshot, "login"), organized.secret);
+    assert.deepEqual(await openCollections(ownerKey, vault, savedSnapshotCollections), saved);
+    assert.deepEqual(await openAttachment(ownerKey, vault, documentId, 4, fromSnapshotFile), file);
+    await assert.rejects(openItemSummary(wrongKey, vault, item, fromSnapshot));
+
+    // Only the fixture knows the actual key. Check for leaked raw bytes as well as text encodings.
+    const raw = await openFixtureKey(vault, snapshotKey, passphrase);
+    try {
+      const keyEncodings = [raw, raw.toString("hex"), raw.toString("base64"), raw.toString("base64url")];
+      for (const [label, filePath] of [["database", path], ["write-ahead log", path + "-wal"], ["backup", snapshotPath]] as const) {
+        const bytes = await readFile(filePath);
+        assert.ok(privateValues.every(value => !bytes.includes(value)), "sensitive field leaked into " + label);
+        assert.ok(keyEncodings.every(value => !bytes.includes(value)), "usable vault key leaked into " + label);
+      }
+    } finally {
+      raw.fill(0);
+    }
+  } finally {
+    snapshot.close();
+  }
+});
+
+function fixtureKeyParameters(vault: string, iv: Buffer) {
+  return {
+    name: "AES-GCM", iv,
+    additionalData: new TextEncoder().encode(JSON.stringify(["openpass-human-vault-v1", vault, "key"])),
+  };
+}
+
+async function deriveFixtureWrappingKey(passphrase: string, salt: Buffer, usage: "decrypt" | "wrapKey") {
+  const input = new TextEncoder().encode(passphrase);
+  try {
+    const base = await crypto.subtle.importKey("raw", input, "PBKDF2", false, ["deriveKey"]);
+    return await crypto.subtle.deriveKey({
+      name: "PBKDF2", hash: "SHA-256", iterations: 600_000, salt,
+    }, base, { name: "AES-GCM", length: 256 }, false, [usage]);
+  } finally {
+    input.fill(0);
+  }
+}
+
+async function openFixtureKey(vault: string, { salt, wrapped }: VaultKey, passphrase: string): Promise<Buffer> {
+  const key = await deriveFixtureWrappingKey(passphrase, Buffer.from(salt, "base64url"), "decrypt");
+  const raw = await crypto.subtle.decrypt(fixtureKeyParameters(vault, Buffer.from(wrapped.iv, "base64url")),
+    key, Buffer.from(wrapped.data, "base64url"));
+  assert.equal(raw.byteLength, 32);
+  return Buffer.from(raw);
+}
+
+test("vault unlock still accepts the prior AES-GCM wrapKey format", async () => {
+  const vault = randomUUID();
+  const item = randomUUID();
+  const passphrase = randomBytes(24).toString("base64url");
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const legacyKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  const wrapKey = await deriveFixtureWrappingKey(passphrase, salt, "wrapKey");
+  const wrapped = await crypto.subtle.wrapKey("raw", legacyKey, wrapKey, fixtureKeyParameters(vault, iv));
+  const reopened = await unlockKey(vault, {
+    salt: salt.toString("base64url"), wrapped: { iv: iv.toString("base64url"), data: Buffer.from(wrapped).toString("base64url") },
+  }, passphrase);
+  const secret = { password: randomBytes(24).toString("base64url") };
+  const summary = { type: "login", title: "Legacy login", username: "", website: "" };
+  const envelope = await sealItem(legacyKey, vault, item, 1, { summary, secret });
+  assert.deepEqual(await openItemSummary(reopened, vault, item, { version: 1, envelope }), summary);
+  assert.ok((await openItemSecret(reopened, vault, item, { version: 1, envelope }, "login"))
+    .password === secret.password);
+  assert.equal(reopened.extractable, false);
 });
