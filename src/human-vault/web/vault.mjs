@@ -3,7 +3,9 @@ import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
-import { checkoutRequest, clearCheckout, sendCheckout } from "./checkout-client.mjs";
+
+import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
+import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -71,6 +73,7 @@ function concealDetail() {
 
 function clearEditor() {
   byId("item-form").reset();
+  configureGenerator();
   byId("visible-editor").replaceChildren();
   byId("protected-editor").replaceChildren();
   byId("load-edit-fields").hidden = true;
@@ -249,15 +252,26 @@ function describe(fields) {
   });
 }
 
+function checkoutKind(entry, request) {
+  if (!entry?.summary || entry.archived || !request) return null;
+  const { type, website } = entry.summary;
+  const kind = type === "login" ? request.login?.kind : type;
+  if (!kind || !request.fields[kind]?.length) return null;
+  if (type === "login" && !matchesLoginOrigin(website, request.origin)) return null;
+  return kind;
+}
+
 function renderCheckout() {
   const context = byId("checkout-context");
   context.hidden = !checkout;
-  context.textContent = checkout ? "Select an address or card to fill on " + checkout.origin : "";
-  const kind = selected?.summary?.type;
-  const compatible = !selected?.archived && kind &&
-    Array.isArray(checkout?.fields?.[kind]) && checkout.fields[kind].length > 0;
-  byId("checkout-fill").hidden = !compatible;
-  if (compatible) byId("checkout-fill").textContent = "Fill " + itemTypes[kind].label.toLowerCase();
+  context.textContent = checkout ? "Page selected for openPass on " + checkout.origin : "";
+  byId("login-actions").hidden = !checkout?.login;
+  byId("new-site-login").hidden = checkout?.login?.kind !== "new-password";
+  const kind = checkoutKind(selected, checkout);
+  byId("checkout-fill").hidden = !kind;
+  byId("checkout-update").hidden = !kind || selected.summary.type !== "login";
+  if (kind) byId("checkout-fill").textContent = kind === "new-password"
+    ? "Fill new password" : "Fill " + itemTypes[kind].label.toLowerCase();
 }
 
 function lifecycleStatus(entry) {
@@ -324,7 +338,18 @@ function editorField(field, value = "", keepCurrentPassword = false) {
   return label;
 }
 
+
+let generatorRules;
+
+function configureGenerator(rules) {
+  generatorRules = rules;
+  const length = Math.max(minimumGeneratedLength, rules?.min ?? minimumGeneratedLength,
+    Math.min(24, rules?.max ?? maximumGeneratedLength));
+  byId("password-length").value = String(Math.min(length, maximumGeneratedLength));
+}
+
 function renderEditorFields(type, entry) {
+  byId("password-generator").hidden = type !== "login";
   const { visible, protected: protectedFields } = itemTypes[type];
   byId("visible-editor").replaceChildren(...visible.map(field => editorField(field, entry?.summary[field.name])));
   const deferProtected = Boolean(entry && type !== "login");
@@ -466,7 +491,40 @@ byId("delete-collection").onclick = run(async active => {
   await saveCollections(active, collections.filter(saved => saved.name !== name), "");
   if (active()) status("Collection deleted.");
 }, "Could not delete this collection.");
+
 byId("add").onclick = () => { if (!busy) edit(); };
+
+function prepareSiteLogin(origin) {
+  edit();
+  byId("title").value = new URL(origin).hostname;
+  byId(fieldId("website")).value = origin;
+}
+
+byId("new-site-login").onclick = () => {
+  if (busy || !key || checkout?.login?.kind !== "new-password") return;
+  prepareSiteLogin(checkout.origin);
+  configureGenerator(checkout.login.rules);
+};
+
+byId("generate-password").onclick = () => {
+  if (busy || !key || byId("item-type").value !== "login") return;
+  const input = byId("password-length").value;
+  const min = Math.max(minimumGeneratedLength, generatorRules?.min ?? minimumGeneratedLength);
+  const max = Math.min(maximumGeneratedLength, generatorRules?.max ?? maximumGeneratedLength);
+  if (min > max) {
+    status("The page requires a length outside the generator's range. Enter a page-compatible password.");
+    return;
+  }
+  const length = Number(input);
+  if (!/^\d+$/.test(input) || length < min || length > max) {
+    status("Choose a password length from " + min + " to " + max + ".");
+    return;
+  }
+  const password = byId(fieldId("password"));
+  if (!password || (password.value && !window.confirm("Replace the password in this editor?"))) return;
+  password.value = generatePassword(length, byId("password-symbols").checked);
+  status("Password generated. Save the item to keep it.");
+};
 byId("edit").onclick = () => { if (!busy && selected?.envelope) edit(selected); };
 byId("cancel").onclick = () => {
   if (busy) return;
@@ -522,6 +580,7 @@ byId("unlock-form").onsubmit = run(async active => {
 
 byId("item-type").onchange = () => {
   const type = byId("item-type").value;
+  configureGenerator();
   renderEditorFields(type);
   renderAttachmentEditor(type);
 };
@@ -651,10 +710,40 @@ byId("remove").onclick = run(async active => {
   }
 }, "Could not move this item to trash.");
 
+function consumeCheckout() {
+  checkout = undefined;
+  renderCheckout();
+}
+
+function captureLogin(update) {
+  return run(async active => {
+    const request = checkout;
+    const entry = update ? selected : undefined;
+    if (!key || !request?.login ||
+        (update && (!entry?.envelope || entry.summary.type !== "login" || !checkoutKind(entry, request)))) return;
+    consumeCheckout();
+    const captured = await captureCheckout(request);
+    if (!active()) return;
+    if (!captured?.password) {
+      status("Could not capture a password from the approved page. Start again from the populated form.");
+      return;
+    }
+    if (entry) edit(entry);
+    else prepareSiteLogin(request.origin);
+    if (captured.username !== null) byId(fieldId("username")).value = captured.username;
+    byId(fieldId("password")).value = captured.password;
+    status("Review the captured login, then save the item.");
+  }, "Could not capture the login. Start again from the original tab.");
+}
+
+byId("capture-login").onclick = captureLogin(false);
+byId("checkout-update").onclick = captureLogin(true);
+
 byId("checkout-fill").onclick = run(async active => {
-  if (!checkout || !selected?.envelope || selected.archived) return;
   const request = checkout;
-  const { id, version, summary: { type: kind } } = selected;
+  const kind = checkoutKind(selected, request);
+  if (!key || !kind || !selected.envelope) return;
+  const { id, version, summary: { type, username } } = selected;
   const rows = await api(itemPath());
   if (!active()) return;
   const current = rows.find(row => row.id === id);
@@ -666,11 +755,10 @@ byId("checkout-fill").onclick = run(async active => {
     if (active()) status("The checkout item changed or is no longer active. Select an active item to continue.");
     return;
   }
-  const secret = await openItemSecret(key, vault.id, id, current, kind);
+  const secret = await openItemSecret(key, vault.id, id, current, type);
   if (!active()) return;
-  checkout = undefined;
-  renderCheckout();
-  const result = await sendCheckout(request, kind, secret);
+  consumeCheckout();
+  const result = await sendCheckout(request, kind, type === "login" ? { ...secret, username } : secret);
   if (active()) status(result?.filled
     ? "Filled the approved fields on " + request.origin + "."
     : "The checkout request is unavailable or the form changed. Start again from the original tab.");

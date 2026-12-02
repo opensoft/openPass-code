@@ -22,7 +22,11 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   let external: External;
   let routeToVault: () => void;
   let vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
+
   let currentDocument = "selected-document";
+  let loginMode = false;
+  const login = { kind: "login", fields: ["username", "password"], rules: { min: 1, max: 400 } };
+  const pageLogin = { username: "synthetic-account", password: "synthetic-password" };
   const checkoutOrigin = "https://shop.example";
   const vaultOrigin = "https://127.0.0.1:8443";
   const operations: Injection[] = [];
@@ -57,6 +61,11 @@ test("checkout approval binds the vault tab and consumes one request for the sel
           return [{ documentId: currentDocument, result: { fields: { "shipping-address": ["line1"], "payment-card": ["number"] } } }];
         }
         if (options.target.documentIds[0] !== currentDocument) throw new Error("Selected document no longer exists");
+
+
+        if (options.args.length === 1) return [{ documentId: currentDocument, result: loginMode ? login : null }];
+        const request = options.args[1] as { type?: string };
+        if (request.type === "capture") return [{ documentId: currentDocument, result: pageLogin }];
         return [{ documentId: currentDocument, result: { filled: 1 } }];
       },
     },
@@ -81,15 +90,38 @@ test("checkout approval binds the vault tab and consumes one request for the sel
     origin: checkoutOrigin, fields: { "shipping-address": ["line1"], "payment-card": ["number"] },
   });
   assert.equal(await request({ type: "fill", nonce, kind: "payment-card", values: { securityCode: "synthetic" } }), null);
-  assert.equal(operations.length, 1);
+  assert.equal(operations.length, 2);
   const fill = { type: "fill", nonce, kind: "shipping-address", values: { line1: "100 Example St" } };
   assert.deepEqual(await Promise.all([request(fill), request(fill)]), [{ filled: 1 }, null]);
-  assert.deepEqual(operations[1]!.target, { tabId: 7, documentIds: ["selected-document"] });
-  assert.equal(operations[1]!.args[0], checkoutOrigin);
+  assert.deepEqual(operations[2]!.target, { tabId: 7, documentIds: ["selected-document"] });
+  assert.equal(operations[2]!.args[0], checkoutOrigin);
 
   vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
   const retry = await start();
   currentDocument = "different-document";
   assert.equal(await request({ ...fill, nonce: retry }), null);
+
   assert.equal(await request({ type: "describe", nonce: retry }), null);
+
+  loginMode = true;
+  vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
+  const captureNonce = await start();
+  assert.deepEqual(await request({ type: "describe", nonce: captureNonce }), {
+    origin: checkoutOrigin,
+    fields: { "shipping-address": ["line1"], "payment-card": ["number"], login: login.fields },
+    login: { kind: "login", rules: login.rules },
+  });
+  const capture = { type: "capture", nonce: captureNonce, kind: "login" };
+  assert.equal(await request({ ...capture, kind: "new-password" }), null);
+  assert.equal(await request(capture, { ...sender, frameId: 1 }), null);
+  assert.equal(await request({ ...capture, type: "fill", values: { username: "fixture" } }), null);
+  assert.deepEqual(await Promise.all([request(capture), request(capture)]), [pageLogin, null]);
+  assert.deepEqual(operations.at(-1)?.target, { tabId: 7, documentIds: ["different-document"] });
+  assert.deepEqual(operations.at(-1)?.args, [checkoutOrigin, { type: "capture", kind: "login", values: undefined }]);
+
+  vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
+  const staleCapture = await start();
+  const pending = state.get("pendingCheckout") as { expires: number };
+  pending.expires = 0;
+  assert.equal(await request({ ...capture, nonce: staleCapture }), null);
 });

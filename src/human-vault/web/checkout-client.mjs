@@ -21,7 +21,7 @@ export async function checkoutRequest() {
     }
     const url = new URL(description.origin);
     if (url.protocol !== "https:" || url.origin !== description.origin) return null;
-    return { nonce: pending, origin: url.origin, fields: description.fields };
+    return { nonce: pending, origin: url.origin, fields: description.fields, login: description.login };
   } catch {
     return null;
   }
@@ -41,4 +41,21 @@ export async function sendCheckout(request, kind, secret) {
   if (!Object.keys(values).length) return null;
   clearCheckout();
   return globalThis.chrome.runtime.sendMessage(extensionId, { type: "fill", nonce: request.nonce, kind, values });
+}
+
+
+export function matchesLoginOrigin(website, origin) {
+  try {
+    const url = new URL(website);
+    return url.protocol === "https:" && url.origin === origin && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export async function captureCheckout(request) {
+  clearCheckout();
+  return globalThis.chrome.runtime.sendMessage(extensionId, {
+    type: "capture", nonce: request.nonce, kind: request.login.kind,
+  });
 }
