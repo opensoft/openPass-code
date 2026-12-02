@@ -8,18 +8,20 @@
   <link rel="stylesheet" href="/assets/vault.css">
   <script type="module" src="/assets/offline-page.mjs"></script>
 </head>
+
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <header><div><strong>openPass</strong><span>Offline vault</span></div>
     <nav aria-label="Vault"><a class="primary" href="/">Online vault</a></nav>
   </header>
-  <main>
-    <h1>Offline vault</h1>
-    <output id="status" aria-live="polite">Checking vault access…</output>
+  <main id="main" tabindex="-1">
+    <h1 id="offline-heading" tabindex="-1">Offline vault</h1>
+    <output id="status" aria-atomic="true">Checking vault access…</output>
     <section id="locked">
-      <p>Use your vault passphrase to unlock an encrypted copy of active logins without attachments. Enable this only in a browser profile you control.</p>
+      <p id="offline-help">Use your vault passphrase to unlock an encrypted copy of active logins without attachments. Enable this only in a browser profile you control.</p>
       <a id="sign-in-link" class="primary" href="/auth/login" hidden>Sign in</a>
       <form id="offline-unlock" hidden>
-        <label>Vault passphrase<input id="passphrase" type="password" maxlength="256" autocomplete="off" required></label>
+        <label>Vault passphrase<input id="passphrase" type="password" aria-describedby="offline-help" maxlength="256" autocomplete="off" required></label>
         <button id="unlock" class="primary" type="submit">Unlock offline vault</button>
       </form>
       <button id="forget" type="button" hidden>Remove offline copy</button>
@@ -31,11 +33,12 @@
       </div>
       <p id="expiry"></p>
       <div class="workspace">
-        <aside>
-          <h2>Saved logins</h2>
-          <ul id="items"></ul>
-          <h2>Local edits</h2>
-          <ul id="drafts"></ul>
+
+<aside aria-label="Offline logins">
+          <h2 id="saved-logins" tabindex="-1">Saved logins</h2>
+          <ul id="items" aria-labelledby="saved-logins"></ul>
+          <h2 id="local-edits" tabindex="-1">Local edits</h2>
+          <ul id="drafts" aria-labelledby="local-edits"></ul>
         </aside>
         <div id="content">
           <p id="empty-selection">Select a saved login or local edit.</p>
@@ -47,7 +50,7 @@
             <label>Website<input id="website" maxlength="500" autocomplete="off"></label>
             <label>Password<input id="password" type="password" maxlength="400" autocomplete="new-password"></label>
             <div class="actions">
-              <button id="show-password" type="button">Show password</button>
+              <button id="show-password" type="button" aria-controls="password">Show password</button>
               <button id="save-local" class="primary" type="submit">Save local edit</button>
               <button id="recover" type="button" hidden>Keep as separate login</button>
             </div>

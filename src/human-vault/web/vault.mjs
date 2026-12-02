@@ -85,6 +85,7 @@ function concealDetail() {
   byId("metadata").replaceChildren();
   byId("history").replaceChildren();
   byId("history").hidden = true;
+  byId("history-button").setAttribute("aria-expanded", "false");
   byId("detail").hidden = true;
 }
 
@@ -106,6 +107,8 @@ function lock() {
   byId("items").replaceChildren();
   clearEditor();
   byId("unlock-form").reset();
+  clearUnlockError();
+  byId("passphrase-help").open = false;
   collections = [];
   collectionsVersion = 0;
   byId("collection-controls").open = false;
@@ -136,7 +139,24 @@ function configureUnlock() {
     : "Choose a long, unique passphrase of at least 16 characters. Save it somewhere safe. This version cannot recover a forgotten passphrase.";
   byId("unlock").textContent = vault ? "Unlock" : "Create vault";
   byId("confirmation-label").hidden = Boolean(vault);
+  byId("passphrase-help").hidden = !vault;
 }
+
+
+const unlockFields = ["passphrase", "confirmation"];
+
+function clearUnlockError() {
+  for (const id of unlockFields) byId(id).removeAttribute("aria-invalid");
+}
+
+function showUnlockError(id, message) {
+  const field = byId(id);
+  field.setAttribute("aria-invalid", "true");
+  field.focus();
+  status(message);
+}
+
+for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockError);
 
 function run(operation, failure) {
   return async event => {
@@ -152,6 +172,7 @@ function run(operation, failure) {
       if (!active()) return;
       if (error instanceof RequestError && error.statusCode === 401) {
         signedOut();
+        byId("sign-in-link").focus();
         status("Your session ended. Sign in again to unlock your vault.");
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
@@ -235,12 +256,16 @@ function renderList() {
     button.type = "button";
     button.textContent = title;
     if (selected?.id === entry.id) button.setAttribute("aria-current", "true");
-    button.onclick = () => { if (!busy) select(entry); };
+    button.onclick = () => { if (!busy) select(entry, { focus: true }); };
     li.append(button);
     buttons.push(li);
   }
   byId("items").replaceChildren(...buttons);
-  byId("empty-results").hidden = matching.length > 0;
+
+  const count = byId("empty-results");
+  const suffix = matching.length === 1 ? "" : "s";
+  const message = matching.length ? matching.length + " matching item" + suffix + "." : "No matching items.";
+  if (count.textContent !== message) count.textContent = message;
 }
 
 async function readEntries(active) {
@@ -298,7 +323,7 @@ function lifecycleStatus(entry) {
   return "In trash. Restore by " + new Date(entry.trashExpiresAt).toLocaleString() + ".";
 }
 
-function select(entry) {
+function select(entry, { focus = false } = {}) {
   selected = entry;
   concealDetail();
   clearEditor();
@@ -316,9 +341,11 @@ function select(entry) {
   for (const id of ["metadata", "show", "edit", "remove"]) byId(id).hidden = !summary;
   byId("attachment-download").hidden = !entry.hasAttachment;
   byId("archive-item").hidden = !summary || Boolean(entry.archived);
+
   byId("restore-item").hidden = Boolean(summary && !entry.archived);
   renderCheckout();
   renderList();
+  if (focus) byId("item-title").focus();
 }
 
 const fieldId = name => "item-field-" + name;
@@ -454,7 +481,8 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   await reload(active);
   if (active()) {
     const entry = entries.find(candidate => candidate.id === id);
-    if (entry) select(entry);
+    if (entry) select(entry, { focus: true });
+    else byId("search").focus();
     status("Vault updated.");
   }
 }
@@ -467,6 +495,7 @@ byId("lock").onclick = () => {
 byId("sign-out").onclick = async () => {
   const request = api("/v1/sign-out", { method: "POST" });
   signedOut();
+  byId("sign-in-link").focus();
   const results = await Promise.allSettled([request, disableOfflineUnlock()]);
   if (results[1].status === "rejected") {
     status("The vault is locked. Offline browser storage could not be checked.");
@@ -548,34 +577,48 @@ byId("edit").onclick = () => { if (!busy && selected?.envelope) edit(selected); 
 byId("cancel").onclick = () => {
   if (busy) return;
   clearEditor();
-  if (selected) select(selected);
+  if (selected) select(selected, { focus: true });
   else byId("add").focus();
 };
+
+async function unlockOrCreateVault(active, passphrase, confirmation) {
+  if (vault) {
+    try {
+      return await unlockKey(vault.id, vault.key, passphrase);
+    } catch {
+      if (active()) showUnlockError("passphrase", "Could not unlock the vault. Check your vault passphrase and try again.");
+      return;
+    }
+  }
+  if (passphrase.length < 16) {
+    showUnlockError("passphrase", "Use a vault passphrase of at least 16 characters.");
+    return;
+  }
+  if (passphrase !== confirmation) {
+    byId("passphrase").value = passphrase;
+    showUnlockError("confirmation", "Enter the same passphrase in both fields.");
+    return;
+  }
+  const id = crypto.randomUUID();
+  const { key: created, ...wrapped } = await createKey(id, passphrase);
+  if (!active()) return;
+  await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped } });
+  if (!active()) return;
+  vault = { id, key: wrapped };
+  configureUnlock();
+  return created;
+}
+
 byId("unlock-form").onsubmit = run(async active => {
   const passphrase = byId("passphrase").value;
   const confirmation = byId("confirmation").value;
   byId("unlock-form").reset();
+  clearUnlockError();
   vault = await api("/v1/vault");
   if (!active()) return;
   configureUnlock();
-  let unlocked;
-  if (vault) {
-    unlocked = await unlockKey(vault.id, vault.key, passphrase);
-  } else {
-    if (passphrase.length < 16 || passphrase !== confirmation) {
-      status("Use matching passphrases of at least 16 characters.");
-      return;
-    }
-    const id = crypto.randomUUID();
-    const { key: created, ...wrapped } = await createKey(id, passphrase);
-    if (!active()) return;
-    await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped } });
-    if (!active()) return;
-    vault = { id, key: wrapped };
-    configureUnlock();
-    unlocked = created;
-  }
-  if (!active()) return;
+  const unlocked = await unlockOrCreateVault(active, passphrase, confirmation);
+  if (!active() || !unlocked) return;
   key = unlocked;
   try {
     const [snapshots, saved] = await Promise.all([readEntries(active), readCollections(active)]);
@@ -594,8 +637,8 @@ byId("unlock-form").onsubmit = run(async active => {
   byId("locked").hidden = true;
   byId("unlocked").hidden = false;
   byId("lock").hidden = false;
-  byId("search").focus();
-}, "Could not unlock the vault. Check your vault passphrase and try again.");
+  byId(checkout ? "checkout-context" : "search").focus();
+}, "Could not open the vault. Try again.");
 
 byId("item-type").onchange = () => {
   const type = byId("item-type").value;
@@ -741,6 +784,7 @@ function captureLogin(update) {
     if (!key || !request?.login ||
         (update && (!entry?.envelope || entry.summary.type !== "login" || !checkoutKind(entry, request)))) return;
     consumeCheckout();
+    byId(entry ? "item-title" : "search").focus();
     const captured = await captureCheckout(request);
     if (!active()) return;
     if (!captured?.password) {
@@ -771,12 +815,17 @@ byId("checkout-fill").onclick = run(async active => {
     concealDetail();
     renderCheckout();
     await reload(active);
-    if (active()) status("The checkout item changed or is no longer active. Select an active item to continue.");
+
+    if (active()) {
+      byId("search").focus();
+      status("The checkout item changed or is no longer active. Select an active item to continue.");
+    }
     return;
   }
   const secret = await openItemSecret(key, vault.id, id, current, type);
   if (!active()) return;
   consumeCheckout();
+  byId("item-title").focus();
   const result = await sendCheckout(request, kind, type === "login" ? { ...secret, username } : secret);
   if (active()) status(result?.filled
     ? "Filled the approved fields on " + request.origin + "."
@@ -792,7 +841,11 @@ async function setArchived(active, item, archived) {
   concealDetail();
   renderCheckout();
   await reload(active);
-  if (active()) status(archived ? "Item archived." : "Item restored from archive.");
+
+  if (active()) {
+    byId("search").focus();
+    status(archived ? "Item archived." : "Item restored from archive.");
+  }
 }
 
 async function restoreRevision(active, item, revision) {
@@ -825,8 +878,15 @@ byId("attachment-download").onclick = run(async active => {
   if (selected?.hasAttachment) await downloadRevisionAttachment(active, selected.id, selected.version);
 }, "Could not download this attachment.");
 
+
 byId("history-button").onclick = run(async active => {
   if (!selected) return;
+  const history = byId("history");
+  if (!history.hidden) {
+    history.hidden = true;
+    byId("history-button").setAttribute("aria-expanded", "false");
+    return;
+  }
   const item = selected;
   const revisions = await api(itemPath(item.id));
   if (!active()) return;
@@ -854,8 +914,9 @@ byId("history-button").onclick = run(async active => {
     }
     list.push(li);
   }
-  byId("history").replaceChildren(...list);
-  byId("history").hidden = false;
+  history.replaceChildren(...list);
+  history.hidden = false;
+  byId("history-button").setAttribute("aria-expanded", "true");
 }, "Could not load version history.");
 
 const pendingCheckout = checkoutRequest();
@@ -867,6 +928,7 @@ try {
   lock();
   expirationTimer = setTimeout(() => {
     signedOut();
+    byId("sign-in-link").focus();
     status("Your session ended. Sign in again to unlock your vault.");
   }, Math.max(0, session.expires - Date.now()));
 } catch (error) {

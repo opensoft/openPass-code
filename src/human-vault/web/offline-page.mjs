@@ -35,6 +35,7 @@ function lock() {
   clearTimeout(deadline);
   clearEditor();
   byId("offline-unlock").reset();
+  byId("passphrase").removeAttribute("aria-invalid");
   byId("items").replaceChildren();
   byId("drafts").replaceChildren();
   byId("unlocked").hidden = true;
@@ -86,11 +87,19 @@ async function configureLocked(active) {
   }
 }
 
-function startLocked() {
+function focusLocked() {
+  if (!byId("offline-unlock").hidden) byId("passphrase").focus();
+  else if (!byId("sign-in-link").hidden) byId("sign-in-link").focus();
+  else byId("offline-heading").focus();
+}
+
+function startLocked(restoreFocus = false) {
   lock();
   const started = epoch;
-  void configureLocked(() => started === epoch)
-    .catch(() => { if (started === epoch) status("Offline browser storage is unavailable."); });
+  const active = () => started === epoch;
+  void configureLocked(active)
+    .catch(() => { if (active()) status("Offline browser storage is unavailable."); })
+    .finally(() => { if (active() && restoreFocus) focusLocked(); });
 }
 
 function run(operation, failure) {
@@ -106,7 +115,7 @@ function run(operation, failure) {
     } catch (error) {
       if (!active()) return;
       if (signInRequired(error)) {
-        startLocked();
+        startLocked(true);
         void suspendOffline().catch(() => {});
         status("Sign in to the same vault to continue. Local edits are still stored.");
       } else {
@@ -154,7 +163,7 @@ async function loginButton(row, draft, snapshot, vaultKey) {
   return li;
 }
 
-async function showUnlocked(active, snapshot, vaultKey) {
+async function showUnlocked(active, snapshot, vaultKey, focusId) {
   requireAccess(snapshot);
   const [saved, local] = await Promise.all([
     Promise.all(snapshot.rows.map(row => loginButton(row, null, snapshot, vaultKey))),
@@ -173,9 +182,10 @@ async function showUnlocked(active, snapshot, vaultKey) {
   byId("expiry").textContent = "Offline access expires " + new Date(until).toLocaleString() + ".";
   clearTimeout(deadline);
   deadline = setTimeout(() => {
-    startLocked();
+    startLocked(true);
     status("Offline access has expired. Connect and sign in to renew it.");
   }, Math.max(0, until - Date.now()));
+  byId(focusId).focus();
 }
 
 async function onlineSnapshot(cached, online, vaultKey, active) {
@@ -189,7 +199,11 @@ async function onlineSnapshot(cached, online, vaultKey, active) {
   return snapshot;
 }
 
+
+byId("passphrase").oninput = () => byId("passphrase").removeAttribute("aria-invalid");
+
 byId("offline-unlock").onsubmit = run(async active => {
+  byId("passphrase").removeAttribute("aria-invalid");
   const passphrase = byId("passphrase").value;
   byId("offline-unlock").reset();
   await offlineExclusive(async () => {
@@ -202,21 +216,33 @@ byId("offline-unlock").onsubmit = run(async active => {
       throw new AccessError("Sign in to the same online vault to continue.");
     }
     if (!online) requireAccess(cached);
-    const unlocked = await unlockKey(vault.id, vault.key, passphrase);
+
+    let unlocked;
+    try {
+      unlocked = await unlockKey(vault.id, vault.key, passphrase);
+    } catch {
+      if (active()) {
+        const field = byId("passphrase");
+        field.setAttribute("aria-invalid", "true");
+        field.focus();
+        status("Could not unlock the offline vault. Check the passphrase and try again.");
+      }
+      return;
+    }
     if (!active()) return;
     if (!cached) await installOfflineShell();
     if (!active()) return;
     const snapshot = online ? await onlineSnapshot(cached, online, unlocked, active) : cached;
-    if (snapshot && active()) await showUnlocked(active, snapshot, unlocked);
+    if (snapshot && active()) await showUnlocked(active, snapshot, unlocked, "saved-logins");
   });
 }, "Could not unlock the offline vault. Check the passphrase and browser storage.");
 
-byId("lock").onclick = startLocked;
+byId("lock").onclick = () => startLocked(true);
 byId("forget").onclick = run(async () => {
   if (!confirm("Remove the encrypted offline copy and discard any unsynced edits from this browser profile?")) return;
   await offlineExclusive(removeOffline);
   changes.postMessage("lock");
-  startLocked();
+  startLocked(true);
 }, "Could not remove the offline copy.");
 
 function requireCurrent(snapshot, expected = profile) {
@@ -279,7 +305,7 @@ byId("editor").onsubmit = run(async active => {
     snapshot.drafts = [...snapshot.drafts.filter(item => item.id !== next.id), next];
     await saveOffline(snapshot);
     if (active()) {
-      await showUnlocked(active, snapshot, vaultKey);
+      await showUnlocked(active, snapshot, vaultKey, "local-edits");
       if (active()) status("Encrypted edit saved on this browser. Sync when connected.");
     }
   });
@@ -303,8 +329,9 @@ byId("sync").onclick = run(async active => {
     if (!active()) return;
     const refreshed = await onlineSnapshot(snapshot, online, vaultKey, active);
     if (!active() || !refreshed) return;
-    await showUnlocked(active, refreshed, vaultKey);
-    if (active()) status(refreshed.drafts.some(item => item.conflict)
+    const hasConflicts = refreshed.drafts.some(item => item.conflict);
+    await showUnlocked(active, refreshed, vaultKey, hasConflicts ? "local-edits" : "sync");
+    if (active()) status(hasConflicts
       ? "Sync finished. Review the preserved conflicts under Local edits."
       : "Synced with the online vault.");
   });
@@ -330,14 +357,14 @@ byId("recover").onclick = run(async active => {
     snapshot.drafts = [...snapshot.drafts.filter(item => item.id !== draft.id), copy];
     await saveOffline(snapshot);
     if (active()) {
-      await showUnlocked(active, snapshot, vaultKey);
+      await showUnlocked(active, snapshot, vaultKey, "local-edits");
       if (active()) status("Separate login saved locally. Sync to add it to the online vault.");
     }
   });
 }, "Could not keep the local edit as a separate login.");
 
-changes.onmessage = event => { if (event.data === "lock") startLocked(); };
-window.addEventListener("online", startLocked);
+changes.onmessage = event => { if (event.data === "lock") startLocked(!byId("unlocked").hidden); };
+window.addEventListener("online", () => startLocked(!byId("unlocked").hidden));
 window.addEventListener("pagehide", lock);
 window.addEventListener("pageshow", event => { if (event.persisted) startLocked(); });
 startLocked();

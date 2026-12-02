@@ -68,6 +68,17 @@ Use **Recovery codes** to save the backup codes issued by a service, one per lin
 
 
 
+
+## Use the vault with a keyboard
+
+Use **Skip to main content** to bypass the header. After unlocking, focus goes to **Search items**, or to the selected page’s origin when the extension opens the vault to approve a fill. Open a search result with Enter or Space to move to its heading. Tab from there to the item actions. Search announces the number of results. Editing, restoring, and locking move focus to the appropriate heading or passphrase field.
+
+**Forgot your vault passphrase?** explains the recovery limit on the unlock screen. Restoring an item from trash requires an already unlocked vault. The identity provider handles account sign-in and its own recovery options.
+
+Assign a shortcut for **Activate the extension** under the openPass entry in the browser extension keyboard shortcut settings. On an eligible site, the shortcut opens the normal fill approval in the vault.
+
+Run the Chromium qualification with `npm ci`, `npx playwright install --no-shell chromium`, and `npm run test:a11y`. It uses disposable loopback HTTPS, a synthetic identity provider, and a temporary browser profile. It checks keyboard flows, Chromium accessibility semantics, axe WCAG A and AA rules, and reflow at 320 CSS pixels. Testing with a screen reader, the browser toolbar command, and native clients remains part of platform qualification.
+
 ## Enable offline access and sync edits
 
 In a Chromium browser profile you control, sign in to the online vault and open **Offline vault**. Enter your vault passphrase and choose **Enable offline access**. Bookmark the offline page so you can reopen it when the vault service is unreachable. The browser stores its offline page and an encrypted snapshot of active logins without attachments. The offline view can read passwords and edit those logins. The online vault has the full set of item types and actions.
