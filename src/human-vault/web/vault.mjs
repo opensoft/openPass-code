@@ -1,5 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
-  AttachmentError, attachmentFileLimit, openAttachment, sealAttachment } from "./crypto.mjs";
+  AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections } from "./crypto.mjs";
+import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
 import { checkoutRequest, clearCheckout, sendCheckout } from "./checkout-client.mjs";
@@ -10,6 +11,8 @@ let csrf;
 let vault;
 let key;
 let entries = [];
+let collections = [];
+let collectionsVersion = 0;
 let selected;
 let editing;
 let epoch = 0;
@@ -83,7 +86,11 @@ function lock() {
   byId("items").replaceChildren();
   clearEditor();
   byId("unlock-form").reset();
-  byId("search").value = "";
+  collections = [];
+  collectionsVersion = 0;
+  byId("collection-controls").open = false;
+  renderCollections();
+  applyFilters({ query: "", tag: "", mode: "items" });
   concealDetail();
   byId("unlocked").hidden = true;
   byId("lock").hidden = true;
@@ -128,7 +135,7 @@ function run(operation, failure) {
         status("Your session ended. Sign in again to unlock your vault.");
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
-      } else if (error instanceof AttachmentError) {
+      } else if (error instanceof AttachmentError || error instanceof OrganizationError) {
         status(error.message);
       } else if (error instanceof TotpSetupError) {
         status("Enter a valid Base32 setup key and the settings supplied by the site.");
@@ -143,13 +150,58 @@ function run(operation, failure) {
 
 const itemPath = id => "/v1/vault/" + vault.id + "/items" + (id ? "/" + id : "");
 
+const collectionsPath = () => "/v1/vault/" + vault.id + "/collections";
+
+function currentFilters() {
+  return { query: byId("search").value.trim(), tag: byId("tag-filter").value, mode: byId("view-filter").value };
+}
+
+function renderTags(selectedTag = byId("tag-filter").value) {
+  const select = byId("tag-filter");
+  select.replaceChildren(new Option("All tags", ""),
+    ...availableTags(entries, selectedTag).map(name => new Option(name, name)));
+  select.value = selectedTag;
+  select.disabled = byId("view-filter").value === "trash";
+}
+
+function renderCollections(selectedName = "") {
+  const select = byId("collection");
+  select.replaceChildren(new Option("Choose a collection", ""),
+    ...collections.map(({ name }) => new Option(name, name)));
+  select.value = selectedName;
+  byId("collection-name").value = selectedName;
+  byId("delete-collection").hidden = !selectedName;
+}
+
+function applyFilters({ query, tag, mode }) {
+  byId("search").value = query;
+  byId("view-filter").value = mode;
+  renderTags(tag);
+  renderList();
+}
+
+async function readCollections(active) {
+  const stored = await api(collectionsPath());
+  if (!active()) return;
+  const saved = stored ? await openCollections(key, vault.id, stored) : [];
+  return { saved, version: stored?.version ?? 0 };
+}
+
+async function saveCollections(active, next, selectedName) {
+  const sealed = await sealCollections(key, vault.id, collectionsVersion + 1, next);
+  if (!active()) return;
+  const result = await api(collectionsPath(), { method: "PUT", payload: { expectedVersion: collectionsVersion, sealed } });
+  if (!active()) return;
+  collections = next;
+  collectionsVersion = result.version;
+  renderCollections(selectedName);
+}
+
 function renderList() {
-  const query = byId("search").value.trim().toLowerCase();
+  const matching = filterEntries(entries, currentFilters());
   const buttons = [];
-  for (const entry of entries) {
+  for (const entry of matching) {
     const title = entry.summary?.title ?? "Deleted item";
-    if (![title, entry.summary?.username, entry.summary?.website]
-      .some(field => field?.toLowerCase().includes(query))) continue;
     const li = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
@@ -160,15 +212,21 @@ function renderList() {
     buttons.push(li);
   }
   byId("items").replaceChildren(...buttons);
+  byId("empty-results").hidden = matching.length > 0;
+}
+
+async function readEntries(active) {
+  const list = await api(itemPath());
+  if (!active()) return;
+  return Promise.all(list.map(async row => ({ ...row, summary: row.envelope
+    ? await openItemSummary(key, vault.id, row.id, row) : null })));
 }
 
 async function reload(active) {
-  const list = await api(itemPath());
-  if (!active()) return;
-  const snapshots = await Promise.all(list.map(async row => ({ ...row, summary: row.envelope
-    ? await openItemSummary(key, vault.id, row.id, row) : null })));
+  const snapshots = await readEntries(active);
   if (!active()) return;
   entries = snapshots;
+  renderTags();
   renderList();
 }
 
@@ -205,6 +263,7 @@ function select(entry) {
     const { label, visible } = itemTypes[summary.type];
     byId("metadata").replaceChildren(...describe([
       ["Item type", label], ...visible.map(field => [field.label, summary[field.name]]),
+      ["Tags", summary.tags?.join(", ")], ["Favorite", summary.favorite ? "Yes" : ""],
     ]));
   }
   for (const id of ["metadata", "show", "edit", "remove"]) byId(id).hidden = !summary;
@@ -267,6 +326,8 @@ function edit(entry) {
   byId("item-type-label").hidden = Boolean(entry);
   byId("item-type").disabled = Boolean(entry);
   byId("title").value = entry?.summary.title ?? "";
+  byId("item-tags").value = entry?.summary.tags?.join(", ") ?? "";
+  byId("item-favorite").checked = entry?.summary.favorite ?? false;
   renderEditorFields(type, entry);
   renderAttachmentEditor(type, entry);
   byId("item-form").hidden = false;
@@ -355,6 +416,38 @@ byId("sign-out").onclick = async () => {
 };
 window.addEventListener("pagehide", lock);
 byId("search").oninput = renderList;
+byId("tag-filter").onchange = renderList;
+byId("view-filter").onchange = () => {
+  renderTags();
+  renderList();
+};
+byId("clear-filters").onclick = () => {
+  renderCollections();
+  applyFilters({ query: "", tag: "", mode: "items" });
+};
+byId("collection").onchange = () => {
+  const name = byId("collection").value;
+  const saved = collections.find(collection => collection.name === name);
+  renderCollections(name);
+  if (saved) applyFilters(saved);
+};
+byId("collection-form").onsubmit = run(async active => {
+  const original = byId("collection").value;
+  const name = byId("collection-name").value.trim().normalize("NFC");
+  const filters = currentFilters();
+  const collection = { ...filters, tag: filters.mode === "trash" ? "" : filters.tag, name };
+  const next = original
+    ? collections.map(saved => saved.name === original ? collection : saved)
+    : [...collections, collection];
+  await saveCollections(active, next, name);
+  if (active()) status("Collection saved.");
+}, "Could not save this collection.");
+byId("delete-collection").onclick = run(async active => {
+  const name = byId("collection").value;
+  if (!name || !window.confirm("Delete this saved collection?")) return;
+  await saveCollections(active, collections.filter(saved => saved.name !== name), "");
+  if (active()) status("Collection deleted.");
+}, "Could not delete this collection.");
 byId("add").onclick = () => { if (!busy) edit(); };
 byId("edit").onclick = () => { if (!busy && selected?.envelope) edit(selected); };
 byId("cancel").onclick = () => {
@@ -390,7 +483,14 @@ byId("unlock-form").onsubmit = run(async active => {
   if (!active()) return;
   key = unlocked;
   try {
-    await reload(active);
+    const [snapshots, saved] = await Promise.all([readEntries(active), readCollections(active)]);
+    if (!active()) return;
+    entries = snapshots;
+    collections = saved.saved;
+    collectionsVersion = saved.version;
+    renderCollections();
+    renderTags();
+    renderList();
   } catch (error) {
     key = undefined;
     throw error;
@@ -431,7 +531,9 @@ byId("item-form").onsubmit = run(async active => {
   }
   const type = byId("item-type").value;
   const { visible, protected: protectedFields } = itemTypes[type];
-  const summary = { type, title };
+  const tags = tagsFromInput(byId("item-tags").value);
+  const favorite = byId("item-favorite").checked;
+  const summary = { type, title, ...(tags.length && { tags }), ...(favorite && { favorite }) };
   for (const { name } of visible) summary[name] = byId(fieldId(name)).value.trim();
 
   const id = editing?.id ?? crypto.randomUUID();

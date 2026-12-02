@@ -16,15 +16,20 @@ import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch 
 
 type LoginSummary = { title: string; username: string; website: string };
 type Login = LoginSummary & { password: string };
-type ItemSummary = Record<string, string> & { title: string; type: string };
+type ItemSummary = { title: string; type: string; tags?: string[]; favorite?: boolean } & Record<string, unknown>;
+type Collection = { name: string; query: string; tag: string; mode: string };
+type SealedCollections = { version: number; sealed: Envelope };
 type ItemSecret = Record<string, string>;
 type VaultItem = { summary: ItemSummary; secret: ItemSecret };
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
-  sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment } =
+  sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
+  sealCollections, openCollections } =
   await import(cryptoModule.href) as {
   attachmentFileLimit: number;
+  sealCollections: (key: webcrypto.CryptoKey, vault: string, version: number, saved: Collection[]) => Promise<Envelope>;
+  openCollections: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<Collection[]>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
     file: { name: string; data: Uint8Array }) => Promise<Envelope>;
   openAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
@@ -337,11 +342,52 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   const restoredFile = await (await signedIn.get(filePath(4))).json() as Envelope;
   assert.deepEqual(await openAttachment(reopened, vault, documentId, 4, restoredFile), file);
 
+  const tag = "private-tag-" + randomUUID().slice(0, 12);
+  const name = "private-collection-" + randomUUID();
+  const query = "private-search-" + randomUUID();
+  const organized = { summary: { type: "login", title, username, website, tags: [tag], favorite: true },
+    secret: { password } };
+  const fifth = await sealItem(reopened, vault, item, 5, organized);
+  assert.equal((await signedIn.write(itemPath, "PUT", { expectedVersion: 4, envelope: fifth })).status, 201);
+  const organizationHistory = await (await signedIn.get(itemPath)).json() as Revision[];
+  assert.deepEqual(await openItemSummary(reopened, vault, item, organizationHistory[0]!), organized.summary);
+  assert.deepEqual(await openItemSummary(reopened, vault, item, organizationHistory[1]!),
+    { type: "login", title, username, website });
+  assert.equal(await openPassword(reopened, vault, item, organizationHistory[0]!), password);
+  privateValues.push(tag, name, query);
+
+  const collectionsPath = "/v1/vault/" + vault + "/collections";
+  const saved = [{ name, query, tag, mode: "favorites" }];
+  assert.equal((await send(collectionsPath)).status, 401);
+  assert.equal(await (await signedIn.get(collectionsPath)).json(), null);
+  const sealed = await sealCollections(reopened, vault, 1, saved);
+  assert.equal((await signedIn.write(collectionsPath, "PUT", { expectedVersion: 0, sealed }, "https://wrong.invalid")).status, 403);
+  assert.equal((await signedIn.write(collectionsPath, "PUT", { expectedVersion: 0, sealed: saved })).status, 400);
+  const collectionWrites = await Promise.all([
+    signedIn.write(collectionsPath, "PUT", { expectedVersion: 0, sealed }),
+    signedIn.write(collectionsPath, "PUT", { expectedVersion: 0, sealed }),
+  ]);
+  assert.deepEqual(collectionWrites.map(response => response.status).sort(), [200, 409]);
+  const collectionRead = await signedIn.get(collectionsPath);
+  assert.equal(collectionRead.headers.get("Cache-Control"), "no-store");
+  const stored = await collectionRead.json() as SealedCollections;
+  assert.equal(stored.version, 1);
+  assert.deepEqual(await openCollections(reopened, vault, stored), saved);
+  await assert.rejects(openCollections(reopened, randomUUID(), stored));
+  await assert.rejects(openCollections(reopened, vault, { ...stored, version: 2 }));
+  const changedCollection = Buffer.from(stored.sealed.data, "base64url");
+  changedCollection[0]! ^= 1;
+  await assert.rejects(openCollections(reopened, vault, {
+    ...stored, sealed: { ...stored.sealed, data: changedCollection.toString("base64url") },
+  }));
+
   for (const subject of ["another-owner", "foreign-owner"]) {
     const other = await signIn(subject);
     assert.equal(await (await other.get("/v1/vault")).json(), null);
     assert.equal((await other.get(itemPath)).status, 403);
     assert.equal((await other.get(filePath(1))).status, 403);
+    assert.equal((await other.get(collectionsPath)).status, 403);
+    assert.equal((await other.write(collectionsPath, "PUT", { expectedVersion: 1, sealed })).status, 403);
     assert.equal((await other.get("/v1/vault/" + vault + "/items")).status, 403);
     assert.equal((await other.write(itemPath, "PUT", { expectedVersion: 4, envelope: first })).status, 403);
   }
@@ -353,7 +399,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   try {
     const audit = storage.prepare("SELECT tenant, subject, action, status FROM vault_audit").all();
     assert.equal(audit.filter(row => row.action === "read_history" && row.status === 403).length, 2);
-    assert.equal(audit.filter(row => row.action === "write_version" && row.status === 201).length, 4 * (2 + typedItems.length));
+    assert.equal(audit.filter(row => row.action === "write_version" && row.status === 201).length, 4 * (2 + typedItems.length) + 1);
     assert.equal(audit.filter(row => row.action === "read_attachment" && row.status === 403).length, 3);
     const storedFiles = storage.prepare("SELECT data FROM attachments ORDER BY version").all();
     assert.equal(storedFiles.length, 3);
@@ -362,9 +408,12 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       assert.equal(bytes.includes(filename), false);
       assert.equal(bytes.includes(fileMarker), false);
     }
+    const storedCollections = storage.prepare("SELECT version, sealed FROM collections").all();
+    assert.equal(storedCollections.length, 1);
+    assert.equal(storedCollections[0]?.version, 1);
     const rows = storage.prepare("SELECT * FROM revisions").all();
-    assert.equal(rows.length, 4 * (2 + typedItems.length));
-    for (const copy of [JSON.stringify(audit), JSON.stringify(rows), await readFile(path), await readFile(path + "-wal")]) {
+    assert.equal(rows.length, 4 * (2 + typedItems.length) + 1);
+    for (const copy of [JSON.stringify(audit), JSON.stringify(rows), JSON.stringify(storedCollections), await readFile(path), await readFile(path + "-wal")]) {
       for (const secret of privateValues) {
         assert.equal(copy.includes(secret), false);
       }

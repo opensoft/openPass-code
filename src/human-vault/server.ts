@@ -49,6 +49,7 @@ const assetTypes = {
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
+  "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
   "/assets/totp.mjs": ["totp.mjs", "text/javascript"],
   "/assets/checkout-client.mjs": ["checkout-client.mjs", "text/javascript"],
   "/assets/vault.css": ["vault.css", "text/css"],
@@ -215,8 +216,26 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 201, { version });
   }
 
+  async function serveCollections(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    if (request.method === "GET") {
+      audit.action = "read_collections";
+      return sendJson(response, 200, db.readCollections(actor, vault, audit.requestId));
+    }
+    if (request.method !== "PUT") throw new Problem(400);
+    audit.action = "write_collections";
+    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 49_152);
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    const result = db.writeCollections(actor, vault, expectedVersion, envelope(sealed, 18, 32_768), audit.requestId);
+    return sendJson(response, 200, result);
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
+    const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
+    if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
     const { actor, csrf, expires } = access.session;
     switch (request.method + " " + path) {
       case "GET /v1/session":

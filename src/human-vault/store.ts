@@ -51,6 +51,9 @@ export function openHumanVault(path: string) {
         PRIMARY KEY (vault, item, version),
         FOREIGN KEY (vault, item, version) REFERENCES revisions(vault, item, version)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS collections (
+        vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS vault_audit (
         request TEXT PRIMARY KEY, at TEXT NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL,
         subject TEXT NOT NULL, item TEXT, action TEXT NOT NULL, status INTEGER NOT NULL
@@ -99,6 +102,30 @@ export function openHumanVault(path: string) {
         .run(actor.issuer, actor.tenant, actor.subject, id, JSON.stringify(key));
       if (written.changes !== 1) throw new Problem(409);
       audit(actor, request, "create_vault", 201, null);
+    });
+  }
+
+  function readCollections(actor: Actor, vault: string, request: string) {
+    requireVault(actor, vault);
+    const row = db.prepare("SELECT version, sealed FROM collections WHERE vault = ?")
+      .get(vault) as { version: number; sealed: string } | undefined;
+    audit(actor, request, "read_collections", 200, null);
+    return row ? { version: row.version, sealed: JSON.parse(row.sealed) as Envelope } : null;
+  }
+
+  function writeCollections(actor: Actor, vault: string, expectedVersion: number, sealed: Envelope, request: string) {
+    return atomic(() => {
+      requireVault(actor, vault);
+      const row = db.prepare("SELECT version FROM collections WHERE vault = ?").get(vault);
+      const current = Number(row?.version ?? 0);
+      if (current !== expectedVersion) throw new Problem(409);
+      const version = current + 1;
+      db.prepare(`
+        INSERT INTO collections (vault, version, sealed) VALUES (?, ?, ?)
+        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
+      `).run(vault, version, JSON.stringify(sealed));
+      audit(actor, request, "write_collections", 200, null);
+      return { version };
     });
   }
 
@@ -174,5 +201,5 @@ export function openHumanVault(path: string) {
     });
   }
 
-  return { getVault, createVault, latest, history, readAttachment, put, audit, close: () => db.close() };
+  return { getVault, createVault, readCollections, writeCollections, latest, history, readAttachment, put, audit, close: () => db.close() };
 }

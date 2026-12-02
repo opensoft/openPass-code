@@ -1,5 +1,6 @@
 import { itemTypes } from "./item-types.mjs";
 import { validateTotpSetup } from "./totp.mjs";
+import { checkCollections, checkOrganization } from "./organization.mjs";
 
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
@@ -116,8 +117,9 @@ function checkFields(values, fields) {
   }
 }
 
-function checkSummary({ type, title, ...visible }) {
+function checkSummary({ type, title, tags = [], favorite = false, ...visible }) {
   if (typeof title !== "string" || !title.trim() || title.length > 120) throw new TypeError("Invalid item title");
+  checkOrganization(tags, favorite);
   checkFields(visible, definition(type).visible);
 }
 
@@ -125,7 +127,9 @@ export async function sealItem(key, vault, item, version, { summary, secret }) {
   checkSummary(summary);
   checkFields(secret, definition(summary.type).protected);
   if (summary.type === "one-time-code") validateTotpSetup(secret);
-  if (summary.type === "login") return sealLogin(key, vault, item, version, { ...summary, ...secret });
+  if (summary.type === "login" && !summary.tags?.length && !summary.favorite) {
+    return sealLogin(key, vault, item, version, { ...summary, ...secret });
+  }
   return {
     // The established summary label keeps the category inside the ciphertext.
     summary: await seal(key, summary, associatedData(vault, item, version, "login-summary")),
@@ -148,6 +152,17 @@ export async function openItemSecret(key, vault, item, { version, envelope }, ty
   return secret;
 }
 
+
+export function sealCollections(key, vault, version, collections) {
+  checkCollections(collections);
+  return seal(key, collections, associatedData(vault, version, "collections"));
+}
+
+export async function openCollections(key, vault, { version, sealed }) {
+  const collections = await unseal(key, sealed, associatedData(vault, version, "collections"));
+  checkCollections(collections);
+  return collections;
+}
 
 export const attachmentFileLimit = 1024 * 1024;
 const filenameByteLimit = 255;

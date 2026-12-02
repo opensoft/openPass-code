@@ -31,7 +31,24 @@
       <p id="checkout-context" aria-live="polite" hidden></p>
       <div class="workspace">
         <aside aria-label="Vault items">
-          <label>Search items<input id="search" type="search" autocomplete="off"></label>
+          <label>Search items<input id="search" type="search" maxlength="120" autocomplete="off"></label>
+          <label><span id="view-filter-label">Show</span><select id="view-filter" aria-labelledby="view-filter-label">
+            <option value="items">All items</option><option value="favorites">Favorites</option><option value="trash">Trash</option>
+          </select></label>
+          <label><span id="tag-filter-label">Filter by tag</span><select id="tag-filter" aria-labelledby="tag-filter-label"><option value="">All tags</option></select></label>
+          <button id="clear-filters" type="button">Clear filters</button>
+          <details id="collection-controls">
+            <summary>Collections</summary>
+            <label><span id="collection-label">Saved collection</span><select id="collection" aria-labelledby="collection-label"><option value="">Choose a collection</option></select></label>
+            <form id="collection-form">
+              <label>Collection name<input id="collection-name" maxlength="60" autocomplete="off" required></label>
+              <div class="actions">
+                <button type="submit">Save collection</button>
+                <button id="delete-collection" type="button" hidden>Delete collection</button>
+              </div>
+            </form>
+          </details>
+          <p id="empty-results" hidden>No matching items.</p>
           <ul id="items"></ul>
         </aside>
         <div id="content">
@@ -54,6 +71,8 @@
             <label id="item-type-label">Item type<select id="item-type"></select></label>
             <label>Title<input id="title" maxlength="120" autocomplete="off" required></label>
             <div id="visible-editor"></div>
+            <label>Tags (comma-separated)<input id="item-tags" maxlength="272" autocomplete="off"></label>
+            <label class="inline-option"><input id="item-favorite" type="checkbox"> Favorite</label>
             <div id="protected-editor"></div>
             <button id="load-edit-fields" type="button" hidden>Edit protected fields</button>
             <label>Attachment<input id="attachment" type="file" aria-describedby="attachment-help"></label>

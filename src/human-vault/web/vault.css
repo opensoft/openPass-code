@@ -28,6 +28,9 @@ ul { padding: 0; list-style: none; display: grid; gap: .5rem; }
 li button { text-align: left; max-width: 100%; overflow-wrap: anywhere; }
 li button[aria-current] { background: #ddecdf; border-color: #357267; }
 #items button { width: 100%; }
+#collection-controls { margin: .8rem 0; }
+#collection-controls summary { cursor: pointer; margin-bottom: .7rem; }
+#collection-controls .actions { margin-bottom: .8rem; }
 #history li { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 dt { font-weight: 600; margin-top: .85rem; }
 dd { margin: .3rem 0 .8rem; overflow-wrap: anywhere; }
