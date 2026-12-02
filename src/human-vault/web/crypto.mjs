@@ -41,18 +41,23 @@ function cipher(iv, bind) {
   return { name: "AES-GCM", iv, additionalData: bind };
 }
 
-export async function createKey(id, passphrase) {
+async function wrapVaultKey(id, passphrase, material) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const wrapKey = await derive(passphrase, salt, "encrypt");
+  const wrapped = await crypto.subtle.encrypt(cipher(iv, associatedData(id, "key")), wrapKey, material);
+  return { salt: encoded(salt), wrapped: { iv: encoded(iv), data: encoded(wrapped) } };
+}
+
+function importVaultKey(material) {
+  return crypto.subtle.importKey("raw", material, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+export async function createKey(id, passphrase) {
   const material = crypto.getRandomValues(new Uint8Array(32));
   try {
-    // AES-GCM wrapping seals the raw bytes. Import only the non-extractable working key.
-    const wrapped = await crypto.subtle.encrypt(cipher(iv, associatedData(id, "key")), wrapKey, material);
-    return {
-      key: await crypto.subtle.importKey("raw", material, "AES-GCM", false, ["encrypt", "decrypt"]),
-      salt: encoded(salt), wrapped: { iv: encoded(iv), data: encoded(wrapped) },
-    };
+    const wrapped = await wrapVaultKey(id, passphrase, material);
+    return { key: await importVaultKey(material), ...wrapped };
   } finally {
     material.fill(0);
   }
@@ -62,6 +67,51 @@ export async function unlockKey(id, { salt, wrapped }, passphrase) {
   const wrapKey = await derive(passphrase, bytes(salt), "unwrapKey");
   return crypto.subtle.unwrapKey("raw", bytes(wrapped.data), wrapKey,
     cipher(bytes(wrapped.iv), associatedData(id, "key")), "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+
+const rotationAlgorithm = { name: "ECDSA", namedCurve: "P-256" };
+const rotationSignerData = (id, { x, y }) => associatedData(id, "rotation-signer", x, y);
+
+export async function enrollVaultRotation(key, id) {
+  const { privateKey, publicKey } = await crypto.subtle.generateKey(rotationAlgorithm, true, ["sign", "verify"]);
+  const { x, y } = await crypto.subtle.exportKey("jwk", publicKey);
+  const raw = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  try {
+    const data = await crypto.subtle.encrypt(cipher(iv, rotationSignerData(id, { x, y })), key, raw);
+    return { x, y, signer: { iv: encoded(iv), data: encoded(data) } };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+async function openRotationSigner(key, id, rotation) {
+  const { iv, data } = rotation.signer;
+  const raw = new Uint8Array(await crypto.subtle.decrypt(
+    cipher(bytes(iv), rotationSignerData(id, rotation)), key, bytes(data)));
+  try {
+    return await crypto.subtle.importKey("pkcs8", raw, rotationAlgorithm, false, ["sign"]);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export async function prepareVaultRotation(id, { salt, wrapped, rotation }, currentPassphrase, nextPassphrase) {
+  const unwrap = await derive(currentPassphrase, bytes(salt), "decrypt");
+  const raw = new Uint8Array(await crypto.subtle.decrypt(
+    cipher(bytes(wrapped.iv), associatedData(id, "key")), unwrap, bytes(wrapped.data)));
+  try {
+    const signer = await openRotationSigner(await importVaultKey(raw), id, rotation);
+    const next = await wrapVaultKey(id, nextPassphrase, raw);
+    const data = text.encode(JSON.stringify([
+      "openpass-vault-key-rotation-v1", id, rotation.generation, next.salt, next.wrapped.iv, next.wrapped.data,
+    ]));
+    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer, data);
+    return { expectedGeneration: rotation.generation, ...next, signature: encoded(signature) };
+  } finally {
+    raw.fill(0);
+  }
 }
 
 async function seal(key, value, bind) {

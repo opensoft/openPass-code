@@ -1,5 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
-  AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections } from "./crypto.mjs";
+  AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
+  enrollVaultRotation, prepareVaultRotation } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
@@ -38,12 +39,10 @@ class RequestError extends Error {
 }
 
 
+const vaultChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("openpass-offline-vault") : null;
+
 async function disableOfflineUnlock() {
-  if (typeof BroadcastChannel === "function") {
-    const offline = new BroadcastChannel("openpass-offline-vault");
-    offline.postMessage("lock");
-    offline.close();
-  }
+  vaultChanges?.postMessage("lock");
   await suspendOfflineUnlock();
 }
 
@@ -109,6 +108,8 @@ function lock() {
   byId("unlock-form").reset();
   clearUnlockError();
   byId("passphrase-help").open = false;
+  byId("vault-key-settings").open = false;
+  byId("rotation-form").reset();
   collections = [];
   collectionsVersion = 0;
   byId("collection-controls").open = false;
@@ -602,9 +603,12 @@ async function unlockOrCreateVault(active, passphrase, confirmation) {
   const id = crypto.randomUUID();
   const { key: created, ...wrapped } = await createKey(id, passphrase);
   if (!active()) return;
-  await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped } });
+
+  const rotation = await enrollVaultRotation(created, id);
   if (!active()) return;
-  vault = { id, key: wrapped };
+  await api("/v1/vault", { method: "PUT", payload: { id, ...wrapped, rotation } });
+  if (!active()) return;
+  vault = { id, key: { ...wrapped, rotation: { ...rotation, generation: 1 } } };
   configureUnlock();
   return created;
 }
@@ -636,9 +640,77 @@ byId("unlock-form").onsubmit = run(async active => {
   if (!active()) return;
   byId("locked").hidden = true;
   byId("unlocked").hidden = false;
+  byId("vault-key-settings").hidden = !vault.key.rotation;
   byId("lock").hidden = false;
   byId(checkout ? "checkout-context" : "search").focus();
 }, "Could not open the vault. Try again.");
+
+
+function lockAfterRotation(message) {
+  lock();
+  byId("passphrase").focus();
+  status(message);
+}
+
+vaultChanges?.addEventListener("message", event => {
+  if (event.data === "rotation" && key) lockAfterRotation("Vault passphrase changed. Unlock again to continue.");
+});
+
+byId("rotation-form").onsubmit = run(async active => {
+  if (!key || !vault?.key?.rotation) return;
+  const current = byId("rotation-current").value;
+  const next = byId("rotation-next").value;
+  const confirmed = byId("rotation-confirmation").value;
+  if (next.length < 16 || current === next) {
+    status("Choose a different passphrase of at least 16 characters.");
+    byId("rotation-next").focus();
+    return;
+  }
+  if (next !== confirmed) {
+    status("Enter the same new passphrase in both fields.");
+    byId("rotation-confirmation").focus();
+    return;
+  }
+  byId("rotation-form").reset();
+  const id = vault.id;
+  const latest = await api("/v1/vault");
+  if (!active()) return;
+  if (latest?.id !== id || !latest.key.rotation) {
+    lockAfterRotation("Vault access changed. Unlock again before changing the passphrase.");
+    return;
+  }
+  let replacement;
+  try {
+    replacement = await prepareVaultRotation(id, latest.key, current, next);
+  } catch {
+    if (active()) {
+      status("Could not verify the current vault passphrase or rotation key.");
+      byId("rotation-current").focus();
+    }
+    return;
+  }
+  if (!active()) return;
+  await disableOfflineUnlock();
+  if (!active()) return;
+  await publishVaultRotation(active, id, replacement);
+}, "Could not change the vault passphrase.");
+
+async function publishVaultRotation(active, id, replacement) {
+  let updated;
+  try {
+    updated = await api("/v1/vault/" + id + "/key", { method: "PUT", payload: replacement });
+  } catch (error) {
+    if (error instanceof RequestError && error.statusCode === 401) throw error;
+    if (active()) lockAfterRotation("The passphrase change could not be confirmed. Unlock again to check the current passphrase.");
+    return;
+  }
+  // A lock or tab change during the request still leaves other open views needing a fresh unlock.
+  vaultChanges?.postMessage("rotation");
+  if (active()) {
+    vault = updated;
+    lockAfterRotation("Vault passphrase changed. Unlock with your new passphrase.");
+  }
+}
 
 byId("item-type").onchange = () => {
   const type = byId("item-type").value;

@@ -10,7 +10,8 @@ import { Problem } from "../api/problems.ts";
 import { createOperatorOidc } from "../auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
 import { maxAttachmentCiphertext, maxItemVersion, openHumanVault } from "./store.ts";
-import type { Actor, Envelope, ItemEnvelope } from "./store.ts";
+import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
+import { rotationPublicKey } from "./rotation.ts";
 
 export interface VaultServerOptions {
   dbPath: string;
@@ -84,6 +85,19 @@ function envelope(value: unknown, min: number, max = min): Envelope {
     !Object.hasOwn(value, "iv") || !Object.hasOwn(value, "data")) throw new Problem(400);
   const { iv, data } = value as Record<string, unknown>;
   return { iv: encoded(iv, 12), data: encoded(data, min, max) };
+}
+
+
+function rotationEnrollment(value: unknown): VaultRotation {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
+  const { x, y, signer } = value as Record<string, unknown>;
+  const rotation = { generation: 1, x: encoded(x, 32), y: encoded(y, 32), signer: envelope(signer, 100, 256) };
+  try {
+    rotationPublicKey(rotation);
+  } catch {
+    throw new Problem(400);
+  }
+  return rotation;
 }
 
 const maxItemWrite = 49_152 + Math.ceil(maxAttachmentCiphertext * 4 / 3) + 128;
@@ -178,8 +192,10 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
-  async function readWrite(request: IncomingMessage, access: AuthorizedSession, keys: readonly string[], limit: number) {
-    const body = await readObject(request, keys, limit);
+
+  async function readWrite(request: IncomingMessage, access: AuthorizedSession, keys: readonly string[], limit: number,
+    optionalKeys: readonly string[] = []) {
+    const body = await readObject(request, keys, limit, optionalKeys);
     if (sessions.get(access.id) !== access.session || access.session.expires <= clock()) throw new Problem(401);
     return body;
   }
@@ -253,8 +269,25 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, {});
   }
 
+
+  async function serveRotation(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    if (request.method !== "PUT") throw new Problem(400);
+    audit.action = "rotate_vault_key";
+    const { expectedGeneration, salt, wrapped, signature } = await readWrite(request, access,
+      ["expectedGeneration", "salt", "wrapped", "signature"], 1024);
+    if (typeof expectedGeneration !== "number" || !Number.isSafeInteger(expectedGeneration) ||
+        expectedGeneration < 1 || expectedGeneration === Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    const next = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
+    const key = db.rotateVaultKey(access.session.actor, vault, expectedGeneration, next,
+      encoded(signature, 64), audit.requestId);
+    return sendJson(response, 200, { id: vault, key });
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
+    const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
+    if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
@@ -271,9 +304,11 @@ export function createVaultServer(options: VaultServerOptions) {
         return sendJson(response, 200, db.getVault(actor));
       case "PUT /v1/vault": {
         audit.action = "create_vault";
-        const { id, salt, wrapped } = await readWrite(request, access, ["id", "salt", "wrapped"], 512);
+        const { id, salt, wrapped, rotation } = await readWrite(request, access, ["id", "salt", "wrapped"], 1024, ["rotation"]);
         const vault = uuid(id);
-        db.createVault(actor, vault, { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, audit.requestId);
+        db.createVault(actor, vault, { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48),
+          ...(rotation !== undefined && { rotation: rotationEnrollment(rotation) }),
+        }, audit.requestId);
         return sendJson(response, 201, { id: vault });
       }
       default:

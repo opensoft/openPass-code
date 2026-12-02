@@ -38,6 +38,15 @@ The browser creates a random AES-256 vault key. It wraps the key using AES-GCM w
 
 The service and its SQLite copies retain wrapped keys, ciphertext, and the metadata needed to authorize and manage stored records. This includes owner and tenant identifiers, item identifiers, revision and lifecycle state, ciphertext sizes, and audit events. The storage-only test checks the live database, its write-ahead log, and a consistent SQLite snapshot, and opens a representative snapshot with the owner passphrase as a control. The Chromium test also checks offline storage and the service worker cache. These development checks cover access to stored data. A compromised client or someone who can change the JavaScript delivered to it can observe data when the client unlocks it.
 
+
+## Change the vault passphrase
+
+Use a vault passphrase distinct from the password for the configured identity provider. For a newly created personal vault, unlock it and open **Change vault passphrase**. Enter the current passphrase, enter and confirm the new one, then choose **Save vault passphrase**. Sign in as usual and use the new passphrase on each browser.
+
+The browser rewraps the existing vault key with a fresh salt and nonce. The server requires a current vault-owner session and a signed replacement for the current key generation. The browser keeps the signing key encrypted under the vault key. Item records, history, and encrypted drafts keep their existing data key.
+
+A connected offline profile must unlock with the new passphrase after it detects the replacement. It can then sync preserved edits. Cached copies and backups made before the change can still be opened with the previous passphrase. An older vault created before rotation was available keeps its existing unlock flow. Rotation enrollment for these older vaults, full data-key replacement, and recovery remain open.
+
 ## Work with typed items
 
 Choose **New item** and an item type. Secure notes store up to 4,000 characters of plain text. An identity stores names, a birth date, email, and phone. A software license stores a license key and can also store the product version, registered email, and download page.

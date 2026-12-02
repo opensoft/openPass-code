@@ -10,7 +10,7 @@ export function identifier(value: unknown): string {
 }
 
 export async function readObject(
-  request: IncomingMessage, keys: readonly string[], maxBytes = 16384,
+  request: IncomingMessage, keys: readonly string[], maxBytes = 16384, optionalKeys: readonly string[] = [],
 ): Promise<Record<string, unknown>> {
   if (request.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") {
     throw new Problem(400);
@@ -36,7 +36,8 @@ export async function readObject(
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Problem(400);
   const object = value as Record<string, unknown>;
-  if (Object.keys(object).length !== keys.length || keys.some(key => !Object.hasOwn(object, key))) {
+  if (keys.some(key => !Object.hasOwn(object, key)) ||
+      Object.keys(object).some(key => !keys.includes(key) && !optionalKeys.includes(key))) {
     throw new Problem(400);
   }
   return object;

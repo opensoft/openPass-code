@@ -1,5 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
+import { verifyRotation } from "./rotation.ts";
+import type { RotationVerifier } from "./rotation.ts";
 
 export interface Actor {
   issuer: string;
@@ -12,9 +14,18 @@ export interface Envelope {
   data: string;
 }
 
-export interface VaultKey {
+export interface VaultKeyWrap {
   salt: string;
   wrapped: Envelope;
+}
+
+export interface VaultRotation extends RotationVerifier {
+  generation: number;
+  signer: Envelope;
+}
+
+export interface VaultKey extends VaultKeyWrap {
+  rotation?: VaultRotation;
 }
 
 export interface ItemEnvelope {
@@ -115,6 +126,24 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
         .run(actor.issuer, actor.tenant, actor.subject, id, JSON.stringify(key));
       if (written.changes !== 1) throw new Problem(409);
       audit(actor, request, "create_vault", 201, null);
+    });
+  }
+
+
+  function rotateVaultKey(actor: Actor, vault: string, expected: number, next: VaultKeyWrap,
+    signature: string, request: string): VaultKey {
+    return atomic(() => {
+      const owned = ownedVault(actor);
+      if (!owned || owned.id !== vault) throw new Problem(403);
+      const { rotation } = JSON.parse(owned.key) as VaultKey;
+      if (!rotation) throw new Problem(403);
+      if (rotation.generation !== expected) throw new Problem(409);
+      if (!verifyRotation(vault, expected, next, rotation, signature)) throw new Problem(403);
+
+      const key = { ...next, rotation: { ...rotation, generation: expected + 1 } };
+      db.prepare("UPDATE vaults SET key = ? WHERE id = ?").run(JSON.stringify(key), vault);
+      audit(actor, request, "rotate_vault_key", 200, null);
+      return key;
     });
   }
 
@@ -317,5 +346,5 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
     });
   }
 
-  return { getVault, createVault, readCollections, writeCollections, latest, history, readAttachment, setArchive, put, audit, close: () => db.close() };
+  return { getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put, audit, close: () => db.close() };
 }

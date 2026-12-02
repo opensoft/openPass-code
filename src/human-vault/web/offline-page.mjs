@@ -42,8 +42,13 @@ function lock() {
   byId("locked").hidden = false;
 }
 
+
+function sameVaultId(first, second) {
+  return first && second && first.id === second.id;
+}
+
 function sameVault(first, second) {
-  return first?.id === second?.id && first?.key?.salt === second?.key?.salt &&
+  return sameVaultId(first, second) && first.key.salt === second.key.salt &&
     first?.key?.wrapped?.data === second?.key?.wrapped?.data && first?.key?.wrapped?.iv === second?.key?.wrapped?.iv;
 }
 
@@ -67,8 +72,11 @@ async function configureLocked(active) {
     if (!active()) return;
     if (cached && online && !sameVault(cached.vault, online.vault)) {
       await suspendOffline();
-      if (active()) status("This browser profile has an offline copy for another vault. Sign in to that vault to sync its edits.");
-      return;
+      if (!active()) return;
+      if (!sameVaultId(cached.vault, online.vault)) {
+        status("This browser profile has an offline copy for another vault. Sign in to that vault to sync its edits.");
+        return;
+      }
     }
     if (online && !online.vault) {
       status("Create your personal vault from the online vault to enable offline access.");
@@ -189,12 +197,14 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
 }
 
 async function onlineSnapshot(cached, online, vaultKey, active) {
-  if (!online?.vault || (cached && !sameVault(cached.vault, online.vault))) {
+  if (!online?.vault || (cached && !sameVaultId(cached.vault, online.vault))) {
     throw new AccessError("Sign in to the same online vault to continue.");
   }
   const rows = await readOfflineRows(online.vault.id, vaultKey);
   if (!active()) return null;
-  const snapshot = { vault: online.vault, checkedAt: Date.now(), rows, drafts: cached?.drafts ?? [] };
+
+  const { id, key: { salt, wrapped } } = online.vault;
+  const snapshot = { vault: { id, key: { salt, wrapped } }, checkedAt: Date.now(), rows, drafts: cached?.drafts ?? [] };
   await saveOffline(snapshot);
   return snapshot;
 }
@@ -211,7 +221,11 @@ byId("offline-unlock").onsubmit = run(async active => {
     const online = await checkConnection();
     if (!active()) return;
     const vault = online ? online.vault : cached?.vault;
-    if (cached && online && !sameVault(cached.vault, vault)) throw new OfflineRequestError(403);
+
+    if (cached && online && !sameVault(cached.vault, vault)) {
+      if (!sameVaultId(cached.vault, vault)) throw new OfflineRequestError(403);
+      await saveOffline({ ...cached, checkedAt: null });
+    }
     if (!vault) {
       throw new AccessError("Sign in to the same online vault to continue.");
     }
@@ -363,7 +377,10 @@ byId("recover").onclick = run(async active => {
   });
 }, "Could not keep the local edit as a separate login.");
 
-changes.onmessage = event => { if (event.data === "lock") startLocked(!byId("unlocked").hidden); };
+
+changes.onmessage = event => {
+  if (event.data === "lock" || event.data === "rotation") startLocked(!byId("unlocked").hidden);
+};
 window.addEventListener("online", () => startLocked(!byId("unlocked").hidden));
 window.addEventListener("pagehide", lock);
 window.addEventListener("pageshow", event => { if (event.persisted) startLocked(); });

@@ -37,6 +37,17 @@
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
+
+      <details id="vault-key-settings" hidden>
+        <summary>Change vault passphrase</summary>
+        <p id="rotation-help">Choose a new passphrase of at least 16 characters, distinct from your sign-in password. Save it somewhere safe.</p>
+        <form id="rotation-form" aria-describedby="rotation-help">
+          <label>Current vault passphrase<input id="rotation-current" type="password" maxlength="256" autocomplete="off" required></label>
+          <label>New vault passphrase<input id="rotation-next" type="password" minlength="16" maxlength="256" autocomplete="off" required></label>
+          <label>Repeat new vault passphrase<input id="rotation-confirmation" type="password" maxlength="256" autocomplete="off" required></label>
+          <button type="submit">Save vault passphrase</button>
+        </form>
+      </details>
       <p id="checkout-context" tabindex="-1" hidden></p>
       <div class="actions" id="login-actions" hidden>
         <button id="capture-login" type="button">Capture login from page</button>
