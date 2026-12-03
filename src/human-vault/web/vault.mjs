@@ -12,6 +12,7 @@ import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from
 
 import { suspendOfflineUnlock } from "./offline-cache.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
+import { createRecoveryControls } from "./managed-recovery.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -30,6 +31,7 @@ let stopTotp;
 let checkout;
 let pendingKit;
 const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
+const recoveryControls = createRecoveryControls({ api, run, status, currentKey: () => vault?.key });
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -136,6 +138,7 @@ function signedOut({ preserveCheckout = false } = {}) {
   clearTimeout(expirationTimer);
   csrf = undefined;
   vault = undefined;
+  recoveryControls.clear();
   checkout = undefined;
   if (!preserveCheckout) clearCheckout();
   lock();
@@ -150,7 +153,7 @@ function configureUnlock() {
   byId("unlock").textContent = vault ? "Unlock" : "Create vault";
   byId("confirmation-label").hidden = Boolean(vault);
   byId("passphrase-help").hidden = !vault;
-  byId("recovery-form").hidden = !vault?.key.recovery;
+  recoveryControls.renderOwner(vault?.key);
   byId("no-recovery-kit").hidden = Boolean(vault?.key.recovery);
 }
 
@@ -848,8 +851,14 @@ async function readRecoveryRequest(active, code, next) {
     lockWithMessage("No active emergency kit is available for this vault.");
     return;
   }
+  await recoveryControls.refresh(active);
+  if (!active()) return;
+  if (!recoveryControls.canRecover(latest.key)) {
+    status("Current recovery approval is required. Check recovery status.");
+    return;
+  }
   try {
-    return await prepareVaultRecovery(latest.id, latest.key, code, next);
+    return await prepareVaultRecovery(latest.id, latest.key, code, next, recoveryControls.approvedId(latest.key));
   } catch {
     if (active()) showUnlockError("recovery-code", "Could not open the kit. Check the code and try again.");
   }
@@ -1157,6 +1166,7 @@ try {
   const session = await api("/v1/session");
   csrf = session.csrf;
   vault = await api("/v1/vault");
+  await recoveryControls.refresh(() => Boolean(csrf)).catch(() => {});
   configureUnlock();
   lock();
   expirationTimer = setTimeout(() => {

@@ -182,7 +182,7 @@ async function openRecoveryCapsule(id, recovery, code) {
   }
 }
 
-export async function prepareVaultRecovery(id, { rotation, recovery }, code, nextPassphrase) {
+export async function prepareVaultRecovery(id, { rotation, recovery }, code, nextPassphrase, approval) {
   const contents = await openRecoveryCapsule(id, recovery, code);
   try {
     const material = contents.subarray(0, vaultMaterialBytes);
@@ -191,10 +191,12 @@ export async function prepareVaultRecovery(id, { rotation, recovery }, code, nex
       rotationAlgorithm, false, ["sign"]);
     const next = await wrapVaultKey(id, nextPassphrase, material);
     const payload = ["openpass-vault-recovery-complete-v1", id, rotation.generation, next.salt, next.wrapped.iv, next.wrapped.data];
+    if (approval !== undefined) payload.push(approval);
     const [kitSignature, vaultSignature] = await Promise.all([
       signVaultPayload(kitSigner, payload), signVaultPayload(vaultSigner, payload),
     ]);
-    return { vault: id, expectedGeneration: rotation.generation, ...next, kitSignature, vaultSignature };
+    return { vault: id, expectedGeneration: rotation.generation, ...next, kitSignature, vaultSignature,
+      ...(approval !== undefined && { approval }) };
   } finally {
     contents.fill(0);
   }

@@ -96,6 +96,27 @@ Recovery keeps the original encrypted items and history. It consumes the kit, re
 
 This development workflow covers rotation-enrolled personal vaults in Chromium. Native clients and older vaults without a rotation signer still need qualification or enrollment support. Passkeys stay in openWallet.
 
+## Require household or organization recovery approval
+
+A standalone deployment can assign a recovery group in the protected configuration for each enrolled account. Use the same tenant, scope kind, and scope ID for the members and approvers in one group.
+
+```json
+"accounts": [
+  { "subject": "member-at-provider", "tenant": "household-demo",
+    "recoveryScope": { "kind": "household", "id": "home", "role": "member" } },
+  { "subject": "organizer-at-provider", "tenant": "household-demo",
+    "recoveryScope": { "kind": "household", "id": "home", "role": "approver" } }
+]
+```
+
+Use `organization` for a team or business scope. The scope ID may contain lowercase letters, digits, hyphens, or underscores. Begin with a letter or digit and use at most 64 characters. To support recovery for an approver's own vault, configure another approver in the same group. Accounts without a configured scope use personal emergency-kit recovery.
+
+1. The owner signs in on the replacement browser and opens **Forgot your vault passphrase?**. Select **Request recovery approval**. The owner must already have activated a kit.
+2. Another member with the approver role signs in and opens **Recovery approvals**. Confirm the requester through the group's normal process and approve the matching request.
+3. The owner selects **Check recovery status**, then enters the emergency kit code and a new passphrase. The service consumes the approval with the kit.
+
+A request lasts 24 hours. Recovery requires the same key generation and an approver who remains eligible when the owner completes recovery. The service records requester, approver, and completion against the same request identifier. Approvers see the provider subject for requests in their scope. The role provides no ability to decrypt other members' vaults. This is a development workflow for personal vaults under static group configuration. Directory membership, shared vaults, kit-independent delegated recovery, and native clients remain open.
+
 ## Save one-time codes and service recovery codes
 
 Choose **New item**, then **One-time code**. Paste the site's Base32 setup key and use its algorithm, digit count, and time step. The defaults are SHA-1, six digits, and 30 seconds. The editor accepts SHA-256 and SHA-512, eight-digit codes, and intervals from 1 to 300 seconds. The setup key must contain at least 16 Base32 characters. The vault accepts lower-case, grouped, and correctly padded keys.

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { createVaultServer } from "./server.ts";
 import { requiredAcrValues } from "./assurance.ts";
+import { recoveryScope } from "./recovery-scope.ts";
 
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
@@ -27,8 +28,9 @@ try {
   }
   const accounts = config.accounts.map(raw => {
     const account = record(raw);
-    exact(account, ["subject", "tenant"]);
-    return { subject: string(account.subject), tenant: string(account.tenant) };
+    exact(account, ["subject", "tenant", ...(Object.hasOwn(account, "recoveryScope") ? ["recoveryScope"] : [])]);
+    return { subject: string(account.subject), tenant: string(account.tenant),
+      recoveryScope: recoveryScope(account.recoveryScope) };
   });
   const server = createVaultServer({
     dbPath: configuredPath(config.dbPath), origin: url.origin,
