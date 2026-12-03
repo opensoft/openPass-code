@@ -1,10 +1,18 @@
 
 import { openItemSummary, sealItem } from "./crypto.mjs";
+import { travelExcludes, travelPolicyFromDenial } from "./offline-cache.mjs";
 
 export class OfflineRequestError extends Error {
   constructor(status, options) {
     super("Offline vault request failed", options);
     this.status = status;
+  }
+}
+
+export class TravelAccessError extends OfflineRequestError {
+  constructor(policy) {
+    super(423);
+    this.policy = policy;
   }
 }
 
@@ -24,11 +32,16 @@ async function request(path, { method = "GET", body, csrf, proof, vault } = {}) 
   } catch (cause) {
     throw new OfflineRequestError(null, { cause });
   }
+  if (response.status === 423) throw new TravelAccessError(travelPolicyFromDenial(response));
   if (!response.ok) throw new OfflineRequestError(response.status);
   return response.json();
 }
 
-export async function checkConnection() {
+export function readTravelPolicy() {
+  return request("/v1/travel");
+}
+
+export async function checkConnection(snapshot) {
   let session;
   try {
     session = await request("/v1/session");
@@ -36,7 +49,9 @@ export async function checkConnection() {
     if (error instanceof OfflineRequestError && error.status === null) return null;
     throw error;
   }
-  return { csrf: session.csrf, vault: await request("/v1/vault") };
+  const travel = await readTravelPolicy();
+  if (travel.restricted || travelExcludes(snapshot, travel)) throw new TravelAccessError(travel);
+  return { csrf: session.csrf, travel, vault: await request("/v1/vault") };
 }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

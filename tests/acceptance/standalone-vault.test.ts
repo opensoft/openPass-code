@@ -96,7 +96,11 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       { subject: "other-household", tenant: "tenant-a", recoveryScope: { kind: "household", id: "other", role: "approver" } },
       { subject: "other-tenant", tenant: "tenant-b", recoveryScope: { kind: "household", id: "home", role: "approver" } },
       { subject: "org-owner", tenant: "tenant-a", recoveryScope: { kind: "organization", id: "home", role: "member" } },
-      { subject: "org-admin", tenant: "tenant-a", recoveryScope: { kind: "organization", id: "home", role: "approver" } }],
+      { subject: "org-admin", tenant: "tenant-a", recoveryScope: { kind: "organization", id: "home", role: "approver" } },
+      { subject: "traveler", tenant: "tenant-a", managedTravel: { organization: "team", role: "member" } },
+      { subject: "travel-admin", tenant: "tenant-a", managedTravel: { organization: "team", role: "administrator" } },
+      { subject: "other-travel-admin", tenant: "tenant-a", managedTravel: { organization: "other", role: "administrator" } },
+      { subject: "foreign-travel-admin", tenant: "tenant-b", managedTravel: { organization: "team", role: "administrator" } }],
   });
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
@@ -600,6 +604,25 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       db.close();
     }
   });
+  await t.test("travel withholds vault data, retires offline access and honors independent owner and admin policies", async () => {
+    const traveler = await signIn("traveler");
+    const admin = await signIn("travel-admin");
+    const other = await signIn("other-travel-admin");
+    const foreign = await signIn("foreign-travel-admin");
+    await verifyTravelPolicy(traveler, admin, other, foreign);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const actions = db.prepare("SELECT actor, target, organization, enabled FROM vault_travel_audit ORDER BY rowid").all();
+      assert.deepEqual(actions.map(row => ({ ...row })), [
+        { actor: "traveler", target: "traveler", organization: null, enabled: 1 },
+        { actor: "travel-admin", target: "traveler", organization: "team", enabled: 1 },
+        { actor: "traveler", target: "traveler", organization: null, enabled: 0 },
+        { actor: "travel-admin", target: "traveler", organization: "team", enabled: 0 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 
@@ -809,6 +832,70 @@ async function verifyManagedRecovery(subject: string, owner: VaultClient, approv
   const revisions = await (await owner.get(itemPath)).json() as Revision[];
   assert.ok(await openPassword(reopened, vault, item, revisions[0]!) === itemPassword);
   return request.id;
+}
+
+async function verifyTravelPolicy(traveler: VaultClient, admin: VaultClient, other: VaultClient, foreign: VaultClient) {
+  const vault = randomUUID();
+  const item = randomUUID();
+  const vaultPath = "/v1/vault";
+  const itemPath = vaultPath + "/" + vault + "/items/" + item;
+  const scoped = { "x-openpass-vault": vault };
+  const passphrase = randomBytes(24).toString("base64url");
+  const itemPassword = randomBytes(24).toString("base64url");
+  const { key, ...wrap } = await createKey(vault, passphrase);
+  assert.equal((await traveler.write(vaultPath, "PUT", { id: vault, ...wrap })).status, 201);
+  const envelope = await sealLogin(key, vault, item, 1, { title: "Travel fixture", username: "", website: "", password: itemPassword });
+  assert.equal((await traveler.write(itemPath, "PUT", { expectedVersion: 0, envelope })).status, 201);
+  const enrolled = await traveler.write("/v1/offline-devices", "POST", {}, undefined, scoped);
+  assert.equal(enrolled.status, 201);
+  const { proof } = await enrolled.json() as { proof: string };
+  const personal = "/v1/travel/personal";
+  const managed = "/v1/travel/managed";
+  const target = { subject: "traveler", enabled: true };
+  assert.equal((await traveler.get(managed)).status, 403);
+  for (const actor of [traveler, other, foreign]) {
+    assert.equal((await actor.write(managed, "PUT", target)).status, 403);
+  }
+  for (const actor of [other, foreign]) {
+    const list = await (await actor.get(managed)).json() as Array<{ subject: string }>;
+    assert.equal(list.some(row => row.subject === target.subject), false);
+  }
+  const list = await (await admin.get(managed)).json() as Array<{ subject: string; enabled: boolean }>;
+  assert.deepEqual(list.find(row => row.subject === target.subject), { subject: "traveler", enabled: false });
+  assert.equal((await admin.write(managed, "PUT", target, "https://wrong.invalid")).status, 403);
+
+  const personalOn = await traveler.write(personal, "PUT", { enabled: true });
+  assert.equal(personalOn.status, 200);
+  const expected = { vaultId: vault, personal: true, managed: false, restricted: true, generation: 1, canManage: false };
+  assert.deepEqual(await personalOn.json(), expected);
+  assert.deepEqual(await (await traveler.write(personal, "PUT", { enabled: true })).json(), expected);
+  assert.equal((await traveler.get("/v1/session")).status, 200);
+  for (const path of [vaultPath, itemPath, itemPath + "/attachment/1", "/v1/recovery-requests", "/v1/offline-devices"]) {
+    const denied = await traveler.get(path, scoped);
+    assert.equal(denied.status, 423);
+    assert.equal(denied.headers.get("x-openpass-travel-vault"), vault);
+    assert.equal(denied.headers.get("x-openpass-travel-generation"), "1");
+    assert.equal((await denied.text()).includes(envelope.secret.data), false);
+  }
+  assert.equal((await traveler.write(itemPath, "PUT", { expectedVersion: 1, envelope })).status, 423);
+  assert.equal((await traveler.write("/v1/vault/recover", "POST", {})).status, 423);
+  assert.equal((await traveler.write("/v1/recovery-requests/material", "POST", {})).status, 423);
+  assert.equal((await admin.get(itemPath)).status, 403);
+  assert.equal((await admin.write(managed, "PUT", target)).status, 200);
+  const personalOff = await traveler.write(personal, "PUT", { enabled: false });
+  assert.deepEqual(await personalOff.json(), { ...expected, personal: false, managed: true, generation: 2 });
+  assert.equal((await traveler.get(itemPath)).status, 423);
+
+  assert.equal((await admin.write(managed, "PUT", { ...target, enabled: false })).status, 200);
+  const status = await (await traveler.get("/v1/travel")).json();
+  assert.deepEqual(status, { ...expected, personal: false, restricted: false, generation: 2 });
+  // Restrictions withdraw the client copy and leave the original encrypted server revision intact.
+  const stored = await (await traveler.get(vaultPath)).json() as { key: VaultKey };
+  const reopened = await unlockKey(vault, stored.key, passphrase);
+  const revisions = await (await traveler.get(itemPath)).json() as Revision[];
+  assert.deepEqual(revisions.map(row => row.envelope), [envelope]);
+  assert.ok(await openPassword(reopened, vault, item, revisions[0]!) === itemPassword);
+  assert.equal((await traveler.get("/v1/offline-devices/current", { ...scoped, "x-openpass-device": proof })).status, 403);
 }
 
 function fixtureKeyParameters(vault: string, iv: Buffer) {

@@ -68,6 +68,27 @@ test("offline unlock has an exact deadline and rejects an observed revocation or
 });
 
 
+test("travel discards only the excluded vault and invalidates a copy that missed the restriction window", async () => {
+  const { travelExcludes } = await import(new URL("../../src/human-vault/web/offline-cache.mjs", import.meta.url).href);
+  const vault = { id: randomUUID() };
+  const snapshot = { vault, travelGeneration: 2 };
+  assert.equal(travelExcludes(snapshot, { vaultId: vault.id, generation: 2, restricted: true }), true);
+  assert.equal(travelExcludes(snapshot, { vaultId: vault.id, generation: 2, restricted: false }), false);
+  assert.equal(travelExcludes(snapshot, { vaultId: vault.id, generation: 3, restricted: false }), true);
+  assert.equal(travelExcludes({ vault }, { vaultId: vault.id, generation: 1, restricted: false }), true);
+  assert.equal(travelExcludes(snapshot, { vaultId: randomUUID(), generation: 3, restricted: true }), false);
+});
+
+test("a travel denial carries a removal generation independently of a response body", async () => {
+  const { travelPolicyFromDenial } = await import(new URL("../../src/human-vault/web/offline-cache.mjs", import.meta.url).href);
+  const vaultId = randomUUID();
+  const headers = { "x-openpass-travel-vault": vaultId, "x-openpass-travel-generation": "2" };
+  assert.deepEqual(travelPolicyFromDenial(new Response(null, { status: 423, headers })),
+    { vaultId, generation: 2, restricted: true });
+  assert.equal(travelPolicyFromDenial(new Response(null, { status: 423 })), undefined);
+  assert.equal(travelPolicyFromDenial(new Response(null, { status: 403, headers })), undefined);
+});
+
 test("offline browser requests reject IDs containing path or query delimiters before sending a request", async t => {
   const { listOfflineDevices, removeOfflineDevice } = await import(
     new URL("../../src/human-vault/web/offline-sync.mjs", import.meta.url).href);

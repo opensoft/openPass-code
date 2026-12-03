@@ -7,6 +7,8 @@ import { initializeRecoveryRequests, recoveryRequests } from "./recovery-request
 import type { RecoveryPolicy } from "./recovery-scope.ts";
 import { verifyRotation } from "./rotation.ts";
 import type { RotationVerifier } from "./rotation.ts";
+import { initializeTravel, travelPolicies } from "./travel.ts";
+import type { TravelMembership } from "./travel.ts";
 
 export interface Actor {
   issuer: string;
@@ -58,9 +60,11 @@ function deviceProofHash(proof: string) {
 // A tombstone at the normal limit still has one reserved restoration revision.
 export const maxItemVersion = normalRevisionLimit + 1;
 
-export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined) {
+export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined,
+  travelMembership: TravelMembership = () => undefined) {
   const db = new DatabaseSync(path);
   let requests: ReturnType<typeof recoveryRequests>;
+  let travel: ReturnType<typeof travelPolicies>;
   try {
     db.exec(`
       PRAGMA journal_mode = WAL;
@@ -101,6 +105,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     initializeTrash();
     initializeRecoveryRequests(db);
     requests = recoveryRequests(db, clock, policy);
+    initializeTravel(db);
+    travel = travelPolicies(db, clock, travelMembership);
   } catch (error) {
     db.close();
     throw error;
@@ -130,6 +136,14 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   function audit(actor: Actor, request: string, action: string, status: number, item: string | null) {
     db.prepare("INSERT INTO vault_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
       .run(request, new Date().toISOString(), actor.issuer, actor.tenant, actor.subject, item, action, status);
+  }
+
+  function setPersonalTravel(actor: Actor, enabled: boolean, operation: string) {
+    return atomic(() => travel.setPersonal(actor, enabled, operation));
+  }
+
+  function setManagedTravel(actor: Actor, subject: string, enabled: boolean, operation: string) {
+    return atomic(() => travel.setManaged(actor, subject, enabled, operation));
   }
 
   function listOfflineDevices(actor: Actor, vault: string) {
@@ -476,6 +490,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
+    travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
+    setPersonalTravel, setManagedTravel,
     audit, close: () => db.close(),
   };
 }

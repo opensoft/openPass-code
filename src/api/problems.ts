@@ -3,6 +3,7 @@ export const problemCodes = {
   401: "unauthenticated",
   403: "access_refused",
   409: "conflict",
+  423: "travel_restricted",
   502: "upstream_failure",
   503: "dependency_unavailable",
 } as const;

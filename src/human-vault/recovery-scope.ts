@@ -1,5 +1,6 @@
 import { exact, record } from "../config/protected-file.ts";
 import type { Actor } from "./store.ts";
+import type { ManagedTravelMembership } from "./travel.ts";
 
 export interface RecoveryScope {
   kind: "household" | "organization";
@@ -7,7 +8,10 @@ export interface RecoveryScope {
   role: "member" | "approver";
 }
 
-export type VaultAccount = Omit<Actor, "issuer"> & { recoveryScope?: RecoveryScope };
+export type VaultAccount = Omit<Actor, "issuer"> & {
+  recoveryScope?: RecoveryScope;
+  managedTravel?: ManagedTravelMembership;
+};
 export type RecoveryPolicy = (actor: Actor) => RecoveryScope | undefined;
 
 export function recoveryScope(value: unknown): RecoveryScope | undefined {

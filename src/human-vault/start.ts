@@ -3,6 +3,7 @@ import { configuredPath, exact, readBounded, record, string } from "../config/pr
 import { createVaultServer } from "./server.ts";
 import { requiredAcrValues } from "./assurance.ts";
 import { recoveryScope } from "./recovery-scope.ts";
+import { managedTravelMembership } from "./travel.ts";
 
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
@@ -28,9 +29,10 @@ try {
   }
   const accounts = config.accounts.map(raw => {
     const account = record(raw);
-    exact(account, ["subject", "tenant", ...(Object.hasOwn(account, "recoveryScope") ? ["recoveryScope"] : [])]);
+    const optional = ["recoveryScope", "managedTravel"].filter(key => Object.hasOwn(account, key));
+    exact(account, ["subject", "tenant", ...optional]);
     return { subject: string(account.subject), tenant: string(account.tenant),
-      recoveryScope: recoveryScope(account.recoveryScope) };
+      recoveryScope: recoveryScope(account.recoveryScope), managedTravel: managedTravelMembership(account.managedTravel) };
   });
   const server = createVaultServer({
     dbPath: configuredPath(config.dbPath), origin: url.origin,
