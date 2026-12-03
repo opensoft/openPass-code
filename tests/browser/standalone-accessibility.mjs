@@ -703,7 +703,9 @@ async function verifyTravel(issuer, now) {
     await activate(controller, controller.getByText("Travel settings", { exact: true }));
     await confirmAction(controller, "Turn on personal travel");
     await controller.getByRole("heading", { name: "Vault unavailable during travel" }).waitFor();
+    const failedStatus = offline.waitForEvent("requestfailed", request => new URL(request.url()).pathname === "/v1/travel");
     await offline.reload();
+    await failedStatus;
     await offline.waitForFunction(async () => {
       const { readOffline } = await import("../assets/offline-cache.mjs");
       return (await readOffline())?.checkedAt === null;

@@ -91,7 +91,7 @@ async function showRestricted(active, known) {
   status("This vault is unavailable during travel.");
   // A denial still withdraws local unlock when its policy metadata is unavailable.
   if (!known) await suspendOfflineUnlock();
-  const policy = known ?? await readTravelPolicy();
+  const policy = known ?? await readTravelPolicy().catch(() => undefined);
   await purgeTravelCopy(policy);
   const remaining = await readOffline();
   if (active()) byId("forget").hidden = !remaining;
