@@ -57,6 +57,37 @@ export function createMigrationControls({ api, run, status, currentVault, curren
     clearForms();
   });
 
+  async function commitImport(path, snapshot, planned, retry, active) {
+    if (!planned.items.length) return "done";
+    try {
+      await api(path, { method: "POST", payload: { marker: snapshot.marker, items: planned.items } });
+      return "done";
+    } catch (error) {
+      if (!active() || [401, 423].includes(error.statusCode)) throw error;
+      if (retry && error.statusCode === 409) return "retry";
+      render(planned.outcomes.map(outcome => outcome === "imported" ? "retry" : outcome), "imported");
+      status("Could not confirm the import. Select the same file to retry.");
+      return "unconfirmed";
+    }
+  }
+
+  async function applyImport(vault, key, source, active) {
+    const path = "/v1/vault/" + vault.id + "/migration";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const snapshot = await api(path);
+      if (!active()) return;
+      const planned = await prepareImport(key, vault.id, snapshot, source, active);
+      if (!active()) return;
+      const result = await commitImport(path, snapshot, planned, attempt === 0, active);
+      if (result === "retry") continue;
+      if (result === "done" && active()) {
+        render(planned.outcomes, "imported");
+        await refresh(active);
+      }
+      return;
+    }
+  }
+
   byId("import-form").onsubmit = run(async unlocked => {
     const vault = currentVault();
     const key = currentKey();
@@ -68,33 +99,11 @@ export function createMigrationControls({ api, run, status, currentVault, curren
     try {
       source = await readMigrationFile(file);
     } catch (error) {
-      if (error instanceof MigrationFileError && active()) status(error.message);
-      else throw error;
+      if (!(error instanceof MigrationFileError)) throw error;
+      if (active()) status(error.message);
       return;
     }
-    if (!active()) return;
-    const path = "/v1/vault/" + vault.id + "/migration";
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const snapshot = await api(path);
-      if (!active()) return;
-      const planned = await prepareImport(key, vault.id, snapshot, source, active);
-      if (!active()) return;
-      if (planned.items.length) {
-        try {
-          await api(path, { method: "POST", payload: { marker: snapshot.marker, items: planned.items } });
-        } catch (error) {
-          if (attempt === 0 && error.statusCode === 409 && active()) continue;
-          if (!active() || [401, 423].includes(error.statusCode)) throw error;
-          render(planned.outcomes.map(outcome => outcome === "imported" ? "retry" : outcome), "imported");
-          status("Could not confirm the import. Select the same file to retry.");
-          return;
-        }
-      }
-      if (!active()) return;
-      render(planned.outcomes, "imported");
-      if (planned.items.length) await refresh(active);
-      return;
-    }
+    if (active()) await applyImport(vault, key, source, active);
   }, "Could not complete the import. Select the same file to retry.");
 
   byId("export-form").onsubmit = run(async unlocked => {

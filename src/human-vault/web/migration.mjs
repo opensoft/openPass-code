@@ -17,54 +17,56 @@ const fieldsByHeader = new Map([
 
 export class MigrationFileError extends Error {}
 
-function csvRows(source) {
-  const rows = [];
-  let row = [];
+function readQuotedField(source, start) {
+  let cursor = start + 1;
   let value = "";
-  let quoted = false;
-  let closed = false;
+  for (;;) {
+    const quote = source.indexOf('"', cursor);
+    if (quote < 0) throw new MigrationFileError("The CSV contains an unclosed quoted field.");
+    value += source.slice(cursor, quote);
+    if (source[quote + 1] !== '"') return { value, end: quote + 1 };
+    value += '"';
+    cursor = quote + 2;
+  }
+}
 
-  function field() {
+function readCsvField(source, start, delimiter) {
+  if (source[start] === '"') return readQuotedField(source, start);
+  delimiter.lastIndex = start;
+  const end = delimiter.exec(source)?.index ?? source.length;
+  const value = source.slice(start, end);
+  if (value.includes('"')) throw new MigrationFileError("The CSV contains invalid quoting. Check the file and try again.");
+  return { value, end };
+}
+
+function readCsvRecord(source, start, delimiter) {
+  const row = [];
+  let index = start;
+  let separator;
+  do {
+    const { value, end } = readCsvField(source, index, delimiter);
+    separator = source[end];
+    if (separator !== undefined && ![",", "\r", "\n"].includes(separator)) {
+      throw new MigrationFileError("The CSV contains invalid quoting. Check the file and try again.");
+    }
     row.push(value);
     if (row.length > maxColumns) throw new MigrationFileError("Use a CSV with at most 64 columns.");
-    value = "";
-    closed = false;
-  }
+    index = end + 1;
+  } while (separator === ",");
+  if (separator === "\r" && source[index] === "\n") index++;
+  return { row, end: index };
+}
 
-  function record() {
-    field();
+function csvRows(source) {
+  const rows = [];
+  const delimiter = /[,\r\n]/g;
+  let start = 0;
+  while (start < source.length) {
+    const { row, end } = readCsvRecord(source, start, delimiter);
     rows.push(row);
     if (rows.length > maxRows + 1) throw new MigrationFileError("Split the file into at most 1,000 records per import.");
-    row = [];
+    start = end;
   }
-
-  for (let i = 0; i < source.length; i++) {
-    const char = source[i];
-    if (quoted) {
-      if (char === '"' && source[i + 1] === '"') {
-        value += '"';
-        i++;
-      } else if (char === '"') {
-        quoted = false;
-        closed = true;
-      } else {
-        value += char;
-      }
-    } else if (char === ",") {
-      field();
-    } else if (char === "\r" || char === "\n") {
-      record();
-      if (char === "\r" && source[i + 1] === "\n") i++;
-    } else if (!closed && !value && char === '"') {
-      quoted = true;
-    } else if (closed || char === '"') {
-      throw new MigrationFileError("The CSV contains invalid quoting. Check the file and try again.");
-    } else {
-      value += char;
-    }
-  }
-  if (quoted) throw new MigrationFileError("The CSV contains an unclosed quoted field.");
-  if (row.length || value || closed) record();
   return rows;
 }
 
@@ -98,7 +100,7 @@ function jsonRecords(source) {
   } catch {
     throw new MigrationFileError("Choose a valid openPass migration JSON file.");
   }
-  if (!data || data.format !== portableFormat || data.version !== 1 ||
+  if (data?.format !== portableFormat || data.version !== 1 ||
       Object.keys(data).length !== 3 || !Array.isArray(data.items)) {
     throw new MigrationFileError("Choose an openPass version 1 migration JSON file.");
   }
@@ -157,7 +159,8 @@ export async function readMigrationFile(file) {
 }
 
 async function fingerprint({ summary, secret }) {
-  const canonical = { ...summary, ...(summary.tags && { tags: [...summary.tags].sort() }) };
+  const tags = summary.tags?.slice().sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+  const canonical = tags ? { ...summary, tags } : summary;
   const bytes = new TextEncoder().encode(JSON.stringify([canonical, secret]));
   try {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));

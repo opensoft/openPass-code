@@ -1263,6 +1263,20 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
 }
 
 
+async function openMigrationPanel(page) {
+  if (await page.locator("#migration").getAttribute("open") === null) {
+    await activate(page, page.getByText("Vault migration", { exact: true }));
+  }
+}
+
+async function assertMigrationReport(page, expected, count) {
+  await page.locator("#migration-result").getByText(expected, { exact: true }).waitFor();
+  const rows = await page.getByRole("list", { name: "Migration outcomes" }).getByRole("listitem").allTextContents();
+  assert.equal(rows.length, count);
+  return rows;
+}
+
+
 async function verifyMigration(issuer, now, dbPath) {
   const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
   const password = randomBytes(24).toString("base64url");
@@ -1303,29 +1317,16 @@ async function verifyMigration(issuer, now, dbPath) {
     return page;
   }
 
-  async function openPanel(page) {
-    if (await page.locator("#migration").getAttribute("open") === null) {
-      await activate(page, page.getByText("Vault migration", { exact: true }));
-    }
-  }
-
   async function importFile(page, bytes, name = "fixture.json") {
-    await openPanel(page);
+    await openMigrationPanel(page);
     await page.getByLabel("Import file", { exact: true }).setInputFiles({
       name, mimeType: name.endsWith(".csv") ? "text/csv" : "application/json", buffer: bytes,
     });
     await activate(page, page.getByRole("button", { name: "Import vault records", exact: true }));
   }
 
-  async function report(page, expected, count) {
-    await page.locator("#migration-result").getByText(expected, { exact: true }).waitFor();
-    const rows = await page.getByRole("list", { name: "Migration outcomes" }).getByRole("listitem").allTextContents();
-    assert.equal(rows.length, count);
-    return rows;
-  }
-
   async function exportFile(page) {
-    await openPanel(page);
+    await openMigrationPanel(page);
     await enterText(page, page.getByLabel("Verify vault passphrase", { exact: true }), passphrase);
     const pending = page.waitForEvent("download");
     await activate(page, page.getByRole("button", { name: "Download plaintext JSON", exact: true }));
@@ -1350,7 +1351,7 @@ async function verifyMigration(issuer, now, dbPath) {
     const mixed = jsonFile([copied, note, otp, skipped, { summary: { type: "document", title: "Excluded file" },
       secret: { notes: "" } }, { summary: { type: "login", title: "Invalid" }, secret: {} }, copied, archived]);
     await importFile(owner, mixed);
-    let outcomes = await report(owner, "4 of 8 records imported.", 8);
+    let outcomes = await assertMigrationReport(owner, "4 of 8 records imported.", 8);
     assert.match(outcomes[3], /openWallet/);
     assert.match(outcomes[4], /Unsupported/);
     assert.match(outcomes[5], /Invalid/);
@@ -1358,7 +1359,7 @@ async function verifyMigration(issuer, now, dbPath) {
     await scan(owner, "migration import outcomes");
 
     await importFile(owner, Buffer.from(csv, "utf8"), "fixture.csv");
-    outcomes = await report(owner, "1 of 4 records imported.", 4);
+    outcomes = await assertMigrationReport(owner, "1 of 4 records imported.", 4);
     assert.match(outcomes[1], /Archived in the source/);
     assert.match(outcomes[2], /unsupported CSV fields/);
     assert.match(outcomes[3], /openWallet/);
@@ -1373,12 +1374,13 @@ async function verifyMigration(issuer, now, dbPath) {
     const interruption = jsonFile([recovered, skipped]);
     await importFile(owner, interruption);
     await owner.getByText("Could not confirm the import. Select the same file to retry.", { exact: true }).waitFor();
-    outcomes = await report(owner, "0 of 2 records imported.", 2);
+    outcomes = await assertMigrationReport(owner, "0 of 2 records imported.", 2);
     assert.match(outcomes[0], /unconfirmed/);
     await owner.unroute(target);
     await importFile(owner, interruption);
-    outcomes = await report(owner, "0 of 2 records imported.", 2);
+    outcomes = await assertMigrationReport(owner, "0 of 2 records imported.", 2);
     assert.match(outcomes[0], /Already imported/);
+    await owner.getByRole("button", { name: recovered.summary.title, exact: true }).waitFor();
 
     const stale = await owner.evaluate(async ({ route, payload }) => {
       const { csrf } = await (await fetch("/v1/session")).json();
@@ -1393,7 +1395,7 @@ async function verifyMigration(issuer, now, dbPath) {
     await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
     await owner.getByRole("heading", { name: changed, exact: true }).waitFor();
     await importFile(owner, mixed);
-    outcomes = await report(owner, "0 of 8 records imported.", 8);
+    outcomes = await assertMigrationReport(owner, "0 of 8 records imported.", 8);
     assert.match(outcomes[0], /Already imported/);
     assert.equal(await owner.getByRole("button", { name: anchor, exact: true }).count(), 0);
     await activate(owner, owner.getByRole("button", { name: archived.summary.title, exact: true }));
@@ -1402,14 +1404,14 @@ async function verifyMigration(issuer, now, dbPath) {
 
     let downloads = 0;
     owner.on("download", () => downloads++);
-    await openPanel(owner);
+    await openMigrationPanel(owner);
     await enterText(owner, owner.getByLabel("Verify vault passphrase", { exact: true }), "wrong-test-passphrase");
     await activate(owner, owner.getByRole("button", { name: "Download plaintext JSON", exact: true }));
     await owner.getByText("Could not verify the vault passphrase.", { exact: true }).waitFor();
     assert.equal(downloads, 0);
 
     const exported = await exportFile(owner);
-    await report(owner, "5 of 6 records exported.", 6);
+    await assertMigrationReport(owner, "5 of 6 records exported.", 6);
     assert.equal(exported.format, format);
     assert.equal(exported.version, 1);
     const edited = { ...copied, summary: { ...copied.summary, title: changed } };
@@ -1420,7 +1422,7 @@ async function verifyMigration(issuer, now, dbPath) {
     const denied = await receiver.evaluate(async path => (await fetch(path)).status, route);
     assert.equal(denied, 403);
     await importFile(receiver, Buffer.from(JSON.stringify(exported)));
-    await report(receiver, "5 of 5 records imported.", 5);
+    await assertMigrationReport(receiver, "5 of 5 records imported.", 5);
     const roundTrip = await exportFile(receiver);
     assert.deepEqual(order(roundTrip.items), order(exported.items));
 
