@@ -87,6 +87,18 @@ Use **Item links → Refresh link history** to see the recipient, revision, expi
 
 This Chromium development slice covers one recipient and one login copy at a time. External recipients, other item types, shared-vault items, and native clients remain open. Passkeys stay in openWallet.
 
+## Import and export personal records
+
+Unlock your personal vault and open **Vault migration**. Choose a UTF-8 password CSV or openPass version 1 JSON file and select **Import vault records**. Each run shows an outcome in source row order. A successful retry skips matching items and keeps existing records and edits.
+
+- Password CSV requires `Website` or `URL`, `Username`, and `Password` headers. It also accepts `Title` or `Name`, `Favorite`, `Archived`, and comma-separated `Tags`. Rows with a populated extra field, such as a note or one-time-password setup value, are reported for review and remain in the source file. Archived rows stay in the source until restored.
+- The openPass JSON format uses `{"format":"openpass-vault-migration","version":1,"items":[...]}`. Item records use `summary` and `secret` objects. Supported records include logins, secure notes, identities, software licenses, shipping addresses, payment cards, one-time code setup, and recovery codes.
+- Each import file can contain up to 1,000 records and 4 MiB. The development vault has a 100-item limit. Keep the source file until you've reviewed the outcomes.
+
+To export, enter your current **vault passphrase** in the same panel and choose **Download plaintext JSON**. The browser writes the file locally with readable passwords and other exported secrets. Store it privately and remove it when finished with the migration. The report lists omitted records. An import into another personal vault uses the same JSON file.
+
+This slice covers current personal records. Documents and attachment-bearing records, archived and trashed records, item history, shared vaults, 1PUX archives, and native clients require separate migration paths. Passkeys stay in openWallet.
+
 ## Check credential health
 
 Unlock the online vault, open **Credential health**, and select **Scan logins**. The browser checks active login items for short or easily guessed passwords, exact password reuse, and dates that have passed or are coming up within 30 calendar days. To track a known password expiry, set **Password expires on** in the login editor. Earlier logins can still be scanned without a date. Select a finding's item title to review the login, then scan again after making changes.

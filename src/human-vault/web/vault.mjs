@@ -16,6 +16,7 @@ import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
 import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
+import { createMigrationControls } from "./migration-controls.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -42,6 +43,8 @@ const recoveryControls = createRecoveryControls({ api, run, status, currentVault
 const travelControls = createTravelControls({ api, run, status, apply: acceptTravelChange });
 const itemLinkControls = createItemLinkControls({ api, run, status, current: () => selected,
   readSecret: entry => openItemSecret(key, vault.id, entry.id, entry, "login") });
+const migrationControls = createMigrationControls({ api, run, status, currentVault: () => vault,
+  currentKey: () => key, refresh: reload, download: downloadFile });
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -124,6 +127,7 @@ function lock() {
   selected = undefined;
   byId("items").replaceChildren();
   clearHealthReport();
+  migrationControls.reset();
   byId("health-form").reset();
   byId("credential-health").open = false;
   clearEditor();
