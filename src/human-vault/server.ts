@@ -16,6 +16,8 @@ import { recoveryScope } from "./recovery-scope.ts";
 import type { VaultAccount } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
+import { isMemberRole } from "./shared-vaults.ts";
+import type { MemberRole } from "./shared-vaults.ts";
 import { requireVaultAssurance, requiredAcrValues, vaultAuthenticationMaxAgeSeconds } from "./assurance.ts";
 
 export interface VaultServerOptions {
@@ -40,6 +42,9 @@ interface RequestAudit {
   actor?: Actor;
   action: string;
   item: string | null;
+  sharedVault?: string | null;
+  target?: string;
+  sharedRole?: MemberRole;
 }
 
 interface AuthorizedSession {
@@ -65,6 +70,8 @@ const assetTypes = {
 
   "/": ["index.html", "text/html"],
   "/offline/": ["offline.html", "text/html"],
+  "/shared/": ["shared.html", "text/html"],
+  "/assets/shared-page.mjs": ["shared-page.mjs", "text/javascript"],
   "/offline-worker.js": ["offline-worker.js", "text/javascript"],
   "/assets/offline-page.mjs": ["offline-page.mjs", "text/javascript"],
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
@@ -165,8 +172,12 @@ export function createVaultServer(options: VaultServerOptions) {
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
   const clock = options.clock ?? Date.now;
   const sessions = new Map<string, Session>();
-  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel }) =>
-    [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel) }]));
+  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest }) =>
+    [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel), sharedGuest }]));
+  if (options.accounts.some(account => (account.sharedGuest !== undefined && typeof account.sharedGuest !== "boolean") ||
+      (account.sharedGuest && (account.recoveryScope || account.managedTravel?.role === "administrator")))) {
+    throw new TypeError("Invalid shared guest account");
+  }
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
   const allowedAcr = requiredAcrValues(options.oidc.requiredAcrValues);
   const jwks = createLocalJWKSet(options.jwks);
@@ -206,7 +217,12 @@ export function createVaultServer(options: VaultServerOptions) {
     if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.managedTravel;
   }
 
-  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership);
+  function sharedGuest(actor: Actor) {
+    const account = bySubject.get(actor.subject);
+    return actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant && account.sharedGuest === true;
+  }
+
+  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership, sharedGuest);
 
   function requireTravelAccess(actor: Actor) {
     if (!db.travelRestricted(actor)) return;
@@ -494,7 +510,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const { actor, csrf, expires } = access.session;
     switch (request.method + " " + path) {
       case "GET /v1/session":
-        return sendJson(response, 200, { csrf, expires });
+        return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }) });
       case "POST /v1/sign-out":
         sessions.delete(access.id);
         response.setHeader("Set-Cookie", cookieName + "=; " + cookieAttributes + "; Max-Age=0");
@@ -519,10 +535,77 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  function sharedEvent(audit: RequestAudit) {
+    return { requestId: audit.requestId, action: audit.action, vault: audit.sharedVault ?? null,
+      item: audit.item, target: audit.target ?? null, role: audit.sharedRole ?? null };
+  }
+
+  async function serveShared(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const actor = access.session.actor;
+    if (request.method === "GET" && path === "/v1/shared-vaults") {
+      return sendJson(response, 200, db.shared.list(actor));
+    }
+    const match = /^\/v1\/shared-vaults\/([^/]+)(?:\/(members|items)(?:\/([^/]+))?)?$/.exec(path);
+    if (!match) throw new Problem(400);
+    const vault = uuid(match[1]);
+    audit.sharedVault = vault;
+    const section = match[2] ?? "vault";
+    if (match[3] && section !== "items") throw new Problem(400);
+    switch (request.method + " " + section) {
+      case "GET vault":
+        audit.action = "open_shared_vault";
+        return sendJson(response, 200, db.shared.open(actor, vault));
+      case "PUT vault": {
+        audit.action = "create_shared_vault";
+        const { salt, wrapped } = await readWrite(request, access, ["salt", "wrapped"], 512);
+        db.shared.create(actor, vault, { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, sharedEvent(audit));
+        return sendJson(response, 201, { id: vault });
+      }
+      case "GET members":
+        audit.action = "list_shared_members";
+        return sendJson(response, 200, db.shared.members(actor, vault));
+      case "PUT members": {
+        const { subject, role } = await readWrite(request, access, ["subject", "role"], 2048);
+        audit.action = role === null ? "remove_shared_member" : "set_shared_member";
+        if (role !== null && !isMemberRole(role)) throw new Problem(400);
+        if (typeof subject !== "string" || !subject || subject.length > 512) throw new Problem(400);
+        const sameTenant = bySubject.get(subject)?.tenant === actor.tenant;
+        if (sameTenant) audit.target = subject;
+        if (role !== null) {
+          audit.sharedRole = role;
+          if (!sameTenant) throw new Problem(403);
+        }
+        db.shared.setMember(actor, vault, subject, role, sharedEvent(audit));
+        return sendJson(response, 200, {});
+      }
+      case "GET items":
+        if (match[3]) throw new Problem(400);
+        audit.action = "list_shared_items";
+        return sendJson(response, 200, db.shared.items(actor, vault, sharedEvent(audit)));
+      case "PUT items": {
+        audit.action = "write_shared_item";
+        const item = uuid(match[3]);
+        audit.item = item;
+        const { expectedVersion, envelope: ciphertext } = await readWrite(request, access, ["expectedVersion", "envelope"], 49_152);
+        if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) ||
+            expectedVersion < 0 || expectedVersion >= maxItemVersion) throw new Problem(400);
+        const { sealed, attachment } = itemContent(ciphertext);
+        if (!sealed || attachment) throw new Problem(400);
+        const version = db.shared.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit));
+        return sendJson(response, 201, { version });
+      }
+      default:
+        throw new Problem(400);
+    }
+  }
+
   function recordRefusal(audit: RequestAudit, error: unknown): unknown {
-    if (!audit.actor || !(error instanceof Problem) || ![403, 409].includes(error.status)) return error;
+    if (!audit.actor || !(error instanceof Problem) ||
+        (![403, 409].includes(error.status) && !(audit.sharedVault !== undefined && error.status === 423))) return error;
     try {
-      db.audit(audit.actor, audit.requestId, audit.action, error.status, audit.item);
+      if (audit.sharedVault !== undefined) db.shared.audit(audit.actor, sharedEvent(audit), error.status);
+      else db.audit(audit.actor, audit.requestId, audit.action, error.status, audit.item);
       return error;
     } catch {
       return new Problem(503);
@@ -541,11 +624,22 @@ export function createVaultServer(options: VaultServerOptions) {
       audit.actor = access.session.actor;
       if (request.method !== "GET") requireCsrf(request, access.session);
       if (path === "/v1/travel" || path.startsWith("/v1/travel/")) {
+        if (sharedGuest(access.session.actor)) throw new Problem(403);
         await serveTravel(request, response, path, access, audit);
         return;
       }
+      if (path === "/v1/shared-vaults" || path.startsWith("/v1/shared-vaults/")) {
+        audit.sharedVault = null;
+        audit.action = "shared_vault_request";
+        requireTravelAccess(access.session.actor);
+        await serveShared(request, response, path, access, audit);
+        return;
+      }
       const operation = request.method + " " + path;
-      if (operation !== "GET /v1/session" && operation !== "POST /v1/sign-out") requireTravelAccess(access.session.actor);
+      if (operation !== "GET /v1/session" && operation !== "POST /v1/sign-out") {
+        if (sharedGuest(access.session.actor)) throw new Problem(403);
+        requireTravelAccess(access.session.actor);
+      }
       await serveVault(request, response, path, access, audit);
     } catch (error) {
       if (error instanceof TravelRestriction) {

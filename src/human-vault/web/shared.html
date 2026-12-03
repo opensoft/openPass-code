@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shared vaults · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/shared-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header><div><strong>openPass</strong><span>Shared vaults</span></div>
+    <nav aria-label="Session">
+      <a class="primary" id="personal" href="/">Personal vault</a>
+      <button id="lock" type="button" hidden>Lock shared vault</button>
+      <button id="sign-out" type="button" hidden>Sign out</button>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <output id="status" aria-atomic="true"></output>
+    <section id="sign-in" hidden>
+      <h1>Open shared vaults</h1>
+      <a id="sign-in-link" class="primary" href="/auth/login">Sign in</a>
+    </section>
+    <section id="locked" hidden>
+      <h1>Shared vaults</h1>
+      <form id="unlock-form">
+        <label for="vault">Shared vault</label>
+        <select id="vault" required></select>
+        <label>Shared vault unlock code<input id="unlock-code" type="password" autocomplete="off" required maxlength="64"></label>
+        <div class="actions">
+          <button id="open" class="primary" type="submit">Unlock shared vault</button>
+          <button id="refresh" type="button">Refresh vault list</button>
+        </div>
+      </form>
+      <details id="creation" hidden>
+        <summary>Create a shared vault</summary>
+        <form id="create-form">
+          <p>Save the generated unlock code in a secure place. Give it separately to people you add to this vault.</p>
+          <label>New unlock code<input id="new-code" type="text" readonly autocomplete="off"></label>
+          <div class="actions">
+            <button id="generate" type="button">Generate unlock code</button>
+            <button id="create" type="submit" disabled>Create shared vault</button>
+          </div>
+        </form>
+      </details>
+    </section>
+    <section id="unlocked" hidden>
+      <div class="vault-heading">
+        <h1 id="vault-title" tabindex="-1">Shared vault</h1>
+        <div class="actions">
+          <button id="refresh-items" type="button">Refresh shared logins</button>
+          <button id="new-login" class="primary" type="button" hidden>New shared login</button>
+        </div>
+      </div>
+      <details id="membership" hidden>
+        <summary>Manage members</summary>
+        <form id="member-form">
+          <label>Account subject<input id="member-subject" maxlength="512" autocomplete="off" required></label>
+          <label for="member-role">Role</label>
+          <select id="member-role">
+            <option value="viewer">Viewer</option><option value="editor">Editor</option><option value="guest">Guest</option>
+          </select>
+          <button type="submit">Save member role</button>
+        </form>
+        <ul id="members" aria-label="Shared vault members"></ul>
+      </details>
+      <div class="workspace">
+        <aside aria-label="Shared logins"><ul id="items"></ul></aside>
+        <div id="content">
+          <section id="detail" aria-labelledby="item-title" hidden>
+            <h2 id="item-title" tabindex="-1">Shared login</h2>
+            <dl><dt>Username</dt><dd id="username"></dd><dt>Website</dt><dd id="website"></dd></dl>
+            <div class="actions">
+              <button id="reveal" type="button" aria-controls="secret" aria-expanded="false">Reveal password</button>
+              <button id="edit" type="button" hidden>Edit shared login</button>
+            </div>
+            <dl id="secret" hidden><dt>Password</dt><dd id="revealed"></dd></dl>
+          </section>
+          <form id="item-form" aria-label="Shared login fields" hidden>
+            <label>Title<input id="title" maxlength="120" required></label>
+            <label>Username<input id="input-username" maxlength="240" autocomplete="off"></label>
+            <label>Website<input id="input-website" maxlength="500" autocomplete="off"></label>
+            <label>Password<input id="password" type="password" maxlength="400" autocomplete="new-password"></label>
+            <div class="actions">
+              <button class="primary" type="submit">Save shared login</button>
+              <button id="cancel" type="button">Cancel</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
