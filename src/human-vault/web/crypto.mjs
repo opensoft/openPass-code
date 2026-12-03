@@ -295,6 +295,40 @@ export async function openItemSecret(key, vault, item, { version, envelope }, ty
 }
 
 
+function checkSharedLogin(record) {
+  if (typeof record?.title !== "string" || !record.title.trim() || record.title.length > 120) {
+    throw new TypeError("Invalid shared login");
+  }
+  const { title: omitted, password, ...visible } = record;
+  const type = definition("login");
+  checkFields(visible, type.visible.filter(field => field.name === "username" || field.name === "website"));
+  checkFields({ password }, type.protected);
+}
+
+export async function sealItemLink(id, record) {
+  checkSharedLogin(record);
+  const material = crypto.getRandomValues(new Uint8Array(32));
+  try {
+    const key = await importVaultKey(material);
+    return { code: encoded(material), sealed: await seal(key, record, associatedData("item-link", id)) };
+  } finally {
+    material.fill(0);
+  }
+}
+
+export async function openItemLink(id, code, sealed) {
+  const material = bytes(code);
+  try {
+    if (material.length !== 32 || encoded(material) !== code) throw new TypeError("Invalid item link key");
+    const key = await importVaultKey(material);
+    const record = await unseal(key, sealed, associatedData("item-link", id));
+    checkSharedLogin(record);
+    return record;
+  } finally {
+    material.fill(0);
+  }
+}
+
 export function sealCollections(key, vault, version, collections) {
   checkCollections(collections);
   return seal(key, collections, associatedData(vault, version, "collections"));

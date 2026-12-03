@@ -153,6 +153,27 @@
               <button id="checkout-update" type="button" hidden>Update login from page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
+            <details id="item-links" hidden>
+              <summary>Item links</summary>
+              <form id="item-link-form">
+                <p>Share a copy of this login with one configured account. The link gives that recipient access until it expires or you revoke it.</p>
+                <label>Recipient account subject<input id="item-link-recipient" autocomplete="off" maxlength="512" required></label>
+                <label for="item-link-duration">Link expires in</label>
+                <select id="item-link-duration">
+                  <option value="300">5 minutes</option>
+                  <option value="3600" selected>1 hour</option>
+                  <option value="86400">1 day</option>
+                  <option value="604800">7 days</option>
+                </select>
+                <button type="submit">Create item link</button>
+              </form>
+              <div id="new-item-link" hidden>
+                <label>New item link<input id="new-item-link-url" type="text" autocomplete="off" readonly></label>
+                <p>Copy the link now and send it privately to the recipient.</p>
+              </div>
+              <button id="refresh-item-links" type="button">Refresh link history</button>
+              <ul id="item-link-history" aria-label="Item link history"></ul>
+            </details>
           </section>
           <form id="item-form" hidden>
             <h2 id="editor-title">New item</h2>

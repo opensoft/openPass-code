@@ -75,6 +75,18 @@ Choose **Remove** beside a member to stop their online access. An open shared va
 
 Shared vaults are online and cover current login revisions. Shared item history, organization group membership, scoped links, recovery, offline copies, autofill and native clients remain open. Personal vault workflows continue standalone and passkeys stay in openWallet.
 
+## Share one personal login with a link
+
+1. Unlock your personal vault and select an active login. Open **Item links** and enter the recipient's configured account subject. Choose 5 minutes, 1 hour, 1 day, or 7 days.
+2. Choose **Create item link**, copy the full link from the result, and send it privately. The browser shows the link when it is created. The item history shows its metadata after you leave the item.
+3. The recipient opens the link and chooses **Reveal shared login**. If prompted, sign in with the receiving account in the new tab, then return to the original tab and reveal the login.
+
+The link shares an encrypted copy of the current login revision. Edit the item and create a new link to share an updated copy. The recipient must be another configured regular account in the same issuer and tenant. The decryption key stays in the link fragment and the receiving page's memory. Browser storage, the service, and the identity provider receive no copy of that key.
+
+Use **Item links → Refresh link history** to see the recipient, revision, expiry, status, and ciphertext delivery count for the selected item. Choose **Revoke link** to end future delivery. Archiving or moving the source item to trash also retires its active links. Restoring the item leaves those links revoked. A receiving page clears open values when its timer expires or it observes revocation. A recipient can keep a copy they previously saved.
+
+This Chromium development slice covers one recipient and one login copy at a time. External recipients, other item types, shared-vault items, and native clients remain open. Passkeys stay in openWallet.
+
 ## Check credential health
 
 Unlock the online vault, open **Credential health**, and select **Scan logins**. The browser checks active login items for short or easily guessed passwords, exact password reuse, and dates that have passed or are coming up within 30 calendar days. To track a known password expiry, set **Password expires on** in the login editor. Earlier logins can still be scanned without a date. Select a finding's item title to review the login, then scan again after making changes.

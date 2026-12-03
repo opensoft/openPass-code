@@ -1087,6 +1087,182 @@ async function verifySharedVaults(issuer, now, dbPath) {
   }
 }
 
+async function verifyItemLinks(issuer, now, dbPath, setClock) {
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const originalTitle = "Item link fixture login";
+  const laterTitle = "Updated item link fixture";
+  const originalPassword = randomBytes(24).toString("base64url");
+  const originalSite = "https://share-fixture.example.test";
+  const sharePath = "/v1/item-links/";
+  const recipient = "item-link-recipient";
+  const ownerSubject = "item-link-owner";
+  const denial = "This link is unavailable for your account. It may have expired or been revoked.";
+
+  async function newProfile() {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    return context;
+  }
+
+  async function signIn(subject, context) {
+    issuer.setClaims({ sub: subject, acr: providerAcr, auth_time: now, exp: now + 1200 });
+    const page = await context.newPage();
+    await page.goto(origin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await page.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+    return page;
+  }
+
+  async function request(page, path, method = "GET", payload) {
+    return page.evaluate(async ({ path, method, payload }) => {
+      const { csrf } = await (await fetch("/v1/session")).json();
+      const headers = method === "GET" ? {} : { "content-type": "application/json", "x-csrf-token": csrf };
+      const reply = await fetch(path, { method, headers, body: payload === undefined ? undefined : JSON.stringify(payload) });
+      return { status: reply.status, value: await reply.json() };
+    }, { path, method, payload });
+  }
+
+  async function createLogin(page, title, password, website) {
+    await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+    await enterText(page, page.locator("#title"), title);
+    await enterText(page, page.getByLabel("Website", { exact: true }), website);
+    await enterText(page, page.locator("#item-field-password"), password);
+    await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
+    await page.getByRole("heading", { name: title, exact: true }).waitFor();
+  }
+
+  async function createLink(page) {
+    const panel = page.locator("#item-links");
+    if (await panel.getAttribute("open") === null) await activate(page, panel.getByText("Item links", { exact: true }));
+    await enterText(page, page.getByLabel("Recipient account subject", { exact: true }), recipient);
+    await page.getByLabel("Link expires in", { exact: true }).selectOption("300");
+    await activate(page, page.getByRole("button", { name: "Create item link", exact: true }));
+    const field = page.getByLabel("New item link", { exact: true });
+    await field.waitFor();
+    const url = await field.inputValue();
+    const [id, code] = new URL(url).hash.slice(1).split(".");
+    assert.match(code, /^[A-Za-z0-9_-]{43}$/);
+    return { url, id, code };
+  }
+
+  try {
+    const owner = await signIn(ownerSubject, await newProfile());
+    await unlock(owner, true);
+    await createLogin(owner, originalTitle, originalPassword, originalSite);
+    const { value: { id: vault } } = await request(owner, "/v1/vault");
+    const { value: [source] } = await request(owner, "/v1/vault/" + vault + "/items");
+    const history = sharePath + "owned/" + source.id;
+    const first = await createLink(owner);
+
+    await activate(owner, owner.getByRole("button", { name: "Edit", exact: true }));
+    await enterText(owner, owner.locator("#title"), laterTitle);
+    await enterText(owner, owner.locator("#item-field-password"), randomBytes(24).toString("base64url"));
+    await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
+    await owner.getByRole("heading", { name: laterTitle, exact: true }).waitFor();
+    assert.equal(await owner.getByLabel("New item link", { exact: true }).inputValue(), "");
+
+    await createLogin(owner, "Another personal item", randomBytes(24).toString("base64url"), "https://example.test");
+    const { value: rows } = await request(owner, "/v1/vault/" + vault + "/items");
+    const otherHistory = sharePath + "owned/" + rows.find(row => row.id !== source.id).id;
+    assert.deepEqual((await request(owner, otherHistory)).value, []);
+    assert.equal((await request(owner, otherHistory + "/" + first.id, "DELETE")).status, 403);
+    assert.equal((await request(owner, sharePath + first.id + "/open", "POST", {})).status, 403);
+
+    const wrong = await signIn("item-link-other", await newProfile());
+    const foreign = await signIn("item-link-foreign", await newProfile());
+    for (const denied of [wrong, foreign]) {
+      assert.equal((await request(denied, sharePath + first.id + "/open", "POST", {})).status, 403);
+      assert.equal((await request(denied, history + "/" + first.id, "DELETE")).status, 403);
+    }
+
+    const recipientContext = await newProfile();
+    const receiving = await recipientContext.newPage();
+    await receiving.clock.install();
+    const requests = [];
+    recipientContext.on("request", outgoing => {
+      const url = new URL(outgoing.url());
+      requests.push(url.origin + url.pathname + url.search + " " + (outgoing.postData() ?? "") +
+        " " + (outgoing.headers()["referer"] ?? ""));
+    });
+    await receiving.goto(first.url);
+    assert.equal(new URL(receiving.url()).hash, "");
+    await activate(receiving, receiving.getByRole("button", { name: "Reveal shared login" }));
+    await receiving.getByText("Sign in with the receiving account, then return to this tab.").waitFor();
+    issuer.setClaims({ sub: recipient, acr: providerAcr, auth_time: now, exp: now + 1200 });
+    const openedTab = recipientContext.waitForEvent("page");
+    await activate(receiving, receiving.getByRole("link", { name: "Sign in in a new tab" }));
+    const login = await openedTab;
+    await login.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+    await receiving.bringToFront();
+    await activate(receiving, receiving.getByRole("button", { name: "Reveal shared login" }));
+    await receiving.getByRole("heading", { name: originalTitle, exact: true }).waitFor();
+    assert.equal(await receiving.locator("#password").textContent(), originalPassword);
+    assert.equal(await receiving.locator("#website").textContent(), originalSite);
+    assert.ok(requests.every(entry => !entry.includes(first.code) && !entry.includes(originalPassword)));
+    await scan(receiving, "recipient item link");
+    const { value: [record] } = await request(owner, history);
+    assert.equal(record.recipient, recipient);
+    assert.equal(record.version, 1);
+    assert.equal(record.openCount, 1);
+    assert.equal(Object.hasOwn(record, "sealed"), false);
+    assert.ok(Number.isFinite(record.lastOpenedAt));
+
+    await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
+    await activate(owner, owner.getByText("Item links", { exact: true }));
+    const revoke = owner.getByRole("button", { name: "Revoke link for " + recipient + " (" + first.id.slice(-8) + ")" });
+    await revoke.waitFor();
+    owner.once("dialog", dialog => { void dialog.accept(); });
+    await activate(owner, revoke);
+    await owner.getByText("Item link revoked.", { exact: true }).waitFor();
+    assert.equal((await request(owner, history)).value[0].status, "revoked");
+    assert.equal((await request(receiving, sharePath + first.id + "/open", "POST", {})).status, 403);
+    await receiving.clock.fastForward(15_000);
+    await receiving.getByText(denial, { exact: true }).waitFor();
+    assert.equal(await receiving.locator("#password").textContent(), "");
+
+    const archived = await createLink(owner);
+    await activate(owner, owner.getByRole("button", { name: "Archive item", exact: true }));
+    await owner.getByText("Item archived.", { exact: true }).waitFor();
+    assert.equal((await request(receiving, sharePath + archived.id + "/open", "POST", {})).status, 403);
+    assert.equal((await request(owner, history)).value.find(row => row.id === archived.id).status, "revoked");
+    await owner.getByLabel("Show", { exact: true }).selectOption("archive");
+    await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
+    await activate(owner, owner.getByRole("button", { name: "Restore item", exact: true }));
+    await owner.getByText("Item restored from archive.", { exact: true }).waitFor();
+    await owner.getByLabel("Show", { exact: true }).selectOption("items");
+    await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
+
+    const expiring = await createLink(owner);
+    const { value: entries } = await request(owner, history);
+    const expiry = entries.find(entry => entry.id === expiring.id).expiresAt;
+    setClock(expiry - 1);
+    assert.equal((await request(receiving, sharePath + expiring.id)).status, 200);
+    setClock(expiry);
+    assert.equal((await request(receiving, sharePath + expiring.id + "/open", "POST", {})).status, 403);
+    assert.equal((await request(owner, history)).value.find(row => row.id === expiring.id).status, "expired");
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS total FROM item_links WHERE sealed IS NOT NULL").get().total, 0);
+      const audit = db.prepare("SELECT subject, action, status FROM vault_audit WHERE item = ?").all(first.id);
+      for (const [subject, action, code] of [
+        [ownerSubject, "create_item_link", 201], [recipient, "open_item_link", 200], [ownerSubject, "revoke_item_link", 200],
+        ["item-link-other", "open_item_link", 403], [recipient, "open_item_link", 403],
+      ]) assert.ok(audit.some(row => row.subject === subject && row.action === action && row.status === code));
+      const persisted = JSON.stringify([db.prepare("SELECT * FROM item_links").all(), audit]);
+      for (const value of [first.code, archived.code, expiring.code, originalTitle, originalPassword, originalSite]) {
+        assert.equal(persisted.includes(value), false);
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    setClock(undefined);
+    await browser.close();
+  }
+}
+
+
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -1102,10 +1278,16 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
     const now = Math.floor(Date.now() / 1000);
     issuer.setClaims({ acr: providerAcr, auth_time: now, exp: now + 1200 });
+    let testClock;
     vault = createVaultServer({
       dbPath: join(directory, "vault.sqlite"), tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+      clock: () => testClock ?? Date.now(),
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" },
+        { subject: "item-link-owner", tenant: "synthetic-item-links" },
+        { subject: "item-link-recipient", tenant: "synthetic-item-links" },
+        { subject: "item-link-other", tenant: "synthetic-item-links" },
+        { subject: "item-link-foreign", tenant: "synthetic-other-item-links" },
         { subject: "household-member", tenant: "synthetic-household",
           recoveryScope: { kind: "household", id: "home", role: "member" } },
         { subject: "household-organizer", tenant: "synthetic-household",
@@ -1143,6 +1325,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyTravel(issuer, now);
     await verifyCredentialHealth(issuer, now);
     await verifySharedVaults(issuer, now, join(directory, "vault.sqlite"));
+    await verifyItemLinks(issuer, now, join(directory, "vault.sqlite"), value => { testClock = value; });
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

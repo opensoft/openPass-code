@@ -18,6 +18,7 @@ import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
 import { isMemberRole } from "./shared-vaults.ts";
 import type { MemberRole } from "./shared-vaults.ts";
+import { itemLinkDurations, maxItemLinkCiphertext } from "./item-links.ts";
 import { requireVaultAssurance, requiredAcrValues, vaultAuthenticationMaxAgeSeconds } from "./assurance.ts";
 
 export interface VaultServerOptions {
@@ -71,6 +72,9 @@ const assetTypes = {
   "/": ["index.html", "text/html"],
   "/offline/": ["offline.html", "text/html"],
   "/shared/": ["shared.html", "text/html"],
+  "/share/": ["item-link.html", "text/html"],
+  "/assets/item-link-page.mjs": ["item-link-page.mjs", "text/javascript"],
+  "/assets/item-link-controls.mjs": ["item-link-controls.mjs", "text/javascript"],
   "/assets/shared-page.mjs": ["shared-page.mjs", "text/javascript"],
   "/offline-worker.js": ["offline-worker.js", "text/javascript"],
   "/assets/offline-page.mjs": ["offline-page.mjs", "text/javascript"],
@@ -222,7 +226,12 @@ export function createVaultServer(options: VaultServerOptions) {
     return actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant && account.sharedGuest === true;
   }
 
-  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership, sharedGuest);
+  function regularAccount(actor: Actor) {
+    const account = bySubject.get(actor.subject);
+    return actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant && account.sharedGuest !== true;
+  }
+
+  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership, sharedGuest, regularAccount);
 
   function requireTravelAccess(actor: Actor) {
     if (!db.travelRestricted(actor)) return;
@@ -493,8 +502,57 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  async function serveItemLinks(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const actor = access.session.actor;
+    const owned = /^\/v1\/item-links\/owned\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+    if (owned) {
+      const item = uuid(owned[1]);
+      if (request.method === "GET" && !owned[2]) return sendJson(response, 200, db.links.history(actor, item));
+      if (request.method === "POST" && !owned[2]) {
+        audit.action = "create_item_link";
+        const body = await readWrite(request, access, ["id", "expectedVersion", "recipient", "durationSeconds", "sealed"], 12_000);
+        const id = uuid(body.id);
+        audit.item = id;
+        const { recipient, expectedVersion, durationSeconds } = body;
+        const duration = itemLinkDurations.find(seconds => seconds === durationSeconds);
+        if (!duration || typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) ||
+            expectedVersion < 1 || expectedVersion > maxItemVersion || typeof recipient !== "string" ||
+            !recipient || recipient.length > 512) throw new Problem(400);
+        if (recipient === actor.subject || !regularAccount({ ...actor, subject: recipient })) throw new Problem(403);
+        db.links.create(actor, { id, item, version: expectedVersion, recipient, duration,
+          sealed: envelope(body.sealed, 17, maxItemLinkCiphertext) }, audit.requestId);
+        return sendJson(response, 201, { id });
+      }
+      if (request.method === "DELETE" && owned[2]) {
+        audit.action = "revoke_item_link";
+        const id = uuid(owned[2]);
+        audit.item = id;
+        db.links.revoke(actor, item, id, audit.requestId);
+        return sendJson(response, 200, {});
+      }
+      throw new Problem(400);
+    }
+
+    const redeem = /^\/v1\/item-links\/([^/]+)(\/open)?$/.exec(path);
+    if (!redeem) throw new Problem(400);
+    const id = uuid(redeem[1]);
+    audit.item = id;
+    if (request.method === "GET" && !redeem[2]) {
+      audit.action = "check_item_link";
+      return sendJson(response, 200, db.links.admit(actor, id));
+    }
+    if (request.method === "POST" && redeem[2]) {
+      audit.action = "open_item_link";
+      await readWrite(request, access, [], 32);
+      return sendJson(response, 200, db.links.admit(actor, id, audit.requestId));
+    }
+    throw new Problem(400);
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
+    if (path.startsWith("/v1/item-links/")) return serveItemLinks(request, response, path, access, audit);
     const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
