@@ -12,7 +12,7 @@ import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from
 
 import { suspendOfflineUnlock } from "./offline-cache.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
-import { createRecoveryControls } from "./managed-recovery.mjs";
+import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -31,7 +31,7 @@ let stopTotp;
 let checkout;
 let pendingKit;
 const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
-const recoveryControls = createRecoveryControls({ api, run, status, currentKey: () => vault?.key });
+const recoveryControls = createRecoveryControls({ api, run, status, currentVault: () => vault });
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -153,8 +153,8 @@ function configureUnlock() {
   byId("unlock").textContent = vault ? "Unlock" : "Create vault";
   byId("confirmation-label").hidden = Boolean(vault);
   byId("passphrase-help").hidden = !vault;
-  recoveryControls.renderOwner(vault?.key);
-  byId("no-recovery-kit").hidden = Boolean(vault?.key.recovery);
+  recoveryControls.renderOwner(vault);
+  byId("no-recovery-kit").hidden = hasRecoveryKit(vault);
 }
 
 
@@ -748,7 +748,7 @@ function clearPendingKit() {
 }
 
 function renderKitSettings() {
-  const enrolled = Boolean(vault?.key.recovery);
+  const enrolled = hasRecoveryKit(vault);
   byId("kit-settings").hidden = !vault?.key.rotation;
   byId("kit-retire").hidden = !enrolled;
   byId("kit-status").textContent = enrolled ? "An emergency kit is active." : "No emergency kit is active.";
@@ -818,7 +818,7 @@ byId("kit-activate").onclick = run(async active => {
 }, "Could not confirm kit activation. Lock and unlock to check which kit is active.");
 
 byId("kit-retire").onclick = run(async active => {
-  if (!key || !vault?.key.recovery || !confirm("Retire this emergency kit? Its code will stop working.")) return;
+  if (!key || !hasRecoveryKit(vault) || !confirm("Retire this emergency kit? Its code will stop working.")) return;
   clearPendingKit();
   const request = await prepareRecoveryKitRetirement(vault.id, vault.key, key);
   if (active()) await saveRecoveryKit(active, request, "Emergency kit retired.");
@@ -845,7 +845,7 @@ async function publishVaultRecovery(active, replacement) {
 async function readRecoveryRequest(active, code, next) {
   const latest = await api("/v1/vault");
   if (!active()) return;
-  if (latest?.id !== vault?.id || !latest?.key.recovery) {
+  if (latest?.id !== vault?.id || !hasRecoveryKit(latest)) {
     vault = latest;
     configureUnlock();
     lockWithMessage("No active emergency kit is available for this vault.");
@@ -853,12 +853,21 @@ async function readRecoveryRequest(active, code, next) {
   }
   await recoveryControls.refresh(active);
   if (!active()) return;
-  if (!recoveryControls.canRecover(latest.key)) {
+  if (!recoveryControls.canRecover(latest)) {
     status("Current recovery approval is required. Check recovery status.");
     return;
   }
+  const approval = recoveryControls.approvedId(latest.key);
+  const material = approval
+    ? await api("/v1/recovery-requests/material", { method: "POST", payload: { id: approval } })
+    : latest;
+  if (!active()) return;
+  if (material.id !== latest.id || material.key.rotation.generation !== latest.key.rotation.generation) {
+    status("The vault changed. Check recovery status again.");
+    return;
+  }
   try {
-    return await prepareVaultRecovery(latest.id, latest.key, code, next, recoveryControls.approvedId(latest.key));
+    return await prepareVaultRecovery(latest.id, material.key, code, next, approval);
   } catch {
     if (active()) showUnlockError("recovery-code", "Could not open the kit. Check the code and try again.");
   }

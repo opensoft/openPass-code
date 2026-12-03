@@ -1,4 +1,8 @@
-export function createRecoveryControls({ api, run, status, currentKey }) {
+export function hasRecoveryKit(vault) {
+  return Boolean(vault?.recoveryKitActive || vault?.key.recovery);
+}
+
+export function createRecoveryControls({ api, run, status, currentVault }) {
   const byId = id => document.getElementById(id);
   const route = "/v1/recovery-requests";
   let state;
@@ -13,15 +17,15 @@ export function createRecoveryControls({ api, run, status, currentKey }) {
     if (request?.state === "approved") return request.id;
   }
 
-  function canRecover(key) {
-    return Boolean(key?.recovery && state && (!state.managed || approvedId(key)));
+  function canRecover(vault) {
+    return Boolean(hasRecoveryKit(vault) && state && (!state.managed || approvedId(vault.key)));
   }
 
-  function renderOwner(key) {
-    const hasKit = Boolean(key?.recovery);
-    const request = matchingRequest(key);
+  function renderOwner(vault) {
+    const hasKit = hasRecoveryKit(vault);
+    const request = matchingRequest(vault?.key);
     byId("managed-recovery").hidden = !hasKit || state?.managed === false;
-    byId("recovery-form").hidden = !canRecover(key);
+    byId("recovery-form").hidden = !canRecover(vault);
     byId("request-recovery").hidden = !state?.managed || Boolean(request);
     let message = "Check whether this account can recover.";
     if (state?.managed) message = "Ask an authorized approver in your group before using your emergency kit.";
@@ -57,7 +61,7 @@ export function createRecoveryControls({ api, run, status, currentKey }) {
     if (!active()) return;
     state = incoming;
     renderApprovals();
-    renderOwner(currentKey());
+    renderOwner(currentVault());
   }
 
   function clear() {

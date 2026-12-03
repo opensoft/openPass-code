@@ -182,10 +182,18 @@ export function createVaultServer(options: VaultServerOptions) {
     authenticationContext: allowedAcr && { acrValues: allowedAcr, maxAgeSeconds: vaultAuthenticationMaxAgeSeconds },
   });
 
-  const db = openHumanVault(options.dbPath, clock, actor => {
+  function configuredScope(actor: Actor) {
     const account = bySubject.get(actor.subject);
     if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.recoveryScope;
-  });
+  }
+
+  const db = openHumanVault(options.dbPath, clock, configuredScope);
+
+  function presentVault(actor: Actor, vault: ReturnType<typeof db.getVault>) {
+    if (!vault || !configuredScope(actor)) return vault;
+    const { recovery, ...key } = vault.key;
+    return { id: vault.id, key, recoveryKitActive: Boolean(recovery) };
+  }
 
   async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
     switch (path) {
@@ -323,7 +331,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const next = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
     const key = db.rotateVaultKey(access.session.actor, vault, keyGeneration(expectedGeneration), next,
       encoded(signature, 64), audit.requestId);
-    return sendJson(response, 200, { id: vault, key });
+    return sendJson(response, 200, presentVault(access.session.actor, { id: vault, key }));
   }
 
   async function serveKitUpdate(request: IncomingMessage, response: ServerResponse,
@@ -334,7 +342,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const id = uuid(vault);
     const key = db.updateRecoveryKit(access.session.actor, id, keyGeneration(expectedGeneration),
       recoveryKit(kit), encoded(signature, 64), audit.requestId);
-    return sendJson(response, 200, { id, key });
+    return sendJson(response, 200, presentVault(access.session.actor, { id, key }));
   }
 
   function revokePeerSessions(access: AuthorizedSession) {
@@ -357,7 +365,7 @@ export function createVaultServer(options: VaultServerOptions) {
       encoded(kitSignature, 64), encoded(vaultSignature, 64), audit.requestId,
       approval === undefined ? undefined : uuid(approval));
     revokePeerSessions(access);
-    return sendJson(response, 200, { id, key });
+    return sendJson(response, 200, presentVault(access.session.actor, { id, key }));
   }
 
   async function serveRecoveryRequest(request: IncomingMessage, response: ServerResponse, path: string,
@@ -375,6 +383,11 @@ export function createVaultServer(options: VaultServerOptions) {
         const { id } = await readWrite(request, access, ["id"], 128);
         db.approveRecoveryRequest(actor, uuid(id), audit.requestId);
         return sendJson(response, 200, {});
+      }
+      case "POST /v1/recovery-requests/material": {
+        audit.action = "release_managed_recovery_material";
+        const { id } = await readWrite(request, access, ["id"], 128);
+        return sendJson(response, 200, db.recoveryMaterial(actor, uuid(id), audit.requestId));
       }
       default:
         throw new Problem(400);
@@ -416,7 +429,7 @@ export function createVaultServer(options: VaultServerOptions) {
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       return serveOfflineDevices(request, response, path, access, audit);
     }
-    if (path === "/v1/recovery-requests" || path === "/v1/recovery-requests/approve") {
+    if (path === "/v1/recovery-requests" || path.startsWith("/v1/recovery-requests/")) {
       return serveRecoveryRequest(request, response, path, access, audit);
     }
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
@@ -430,7 +443,7 @@ export function createVaultServer(options: VaultServerOptions) {
         response.setHeader("Set-Cookie", cookieName + "=; " + cookieAttributes + "; Max-Age=0");
         return sendJson(response, 200, {});
       case "GET /v1/vault":
-        return sendJson(response, 200, db.getVault(actor));
+        return sendJson(response, 200, presentVault(actor, db.getVault(actor)));
       case "PUT /v1/vault/recovery-kit":
         return serveKitUpdate(request, response, access, audit);
       case "POST /v1/vault/recover":

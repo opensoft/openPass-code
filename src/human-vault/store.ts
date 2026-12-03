@@ -240,6 +240,17 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return atomic(() => requests.approve(actor, id, operation));
   }
 
+  function recoveryMaterial(actor: Actor, approval: string, operation: string) {
+    return atomic(() => {
+      const vault = getVault(actor);
+      if (!vault?.key.rotation || !vault.key.recovery) throw new Problem(403);
+      const authorized = requests.authorize(actor, vault, approval);
+      if (!authorized) throw new Problem(403);
+      requests.recordRelease(actor, authorized, operation);
+      return { id: vault.id, key: { rotation: vault.key.rotation, recovery: vault.key.recovery } };
+    });
+  }
+
   function completeRecovery(actor: Actor, vault: string, expected: number, next: VaultKeyWrap,
     kitSignature: string, vaultSignature: string, request: string, approval?: string): VaultKey {
     return atomic(() => {
@@ -464,7 +475,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   return {
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice,
-    updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest,
+    updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     audit, close: () => db.close(),
   };
 }

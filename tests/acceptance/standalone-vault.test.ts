@@ -592,6 +592,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
         assert.deepEqual(audit.all(request).map(row => ({ ...row })), [
           { actor: owner, action: "requested", owner, kind },
           { actor: approver, action: "approved", owner, kind },
+          { actor: owner, action: "material_released", owner, kind },
           { actor: owner, action: "completed", owner, kind },
         ]);
       }
@@ -749,17 +750,26 @@ async function verifyManagedRecovery(subject: string, owner: VaultClient, approv
   assert.equal((await owner.write(itemPath, "PUT", { expectedVersion: 0, envelope })).status, 201);
   const activated = await owner.write(vaultPath + "/recovery-kit", "PUT", kit);
   assert.equal(activated.status, 200);
-  const { key: enrolled } = await activated.json() as { key: VaultKey };
-  const withoutApproval = await prepareVaultRecovery(vault, enrolled, code, next);
-  assert.equal((await owner.write(completion, "POST", withoutApproval)).status, 403);
+  const enabled = await activated.json() as { key: VaultKey; recoveryKitActive: boolean };
+  assert.equal(enabled.recoveryKitActive, true);
+  assert.equal(enabled.key.recovery, undefined);
+  const knownPassphrase = randomBytes(24).toString("base64url");
+  const normalRotation = await prepareVaultRotation(vault, enabled.key, original, knownPassphrase);
+  const rotated = await owner.write(vaultPath + "/" + vault + "/key", "PUT", normalRotation);
+  assert.equal(rotated.status, 200);
+  const redacted = await rotated.json() as { key: VaultKey; recoveryKitActive: boolean };
+  assert.equal(redacted.recoveryKitActive, true);
+  assert.equal(redacted.key.recovery, undefined);
+  assert.deepEqual(await (await owner.get(vaultPath)).json(), { id: vault, ...redacted });
   assert.equal((await owner.write(route, "POST", {}, "https://wrong.invalid")).status, 403);
   const submitted = await owner.write(route, "POST", {});
   assert.equal(submitted.status, 200);
   const request = await submitted.json() as { id: string; state: string };
   assert.equal(request.state, "pending");
   assert.deepEqual(await (await owner.write(route, "POST", {})).json(), request);
-  const withApproval = await prepareVaultRecovery(vault, enrolled, code, next, request.id);
-  assert.equal((await owner.write(completion, "POST", withApproval)).status, 403);
+  const materials = route + "/material";
+  const requested = { id: request.id };
+  assert.equal((await owner.write(materials, "POST", requested)).status, 403);
 
   for (const actor of refused) {
     const queue = await (await actor.get(route)).json() as { pending: unknown[] };
@@ -775,6 +785,15 @@ async function verifyManagedRecovery(subject: string, owner: VaultClient, approv
   assert.equal((await approver.write(route + "/approve", "POST", { id: request.id }, "https://wrong.invalid")).status, 403);
   assert.equal((await approver.write(route + "/approve", "POST", { id: request.id })).status, 200);
   assert.equal((await approver.write(route + "/approve", "POST", { id: request.id })).status, 200);
+  assert.equal((await approver.write(materials, "POST", requested)).status, 403);
+  assert.equal((await owner.write(materials, "POST", requested, "https://wrong.invalid")).status, 403);
+  const released = await owner.write(materials, "POST", requested);
+  assert.equal(released.status, 200);
+  assert.equal(released.headers.get("Cache-Control"), "no-store");
+  const { key: enrolled } = await released.json() as { key: VaultKey };
+  const withoutApproval = await prepareVaultRecovery(vault, enrolled, code, next);
+  assert.equal((await owner.write(completion, "POST", withoutApproval)).status, 403);
+  const withApproval = await prepareVaultRecovery(vault, enrolled, code, next, request.id);
   assert.equal((await approver.write(completion, "POST", withApproval)).status, 403);
   assert.equal((await owner.write(completion, "POST", { ...withoutApproval, approval: request.id })).status, 403);
   const recovered = await owner.write(completion, "POST", withApproval);
@@ -782,7 +801,10 @@ async function verifyManagedRecovery(subject: string, owner: VaultClient, approv
   assert.equal((await owner.write(completion, "POST", withApproval)).status, 409);
   const ownerStatus = await (await owner.get(route)).json() as { own: unknown };
   assert.equal(ownerStatus.own, null);
-  const { key: saved } = await recovered.json() as { key: VaultKey };
+  assert.equal((await owner.write(materials, "POST", requested)).status, 403);
+  const { key: saved, recoveryKitActive } = await recovered.json() as { key: VaultKey; recoveryKitActive: boolean };
+  assert.equal(recoveryKitActive, false);
+  assert.equal(saved.recovery, undefined);
   const reopened = await unlockKey(vault, saved, next);
   const revisions = await (await owner.get(itemPath)).json() as Revision[];
   assert.ok(await openPassword(reopened, vault, item, revisions[0]!) === itemPassword);

@@ -115,7 +115,7 @@ Use `organization` for a team or business scope. The scope ID may contain lowerc
 2. Another member with the approver role signs in and opens **Recovery approvals**. Confirm the requester through the group's normal process and approve the matching request.
 3. The owner selects **Check recovery status**, then enters the emergency kit code and a new passphrase. The service consumes the approval with the kit.
 
-A request lasts 24 hours. Recovery requires the same key generation and an approver who remains eligible when the owner completes recovery. The service records requester, approver, and completion against the same request identifier. Approvers see the provider subject for requests in their scope. The role provides no ability to decrypt other members' vaults. This is a development workflow for personal vaults under static group configuration. Directory membership, shared vaults, kit-independent delegated recovery, and native clients remain open.
+A request lasts 24 hours. Recovery requires the same key generation and an approver who remains eligible when the owner completes recovery. The service releases the encrypted recovery material only to the owner with a current approval. It records requester, approver, material release, and completion against the same request identifier. Previously copied material follows the limits of the original encrypted vault copy. Approvers see the provider subject for requests in their scope. The role provides no ability to decrypt other members' vaults. This is a development workflow for personal vaults under static group configuration. Directory membership, shared vaults, kit-independent delegated recovery, and native clients remain open.
 
 ## Save one-time codes and service recovery codes
 

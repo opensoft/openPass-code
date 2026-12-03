@@ -133,5 +133,9 @@ export function recoveryRequests(db: DatabaseSync, clock: () => number, policy: 
     record(actor, request, operation, "completed");
   }
 
-  return { status, submit, approve, authorize, consume };
+  function recordRelease(actor: Actor, request: RecoveryRequest, operation: string) {
+    record(actor, request, operation, "material_released");
+  }
+
+  return { status, submit, approve, authorize, consume, recordRelease };
 }

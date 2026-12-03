@@ -43,6 +43,7 @@ test("recovery approvals expire and are invalidated by approver removal or a new
   assert.equal(db.recoveryStatus(owner).own?.state, "approved");
   now += 1;
   assert.equal(db.recoveryStatus(owner).own, null);
+  assert.throws(() => db.recoveryMaterial(owner, original.id, randomUUID()), forbidden);
   assert.throws(() => db.completeRecovery(owner, id, approval.expectedGeneration, approval,
     approval.kitSignature, approval.vaultSignature, randomUUID(), original.id), forbidden);
 
@@ -53,6 +54,7 @@ test("recovery approvals expire and are invalidated by approver removal or a new
   const replacement = await prepareVaultRecovery(id, saved, code, next, fresh.id);
   membership.set(organizer.subject, { ...scope, role: "member" });
   assert.equal(db.recoveryStatus(owner).own, null);
+  assert.throws(() => db.recoveryMaterial(owner, fresh.id, randomUUID()), forbidden);
   assert.throws(() => db.completeRecovery(owner, id, replacement.expectedGeneration, replacement,
     replacement.kitSignature, replacement.vaultSignature, randomUUID(), fresh.id), forbidden);
 
