@@ -1054,11 +1054,38 @@ async function verifySharedVaults(issuer, now, dbPath) {
     } finally {
       db.close();
     }
+
+    const personal = await owner.context().newPage();
+    await personal.goto(origin);
+    await unlock(personal, true);
+    await activate(personal, personal.getByRole("button", { name: "New item", exact: true }));
+    await enterText(personal, personal.locator("#title"), title);
+    await enterText(personal, personal.locator("#item-field-password"), password);
+    await activate(personal, personal.getByRole("button", { name: "Save item", exact: true }));
+    await personal.getByRole("heading", { name: title, exact: true }).waitFor();
+
+    const offline = await createOfflineDraft(owner.context());
+    const beforeSignOut = await readCachedVault(offline);
+    assert.equal(Number.isSafeInteger(beforeSignOut.checkedAt), true);
+    assert.equal(beforeSignOut.drafts.length, 1);
+    await offline.close();
+    await owner.context().setOffline(false);
+    await activate(owner, owner.getByRole("button", { name: "Sign out", exact: true }));
+    await owner.getByText("Signed out of openPass.", { exact: true }).waitFor();
+    await personal.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    const afterSignOut = await readCachedVault(personal);
+    assert.equal(afterSignOut.checkedAt, null);
+    assert.deepEqual(afterSignOut.drafts, beforeSignOut.drafts);
+
+    await owner.context().setOffline(true);
+    const reopened = await owner.context().newPage();
+    await reopened.goto(origin + "/offline/");
+    await reopened.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+    assert.equal(await reopened.locator("#offline-unlock").isVisible(), false);
   } finally {
     await browser.close();
   }
 }
-
 
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());

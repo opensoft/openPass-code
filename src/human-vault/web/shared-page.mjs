@@ -1,5 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
+import { suspendOfflineUnlock } from "./offline-cache.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -370,9 +371,17 @@ byId("member-form").onsubmit = run(async active => {
 byId("lock").onclick = () => lockWithMessage("Shared vault locked.");
 byId("sign-out").onclick = async () => {
   const request = api("/v1/sign-out", "POST");
-  signedOut("Signed out of openPass.");
+  signedOut("");
+  byId("sign-in-link").focus();
   accessChanges.postMessage("sign-out");
-  await request.catch(() => status("The vault is locked. The server did not confirm sign-out."));
+  const [remote, local] = await Promise.allSettled([request, suspendOfflineUnlock()]);
+  if (local.status === "rejected") {
+    status("The vault is locked. Offline browser storage could not be checked.");
+  } else {
+    if (local.value) accessChanges.postMessage("lock");
+    status(remote.status === "fulfilled" ? "Signed out of openPass."
+      : "The vault is locked. The server did not confirm sign-out.");
+  }
 };
 accessChanges.onmessage = event => {
   if (event.data === "sign-out") signedOut("Signed out of openPass.");
