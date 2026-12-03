@@ -1263,6 +1263,193 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
 }
 
 
+async function openMigrationPanel(page) {
+  if (await page.locator("#migration").getAttribute("open") === null) {
+    await activate(page, page.getByText("Vault migration", { exact: true }));
+  }
+}
+
+async function assertMigrationReport(page, expected, count) {
+  await page.locator("#migration-result").getByText(expected, { exact: true }).waitFor();
+  const rows = await page.getByRole("list", { name: "Migration outcomes" }).getByRole("listitem").allTextContents();
+  assert.equal(rows.length, count);
+  return rows;
+}
+
+
+async function verifyMigration(issuer, now, dbPath) {
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const password = randomBytes(24).toString("base64url");
+  const x = randomBytes(20).toString("base64url");
+  const csvSecret = 'fixture,"name"\r\n' + x;
+  const anchor = "Migration fixture login";
+  const changed = "Migration fixture edited";
+  const copied = { summary: { type: "login", title: anchor, username: "fixture@example.test", website: "https://example.test",
+    passwordExpiresOn: "2030-12-31", tags: ["fixture", "migration"], favorite: true }, secret: { password } };
+  const note = { summary: { type: "secure-note", title: "Migration note" }, secret: { note: "Synthetic note " + x } };
+  const otp = { summary: { type: "one-time-code", title: "Migration OTP" },
+    secret: { setupKey: "JBSWY3DPEHPK3PXP", algorithm: "SHA-1", digits: "6", period: "30" } };
+  const archived = { summary: { type: "secure-note", title: "Migration archived note" }, secret: { note: "Archive fixture" } };
+  const recovered = { summary: { type: "recovery-codes", title: "Interrupted recovery codes" },
+    secret: { codes: "fixture-code-" + x + "\nfixture-second-code" } };
+  const skipped = { summary: { type: "passkey", title: "Fixture passkey" }, secret: { privateKey: "synthetic-passkey-placeholder" } };
+  const format = "openpass-vault-migration";
+  const jsonFile = items => Buffer.from(JSON.stringify({ format, version: 1, items }));
+  const csv = [
+    "Title,Website,Username,Password,Favorite,Archived,Tags,Notes,Passkey",
+    ['"CSV, fixture"', "https://csv.example.test", "csv-user", '"' + csvSecret.replaceAll('"', '""') + '"',
+      "true", "false", '"fixture,csv"', "", ""].join(","),
+    "Archived CSV,https://archive.example.test,archived,fixture-archived,false,true,,,",
+    "CSV unsupported,https://notes.example.test,notes,fixture-notes,false,false,,Some notes,",
+    "CSV passkey,https://passkey.example.test,passkey,,false,false,,,synthetic-passkey-csv",
+  ].join("\r\n");
+  const csvItem = { summary: { type: "login", title: "CSV, fixture", username: "csv-user", website: "https://csv.example.test",
+    tags: ["fixture", "csv"], favorite: true }, secret: { password: csvSecret } };
+
+  async function openVault(subject) {
+    issuer.setClaims({ sub: subject, acr: providerAcr, auth_time: now, exp: now + 1200 });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, acceptDownloads: true });
+    context.setDefaultTimeout(8500);
+    const page = await context.newPage();
+    await page.goto(origin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(page, true);
+    return page;
+  }
+
+  async function importFile(page, bytes, name = "fixture.json") {
+    await openMigrationPanel(page);
+    await page.getByLabel("Import file", { exact: true }).setInputFiles({
+      name, mimeType: name.endsWith(".csv") ? "text/csv" : "application/json", buffer: bytes,
+    });
+    await activate(page, page.getByRole("button", { name: "Import vault records", exact: true }));
+  }
+
+  async function exportFile(page) {
+    await openMigrationPanel(page);
+    await enterText(page, page.getByLabel("Verify vault passphrase", { exact: true }), passphrase);
+    const pending = page.waitForEvent("download");
+    await activate(page, page.getByRole("button", { name: "Download plaintext JSON", exact: true }));
+    const file = await pending;
+    assert.equal(file.suggestedFilename(), "openpass-personal-vault.json");
+    return JSON.parse(await readFile(await file.path(), "utf8"));
+  }
+
+  try {
+    const owner = await openVault("migration-owner");
+    const { id: vault } = await owner.evaluate(async () => (await fetch("/v1/vault")).json());
+    const route = "/v1/vault/" + vault + "/migration";
+    const transport = [];
+    let firstRequest;
+    owner.on("request", request => {
+      if (new URL(request.url()).pathname.endsWith("/migration")) {
+        const payload = request.postData();
+        if (request.method() === "POST" && firstRequest === undefined) firstRequest = payload;
+        if (payload) transport.push(payload);
+      }
+    });
+    const mixed = jsonFile([copied, note, otp, skipped, { summary: { type: "document", title: "Excluded file" },
+      secret: { notes: "" } }, { summary: { type: "login", title: "Invalid" }, secret: {} }, copied, archived]);
+    await importFile(owner, mixed);
+    let outcomes = await assertMigrationReport(owner, "4 of 8 records imported.", 8);
+    assert.match(outcomes[3], /openWallet/);
+    assert.match(outcomes[4], /Unsupported/);
+    assert.match(outcomes[5], /Invalid/);
+    assert.match(outcomes[6], /Already imported/);
+    await scan(owner, "migration import outcomes");
+
+    await importFile(owner, Buffer.from(csv, "utf8"), "fixture.csv");
+    outcomes = await assertMigrationReport(owner, "1 of 4 records imported.", 4);
+    assert.match(outcomes[1], /Archived in the source/);
+    assert.match(outcomes[2], /unsupported CSV fields/);
+    assert.match(outcomes[3], /openWallet/);
+
+    const target = "**" + route;
+    await owner.route(target, async intercepted => {
+      if (intercepted.request().method() !== "POST") return intercepted.continue();
+      const committed = await intercepted.fetch();
+      assert.equal(committed.status(), 201);
+      await intercepted.abort("failed");
+    });
+    const interruption = jsonFile([recovered, skipped]);
+    await importFile(owner, interruption);
+    await owner.getByText("Could not confirm the import. Select the same file to retry.", { exact: true }).waitFor();
+    outcomes = await assertMigrationReport(owner, "0 of 2 records imported.", 2);
+    assert.match(outcomes[0], /unconfirmed/);
+    await owner.unroute(target);
+    await importFile(owner, interruption);
+    outcomes = await assertMigrationReport(owner, "0 of 2 records imported.", 2);
+    assert.match(outcomes[0], /Already imported/);
+    await owner.getByRole("button", { name: recovered.summary.title, exact: true }).waitFor();
+
+    const stale = await owner.evaluate(async ({ route, payload }) => {
+      const { csrf } = await (await fetch("/v1/session")).json();
+      return (await fetch(route, { method: "POST", headers: { "X-CSRF-Token": csrf, "Content-Type": "application/json" },
+        body: payload })).status;
+    }, { route, payload: firstRequest });
+    assert.equal(stale, 409);
+
+    await activate(owner, owner.getByRole("button", { name: anchor, exact: true }));
+    await activate(owner, owner.getByRole("button", { name: "Edit", exact: true }));
+    await enterText(owner, owner.locator("#title"), changed);
+    await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
+    await owner.getByRole("heading", { name: changed, exact: true }).waitFor();
+    await importFile(owner, mixed);
+    outcomes = await assertMigrationReport(owner, "0 of 8 records imported.", 8);
+    assert.match(outcomes[0], /Already imported/);
+    assert.equal(await owner.getByRole("button", { name: anchor, exact: true }).count(), 0);
+    await activate(owner, owner.getByRole("button", { name: archived.summary.title, exact: true }));
+    await activate(owner, owner.getByRole("button", { name: "Archive item", exact: true }));
+    await owner.getByText("Item archived.", { exact: true }).waitFor();
+
+    let downloads = 0;
+    owner.on("download", () => downloads++);
+    await openMigrationPanel(owner);
+    await enterText(owner, owner.getByLabel("Verify vault passphrase", { exact: true }), "wrong-test-passphrase");
+    await activate(owner, owner.getByRole("button", { name: "Download plaintext JSON", exact: true }));
+    await owner.getByText("Could not verify the vault passphrase.", { exact: true }).waitFor();
+    assert.equal(downloads, 0);
+
+    const exported = await exportFile(owner);
+    await assertMigrationReport(owner, "5 of 6 records exported.", 6);
+    assert.equal(exported.format, format);
+    assert.equal(exported.version, 1);
+    const edited = { ...copied, summary: { ...copied.summary, title: changed } };
+    const order = entries => [...entries].sort((a, b) => a.summary.title.localeCompare(b.summary.title));
+    assert.deepEqual(order(exported.items), order([edited, note, otp, recovered, csvItem]));
+
+    const receiver = await openVault("migration-receiver");
+    const denied = await receiver.evaluate(async path => (await fetch(path)).status, route);
+    assert.equal(denied, 403);
+    await importFile(receiver, Buffer.from(JSON.stringify(exported)));
+    await assertMigrationReport(receiver, "5 of 5 records imported.", 5);
+    const roundTrip = await exportFile(receiver);
+    assert.deepEqual(order(roundTrip.items), order(exported.items));
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const receipts = db.prepare("SELECT sealed FROM migration_receipts WHERE vault = ?").all(vault);
+      assert.equal(receipts.length, 6);
+      const audit = db.prepare("SELECT action, status FROM vault_audit WHERE subject = 'migration-owner'").all();
+      assert.ok(audit.some(row => row.action === "import_migration" && row.status === 409));
+      const stored = JSON.stringify([receipts, db.prepare("SELECT envelope FROM revisions WHERE vault = ?").all(vault), audit]);
+      for (const secret of [passphrase, password, x, skipped.secret.privateKey, "synthetic-passkey-csv"]) {
+        assert.equal(stored.includes(secret), false);
+        assert.ok(transport.every(payload => !payload.includes(secret)));
+      }
+    } finally {
+      db.close();
+    }
+
+    await activate(owner, owner.getByRole("button", { name: "Lock vault", exact: true }));
+    assert.equal(await owner.getByRole("list", { name: "Migration outcomes", includeHidden: true }).getByRole("listitem", { includeHidden: true }).count(), 0);
+    assert.equal(await owner.getByLabel("Verify vault passphrase", { exact: true }).inputValue(), "");
+  } finally {
+    await browser.close();
+  }
+}
+
+
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -1284,6 +1471,8 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
       clock: () => testClock ?? Date.now(),
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" },
+        { subject: "migration-owner", tenant: "synthetic-migration" },
+        { subject: "migration-receiver", tenant: "synthetic-migration" },
         { subject: "item-link-owner", tenant: "synthetic-item-links" },
         { subject: "item-link-recipient", tenant: "synthetic-item-links" },
         { subject: "item-link-other", tenant: "synthetic-item-links" },
@@ -1326,6 +1515,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyCredentialHealth(issuer, now);
     await verifySharedVaults(issuer, now, join(directory, "vault.sqlite"));
     await verifyItemLinks(issuer, now, join(directory, "vault.sqlite"), value => { testClock = value; });
+    await verifyMigration(issuer, now, join(directory, "vault.sqlite"));
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

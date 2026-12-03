@@ -71,6 +71,21 @@
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
 
+      <details id="migration">
+        <summary>Vault migration</summary>
+        <form id="import-form">
+          <label>Import file<input id="import-file" type="file" accept=".csv,.json,text/csv,application/json" required></label>
+          <button type="submit">Import vault records</button>
+        </form>
+        <form id="export-form" aria-describedby="export-help">
+          <p id="export-help">This download contains readable passwords and other secrets. Save it somewhere private.</p>
+          <label>Verify vault passphrase<input id="export-passphrase" type="password" maxlength="256" autocomplete="off" required></label>
+          <button type="submit">Download plaintext JSON</button>
+        </form>
+        <output id="migration-result" aria-atomic="true"></output>
+        <ol id="migration-report" aria-label="Migration outcomes"></ol>
+      </details>
+
       <details id="credential-health">
         <summary>Credential health</summary>
         <p id="health-help">Scan active logins in this browser for weak, reused, and expiring passwords. Add a site catalog to check for reported breaches and stronger sign-in options.</p>

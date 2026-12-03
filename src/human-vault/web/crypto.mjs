@@ -265,10 +265,14 @@ function checkSummary({ type, title, tags = [], favorite = false, ...visible }) 
   checkFields(visible, definition(type).visible);
 }
 
-export async function sealItem(key, vault, item, version, { summary, secret }) {
+export function validateItemRecord({ summary, secret }) {
   checkSummary(summary);
   checkFields(secret, definition(summary.type).protected);
   if (summary.type === "one-time-code") validateTotpSetup(secret);
+}
+
+export async function sealItem(key, vault, item, version, { summary, secret }) {
+  validateItemRecord({ summary, secret });
   if (summary.type === "login" && !summary.tags?.length && !summary.favorite && !summary.passwordExpiresOn) {
     return sealLogin(key, vault, item, version, { ...summary, ...secret });
   }
@@ -327,6 +331,16 @@ export async function openItemLink(id, code, sealed) {
   } finally {
     material.fill(0);
   }
+}
+
+export function sealMigrationReceipt(key, vault, item, fingerprint) {
+  return seal(key, fingerprint, associatedData(vault, item, "migration-receipt"));
+}
+
+export async function openMigrationReceipt(key, vault, { id, sealed }) {
+  const fingerprint = await unseal(key, sealed, associatedData(vault, id, "migration-receipt"));
+  if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new TypeError("Invalid migration receipt");
+  return fingerprint;
 }
 
 export function sealCollections(key, vault, version, collections) {

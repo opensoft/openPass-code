@@ -9,7 +9,7 @@ import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "..
 import { Problem } from "../api/problems.ts";
 import { createOperatorOidc } from "../auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
-import { maxAttachmentCiphertext, maxItemVersion, openHumanVault } from "./store.ts";
+import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
 import { recoveryScope } from "./recovery-scope.ts";
@@ -85,6 +85,8 @@ const assetTypes = {
   "/assets/managed-recovery.mjs": ["managed-recovery.mjs", "text/javascript"],
   "/assets/vault-lock.mjs": ["vault-lock.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
+  "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
+  "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
@@ -550,9 +552,35 @@ export function createVaultServer(options: VaultServerOptions) {
     throw new Problem(400);
   }
 
+  async function serveMigration(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    if (request.method === "GET") {
+      audit.action = "read_migration";
+      return sendJson(response, 200, db.readMigration(actor, vault, audit.requestId));
+    }
+    if (request.method !== "POST") throw new Problem(400);
+    audit.action = "import_migration";
+    const { marker, items } = await readWrite(request, access, ["marker", "items"], maxVaultItems * 49_152 + 1024);
+    if (!Array.isArray(items) || !items.length || items.length > maxVaultItems) throw new Problem(400);
+    const checked = items.map((entry: unknown) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) || Object.keys(entry).length !== 3 ||
+          !Object.hasOwn(entry, "id") || !Object.hasOwn(entry, "envelope") || !Object.hasOwn(entry, "receipt")) {
+        throw new Problem(400);
+      }
+      const { id, envelope: item, receipt } = entry as Record<string, unknown>;
+      const { sealed, attachment } = itemContent(item);
+      if (!sealed || attachment) throw new Problem(400);
+      return { id: uuid(id), envelope: sealed, receipt: envelope(receipt, 82) };
+    });
+    return sendJson(response, 201, db.importMigration(actor, vault, encoded(marker, 32), checked, audit.requestId));
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (path.startsWith("/v1/item-links/")) return serveItemLinks(request, response, path, access, audit);
+    const migration = /^\/v1\/vault\/([^/]+)\/migration$/.exec(path);
+    if (migration) return serveMigration(request, response, uuid(migration[1]), access, audit);
     const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);

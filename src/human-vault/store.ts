@@ -51,6 +51,14 @@ export interface Revision {
 
 export const maxAttachmentCiphertext = 1024 * 1024 + 2 + 255 + 16;
 export const maxRetainedAttachments = 16 * 1024 * 1024;
+export const maxVaultItems = 100;
+const maxMigrationReceipts = 1024;
+
+export interface MigratedItem {
+  id: string;
+  envelope: ItemEnvelope;
+  receipt: Envelope;
+}
 
 export const trashRetentionMs = 30 * 24 * 60 * 60 * 1000;
 const normalRevisionLimit = 100;
@@ -101,6 +109,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
       CREATE TABLE IF NOT EXISTS offline_devices (
         vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, proof_hash BLOB NOT NULL,
         enrolled_at INTEGER NOT NULL, PRIMARY KEY (vault, id), UNIQUE (vault, proof_hash)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS migration_receipts (
+        vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL, sealed TEXT NOT NULL,
+        PRIMARY KEY (vault, item)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS vault_audit (
         request TEXT PRIMARY KEY, at TEXT NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL,
@@ -381,6 +393,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
 
   function latest(actor: Actor, vault: string) {
     prepareItems(actor, vault);
+    return latestRows(vault);
+  }
+
+  function latestRows(vault: string) {
     const rows = db.prepare(`
       SELECT r.item, r.version, r.envelope, a.version IS NOT NULL AS has_attachment, l.archived, l.expires_at
       FROM revisions r
@@ -397,6 +413,49 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
       ...(typeof row.expires_at === "number" && { trashExpiresAt: row.expires_at }),
       ...(row.has_attachment && { hasAttachment: true as const }),
     }));
+  }
+
+  function migrationSnapshot(actor: Actor, vault: string) {
+    const owned = ownedVault(actor);
+    if (owned?.id !== vault || travel.restricted(actor)) throw new Problem(403);
+    const rows = latestRows(vault);
+    const receipts = db.prepare("SELECT item, sealed FROM migration_receipts WHERE vault = ? ORDER BY item").all(vault)
+      .map(row => ({ id: String(row.item), sealed: JSON.parse(String(row.sealed)) as Envelope }));
+    // Every item revision or receipt change invalidates the client's duplicate check.
+    const marker = createHash("sha256").update(JSON.stringify([
+      owned.key, rows.map(({ id, version, archived }) => [id, version, Boolean(archived)]), receipts.map(row => row.id),
+    ])).digest("base64url");
+    const capacity = Math.max(0, Math.min(maxVaultItems - rows.length, maxMigrationReceipts - receipts.length));
+    return { rows, receipts, marker, capacity };
+  }
+
+  function readMigration(actor: Actor, vault: string, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const snapshot = migrationSnapshot(actor, vault);
+      audit(actor, request, "read_migration", 200, null);
+      return snapshot;
+    });
+  }
+
+  function importMigration(actor: Actor, vault: string, marker: string, items: MigratedItem[], request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const current = migrationSnapshot(actor, vault);
+      if (marker !== current.marker || items.length > current.capacity) throw new Problem(409);
+      const existing = new Set([...current.rows, ...current.receipts].map(row => row.id));
+      const purged = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ?");
+      const itemWrite = db.prepare("INSERT INTO revisions VALUES (?, ?, 1, ?)");
+      const receiptWrite = db.prepare("INSERT INTO migration_receipts VALUES (?, ?, ?)");
+      for (const { id, envelope, receipt } of items) {
+        if (existing.has(id) || purged.get(vault, id)) throw new Problem(409);
+        existing.add(id);
+        itemWrite.run(vault, id, JSON.stringify(envelope));
+        receiptWrite.run(vault, id, JSON.stringify(receipt));
+      }
+      audit(actor, request, "import_migration", 201, null);
+      return { imported: items.length };
+    });
   }
 
   function history(actor: Actor, vault: string, item: string): Revision[] {
@@ -486,7 +545,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         throw new Problem(409);
       }
       if (version === 0 && Number(db.prepare("SELECT COUNT(DISTINCT item) AS total FROM revisions WHERE vault = ?")
-        .get(vault)?.total) >= 100) throw new Problem(409);
+        .get(vault)?.total) >= maxVaultItems) throw new Problem(409);
       db.prepare("INSERT INTO revisions VALUES (?, ?, ?, ?)")
         .run(vault, item, version + 1, ciphertext);
       if (attachment) insertAttachment(vault, item, version + 1, attachment);
@@ -503,6 +562,6 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    shared, links, audit, close: () => db.close(),
+    shared, links, readMigration, importMigration, audit, close: () => db.close(),
   };
 }
