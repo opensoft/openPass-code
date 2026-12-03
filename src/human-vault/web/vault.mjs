@@ -37,7 +37,7 @@ let travelPoll;
 let travelRead = 0;
 const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
 const recoveryControls = createRecoveryControls({ api, run, status, currentVault: () => vault });
-const travelControls = createTravelControls({ api, run, status, refresh: refreshTravel });
+const travelControls = createTravelControls({ api, run, status, apply: acceptTravelChange });
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -196,11 +196,19 @@ function closeForTravel() {
   lock();
 }
 
-async function refreshTravel({ announce = false } = {}) {
+async function refreshTravel() {
   if (!csrf) return;
   const read = ++travelRead;
   const policy = await api("/v1/travel");
-  if (read !== travelRead) return;
+  if (read === travelRead) await applyTravel(policy, read, false);
+}
+
+async function acceptTravelChange(policy) {
+  if (!csrf) return;
+  await applyTravel(policy, ++travelRead, true);
+}
+
+async function applyTravel(policy, read, announce) {
   const changed = travel && (travel.generation !== policy.generation || travel.restricted !== policy.restricted);
   const wasClosed = travelClosed;
   travel = policy;
@@ -214,7 +222,7 @@ async function refreshTravel({ announce = false } = {}) {
     await purgeTravelCopy(policy);
   } catch {
     if (read === travelRead) status("Could not verify removal of the offline vault copy.");
-    return policy;
+    return;
   }
   if (read !== travelRead) return;
   if (policy.restricted) {
@@ -224,7 +232,6 @@ async function refreshTravel({ announce = false } = {}) {
   } else if (announce) {
     status("Travel settings updated.");
   }
-  return policy;
 }
 
 async function reopenAfterTravel(read) {

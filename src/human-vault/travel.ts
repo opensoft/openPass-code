@@ -113,7 +113,7 @@ export function travelPolicies(db: DatabaseSync, clock: () => number, membership
     if ((row.managed_organization === organization) !== enabled) {
       persist(actor, target, { ...row, managed_organization: enabled ? organization : null }, organization, enabled, operation);
     }
-    return { subject, enabled };
+    return { subject, enabled, policy: status(actor) };
   }
 
   return { restricted, status, managedStatus, setPersonal, setManaged };

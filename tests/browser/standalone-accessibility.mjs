@@ -632,9 +632,26 @@ async function verifyTravel(issuer, now) {
     await offline.getByRole("button", { name: "Unsynced travel draft · Pending sync" }).waitFor();
 
     const controller = await signIn("travel-member");
+    await unlock(controller, false, passwordForVault);
+    await activate(controller, controller.getByRole("button", { name: title, exact: true }));
+    await activate(controller, controller.getByRole("button", { name: "Show password", exact: true }));
+    await controller.locator("#protected-fields").waitFor();
+    const controllerOffline = await controller.context().newPage();
+    await controllerOffline.goto(origin + "/offline/");
+    await unlock(controllerOffline, false, passwordForVault);
+    assert.ok(await readCachedVault(controllerOffline));
+
+    const statusRoute = "**/v1/travel";
+    await controller.route(statusRoute, route => route.abort("internetdisconnected"));
     await activate(controller, controller.getByText("Travel settings", { exact: true }));
     await confirmAction(controller, "Turn on personal travel");
     await controller.getByRole("heading", { name: "Vault unavailable during travel" }).waitFor();
+    await controller.waitForFunction(async () => {
+      const { readOffline } = await import("/assets/offline-cache.mjs");
+      return await readOffline() === undefined;
+    });
+    assert.equal(await controller.locator("#protected-fields dd").count(), 0);
+    await controller.unroute(statusRoute);
     await scan(controller, "personal travel restriction");
     assert.equal((await readCachedVault(offline)).drafts.length, 1);
 

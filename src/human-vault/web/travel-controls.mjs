@@ -2,7 +2,7 @@ const byId = id => document.getElementById(id);
 const route = "/v1/travel/managed";
 const removal = "Affected browsers remove their offline copy and unsynced edits when they connect. Sync local edits before applying this restriction.";
 
-export function createTravelControls({ api, run, refresh, status }) {
+export function createTravelControls({ api, run, apply, status }) {
   let current;
 
   function render(policy) {
@@ -21,8 +21,8 @@ export function createTravelControls({ api, run, refresh, status }) {
     if (!current) return;
     const enabled = !current.personal;
     if (enabled && !confirm("Turn on personal travel? " + removal)) return;
-    await api("/v1/travel/personal", { method: "PUT", payload: { enabled } });
-    await refresh({ announce: true });
+    const policy = await api("/v1/travel/personal", { method: "PUT", payload: { enabled } });
+    await apply(policy);
   }, "Could not update personal travel.");
 
   async function loadMembers(active) {
@@ -36,9 +36,9 @@ export function createTravelControls({ api, run, refresh, status }) {
       button.textContent = (enabled ? "Turn off managed travel for " : "Turn on managed travel for ") + subject;
       button.onclick = run(async current => {
         if (!enabled && !confirm("Turn on managed travel for this member? " + removal)) return;
-        await api(route, { method: "PUT", payload: { subject, enabled: !enabled } });
-        if (current()) await loadMembers(current);
-        await refresh({ announce: true });
+        const saved = await api(route, { method: "PUT", payload: { subject, enabled: !enabled } });
+        await apply(saved.policy);
+        if (current()) await loadMembers(current).catch(() => {});
         if (current()) {
           status(enabled ? "Managed travel turned off for " + subject + "." : "Managed travel turned on for " + subject + ".");
           byId("refresh-managed-travel").focus();
