@@ -687,6 +687,32 @@ async function verifyTravel(issuer, now) {
     assert.equal(restored.travelGeneration, 2);
     assert.equal(restored.drafts.length, 0);
     await device.close();
+
+    const peer = await offline.context().newPage();
+    await peer.goto(origin + "/offline/");
+    await unlock(peer, false, passwordForVault);
+    await activate(peer, peer.getByRole("button", { name: title, exact: true }));
+    await activate(peer, peer.getByRole("button", { name: "Show password", exact: true }));
+    assert.equal(await peer.locator("#password").inputValue(), password);
+    await peer.route(statusRoute, route => route.abort("internetdisconnected"));
+
+    await confirmAction(admin, "Turn on managed travel for travel-member");
+    await admin.getByRole("button", { name: "Turn off managed travel for travel-member", exact: true }).waitFor();
+    await activate(admin, admin.getByRole("button", { name: "Turn off managed travel for travel-member", exact: true }));
+    await admin.getByRole("button", { name: "Turn on managed travel for travel-member", exact: true }).waitFor();
+    const vaultRoute = "**/v1/vault";
+    await offline.route(vaultRoute, route => route.abort("internetdisconnected"));
+    await activate(offline, offline.locator("#sync"));
+    await offline.getByText(/The previous offline copy was removed/).waitFor();
+    await peer.locator("#locked").waitFor();
+    assert.equal(await peer.locator("#password").inputValue(), "");
+    assert.equal(await readCachedVault(offline), undefined);
+    await peer.close();
+    await offline.unroute(vaultRoute);
+    await offline.reload();
+    await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
+    await unlock(offline, false, passwordForVault);
+
     const previous = await offline.evaluate(async () => (await fetch("/v1/travel", { cache: "no-store" })).json());
     let policyReads = 0;
     await offline.route("**/v1/travel", route => {

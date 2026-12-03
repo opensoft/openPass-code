@@ -1,6 +1,6 @@
 
 import { openItemSummary, sealItem } from "./crypto.mjs";
-import { travelPolicyFromDenial } from "./offline-cache.mjs";
+import { travelExcludes, travelPolicyFromDenial } from "./offline-cache.mjs";
 
 export class OfflineRequestError extends Error {
   constructor(status, options) {
@@ -41,7 +41,7 @@ export function readTravelPolicy() {
   return request("/v1/travel");
 }
 
-export async function checkConnection() {
+export async function checkConnection(snapshot) {
   let session;
   try {
     session = await request("/v1/session");
@@ -50,7 +50,7 @@ export async function checkConnection() {
     throw error;
   }
   const travel = await readTravelPolicy();
-  if (travel.restricted) throw new TravelAccessError(travel);
+  if (travel.restricted || travelExcludes(snapshot, travel)) throw new TravelAccessError(travel);
   return { csrf: session.csrf, travel, vault: await request("/v1/vault") };
 }
 
