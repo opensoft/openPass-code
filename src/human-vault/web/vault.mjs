@@ -209,6 +209,10 @@ async function acceptTravelChange(policy) {
   await applyTravel(policy, ++travelRead, true);
 }
 
+function broadcastTravel({ vaultId, generation, restricted }) {
+  if (vaultId) vaultChanges?.postMessage({ type: "travel", vaultId, generation, restricted });
+}
+
 async function applyTravel(policy, read, announce) {
   const changed = travel && (travel.generation !== policy.generation || travel.restricted !== policy.restricted);
   const wasClosed = travelClosed;
@@ -216,11 +220,10 @@ async function applyTravel(policy, read, announce) {
   travelControls.render(policy);
 
   if (policy.restricted || changed) closeForTravel();
-  if (policy.vaultId && (changed || (policy.restricted && !wasClosed))) {
-    vaultChanges?.postMessage({ type: "travel", vaultId: policy.vaultId, generation: policy.generation });
-  }
+  const notify = changed || (policy.restricted && !wasClosed);
+  if (notify) broadcastTravel(policy);
   try {
-    await purgeTravelCopy(policy);
+    if (await purgeTravelCopy(policy) && !notify) broadcastTravel(policy);
   } catch {
     if (read === travelRead) status("Could not verify removal of the offline vault copy.");
     return;
@@ -252,11 +255,10 @@ async function handleTravelDenial(error) {
   status("This vault is unavailable during travel.");
   try {
     if (error.travelPolicy) {
-      const { vaultId, generation } = error.travelPolicy;
-      if (vaultId) vaultChanges?.postMessage({ type: "travel", vaultId, generation });
+      broadcastTravel(error.travelPolicy);
       await purgeTravelCopy(error.travelPolicy);
-    } else {
-      await suspendOfflineUnlock();
+    } else if (await suspendOfflineUnlock()) {
+      vaultChanges?.postMessage("lock");
     }
   } catch {
     status("Vault locked. Offline browser storage could not be checked.");

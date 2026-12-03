@@ -713,6 +713,26 @@ async function verifyTravel(issuer, now) {
     await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
     await unlock(offline, false, passwordForVault);
 
+    await activate(offline, offline.getByRole("button", { name: title, exact: true }));
+    await activate(offline, offline.getByRole("button", { name: "Show password", exact: true }));
+    assert.equal(await offline.locator("#password").inputValue(), password);
+    await offline.route(statusRoute, route => route.abort("internetdisconnected"));
+    await confirmAction(admin, "Turn on managed travel for travel-member");
+    await admin.getByRole("button", { name: "Turn off managed travel for travel-member", exact: true }).waitFor();
+    await activate(admin, admin.getByRole("button", { name: "Turn off managed travel for travel-member", exact: true }));
+    await admin.getByRole("button", { name: "Turn on managed travel for travel-member", exact: true }).waitFor();
+    const onlinePeer = await offline.context().newPage();
+    await onlinePeer.goto(origin);
+    await onlinePeer.getByText("Travel settings", { exact: true }).waitFor();
+    await offline.locator("#locked").waitFor();
+    assert.equal(await offline.locator("#password").inputValue(), "");
+    assert.equal(await readCachedVault(offline), undefined);
+    await onlinePeer.close();
+    await offline.unroute(statusRoute);
+    await offline.reload();
+    await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
+    await unlock(offline, false, passwordForVault);
+
     const previous = await offline.evaluate(async () => (await fetch("/v1/travel", { cache: "no-store" })).json());
     let policyReads = 0;
     await offline.route("**/v1/travel", route => {
