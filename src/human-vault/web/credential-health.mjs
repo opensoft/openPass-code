@@ -1,0 +1,123 @@
+import { isCalendarDate } from "./item-types.mjs";
+
+const dayMilliseconds = 86_400_000;
+const expiringDays = 30;
+const maxCatalogSize = 1024 * 1024;
+const hostPattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export const healthMessages = {
+  weak: "Weak password. Replace it with a longer, unique password.",
+  reused: "Reused password. Choose a different password for each login.",
+  expired: "Password expiry date has passed. Check the account and update the date.",
+  expiring: "Password expires within 30 days. Check the account and plan the change.",
+  breach: "Site breach reported in the catalog. Check the site's notice and change credentials if affected.",
+  mfa: "Catalog lists MFA support. Check the account's sign-in settings.",
+  passkey: "Catalog lists passkey support. Check the account's sign-in settings and manage passkeys in openWallet.",
+};
+
+function canonicalHost(host) {
+  return host.toLowerCase().replace(/\.$/, "");
+}
+
+function websiteHost(website) {
+  try {
+    const url = new URL(website);
+    if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) {
+      return canonicalHost(url.hostname);
+    }
+  } catch {
+    // Older items can contain free-form website labels.
+  }
+}
+
+function catalogSite(site, asOf) {
+  if (!site || typeof site.host !== "string" ||
+      Object.keys(site).some(field => !["host", "breachedOn", "mfa", "passkeys"].includes(field))) {
+    throw new TypeError("Invalid site catalog entry");
+  }
+  const host = canonicalHost(site.host);
+  if (host.length > 253 || !hostPattern.test(host) ||
+      (site.breachedOn !== undefined && (!isCalendarDate(site.breachedOn) || site.breachedOn > asOf)) ||
+      ["mfa", "passkeys"].some(field => site[field] !== undefined && typeof site[field] !== "boolean")) {
+    throw new TypeError("Invalid site catalog entry");
+  }
+  return host;
+}
+
+export async function readSiteCatalog(file) {
+  if (file.size > maxCatalogSize) throw new TypeError("Site catalog exceeds 1 MiB");
+  const catalog = JSON.parse(await file.text());
+  if (!catalog || catalog.version !== 1 || !isCalendarDate(catalog.asOf) || !Array.isArray(catalog.sites) ||
+      Object.keys(catalog).length !== 3) {
+    throw new TypeError("Invalid site catalog");
+  }
+  const sites = new Map();
+  for (const site of catalog.sites) {
+    const host = catalogSite(site, catalog.asOf);
+    if (sites.has(host)) throw new TypeError("Duplicate site catalog entry");
+    sites.set(host, site);
+  }
+  return { asOf: catalog.asOf, sites };
+}
+
+function weakPassword(password) {
+  return [...password].length < 15 || /^(.{1,4})\1+$/su.test(password) ||
+    /^(?:password|qwerty|letmein|welcome|admin|1234567890)[0-9!@#$._-]*$/i.test(password);
+}
+
+function localCalendarDay(now) {
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+}
+
+function expiryFinding(expiresOn, today) {
+  if (!expiresOn) return;
+  const days = (Date.parse(expiresOn) - today) / dayMilliseconds;
+  if (days < 0) return "expired";
+  if (days <= expiringDays) return "expiring";
+}
+
+async function passwordFingerprint(key, password) {
+  // JSON preserves distinct lone surrogate code units when encoding strings as UTF-8.
+  const encoded = new TextEncoder().encode(JSON.stringify(password));
+  try {
+    const digest = await crypto.subtle.sign("HMAC", key, encoded);
+    return btoa(String.fromCharCode(...new Uint8Array(digest)));
+  } finally {
+    encoded.fill(0);
+  }
+}
+
+export async function inspectCredentialHealth(entries, catalog, openSecret, active, now = new Date()) {
+  const today = localCalendarDay(now);
+  const localDate = Date.parse(today);
+  const byPassword = new Map();
+  const findings = [];
+  const comparisonKey = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+
+  for (const entry of entries) {
+    if (!active()) return;
+    if (entry.archived || entry.summary?.type !== "login") continue;
+    const { password } = await openSecret(entry);
+    if (!active()) return;
+    const fingerprint = await passwordFingerprint(comparisonKey, password);
+    const flags = [];
+    if (weakPassword(password)) flags.push("weak");
+    const expiry = expiryFinding(entry.summary.passwordExpiresOn, localDate);
+    if (expiry) flags.push(expiry);
+    const site = catalog?.sites.get(websiteHost(entry.summary.website));
+    if (site?.breachedOn && site.breachedOn <= today) flags.push("breach");
+    if (site?.mfa) flags.push("mfa");
+    if (site?.passkeys) flags.push("passkey");
+
+    const finding = { id: entry.id, title: entry.summary.title, flags };
+    const first = byPassword.get(fingerprint);
+    if (first) {
+      if (!first.flags.includes("reused")) first.flags.push("reused");
+      flags.push("reused");
+    } else {
+      byPassword.set(fingerprint, finding);
+    }
+    findings.push(finding);
+  }
+  if (active()) return findings.filter(finding => finding.flags.length);
+}

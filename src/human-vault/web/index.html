@@ -70,6 +70,18 @@
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
 
+      <details id="credential-health">
+        <summary>Credential health</summary>
+        <p id="health-help">Scan active logins in this browser for weak, reused, and expiring passwords. Add a site catalog to check for reported breaches and stronger sign-in options.</p>
+        <form id="health-form" aria-describedby="health-help">
+          <label>Site catalog (optional)<input id="health-catalog" type="file" accept=".json,application/json"></label>
+          <button type="submit">Scan logins</button>
+        </form>
+        <p id="health-coverage" hidden></p>
+        <p id="health-summary" role="status"></p>
+        <ul id="health-findings" aria-label="Credential findings"></ul>
+      </details>
+
       <details id="vault-key-settings" hidden>
         <summary>Change vault passphrase</summary>
         <p id="rotation-help">Choose a new passphrase of at least 16 characters, distinct from your sign-in password. Save it somewhere safe.</p>

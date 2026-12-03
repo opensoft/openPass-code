@@ -74,6 +74,7 @@ const assetTypes = {
   "/assets/managed-recovery.mjs": ["managed-recovery.mjs", "text/javascript"],
   "/assets/vault-lock.mjs": ["vault-lock.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
+  "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
   "/assets/totp.mjs": ["totp.mjs", "text/javascript"],

@@ -14,6 +14,7 @@ import { purgeTravelCopy, suspendOfflineUnlock, travelPolicyFromDenial } from ".
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
+import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -118,6 +119,9 @@ function lock() {
   entries = [];
   selected = undefined;
   byId("items").replaceChildren();
+  clearHealthReport();
+  byId("health-form").reset();
+  byId("credential-health").open = false;
   clearEditor();
   byId("unlock-form").reset();
   clearUnlockError();
@@ -402,9 +406,65 @@ async function reload(active) {
   const snapshots = await readEntries(active);
   if (!active()) return;
   entries = snapshots;
+  clearHealthReport();
   renderTags();
   renderList();
 }
+
+function clearHealthReport() {
+  const coverage = byId("health-coverage");
+  coverage.textContent = "";
+  coverage.hidden = true;
+  byId("health-summary").textContent = "";
+  byId("health-findings").replaceChildren();
+}
+
+function healthResult({ id, title, flags }) {
+  const row = document.createElement("li");
+  const item = document.createElement("button");
+  item.type = "button";
+  item.textContent = title;
+  item.onclick = () => {
+    const current = entries.find(entry => entry.id === id);
+    if (key && !busy && current && autoLock.check()) select(current, { focus: true });
+  };
+  const list = document.createElement("ul");
+  for (const flag of flags) {
+    const finding = document.createElement("li");
+    finding.textContent = healthMessages[flag];
+    list.append(finding);
+  }
+  row.append(item, list);
+  return row;
+}
+
+byId("health-form").onsubmit = run(async active => {
+  if (!key) return;
+  clearHealthReport();
+  const file = byId("health-catalog").files[0];
+  let catalog;
+  if (file) {
+    try {
+      catalog = await readSiteCatalog(file);
+    } catch {
+      if (active()) status("Choose a valid version 1 site catalog up to 1 MiB.");
+      return;
+    }
+  }
+  if (!active()) return;
+  await reload(active);
+  if (!active()) return;
+  const findings = await inspectCredentialHealth(entries, catalog,
+    entry => openItemSecret(key, vault.id, entry.id, entry, "login"), active);
+  if (!active()) return;
+  const coverage = byId("health-coverage");
+  coverage.textContent = catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
+    : "Site checks require a catalog.";
+  coverage.hidden = false;
+  byId("health-findings").replaceChildren(...findings.map(healthResult));
+  byId("health-summary").textContent = findings.length ? "Logins with findings: " + findings.length + "."
+    : "No findings in the checks run.";
+}, "Could not scan these logins.");
 
 function describe(fields) {
   return fields.flatMap(([label, value]) => {
@@ -1037,7 +1097,10 @@ byId("item-form").onsubmit = run(async active => {
   const tags = tagsFromInput(byId("item-tags").value);
   const favorite = byId("item-favorite").checked;
   const summary = { type, title, ...(tags.length && { tags }), ...(favorite && { favorite }) };
-  for (const { name } of visible) summary[name] = byId(fieldId(name)).value.trim();
+  for (const { name, optional } of visible) {
+    const value = byId(fieldId(name)).value.trim();
+    if (value || !optional) summary[name] = value;
+  }
 
   const id = editing?.id ?? crypto.randomUUID();
   const version = editing?.version ?? 0;

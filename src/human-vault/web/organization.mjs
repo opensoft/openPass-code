@@ -81,7 +81,8 @@ export function filterEntries(entries, { query, tag, mode }) {
     const tags = summary.tags ?? [];
     if (tagKey && !tags.some(value => fold(value) === tagKey)) return false;
     const type = itemTypes[summary.type];
-    const searchable = [summary.title, type.label, ...tags, ...type.visible.map(field => summary[field.name])];
+    const visible = type.visible.filter(field => field.searchable !== false);
+    const searchable = [summary.title, type.label, ...tags, ...visible.map(field => summary[field.name])];
     const fields = searchable.map(fold);
     return terms.every(term => fields.some(field => field.includes(term)));
   });
