@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
+import { verifyKitUpdate, verifyRecovery } from "./recovery.ts";
+import type { RecoveryKit } from "./recovery.ts";
 import { verifyRotation } from "./rotation.ts";
 import type { RotationVerifier } from "./rotation.ts";
 
@@ -27,6 +29,7 @@ export interface VaultRotation extends RotationVerifier {
 
 export interface VaultKey extends VaultKeyWrap {
   rotation?: VaultRotation;
+  recovery?: RecoveryKit;
 }
 
 export interface ItemEnvelope {
@@ -181,20 +184,56 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
   }
 
 
+  function currentKeyForUpdate(actor: Actor, vault: string, expected: number) {
+    const owned = ownedVault(actor);
+    if (!owned || owned.id !== vault) throw new Problem(403);
+    const key = JSON.parse(owned.key) as VaultKey;
+    if (!key.rotation) throw new Problem(403);
+    if (key.rotation.generation !== expected) throw new Problem(409);
+    return { key, rotation: key.rotation };
+  }
+
+  function saveKeyUpdate(vault: string, { salt, wrapped }: VaultKeyWrap, rotation: VaultRotation,
+    recovery: RecoveryKit | null | undefined): VaultKey {
+    const key = { salt, wrapped, rotation: { ...rotation, generation: rotation.generation + 1 },
+      ...(recovery && { recovery }) };
+    db.prepare("UPDATE vaults SET key = ? WHERE id = ?").run(JSON.stringify(key), vault);
+    return key;
+  }
+
   function rotateVaultKey(actor: Actor, vault: string, expected: number, next: VaultKeyWrap,
     signature: string, request: string): VaultKey {
     return atomic(() => {
-      const owned = ownedVault(actor);
-      if (!owned || owned.id !== vault) throw new Problem(403);
-      const { rotation } = JSON.parse(owned.key) as VaultKey;
-      if (!rotation) throw new Problem(403);
-      if (rotation.generation !== expected) throw new Problem(409);
+      const { key, rotation } = currentKeyForUpdate(actor, vault, expected);
       if (!verifyRotation(vault, expected, next, rotation, signature)) throw new Problem(403);
-
-      const key = { ...next, rotation: { ...rotation, generation: expected + 1 } };
-      db.prepare("UPDATE vaults SET key = ? WHERE id = ?").run(JSON.stringify(key), vault);
+      const saved = saveKeyUpdate(vault, next, rotation, key.recovery);
       audit(actor, request, "rotate_vault_key", 200, null);
-      return key;
+      return saved;
+    });
+  }
+
+  function updateRecoveryKit(actor: Actor, vault: string, expected: number, kit: RecoveryKit | null,
+    signature: string, request: string): VaultKey {
+    return atomic(() => {
+      const { key, rotation } = currentKeyForUpdate(actor, vault, expected);
+      if (!verifyKitUpdate(vault, expected, kit, rotation, signature)) throw new Problem(403);
+      const saved = saveKeyUpdate(vault, key, rotation, kit);
+      audit(actor, request, kit ? "activate_recovery_kit" : "retire_recovery_kit", 200, null);
+      return saved;
+    });
+  }
+
+  function completeRecovery(actor: Actor, vault: string, expected: number, next: VaultKeyWrap,
+    kitSignature: string, vaultSignature: string, request: string): VaultKey {
+    return atomic(() => {
+      const { key, rotation } = currentKeyForUpdate(actor, vault, expected);
+      if (!key.recovery || !verifyRecovery(vault, expected, next, key.recovery, rotation, kitSignature, vaultSignature)) {
+        throw new Problem(403);
+      }
+      const saved = saveKeyUpdate(vault, next, rotation, null);
+      db.prepare("DELETE FROM offline_devices WHERE vault = ?").run(vault);
+      audit(actor, request, "recover_vault", 200, null);
+      return saved;
     });
   }
 
@@ -405,6 +444,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
 
   return {
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
-    listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, audit, close: () => db.close(),
+    listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice,
+    updateRecoveryKit, completeRecovery, audit, close: () => db.close(),
   };
 }

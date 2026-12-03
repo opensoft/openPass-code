@@ -54,7 +54,7 @@ Use a vault passphrase distinct from the password for the configured identity pr
 
 The browser rewraps the existing vault key with a fresh salt and nonce. The server requires a current vault-owner session and a signed replacement for the current key generation. The browser keeps the signing key encrypted under the vault key. Item records, history, and encrypted drafts keep their existing data key.
 
-A connected offline profile must unlock with the new passphrase after it detects the replacement. It can then sync preserved edits. Cached copies and backups made before the change can still be opened with the previous passphrase. An older vault created before rotation was available keeps its existing unlock flow. Rotation enrollment for these older vaults, full data-key replacement, and recovery remain open.
+A connected offline profile must unlock with the new passphrase after it detects the replacement. It can then sync preserved edits. Cached copies and backups made before the change can still be opened with the previous passphrase. An older vault created before rotation was available keeps its existing unlock flow. Rotation enrollment for these older vaults and full data-key replacement remain open. Changing the passphrase through this form preserves an active emergency kit.
 
 ## Work with typed items
 
@@ -83,6 +83,19 @@ Choose **New item**, then **Document**, add a title, and choose a file. To attac
 
 Editing an item keeps its file unless you choose a replacement or remove the file from the new version. Replacing or removing a file or moving the item to trash retains the older versions and their files. Restoring creates a new version with the selected historical file. All retained attachment ciphertext counts toward a 16 MiB quota per vault, including files retained in trash and duplicate versions made by edits or restores. When the quota is full, older files remain downloadable through version history. History and attachments stay available while an item is active or archived, and during its 30-day trash window. Expired trash releases its attachment storage quota.
 
+## Set up and use an emergency kit
+
+1. Sign in, unlock your personal vault, and open **Emergency kit**.
+2. Enter the current vault passphrase, select **Prepare emergency kit**, then **Download emergency kit**.
+3. Save the kit somewhere you can reach without this vault and select **Activate saved kit**. Keep the file private. It contains the recovery code, the vault site, and instructions.
+4. To recover from another browser, go to the vault site and sign in to the same account. Open **Forgot your vault passphrase?**, enter the recovery code from the kit, and enter and confirm a new vault passphrase. Select **Recover vault**, then unlock with the new passphrase and prepare a fresh kit.
+
+There is one active kit per vault. Activating a replacement or selecting **Retire active kit** makes the previous file unusable for future service recovery. The browser creates and uses the recovery code locally. The service stores an encrypted capsule and a public verifier. The downloaded code and the provider sign-in are both needed for recovery.
+
+Recovery keeps the original encrypted items and history. It consumes the kit, revokes existing trusted offline browser enrollments, and closes other openPass sessions for this account in the running standalone service. The configured identity provider still controls its own sessions and account recovery. Previously copied ciphertext and disconnected profiles can retain their older wraps and local access windows. Full data-key replacement is a separate feature.
+
+This development workflow covers rotation-enrolled personal vaults in Chromium. Native clients and older vaults without a rotation signer still need qualification or enrollment support. Passkeys stay in openWallet.
+
 ## Save one-time codes and service recovery codes
 
 Choose **New item**, then **One-time code**. Paste the site's Base32 setup key and use its algorithm, digit count, and time step. The defaults are SHA-1, six digits, and 30 seconds. The editor accepts SHA-256 and SHA-512, eight-digit codes, and intervals from 1 to 300 seconds. The setup key must contain at least 16 Base32 characters. The vault accepts lower-case, grouped, and correctly padded keys.
@@ -98,7 +111,7 @@ Use **Recovery codes** to save the backup codes issued by a service, one per lin
 
 Use **Skip to main content** to bypass the header. After unlocking, focus goes to **Search items**, or to the selected page’s origin when the extension opens the vault to approve a fill. Open a search result with Enter or Space to move to its heading. Tab from there to the item actions. Search announces the number of results. Editing, restoring, and locking move focus to the appropriate heading or passphrase field.
 
-**Forgot your vault passphrase?** explains the recovery limit on the unlock screen. Restoring an item from trash requires an already unlocked vault. The identity provider handles account sign-in and its own recovery options.
+**Forgot your vault passphrase?** on the unlock screen offers recovery when an emergency kit is active. Restoring an item from trash requires an already unlocked vault. The identity provider handles account sign-in and its own recovery options.
 
 Assign a shortcut for **Activate the extension** under the openPass entry in the browser extension keyboard shortcut settings. On an eligible site, the shortcut opens the normal fill approval in the vault.
 
@@ -118,7 +131,7 @@ From **Trusted browsers** on the locked offline page, use a browser's identifier
 
 Offline unlock expires 24 hours after the last successful online snapshot refresh, using the browser clock. A disconnected browser can still unlock within that window until it observes removal, sign-out, an authentication denial, or a different vault. The passphrase protects cached ciphertext. The offline deadline and profile storage rely on the integrity of the user's browser. A copied profile or attacker-controlled client falls outside this browser policy. **Remove offline copy** clears local data and unsynced edits after confirmation. Use **Trusted browsers** to revoke its server enrollment as well.
 
-The development browser flow uses the vault passphrase. Platform-backed unlock, desktop and mobile device qualification, and recovery remain to be implemented. Passkey storage stays in openWallet.
+The development browser flow uses the vault passphrase. Platform-backed unlock and desktop and mobile device qualification remain open. See [emergency kit recovery](#set-up-and-use-an-emergency-kit) for losing access to the vault passphrase. Passkey storage stays in openWallet.
 
 This development slice covers one standalone personal vault in Chromium. Browser storage eviction can remove the snapshot and pending edits. Offline attachments, other item types, vault history, native clients, and browser-extension autofill qualification remain open. Passkey storage stays in openWallet.
 
@@ -148,6 +161,6 @@ The development client fills supported HTML autocomplete fields on a single same
 - The browser creates a random AES-256-GCM vault key. A key derived from a separate vault passphrase with PBKDF2-HMAC-SHA-256 and a per-vault salt wraps it. The server stores the wrapped key and encrypted item types and fields. Item ciphertext is tied to the vault, item, version and field group. The browser decrypts display metadata for search. Its protected fields are decrypted for explicit reveal or editing and while saving or restoring an item. Changing selection, hiding fields, or locking clears the displayed values. Existing login items retain their original encrypted format.
 - SQLite exposes account and tenant mappings, item identifiers, revision numbers, attachment presence, ciphertext sizes, deletion markers, and request audit metadata to a storage administrator. It does not hold plaintext login values or usable vault keys. A party with a database copy can attempt offline passphrase guessing. Use a long, unique passphrase. Access to the application code served to clients, a compromised browser, or a malicious client is outside the storage-only threat model.
 - The service listens on IPv4 loopback. It currently supports one vault and up to 100 items with up to 100 ordinary revisions per item, counting trash revisions. A trash revision at that limit can still be restored once. Its in-memory sessions expire with the provider token or after 15 minutes, whichever comes first. Manual lock clears visible secrets and releases the client key. Server audit records storage access and refused requests. Local password reveal does not have a separate server audit event in this slice.
-- Recovery, enrollment of other devices, key rotation, sharing, offline sync, login autofill, additional item templates and real identity-provider passkey acceptance are later work. A forgotten vault passphrase cannot be recovered in this slice. No passkey import or wallet handoff is available here.
+- The personal development service supports standalone recovery with a previously activated emergency kit and the configured account sign-in. Sharing, provider-account recovery, actual provider passkey acceptance, and wallet handoff require separate qualification.
 
 Run the existing repository checks with `npm run typecheck` and `npm test`. The standalone acceptance test uses a disposable HTTPS issuer and storage and exercises the same versioned API and browser crypto module.

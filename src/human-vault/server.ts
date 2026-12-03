@@ -11,6 +11,7 @@ import { createOperatorOidc } from "../auth/operator-oidc.ts";
 import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
 import { maxAttachmentCiphertext, maxItemVersion, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
+import type { RecoveryKit } from "./recovery.ts";
 import { rotationPublicKey } from "./rotation.ts";
 import { requireVaultAssurance, requiredAcrValues, vaultAuthenticationMaxAgeSeconds } from "./assurance.ts";
 
@@ -96,6 +97,26 @@ function envelope(value: unknown, min: number, max = min): Envelope {
   return { iv: encoded(iv, 12), data: encoded(data, min, max) };
 }
 
+
+function keyGeneration(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value === Number.MAX_SAFE_INTEGER) {
+    throw new Problem(400);
+  }
+  return value;
+}
+
+function recoveryKit(value: unknown): RecoveryKit | null {
+  if (value === null) return null;
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
+  const { x, y, capsule } = value as Record<string, unknown>;
+  const kit = { x: encoded(x, 32), y: encoded(y, 32), capsule: envelope(capsule, 128, 320) };
+  try {
+    rotationPublicKey(kit);
+  } catch {
+    throw new Problem(400);
+  }
+  return kit;
+}
 
 function rotationEnrollment(value: unknown): VaultRotation {
   if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
@@ -291,12 +312,43 @@ export function createVaultServer(options: VaultServerOptions) {
     audit.action = "rotate_vault_key";
     const { expectedGeneration, salt, wrapped, signature } = await readWrite(request, access,
       ["expectedGeneration", "salt", "wrapped", "signature"], 1024);
-    if (typeof expectedGeneration !== "number" || !Number.isSafeInteger(expectedGeneration) ||
-        expectedGeneration < 1 || expectedGeneration === Number.MAX_SAFE_INTEGER) throw new Problem(400);
     const next = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
-    const key = db.rotateVaultKey(access.session.actor, vault, expectedGeneration, next,
+    const key = db.rotateVaultKey(access.session.actor, vault, keyGeneration(expectedGeneration), next,
       encoded(signature, 64), audit.requestId);
     return sendJson(response, 200, { id: vault, key });
+  }
+
+  async function serveKitUpdate(request: IncomingMessage, response: ServerResponse,
+    access: AuthorizedSession, audit: RequestAudit) {
+    audit.action = "update_recovery_kit";
+    const { vault, expectedGeneration, kit, signature } = await readWrite(request, access,
+      ["vault", "expectedGeneration", "kit", "signature"], 1536);
+    const id = uuid(vault);
+    const key = db.updateRecoveryKit(access.session.actor, id, keyGeneration(expectedGeneration),
+      recoveryKit(kit), encoded(signature, 64), audit.requestId);
+    return sendJson(response, 200, { id, key });
+  }
+
+  function revokePeerSessions(access: AuthorizedSession) {
+    const { issuer, tenant, subject } = access.session.actor;
+    for (const [id, { actor }] of sessions) {
+      if (id !== access.id && actor.issuer === issuer && actor.tenant === tenant && actor.subject === subject) {
+        sessions.delete(id);
+      }
+    }
+  }
+
+  async function serveRecovery(request: IncomingMessage, response: ServerResponse,
+    access: AuthorizedSession, audit: RequestAudit) {
+    audit.action = "recover_vault";
+    const { vault, expectedGeneration, salt, wrapped, kitSignature, vaultSignature } = await readWrite(request, access,
+      ["vault", "expectedGeneration", "salt", "wrapped", "kitSignature", "vaultSignature"], 1536);
+    const id = uuid(vault);
+    const next = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
+    const key = db.completeRecovery(access.session.actor, id, keyGeneration(expectedGeneration), next,
+      encoded(kitSignature, 64), encoded(vaultSignature, 64), audit.requestId);
+    revokePeerSessions(access);
+    return sendJson(response, 200, { id, key });
   }
 
   async function serveOfflineDevices(request: IncomingMessage, response: ServerResponse, path: string,
@@ -346,6 +398,10 @@ export function createVaultServer(options: VaultServerOptions) {
         return sendJson(response, 200, {});
       case "GET /v1/vault":
         return sendJson(response, 200, db.getVault(actor));
+      case "PUT /v1/vault/recovery-kit":
+        return serveKitUpdate(request, response, access, audit);
+      case "POST /v1/vault/recover":
+        return serveRecovery(request, response, access, audit);
       case "PUT /v1/vault": {
         audit.action = "create_vault";
         const { id, salt, wrapped, rotation } = await readWrite(request, access, ["id", "salt", "wrapped"], 1024, ["rotation"]);

@@ -97,20 +97,106 @@ async function openRotationSigner(key, id, rotation) {
   }
 }
 
-export async function prepareVaultRotation(id, { salt, wrapped, rotation }, currentPassphrase, nextPassphrase) {
-  const unwrap = await derive(currentPassphrase, bytes(salt), "decrypt");
-  const raw = new Uint8Array(await crypto.subtle.decrypt(
+async function openVaultMaterial(id, { salt, wrapped }, passphrase) {
+  const unwrap = await derive(passphrase, bytes(salt), "decrypt");
+  return new Uint8Array(await crypto.subtle.decrypt(
     cipher(bytes(wrapped.iv), associatedData(id, "key")), unwrap, bytes(wrapped.data)));
+}
+
+async function signVaultPayload(signer, payload) {
+  const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer, text.encode(JSON.stringify(payload)));
+  return encoded(signature);
+}
+
+export async function prepareVaultRotation(id, stored, currentPassphrase, nextPassphrase) {
+  const { rotation } = stored;
+  const raw = await openVaultMaterial(id, stored, currentPassphrase);
   try {
     const signer = await openRotationSigner(await importVaultKey(raw), id, rotation);
     const next = await wrapVaultKey(id, nextPassphrase, raw);
-    const data = text.encode(JSON.stringify([
+    const signature = await signVaultPayload(signer, [
       "openpass-vault-key-rotation-v1", id, rotation.generation, next.salt, next.wrapped.iv, next.wrapped.data,
-    ]));
-    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer, data);
-    return { expectedGeneration: rotation.generation, ...next, signature: encoded(signature) };
+    ]);
+    return { expectedGeneration: rotation.generation, ...next, signature };
   } finally {
     raw.fill(0);
+  }
+}
+
+const vaultMaterialBytes = 32;
+const recoveryCodePrefix = "OP1-";
+const recoveryCapsuleData = (id, { x, y }) => associatedData(id, "recovery-capsule", x, y);
+
+async function generateRecoveryKit(id, material) {
+  const { privateKey, publicKey } = await crypto.subtle.generateKey(rotationAlgorithm, true, ["sign", "verify"]);
+  const { x, y } = await crypto.subtle.exportKey("jwk", publicKey);
+  const signer = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey));
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const contents = new Uint8Array(vaultMaterialBytes + signer.byteLength);
+  try {
+    contents.set(material);
+    contents.set(signer, vaultMaterialBytes);
+    const wrapKey = await crypto.subtle.importKey("raw", secret, "AES-GCM", false, ["encrypt"]);
+    const data = await crypto.subtle.encrypt(cipher(iv, recoveryCapsuleData(id, { x, y })), wrapKey, contents);
+    return { code: recoveryCodePrefix + encoded(secret), kit: { x, y, capsule: { iv: encoded(iv), data: encoded(data) } } };
+  } finally {
+    contents.fill(0);
+    signer.fill(0);
+    secret.fill(0);
+  }
+}
+
+export async function prepareRecoveryKit(id, stored, passphrase) {
+  const { rotation } = stored;
+  const material = await openVaultMaterial(id, stored, passphrase);
+  try {
+    const signer = await openRotationSigner(await importVaultKey(material), id, rotation);
+    const { code, kit } = await generateRecoveryKit(id, material);
+    const signature = await signVaultPayload(signer, [
+      "openpass-vault-recovery-enroll-v1", id, rotation.generation, kit.x, kit.y, kit.capsule.iv, kit.capsule.data,
+    ]);
+    return { code, request: { vault: id, expectedGeneration: rotation.generation, kit, signature } };
+  } finally {
+    material.fill(0);
+  }
+}
+
+export async function prepareRecoveryKitRetirement(id, { rotation }, key) {
+  const signer = await openRotationSigner(key, id, rotation);
+  const signature = await signVaultPayload(signer, ["openpass-vault-recovery-retire-v1", id, rotation.generation]);
+  return { vault: id, expectedGeneration: rotation.generation, kit: null, signature };
+}
+
+async function openRecoveryCapsule(id, recovery, code) {
+  const normalized = code.trim();
+  if (!/^OP1-[A-Za-z0-9_-]{43}$/.test(normalized)) throw new Error("Invalid recovery code");
+  const codeBytes = bytes(normalized.slice(recoveryCodePrefix.length));
+  try {
+    if (recoveryCodePrefix + encoded(codeBytes) !== normalized) throw new Error("Invalid recovery code");
+    const wrapKey = await crypto.subtle.importKey("raw", codeBytes, "AES-GCM", false, ["decrypt"]);
+    return new Uint8Array(await crypto.subtle.decrypt(
+      cipher(bytes(recovery.capsule.iv), recoveryCapsuleData(id, recovery)), wrapKey, bytes(recovery.capsule.data)));
+  } finally {
+    codeBytes.fill(0);
+  }
+}
+
+export async function prepareVaultRecovery(id, { rotation, recovery }, code, nextPassphrase) {
+  const contents = await openRecoveryCapsule(id, recovery, code);
+  try {
+    const material = contents.subarray(0, vaultMaterialBytes);
+    const vaultSigner = await openRotationSigner(await importVaultKey(material), id, rotation);
+    const kitSigner = await crypto.subtle.importKey("pkcs8", contents.subarray(vaultMaterialBytes),
+      rotationAlgorithm, false, ["sign"]);
+    const next = await wrapVaultKey(id, nextPassphrase, material);
+    const payload = ["openpass-vault-recovery-complete-v1", id, rotation.generation, next.salt, next.wrapped.iv, next.wrapped.data];
+    const [kitSignature, vaultSignature] = await Promise.all([
+      signVaultPayload(kitSigner, payload), signVaultPayload(vaultSigner, payload),
+    ]);
+    return { vault: id, expectedGeneration: rotation.generation, ...next, kitSignature, vaultSignature };
+  } finally {
+    contents.fill(0);
   }
 }
 

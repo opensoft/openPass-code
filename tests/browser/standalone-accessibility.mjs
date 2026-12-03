@@ -463,6 +463,74 @@ async function verifyIdleLockAndSignOut(context, page, value) {
   }
 }
 
+async function activateEmergencyKit(page, passphrase) {
+  await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+  await unlock(page, false, passphrase);
+  await activate(page, page.getByText("Emergency kit", { exact: true }));
+  await enterText(page, page.locator("#kit-passphrase"), passphrase);
+  await activate(page, page.getByRole("button", { name: "Prepare emergency kit" }));
+  await assertFocus(page.getByRole("button", { name: "Download emergency kit" }));
+  assert.equal(await page.getByRole("button", { name: "Activate saved kit" }).isEnabled(), false);
+  assert.equal(await page.getByText("No emergency kit is active.", { exact: true }).isVisible(), true);
+  await scan(page, "emergency kit setup");
+  const file = page.waitForEvent("download");
+  await activate(page, page.getByRole("button", { name: "Download emergency kit" }));
+  const downloaded = await file;
+  const text = await readFile(await downloaded.path(), "utf8");
+  const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
+  assert.ok(code, "download should contain a recovery code");
+  assert.ok(!text.includes(passphrase) && !text.includes(password), "kit should contain neither vault passphrase nor item password");
+  assert.ok(!await page.locator("body").innerText().then(content => content.includes(code)));
+  await activate(page, page.getByRole("button", { name: "Activate saved kit" }));
+  await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
+  return code;
+}
+
+async function submitRecovery(page, code, next) {
+  await enterText(page, page.locator("#recovery-code"), code);
+  await enterText(page, page.locator("#recovery-next"), next);
+  await enterText(page, page.locator("#recovery-confirmation"), next);
+  await activate(page, page.getByRole("button", { name: "Recover vault", exact: true }));
+}
+
+async function verifyEmergencyRecovery(page, passphrase) {
+  const code = await activateEmergencyKit(page, passphrase);
+  const next = randomBytes(24).toString("base64url");
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  try {
+    const replacement = await browser.newContext({ ignoreHTTPSErrors: true });
+    replacement.setDefaultTimeout(8000);
+    const fresh = await replacement.newPage();
+    let recoveryRequests = 0;
+    fresh.on("request", request => {
+      if (new URL(request.url()).pathname === "/v1/vault/recover") recoveryRequests++;
+    });
+    await fresh.goto(origin);
+    await activate(fresh, fresh.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(fresh, fresh.getByText("Forgot your vault passphrase?", { exact: true }));
+    await scan(fresh, "emergency recovery");
+    await submitRecovery(fresh, "OP1-" + randomBytes(32).toString("base64url"), next);
+    await fresh.locator('#recovery-code[aria-invalid="true"]').waitFor();
+    await assertFocus(fresh.locator("#recovery-code"));
+    assert.equal(recoveryRequests, 0);
+    assert.equal(await fresh.locator("#recovery-code").inputValue(), "");
+    await submitRecovery(fresh, code, next);
+    await fresh.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+    await assertFocus(fresh.locator("#passphrase"));
+    assert.equal(recoveryRequests, 1);
+    assert.equal(await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 401);
+    await enterText(fresh, fresh.locator("#passphrase"), passphrase);
+    await activate(fresh, fresh.locator("#unlock"));
+    await fresh.locator('#passphrase[aria-invalid="true"]').waitFor();
+    await unlock(fresh, false, next);
+    await fresh.getByRole("button", { name: "Second profile draft", exact: true }).waitFor();
+    await activate(fresh, fresh.getByText("Emergency kit", { exact: true }));
+    await fresh.getByText("No emergency kit is active.", { exact: true }).waitFor();
+  } finally {
+    await browser.close();
+  }
+}
+
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -500,6 +568,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     const next = await verifyRotation(page);
     await verifyTrustedBrowsers(context, next);
     await verifyIdleLockAndSignOut(context, page, next);
+    await verifyEmergencyRecovery(page, next);
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

@@ -1,6 +1,7 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
-  enrollVaultRotation, prepareVaultRotation } from "./crypto.mjs";
+  enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
+  prepareVaultRecovery } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
@@ -27,6 +28,7 @@ let busy = false;
 let expirationTimer;
 let stopTotp;
 let checkout;
+let pendingKit;
 const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
@@ -113,6 +115,10 @@ function lock() {
   byId("passphrase-help").open = false;
   byId("vault-key-settings").open = false;
   byId("rotation-form").reset();
+  byId("kit-settings").open = false;
+  byId("kit-form").reset();
+  byId("recovery-form").reset();
+  clearPendingKit();
   collections = [];
   collectionsVersion = 0;
   byId("collection-controls").open = false;
@@ -140,14 +146,16 @@ function configureUnlock() {
   byId("unlock-heading").textContent = vault ? "Unlock your vault" : "Create your personal vault";
   byId("unlock-help").textContent = vault
     ? "Enter the vault passphrase you set when you created this vault."
-    : "Choose a long, unique passphrase of at least 16 characters. Save it somewhere safe. This version cannot recover a forgotten passphrase.";
+    : "Choose a long, unique passphrase of at least 16 characters. Save it somewhere safe. Set up an emergency kit after you unlock.";
   byId("unlock").textContent = vault ? "Unlock" : "Create vault";
   byId("confirmation-label").hidden = Boolean(vault);
   byId("passphrase-help").hidden = !vault;
+  byId("recovery-form").hidden = !vault?.key.recovery;
+  byId("no-recovery-kit").hidden = Boolean(vault?.key.recovery);
 }
 
 
-const unlockFields = ["passphrase", "confirmation"];
+const unlockFields = ["passphrase", "confirmation", "kit-passphrase", "recovery-code"];
 
 function clearUnlockError() {
   for (const id of unlockFields) byId(id).removeAttribute("aria-invalid");
@@ -457,17 +465,21 @@ async function sealRevisionAttachment(active, id, version, source) {
   }
 }
 
+function downloadFile(data, type, filename) {
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  link.href = url;
+  link.download = filename;
+  link.click();
+}
+
 async function downloadRevisionAttachment(active, id, version) {
   const file = await readRevisionAttachment(active, id, version);
   if (!file) return;
   try {
     if (!active()) return;
-    const link = document.createElement("a");
-    const url = URL.createObjectURL(new Blob([file.data], { type: "application/octet-stream" }));
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    link.href = url;
-    link.download = file.name;
-    link.click();
+    downloadFile(file.data, "application/octet-stream", file.name);
   } finally {
     file.data.fill(0);
   }
@@ -650,6 +662,7 @@ byId("unlock-form").onsubmit = run(async active => {
   byId("locked").hidden = true;
   byId("unlocked").hidden = false;
   byId("vault-key-settings").hidden = !vault.key.rotation;
+  renderKitSettings();
   byId("lock").hidden = false;
   autoLock.start();
   byId(checkout ? "checkout-context" : "search").focus();
@@ -724,6 +737,141 @@ async function publishVaultRotation(active, id, replacement) {
     lockWithMessage("Vault passphrase changed. Unlock with your new passphrase.");
   }
 }
+
+function clearPendingKit() {
+  pendingKit = undefined;
+  byId("kit-pending").hidden = true;
+  byId("kit-activate").disabled = true;
+}
+
+function renderKitSettings() {
+  const enrolled = Boolean(vault?.key.recovery);
+  byId("kit-settings").hidden = !vault?.key.rotation;
+  byId("kit-retire").hidden = !enrolled;
+  byId("kit-status").textContent = enrolled ? "An emergency kit is active." : "No emergency kit is active.";
+}
+
+byId("kit-form").onsubmit = run(async active => {
+  if (!key || !vault?.key.rotation) return;
+  clearPendingKit();
+  const passphrase = byId("kit-passphrase").value;
+  byId("kit-form").reset();
+  const id = vault.id;
+  const latest = await api("/v1/vault");
+  if (!active()) return;
+  if (latest?.id !== id || !latest.key.rotation) {
+    lockWithMessage("Vault access changed. Unlock again to set up a kit.");
+    return;
+  }
+  try {
+    const prepared = await prepareRecoveryKit(id, latest.key, passphrase);
+    if (!active()) return;
+    pendingKit = prepared;
+    byId("kit-pending").hidden = false;
+    byId("kit-download").focus();
+    status("Download and save the kit before you activate it.");
+  } catch {
+    if (active()) showUnlockError("kit-passphrase", "Could not verify the vault passphrase to prepare the emergency kit.");
+  }
+}, "Could not prepare an emergency kit.");
+
+byId("kit-download").onclick = () => {
+  if (!pendingKit || busy) return;
+  const instructions = [
+    "openPass Emergency Kit", "Vault site: " + location.origin, "Vault ID: " + vault.id,
+    "Recovery code: " + pendingKit.code, "",
+    "Keep this file private and separate from your vault.",
+    "Sign in to the same openPass account, choose Forgot your vault passphrase, and enter the recovery code.",
+    "Recovery uses this kit once. Activate a new kit after you regain access.", "",
+  ];
+  downloadFile(instructions.join("\n"), "text/plain;charset=utf-8", "openpass-emergency-kit.txt");
+  byId("kit-activate").disabled = false;
+  byId("kit-activate").focus();
+  status("Save the kit somewhere safe. Activate it when the saved file is available to you.");
+};
+
+byId("kit-cancel").onclick = () => {
+  if (busy) return;
+  clearPendingKit();
+  byId("kit-passphrase").focus();
+  status("Kit setup canceled.");
+};
+
+async function saveRecoveryKit(active, request, message) {
+  const updated = await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
+  if (!active()) return;
+  vault = updated;
+  configureUnlock();
+  renderKitSettings();
+  status(message);
+  byId("kit-passphrase").focus();
+}
+
+byId("kit-activate").onclick = run(async active => {
+  if (!pendingKit || byId("kit-activate").disabled) return;
+  const { request } = pendingKit;
+  clearPendingKit();
+  await saveRecoveryKit(active, request, "Emergency kit active. Keep the saved file somewhere safe.");
+}, "Could not confirm kit activation. Lock and unlock to check which kit is active.");
+
+byId("kit-retire").onclick = run(async active => {
+  if (!key || !vault?.key.recovery || !confirm("Retire this emergency kit? Its code will stop working.")) return;
+  clearPendingKit();
+  const request = await prepareRecoveryKitRetirement(vault.id, vault.key, key);
+  if (active()) await saveRecoveryKit(active, request, "Emergency kit retired.");
+}, "Could not retire the kit. Lock and unlock to check its status.");
+
+async function publishVaultRecovery(active, replacement) {
+  let updated;
+  try {
+    updated = await api("/v1/vault/recover", { method: "POST", payload: replacement });
+  } catch (error) {
+    if (error instanceof RequestError && error.statusCode === 401) throw error;
+    if (active()) lockWithMessage("Recovery could not be confirmed. Try unlocking with the new passphrase before retrying.");
+    return;
+  }
+  vaultChanges?.postMessage("rotation");
+  void disableOfflineUnlock().catch(() => {});
+  if (active()) {
+    vault = updated;
+    configureUnlock();
+    lockWithMessage("Vault recovered. Unlock with your new passphrase.");
+  }
+}
+
+async function readRecoveryRequest(active, code, next) {
+  const latest = await api("/v1/vault");
+  if (!active()) return;
+  if (latest?.id !== vault?.id || !latest?.key.recovery) {
+    vault = latest;
+    configureUnlock();
+    lockWithMessage("No active emergency kit is available for this vault.");
+    return;
+  }
+  try {
+    return await prepareVaultRecovery(latest.id, latest.key, code, next);
+  } catch {
+    if (active()) showUnlockError("recovery-code", "Could not open the kit. Check the code and try again.");
+  }
+}
+
+byId("recovery-form").onsubmit = run(async active => {
+  const code = byId("recovery-code").value;
+  const next = byId("recovery-next").value;
+  if (next.length < 16) {
+    status("Use a new vault passphrase of at least 16 characters.");
+    byId("recovery-next").focus();
+    return;
+  }
+  if (next !== byId("recovery-confirmation").value) {
+    status("Enter the same new passphrase in both fields.");
+    byId("recovery-confirmation").focus();
+    return;
+  }
+  byId("recovery-form").reset();
+  const replacement = await readRecoveryRequest(active, code, next);
+  if (replacement && active()) await publishVaultRecovery(active, replacement);
+}, "Could not recover the vault.");
 
 byId("item-type").onchange = () => {
   const type = byId("item-type").value;
