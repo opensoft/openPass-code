@@ -25,19 +25,25 @@ type VaultItem = { summary: ItemSummary; secret: ItemSecret };
 type Registration = { x: string; y: string; signer: Envelope };
 type Rotation = { expectedGeneration: number; salt: string; wrapped: Envelope; signature: string };
 type VaultClient = {
-  get(path: string): Promise<Response>;
-  write(path: string, method: string, value?: object, requestOrigin?: string): Promise<Response>;
+  get(path: string, extraHeaders?: Record<string, string>): Promise<Response>;
+  write(path: string, method: string, value?: object, requestOrigin?: string,
+    extraHeaders?: Record<string, string>): Promise<Response>;
 };
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
-  sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation } =
+  sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation,
+  prepareRecoveryKit, prepareRecoveryKitRetirement, prepareVaultRecovery } =
   await import(cryptoModule.href) as {
 
   attachmentFileLimit: number;
   enrollVaultRotation: (key: webcrypto.CryptoKey, vault: string) => Promise<Registration>;
   prepareVaultRotation: (vault: string, key: VaultKey, current: string, next: string) => Promise<Rotation>;
+  prepareRecoveryKit: (vault: string, key: VaultKey, passphrase: string) => Promise<{ code: string; request: object }>;
+  prepareRecoveryKitRetirement: (vault: string, stored: VaultKey, key: webcrypto.CryptoKey) => Promise<object>;
+  prepareVaultRecovery: (vault: string, key: VaultKey, code: string, next: string) => Promise<
+    Omit<Rotation, "signature"> & { vault: string; kitSignature: string; vaultSignature: string }>;
   sealCollections: (key: webcrypto.CryptoKey, vault: string, version: number, saved: Collection[]) => Promise<Envelope>;
   openCollections: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<Collection[]>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
@@ -84,7 +90,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     dbPath: path, tls, origin, oidc: issuer, jwks: identities.operatorJwks,
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     accounts: [{ subject: owner, tenant: "tenant-a" }, { subject: "another-owner", tenant: "tenant-a" },
-      { subject: "foreign-owner", tenant: "tenant-b" }],
+      { subject: "foreign-owner", tenant: "tenant-b" }, { subject: "recovery-owner", tenant: "tenant-b" }],
   });
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
@@ -542,6 +548,22 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   }
   await verifyRotationApi(await signIn("another-owner"), await signIn("foreign-owner"),
     await signIn(owner), vault);
+  await t.test("emergency kit recovery requires the owner and current proofs and revokes peer access once", async () => {
+    const initial = await signIn("recovery-owner");
+    const replacement = await signIn("recovery-owner");
+    const foreign = await signIn("another-owner");
+    const codes = await verifyRecoveryApi(initial, replacement, foreign, send);
+    const storage = new DatabaseSync(path, { readOnly: true });
+    try {
+      const outcomes = storage.prepare("SELECT subject, status FROM vault_audit WHERE action = 'recover_vault'").all();
+      assert.equal(outcomes.filter(row => row.subject === "recovery-owner" && row.status === 200).length, 1);
+      for (const state of [await readFile(path), await readFile(path + "-wal")]) {
+        for (const code of codes) assert.equal(state.includes(code) || state.includes(Buffer.from(code.slice(4), "base64url")), false);
+      }
+    } finally {
+      storage.close();
+    }
+  });
 });
 
 
@@ -591,6 +613,86 @@ async function verifyRotationApi(owner: VaultClient, foreign: VaultClient, legac
   const item = randomUUID();
   const envelope = await sealLogin(key, id, item, 1, login);
   assert.ok(await openPassword(reopened, id, item, { version: 1, envelope }) === login.password);
+}
+
+async function verifyRecoveryApi(initial: VaultClient, replacement: VaultClient, foreign: VaultClient,
+  send: (target: string, options?: RequestInit) => Promise<Response>) {
+  const vault = randomUUID();
+  const item = randomUUID();
+  const vaultPath = "/v1/vault";
+  const recoveryPath = "/v1/vault/recover";
+  const kitPath = "/v1/vault/recovery-kit";
+  const itemPath = vaultPath + "/" + vault + "/items/" + item;
+  const scope = { "x-openpass-vault": vault };
+  const current = randomBytes(24).toString("base64url");
+  const changed = randomBytes(24).toString("base64url");
+  const next = randomBytes(24).toString("base64url");
+  const { key, ...wrap } = await createKey(vault, current);
+  const rotation = await enrollVaultRotation(key, vault);
+  assert.equal((await initial.write(vaultPath, "PUT", { id: vault, ...wrap, rotation })).status, 201);
+  const { key: enrolled } = await (await initial.get(vaultPath)).json() as { key: VaultKey };
+  const itemPassword = randomBytes(24).toString("base64url");
+  const envelope = await sealLogin(key, vault, item, 1, { title: "Recovery fixture", username: "", website: "", password: itemPassword });
+  assert.equal((await initial.write(itemPath, "PUT", { expectedVersion: 0, envelope })).status, 201);
+  const device = await initial.write("/v1/offline-devices", "POST", {}, undefined, scope);
+  assert.equal(device.status, 201);
+  const { proof } = await device.json() as { proof: string };
+
+  await assert.rejects(prepareRecoveryKit(vault, enrolled, changed));
+  const first = await prepareRecoveryKit(vault, enrolled, current);
+  assert.equal(JSON.stringify(first.request).includes(first.code), false);
+  assert.equal((await foreign.write(kitPath, "PUT", first.request)).status, 403);
+  assert.equal((await initial.write(kitPath, "PUT", { ...first.request, signature: randomBytes(64).toString("base64url") })).status, 403);
+  const installed = await initial.write(kitPath, "PUT", first.request);
+  assert.equal(installed.status, 200);
+  const { key: activeKit } = await installed.json() as { key: VaultKey };
+  const change = await prepareVaultRotation(vault, activeKit, current, changed);
+  const changedWrap = await initial.write(vaultPath + "/" + vault + "/key", "PUT", change);
+  assert.equal(changedWrap.status, 200);
+  const { key: afterRotation } = await changedWrap.json() as { key: VaultKey };
+  assert.deepEqual(afterRotation.recovery, activeKit.recovery);
+
+  const retire = await prepareRecoveryKitRetirement(vault, afterRotation, key);
+  const retired = await initial.write(kitPath, "PUT", retire);
+  assert.equal(retired.status, 200);
+  const { key: retiredKit } = await retired.json() as { key: VaultKey };
+  assert.equal(retiredKit.recovery, undefined);
+  assert.equal((await initial.write(kitPath, "PUT", first.request)).status, 409);
+  const second = await prepareRecoveryKit(vault, retiredKit, changed);
+  const replaced = await initial.write(kitPath, "PUT", second.request);
+  assert.equal(replaced.status, 200);
+  const { key: usable } = await replaced.json() as { key: VaultKey };
+  await assert.rejects(prepareVaultRecovery(vault, usable, first.code, next));
+  const wrongVault = randomUUID();
+  await assert.rejects(prepareVaultRecovery(wrongVault, usable, second.code, next));
+  const recover = await prepareVaultRecovery(vault, usable, second.code, next);
+  assert.equal(JSON.stringify(recover).includes(second.code), false);
+
+  assert.equal((await send(recoveryPath, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(recover) })).status, 401);
+  assert.equal((await foreign.write(recoveryPath, "POST", recover)).status, 403);
+  assert.equal((await replacement.write(recoveryPath, "POST", recover, "https://wrong.invalid")).status, 403);
+  assert.equal((await replacement.write(recoveryPath, "POST", { ...recover, vaultSignature: recover.kitSignature })).status, 403);
+  assert.equal((await replacement.write(recoveryPath, "POST", { ...recover, kitSignature: recover.vaultSignature })).status, 403);
+  assert.equal((await replacement.write(recoveryPath, "POST", { ...recover, salt: randomBytes(16).toString("base64url") })).status, 403);
+  const responses = await Promise.all([
+    replacement.write(recoveryPath, "POST", recover), replacement.write(recoveryPath, "POST", recover),
+  ]);
+  assert.deepEqual(responses.map(response => response.status).sort((left, right) => left - right), [200, 409]);
+  const recovered = responses.find(response => response.status === 200)!;
+  const { key: saved } = await recovered.json() as { key: VaultKey };
+  assert.equal(saved.recovery, undefined);
+  assert.equal(saved.rotation?.generation, recover.expectedGeneration + 1);
+  assert.equal((await initial.get("/v1/session")).status, 401);
+  assert.equal((await foreign.get("/v1/session")).status, 200);
+  assert.equal((await replacement.get("/v1/offline-devices/current", { ...scope, "x-openpass-device": proof })).status, 403);
+  assert.deepEqual(await (await replacement.get("/v1/offline-devices", scope)).json(), []);
+  await assert.rejects(unlockKey(vault, saved, changed));
+  const reopened = await unlockKey(vault, saved, next);
+  const revisions = await (await replacement.get(itemPath)).json() as Revision[];
+  assert.deepEqual(revisions.map(row => row.envelope), [envelope]);
+  assert.ok(await openPassword(reopened, vault, item, revisions[0]!) === itemPassword);
+  return [first.code, second.code];
 }
 
 function fixtureKeyParameters(vault: string, iv: Buffer) {

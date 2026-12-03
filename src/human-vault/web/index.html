@@ -31,7 +31,14 @@
       </form>
       <details id="passphrase-help" hidden>
         <summary>Forgot your vault passphrase?</summary>
-        <p>This version cannot recover a forgotten vault passphrase. Sign-in through your identity provider is separate from vault unlock.</p>
+        <p id="no-recovery-kit">Vault recovery requires an emergency kit you activated before losing the passphrase.</p>
+        <form id="recovery-form" aria-describedby="recovery-help" hidden>
+          <p id="recovery-help">Enter the code from your emergency kit and choose a new vault passphrase of at least 16 characters. Recovery uses up the kit, signs out other openPass sessions, and revokes their trusted-browser access.</p>
+          <label>Emergency kit code<input id="recovery-code" type="password" maxlength="80" autocomplete="off" required></label>
+          <label>New vault passphrase<input id="recovery-next" type="password" minlength="16" maxlength="256" autocomplete="new-password" required></label>
+          <label>Repeat new vault passphrase<input id="recovery-confirmation" type="password" maxlength="256" autocomplete="new-password" required></label>
+          <button type="submit">Recover vault</button>
+        </form>
       </details>
     </section>
     <section id="unlocked" hidden>
@@ -47,6 +54,21 @@
           <label>Repeat new vault passphrase<input id="rotation-confirmation" type="password" maxlength="256" autocomplete="off" required></label>
           <button type="submit">Save vault passphrase</button>
         </form>
+      </details>
+      <details id="kit-settings" hidden>
+        <summary>Emergency kit</summary>
+        <p id="kit-status"></p>
+        <p id="kit-help">Keep the downloaded kit somewhere you can reach without this vault. You will still need to sign in to the same account to recover.</p>
+        <form id="kit-form" aria-describedby="kit-help">
+          <label>Current vault passphrase<input id="kit-passphrase" type="password" maxlength="256" autocomplete="off" required></label>
+          <button type="submit">Prepare emergency kit</button>
+        </form>
+        <div id="kit-pending" class="actions" hidden>
+          <button id="kit-download" type="button">Download emergency kit</button>
+          <button id="kit-activate" type="button" disabled>Activate saved kit</button>
+          <button id="kit-cancel" type="button">Cancel kit setup</button>
+        </div>
+        <button id="kit-retire" type="button" hidden>Retire active kit</button>
       </details>
       <p id="checkout-context" tabindex="-1" hidden></p>
       <div class="actions" id="login-actions" hidden>
