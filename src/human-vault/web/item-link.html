@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shared login · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/item-link-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header><div><strong>openPass</strong><span>Shared login</span></div></header>
+  <main id="main" tabindex="-1">
+    <h1>Shared login</h1>
+    <output id="status" aria-atomic="true"></output>
+    <p id="sign-in" hidden><a id="sign-in-link" href="/auth/login" target="_blank" rel="noopener noreferrer">Sign in in a new tab</a></p>
+    <button class="primary" id="open" type="button">Reveal shared login</button>
+    <section id="detail" aria-labelledby="title" hidden>
+      <h2 id="title" tabindex="-1">Login details</h2>
+      <dl>
+        <dt>Username</dt><dd id="username"></dd>
+        <dt>Website</dt><dd id="website"></dd>
+        <dt>Password</dt><dd id="password"></dd>
+      </dl>
+      <button id="hide" type="button">Hide shared login</button>
+    </section>
+  </main>
+</body>
+</html>

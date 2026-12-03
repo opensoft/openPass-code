@@ -15,6 +15,7 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
 import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
+import { createItemLinkControls } from "./item-link-controls.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -39,6 +40,8 @@ let travelRead = 0;
 const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
 const recoveryControls = createRecoveryControls({ api, run, status, currentVault: () => vault });
 const travelControls = createTravelControls({ api, run, status, apply: acceptTravelChange });
+const itemLinkControls = createItemLinkControls({ api, run, status, current: () => selected,
+  readSecret: entry => openItemSecret(key, vault.id, entry.id, entry, "login") });
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -93,6 +96,7 @@ function hideProtected() {
 }
 
 function concealDetail() {
+  itemLinkControls.reset();
   hideProtected();
   for (const id of ["item-title", "item-status"]) byId(id).textContent = "";
   byId("metadata").replaceChildren();
@@ -526,6 +530,7 @@ function select(entry, { focus = false } = {}) {
   byId("archive-item").hidden = !summary || Boolean(entry.archived);
 
   byId("restore-item").hidden = Boolean(summary && !entry.archived);
+  itemLinkControls.show(entry);
   renderCheckout();
   renderList();
   if (focus) byId("item-title").focus();

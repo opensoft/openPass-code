@@ -10,6 +10,7 @@ import type { RotationVerifier } from "./rotation.ts";
 import { initializeTravel, travelPolicies } from "./travel.ts";
 import type { TravelMembership } from "./travel.ts";
 import { initializeSharedVaults, sharedVaults } from "./shared-vaults.ts";
+import { initializeItemLinks, itemLinks } from "./item-links.ts";
 
 export interface Actor {
   issuer: string;
@@ -62,11 +63,13 @@ function deviceProofHash(proof: string) {
 export const maxItemVersion = normalRevisionLimit + 1;
 
 export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined,
-  travelMembership: TravelMembership = () => undefined, sharedGuest: (actor: Actor) => boolean = () => false) {
+  travelMembership: TravelMembership = () => undefined, sharedGuest: (actor: Actor) => boolean = () => false,
+  mayShare: (actor: Actor) => boolean = () => true) {
   const db = new DatabaseSync(path);
   let requests: ReturnType<typeof recoveryRequests>;
   let travel: ReturnType<typeof travelPolicies>;
   let shared: ReturnType<typeof sharedVaults>;
+  let links: ReturnType<typeof itemLinks>;
   try {
     db.exec(`
       PRAGMA journal_mode = WAL;
@@ -111,6 +114,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     travel = travelPolicies(db, clock, travelMembership);
     initializeSharedVaults(db);
     shared = sharedVaults(db, clock, sharedGuest, atomic);
+    initializeItemLinks(db);
+    links = itemLinks(db, clock, atomic, ownedVault, actor => mayShare(actor) && !travel.restricted(actor), audit);
   } catch (error) {
     db.close();
     throw error;
@@ -362,6 +367,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
       if (!current || current.envelope === null) throw new Problem(403);
       if (current.version !== expectedVersion) throw new Problem(409);
       if (archived) {
+        links.retireItem(vault, item, clock());
         db.prepare(`
           INSERT INTO item_lifecycle (vault, item, archived) VALUES (?, ?, 1)
           ON CONFLICT(vault, item) DO UPDATE SET archived = 1
@@ -485,6 +491,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         .run(vault, item, version + 1, ciphertext);
       if (attachment) insertAttachment(vault, item, version + 1, attachment);
       updateTrashState(vault, item, envelope, current?.envelope, now);
+      if (envelope === null) links.retireItem(vault, item, now);
       audit(actor, request, "write_version", 201, item);
       return version + 1;
     });
@@ -496,6 +503,6 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    shared, audit, close: () => db.close(),
+    shared, links, audit, close: () => db.close(),
   };
 }
