@@ -1,5 +1,6 @@
 
 import { openItemSummary, sealItem } from "./crypto.mjs";
+import { travelPolicyFromDenial } from "./offline-cache.mjs";
 
 export class OfflineRequestError extends Error {
   constructor(status, options) {
@@ -31,6 +32,7 @@ async function request(path, { method = "GET", body, csrf, proof, vault } = {}) 
   } catch (cause) {
     throw new OfflineRequestError(null, { cause });
   }
+  if (response.status === 423) throw new TravelAccessError(travelPolicyFromDenial(response));
   if (!response.ok) throw new OfflineRequestError(response.status);
   return response.json();
 }

@@ -89,6 +89,8 @@ async function showRestricted(active, known) {
   byId("trusted-browsers").hidden = true;
   byId("browser-list").replaceChildren();
   status("This vault is unavailable during travel.");
+  // A denial still withdraws local unlock when its policy metadata is unavailable.
+  if (!known) await suspendOfflineUnlock();
   const policy = known ?? await readTravelPolicy();
   await purgeTravelCopy(policy);
   const remaining = await readOffline();

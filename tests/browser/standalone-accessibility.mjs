@@ -686,6 +686,34 @@ async function verifyTravel(issuer, now) {
     assert.notEqual(restored.device.id, saved.device.id);
     assert.equal(restored.travelGeneration, 2);
     assert.equal(restored.drafts.length, 0);
+    await device.close();
+    const previous = await offline.evaluate(async () => (await fetch("/v1/travel", { cache: "no-store" })).json());
+    let policyReads = 0;
+    await offline.route("**/v1/travel", route => {
+      policyReads++;
+      return policyReads === 1 ? route.fulfill({ json: previous }) : route.abort("internetdisconnected");
+    });
+    await offline.route("**/v1/vault", async route => {
+      const response = await route.fetch();
+      const headers = { ...response.headers() };
+      delete headers["x-openpass-travel-vault"];
+      delete headers["x-openpass-travel-generation"];
+      await route.fulfill({ response, headers });
+    });
+    await activate(controller, controller.getByText("Travel settings", { exact: true }));
+    await confirmAction(controller, "Turn on personal travel");
+    await controller.getByRole("heading", { name: "Vault unavailable during travel" }).waitFor();
+    await offline.reload();
+    await offline.waitForFunction(async () => {
+      const { readOffline } = await import("../assets/offline-cache.mjs");
+      return (await readOffline())?.checkedAt === null;
+    });
+    assert.ok(policyReads >= 2);
+    await offline.unrouteAll();
+    await offline.context().setOffline(true);
+    await offline.reload();
+    await offline.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+    assert.equal(await offline.locator("#offline-unlock").isVisible(), false);
   } finally {
     await browser.close();
   }

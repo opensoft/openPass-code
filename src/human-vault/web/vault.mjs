@@ -10,7 +10,7 @@ import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, se
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
 
 
-import { purgeTravelCopy, suspendOfflineUnlock } from "./offline-cache.mjs";
+import { purgeTravelCopy, suspendOfflineUnlock, travelPolicyFromDenial } from "./offline-cache.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
@@ -44,9 +44,10 @@ for (const [value, { label }] of Object.entries(itemTypes)) {
 }
 
 class RequestError extends Error {
-  constructor(statusCode) {
+  constructor(statusCode, travelPolicy) {
     super("Vault request failed");
     this.statusCode = statusCode;
+    this.travelPolicy = travelPolicy;
   }
 }
 
@@ -68,7 +69,7 @@ async function api(path, { method = "GET", payload } = {}) {
   if (response.status === 401 || (response.status === 403 && ["/v1/session", "/v1/vault"].includes(path))) {
     await disableOfflineUnlock().catch(() => {});
   }
-  if (!response.ok) throw new RequestError(response.status);
+  if (!response.ok) throw new RequestError(response.status, travelPolicyFromDenial(response));
   return response.json();
 }
 
@@ -246,12 +247,28 @@ async function reopenAfterTravel(read) {
   status("Travel restrictions are off. Unlock to restore vault access.");
 }
 
+async function handleTravelDenial(error) {
+  closeForTravel();
+  status("This vault is unavailable during travel.");
+  try {
+    if (error.travelPolicy) {
+      const { vaultId, generation } = error.travelPolicy;
+      if (vaultId) vaultChanges?.postMessage({ type: "travel", vaultId, generation });
+      await purgeTravelCopy(error.travelPolicy);
+    } else {
+      await suspendOfflineUnlock();
+    }
+  } catch {
+    status("Vault locked. Offline browser storage could not be checked.");
+  }
+}
+
 function observeTravel() {
   if (!csrf || !navigator.onLine) return;
   const session = csrf;
-  void refreshTravel().catch(error => {
+  void refreshTravel().catch(async error => {
     if (csrf !== session || !(error instanceof RequestError)) return;
-    if (error.statusCode === 423) closeForTravel();
+    if (error.statusCode === 423) await handleTravelDenial(error);
     if (error.statusCode === 401) {
       signedOut();
       status("Your session ended. Sign in again to unlock your vault.");
@@ -276,8 +293,7 @@ function run(operation, failure) {
         byId("sign-in-link").focus();
         status("Your session ended. Sign in again to unlock your vault.");
       } else if (error instanceof RequestError && error.statusCode === 423) {
-        closeForTravel();
-        status("This vault is unavailable during travel.");
+        await handleTravelDenial(error);
         observeTravel();
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
@@ -1277,7 +1293,7 @@ try {
       configureUnlock();
     } catch (error) {
       if (!(error instanceof RequestError && error.statusCode === 423)) throw error;
-      closeForTravel();
+      await handleTravelDenial(error);
       observeTravel();
     }
   }

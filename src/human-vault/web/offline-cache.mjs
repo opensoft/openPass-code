@@ -32,6 +32,14 @@ export const offlineExclusive = operation => navigator.locks.request(databaseNam
 
 
 
+export function travelPolicyFromDenial(response) {
+  if (response.status !== 423) return undefined;
+  const value = response.headers.get("x-openpass-travel-generation");
+  const generation = Number(value);
+  if (!value || !/^\d+$/.test(value) || !Number.isSafeInteger(generation) || generation < 1) return undefined;
+  return { restricted: true, generation, vaultId: response.headers.get("x-openpass-travel-vault") };
+}
+
 export function travelExcludes(snapshot, policy) {
   return Boolean(snapshot && policy?.vaultId === snapshot.vault.id &&
     (policy.restricted || (snapshot.travelGeneration ?? 0) < policy.generation));

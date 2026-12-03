@@ -873,6 +873,8 @@ async function verifyTravelPolicy(traveler: VaultClient, admin: VaultClient, oth
   for (const path of [vaultPath, itemPath, itemPath + "/attachment/1", "/v1/recovery-requests", "/v1/offline-devices"]) {
     const denied = await traveler.get(path, scoped);
     assert.equal(denied.status, 423);
+    assert.equal(denied.headers.get("x-openpass-travel-vault"), vault);
+    assert.equal(denied.headers.get("x-openpass-travel-generation"), "1");
     assert.equal((await denied.text()).includes(envelope.secret.data), false);
   }
   assert.equal((await traveler.write(itemPath, "PUT", { expectedVersion: 1, envelope })).status, 423);

@@ -47,6 +47,17 @@ interface AuthorizedSession {
   session: Session;
 }
 
+class TravelRestriction extends Problem {
+  readonly vaultId: string | null;
+  readonly generation: number;
+
+  constructor(vaultId: string | null, generation: number) {
+    super(423);
+    this.vaultId = vaultId;
+    this.generation = generation;
+  }
+}
+
 const cookieName = "__Host-openpass-vault";
 const cookieAttributes = "Path=/; Secure; HttpOnly; SameSite=Strict";
 const codePattern = /^[A-Za-z0-9_-]+$/;
@@ -197,7 +208,9 @@ export function createVaultServer(options: VaultServerOptions) {
   const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership);
 
   function requireTravelAccess(actor: Actor) {
-    if (db.travelRestricted(actor)) throw new Problem(423);
+    if (!db.travelRestricted(actor)) return;
+    const { vaultId, generation } = db.travelStatus(actor);
+    throw new TravelRestriction(vaultId, generation);
   }
 
   function presentVault(actor: Actor, vault: ReturnType<typeof db.getVault>) {
@@ -534,6 +547,10 @@ export function createVaultServer(options: VaultServerOptions) {
       if (operation !== "GET /v1/session" && operation !== "POST /v1/sign-out") requireTravelAccess(access.session.actor);
       await serveVault(request, response, path, access, audit);
     } catch (error) {
+      if (error instanceof TravelRestriction) {
+        if (error.vaultId) response.setHeader("x-openpass-travel-vault", error.vaultId);
+        response.setHeader("x-openpass-travel-generation", String(error.generation));
+      }
       sendProblem(response, recordRefusal(audit, error), audit.requestId);
     }
   }

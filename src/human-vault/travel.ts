@@ -62,7 +62,7 @@ export function travelPolicies(db: DatabaseSync, clock: () => number, membership
     const managed = managedApplies(row, group);
     const vault = db.prepare("SELECT id FROM vaults WHERE issuer = ? AND tenant = ? AND subject = ?")
       .get(actor.issuer, actor.tenant, actor.subject);
-    return { vaultId: vault?.id ?? null, personal: Boolean(row.personal), managed,
+    return { vaultId: typeof vault?.id === "string" ? vault.id : null, personal: Boolean(row.personal), managed,
       restricted: Boolean(row.personal) || managed, generation: row.generation, canManage: group?.role === "administrator" };
   }
 
