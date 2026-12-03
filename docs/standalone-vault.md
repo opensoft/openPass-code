@@ -63,6 +63,26 @@ Choose **New item** and an item type. Secure notes store up to 4,000 characters 
 The item view shows a type and title. Select **Reveal protected fields** to read a note or the protected identity or license fields. In the editor, **Edit protected fields** loads saved values for deliberate editing. Changing the title alone preserves the protected values. Use **Version history** to recover a prior version, including after moving an item to trash.
 
 
+## Check credential health
+
+Unlock the online vault, open **Credential health**, and select **Scan logins**. The browser checks active login items for short or easily guessed passwords, exact password reuse, and dates that have passed or are coming up within 30 calendar days. To track a known password expiry, set **Password expires on** in the login editor. Earlier logins can still be scanned without a date. Select a finding's item title to review the login, then scan again after making changes.
+
+To add website checks, select a trusted local JSON file up to 1 MiB before scanning. For example, this test catalog describes a fictitious site.
+
+```json
+{
+  "version": 1,
+  "asOf": "2025-12-31",
+  "sites": [
+    { "host": "accounts.example.test", "breachedOn": "2025-11-05", "mfa": true, "passkeys": true }
+  ]
+}
+```
+
+Supply an exact hostname from a saved HTTP or HTTPS website URL. Paths and ports are ignored. Hostname comparisons are case-insensitive and aliases require their own entries. Each host is unique. `breachedOn`, `mfa`, and `passkeys` are optional. The report shows the catalog date and number of covered hosts. A reported breach does not establish that the saved password was exposed. MFA and passkey findings describe site support, since openPass cannot verify which sign-in methods are enabled for the account. Passkey storage and ceremonies stay in openWallet.
+
+The scan retrieves the current encrypted item list from the vault service. Website matches, password comparisons and findings stay in browser memory. The browser sends no catalog or credential-derived data to the service or to the sites. Locking clears the report and file selection. The development profile has no bundled or automatically refreshed catalog, alerts outside the online vault, or shared-vault and native-client reporting.
+
 ## Organize and find items
 
 Use **Edit** to add up to eight comma-separated tags or mark an item as a favorite. Use **Show** to switch between active items, favorites, archive, and trash, and **Filter by tag** to narrow active items or favorites further. Search combines words across titles, type labels, tags, and the visible username and website fields of logins. Search runs in the unlocked browser. Protected values such as passwords, notes, one-time code setup keys, recovery codes, and attachment contents stay outside search.
@@ -198,7 +218,7 @@ The development client fills supported HTML autocomplete fields on a single same
 ## Trust boundary and limits
 
 - The configured issuer and exact immutable subject identify and namespace the account. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
-- The browser creates a random AES-256-GCM vault key. A key derived from a separate vault passphrase with PBKDF2-HMAC-SHA-256 and a per-vault salt wraps it. The server stores the wrapped key and encrypted item types and fields. Item ciphertext is tied to the vault, item, version and field group. The browser decrypts display metadata for search. Its protected fields are decrypted for explicit reveal or editing and while saving or restoring an item. Changing selection, hiding fields, or locking clears the displayed values. Existing login items retain their original encrypted format.
+- The browser creates a random AES-256-GCM vault key. A key derived from a separate vault passphrase with PBKDF2-HMAC-SHA-256 and a per-vault salt wraps it. The server stores the wrapped key and encrypted item types and fields. Item ciphertext is tied to the vault, item, version and field group. The browser decrypts display metadata for search. Its protected fields are decrypted for explicit reveal or editing and while saving or restoring an item. An explicit credential health scan also opens login passwords locally for comparison. Changing selection, hiding fields, or locking clears the displayed values. Existing login items retain their original encrypted format.
 - SQLite exposes account and tenant mappings, item identifiers, revision numbers, attachment presence, ciphertext sizes, deletion markers, and request audit metadata to a storage administrator. It does not hold plaintext login values or usable vault keys. A party with a database copy can attempt offline passphrase guessing. Use a long, unique passphrase. Access to the application code served to clients, a compromised browser, or a malicious client is outside the storage-only threat model.
 - The service listens on IPv4 loopback. It currently supports one vault and up to 100 items with up to 100 ordinary revisions per item, counting trash revisions. A trash revision at that limit can still be restored once. Its in-memory sessions expire with the provider token or after 15 minutes, whichever comes first. Manual lock clears visible secrets and releases the client key. Server audit records storage access and refused requests. Local password reveal does not have a separate server audit event in this slice.
 - The personal development service supports standalone recovery with a previously activated emergency kit and the configured account sign-in. Sharing, provider-account recovery, actual provider passkey acceptance, and wallet handoff require separate qualification.

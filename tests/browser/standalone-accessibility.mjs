@@ -767,6 +767,123 @@ async function verifyTravel(issuer, now) {
   }
 }
 
+async function verifyCredentialHealth(issuer, now) {
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const fixturePassword = "password123!";
+  const firstTitle = "Health fixture expired";
+  const secondTitle = "Health fixture expiring";
+  const cleanTitle = "Health fixture unrelated site";
+  const archivedTitle = "Health fixture archived";
+  const catalog = {
+    version: 1, asOf: "2025-12-31",
+    sites: [{ host: "health.example.test", breachedOn: "2025-01-30", mfa: true, passkeys: true }],
+  };
+  try {
+    issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(origin);
+    assert.equal(await page.getByText("Credential health", { exact: true }).isVisible(), false);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(page, true);
+    const nearDate = await page.evaluate(() => {
+      const date = new Date();
+      date.setDate(date.getDate() + 10);
+      return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+    });
+    async function createLogin(title, website, password, expiresOn = "") {
+      await activate(page, page.getByRole("button", { name: "New item" }));
+      await enterText(page, page.locator("#title"), title);
+      await enterText(page, page.getByLabel("Website", { exact: true }), website);
+      if (expiresOn) await page.getByLabel("Password expires on (optional)").fill(expiresOn);
+      await enterText(page, page.locator("#item-field-password"), password);
+      await activate(page, page.getByRole("button", { name: "Save item" }));
+      await page.getByRole("heading", { name: title, exact: true }).waitFor();
+    }
+    await createLogin(firstTitle, "https://health.example.test/profile", fixturePassword, "2025-01-01");
+    await createLogin(secondTitle, "https://other.example.test", fixturePassword, nearDate);
+    await createLogin(cleanTitle, "https://health.example.test.other.example.test", password);
+    await createLogin(archivedTitle, "https://health.example.test", fixturePassword);
+    await activate(page, page.getByRole("button", { name: "Archive item" }));
+    await page.getByText("Item archived.", { exact: true }).waitFor();
+
+    await activate(page, page.getByText("Credential health", { exact: true }));
+    const scanButton = page.getByRole("button", { name: "Scan logins" });
+    const report = page.getByRole("list", { name: "Credential findings" });
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    assert.equal(await report.getByText(/Site breach reported/).count(), 0);
+    await page.getByText("Site checks require a catalog.").waitFor();
+
+    const catalogInput = page.getByLabel("Site catalog (optional)");
+    await catalogInput.setInputFiles({ name: "invalid.json", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({ ...catalog, sites: [...catalog.sites, ...catalog.sites] })) });
+    await activate(page, scanButton);
+    await page.getByText("Choose a valid version 1 site catalog up to 1 MiB.").waitFor();
+    assert.equal(await report.getByRole("button").count(), 0);
+
+    await catalogInput.setInputFiles({ name: "sites.json", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(catalog)) });
+    const requests = [];
+    const observe = request => requests.push({ url: request.url(), method: request.method(), body: request.postData() });
+    page.on("request", observe);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    page.off("request", observe);
+    assert.equal(requests.some(({ url }) => /\/v1\/vault\/[\w-]+\/items$/.test(url)), true);
+    assert.ok(requests.every(({ url, method, body }) => new URL(url).origin === origin &&
+      !new URL(url).search && method === "GET" && body === null &&
+      (/\/v1\/vault\/[\w-]+\/items$/.test(url) || new URL(url).pathname === "/v1/travel")));
+
+    const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstTitle, exact: true }) });
+    const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondTitle, exact: true }) });
+    for (const text of [/Weak password/, /Reused password/, /expiry date has passed/, /Site breach reported/,
+      /MFA support/, /passkey support/]) await first.getByText(text).waitFor();
+    for (const text of [/Weak password/, /Reused password/, /expires within 30 days/]) await second.getByText(text).waitFor();
+    assert.equal(await report.getByRole("button", { name: cleanTitle, exact: true }).count(), 0);
+    assert.equal(await report.getByRole("button", { name: archivedTitle, exact: true }).count(), 0);
+    assert.ok(!(await report.innerText()).includes(fixturePassword));
+    await scan(page, "credential health report");
+
+    await activate(page, report.getByRole("button", { name: firstTitle, exact: true }));
+    await page.getByRole("heading", { name: firstTitle, exact: true }).waitFor();
+    assert.equal(await page.locator("#protected-fields").isVisible(), false);
+    await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
+    assert.equal(await page.getByLabel("Password expires on (optional)").inputValue(), "2025-01-01");
+    await enterText(page, page.locator("#item-field-password"), randomBytes(24).toString("base64url"));
+    await activate(page, page.getByRole("button", { name: "Save item" }));
+    await page.getByRole("heading", { name: firstTitle, exact: true }).waitFor();
+    assert.equal(await report.getByRole("button").count(), 0);
+    await activate(page, scanButton);
+    await first.getByText(/expiry date has passed/).waitFor();
+    assert.equal(await report.getByText(/Reused password/).count(), 0);
+
+    const itemList = "**/v1/vault/*/items";
+    let resume;
+    const pending = new Promise(resolve => { resume = resolve; });
+    await page.route(itemList, async route => {
+      await pending;
+      await route.continue();
+    });
+    const scanRequest = page.waitForRequest(request => /\/v1\/vault\/[\w-]+\/items$/.test(request.url()));
+    await activate(page, scanButton);
+    await scanRequest;
+    try {
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#locked").isVisible(), true);
+      assert.equal(await report.getByRole("button", { includeHidden: true }).count(), 0);
+      assert.equal(await catalogInput.inputValue(), "");
+    } finally {
+      resume();
+    }
+    await page.unrouteAll({ behavior: "wait" });
+    assert.equal(await page.locator("#health-summary").textContent(), "");
+  } finally {
+    await browser.close();
+  }
+}
+
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -790,6 +907,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
           recoveryScope: { kind: "household", id: "home", role: "member" } },
         { subject: "household-organizer", tenant: "synthetic-household",
           recoveryScope: { kind: "household", id: "home", role: "approver" } },
+        { subject: "health-owner", tenant: "synthetic-health" },
         { subject: "travel-member", tenant: "synthetic-travel",
           managedTravel: { organization: "team", role: "member" } },
         { subject: "travel-administrator", tenant: "synthetic-travel",
@@ -815,6 +933,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyEmergencyRecovery(page, next);
     await verifyScopedRecovery(issuer, now);
     await verifyTravel(issuer, now);
+    await verifyCredentialHealth(issuer, now);
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

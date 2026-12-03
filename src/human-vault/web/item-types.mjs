@@ -1,5 +1,11 @@
 import { totpAlgorithms, totpDigits } from "./totp.mjs";
 
+export function isCalendarDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value;
+}
+
 export const itemTypes = {
   login: {
     label: "Login",
@@ -7,6 +13,8 @@ export const itemTypes = {
     visible: [
       { name: "username", label: "Username", limit: 240 },
       { name: "website", label: "Website", limit: 500 },
+      { name: "passwordExpiresOn", label: "Password expires on (optional)", limit: 10,
+        control: "date", optional: true, searchable: false, validate: isCalendarDate },
     ],
     protected: [
       { name: "password", label: "Password", limit: 400, control: "password", required: true },

@@ -243,16 +243,20 @@ function definition(type) {
 }
 
 function checkFields(values, fields) {
-  if (!values || typeof values !== "object" || Object.keys(values).length !== fields.length) {
-    throw new TypeError("Invalid item fields");
-  }
-  for (const { name, limit, required, control, pattern } of fields) {
+  if (!values || typeof values !== "object") throw new TypeError("Invalid item fields");
+  let count = 0;
+  for (const { name, limit, required, control, pattern, optional, validate } of fields) {
+    const present = Object.hasOwn(values, name);
+    if (!present && optional) continue;
     const value = values[name];
-    if (!Object.hasOwn(values, name) || typeof value !== "string" || value.length > limit ||
-        (required && !value) || (pattern && value && !pattern.test(value)) || (control === "date" && value && !/^\d{4}-\d{2}-\d{2}$/.test(value))) {
+    if (!present || typeof value !== "string" || value.length > limit ||
+        (required && !value) || (pattern && value && !pattern.test(value)) ||
+        (value && control === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) || (value && validate && !validate(value))) {
       throw new TypeError("Invalid item field");
     }
+    count++;
   }
+  if (Object.keys(values).length !== count) throw new TypeError("Invalid item fields");
 }
 
 function checkSummary({ type, title, tags = [], favorite = false, ...visible }) {
@@ -265,7 +269,7 @@ export async function sealItem(key, vault, item, version, { summary, secret }) {
   checkSummary(summary);
   checkFields(secret, definition(summary.type).protected);
   if (summary.type === "one-time-code") validateTotpSetup(secret);
-  if (summary.type === "login" && !summary.tags?.length && !summary.favorite) {
+  if (summary.type === "login" && !summary.tags?.length && !summary.favorite && !summary.passwordExpiresOn) {
     return sealLogin(key, vault, item, version, { ...summary, ...secret });
   }
   return {
