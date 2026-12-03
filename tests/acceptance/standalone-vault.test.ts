@@ -42,8 +42,8 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   prepareVaultRotation: (vault: string, key: VaultKey, current: string, next: string) => Promise<Rotation>;
   prepareRecoveryKit: (vault: string, key: VaultKey, passphrase: string) => Promise<{ code: string; request: object }>;
   prepareRecoveryKitRetirement: (vault: string, stored: VaultKey, key: webcrypto.CryptoKey) => Promise<object>;
-  prepareVaultRecovery: (vault: string, key: VaultKey, code: string, next: string) => Promise<
-    Omit<Rotation, "signature"> & { vault: string; kitSignature: string; vaultSignature: string }>;
+  prepareVaultRecovery: (vault: string, key: VaultKey, code: string, next: string, approval?: string) => Promise<
+    Omit<Rotation, "signature"> & { vault: string; kitSignature: string; vaultSignature: string; approval?: string }>;
   sealCollections: (key: webcrypto.CryptoKey, vault: string, version: number, saved: Collection[]) => Promise<Envelope>;
   openCollections: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<Collection[]>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
@@ -90,7 +90,13 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     dbPath: path, tls, origin, oidc: issuer, jwks: identities.operatorJwks,
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     accounts: [{ subject: owner, tenant: "tenant-a" }, { subject: "another-owner", tenant: "tenant-a" },
-      { subject: "foreign-owner", tenant: "tenant-b" }, { subject: "recovery-owner", tenant: "tenant-b" }],
+      { subject: "foreign-owner", tenant: "tenant-b" }, { subject: "recovery-owner", tenant: "tenant-b" },
+      { subject: "family-owner", tenant: "tenant-a", recoveryScope: { kind: "household", id: "home", role: "member" } },
+      { subject: "family-organizer", tenant: "tenant-a", recoveryScope: { kind: "household", id: "home", role: "approver" } },
+      { subject: "other-household", tenant: "tenant-a", recoveryScope: { kind: "household", id: "other", role: "approver" } },
+      { subject: "other-tenant", tenant: "tenant-b", recoveryScope: { kind: "household", id: "home", role: "approver" } },
+      { subject: "org-owner", tenant: "tenant-a", recoveryScope: { kind: "organization", id: "home", role: "member" } },
+      { subject: "org-admin", tenant: "tenant-a", recoveryScope: { kind: "organization", id: "home", role: "approver" } }],
   });
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
@@ -564,6 +570,36 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       storage.close();
     }
   });
+  await t.test("household and organization recovery requires a separate approver in the exact scope", async () => {
+    const family = await signIn("family-owner");
+    const familyOrganizer = await signIn("family-organizer");
+    const otherHousehold = await signIn("other-household");
+    const otherTenant = await signIn("other-tenant");
+    const organization = await signIn("org-owner");
+    const orgAdmin = await signIn("org-admin");
+    const householdRequest = await verifyManagedRecovery("family-owner", family, familyOrganizer,
+      [family, otherHousehold, otherTenant, orgAdmin]);
+    const orgRequest = await verifyManagedRecovery("org-owner", organization, orgAdmin, [organization, familyOrganizer]);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const audit = db.prepare(`
+        SELECT actor, action, owner, scope_kind AS kind FROM vault_recovery_audit WHERE recovery_request = ? ORDER BY rowid
+      `);
+      for (const [request, owner, approver, kind] of [
+        [householdRequest, "family-owner", "family-organizer", "household"],
+        [orgRequest, "org-owner", "org-admin", "organization"],
+      ] as const) {
+        assert.deepEqual(audit.all(request).map(row => ({ ...row })), [
+          { actor: owner, action: "requested", owner, kind },
+          { actor: approver, action: "approved", owner, kind },
+          { actor: owner, action: "material_released", owner, kind },
+          { actor: owner, action: "completed", owner, kind },
+        ]);
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
 
 
@@ -693,6 +729,86 @@ async function verifyRecoveryApi(initial: VaultClient, replacement: VaultClient,
   assert.deepEqual(revisions.map(row => row.envelope), [envelope]);
   assert.ok(await openPassword(reopened, vault, item, revisions[0]!) === itemPassword);
   return [first.code, second.code];
+}
+
+async function verifyManagedRecovery(subject: string, owner: VaultClient, approver: VaultClient, refused: VaultClient[]) {
+  const vault = randomUUID();
+  const item = randomUUID();
+  const vaultPath = "/v1/vault";
+  const itemPath = vaultPath + "/" + vault + "/items/" + item;
+  const route = "/v1/recovery-requests";
+  const completion = "/v1/vault/recover";
+  const original = randomBytes(24).toString("base64url");
+  const next = randomBytes(24).toString("base64url");
+  const { key, ...wrap } = await createKey(vault, original);
+  const rotation = await enrollVaultRotation(key, vault);
+  assert.equal((await owner.write(vaultPath, "PUT", { id: vault, ...wrap, rotation })).status, 201);
+  const { key: created } = await (await owner.get(vaultPath)).json() as { key: VaultKey };
+  const { code, request: kit } = await prepareRecoveryKit(vault, created, original);
+  const itemPassword = randomBytes(24).toString("base64url");
+  const envelope = await sealLogin(key, vault, item, 1, { title: "Managed recovery", username: "", website: "", password: itemPassword });
+  assert.equal((await owner.write(itemPath, "PUT", { expectedVersion: 0, envelope })).status, 201);
+  const activated = await owner.write(vaultPath + "/recovery-kit", "PUT", kit);
+  assert.equal(activated.status, 200);
+  const enabled = await activated.json() as { key: VaultKey; recoveryKitActive: boolean };
+  assert.equal(enabled.recoveryKitActive, true);
+  assert.equal(enabled.key.recovery, undefined);
+  const knownPassphrase = randomBytes(24).toString("base64url");
+  const normalRotation = await prepareVaultRotation(vault, enabled.key, original, knownPassphrase);
+  const rotated = await owner.write(vaultPath + "/" + vault + "/key", "PUT", normalRotation);
+  assert.equal(rotated.status, 200);
+  const redacted = await rotated.json() as { key: VaultKey; recoveryKitActive: boolean };
+  assert.equal(redacted.recoveryKitActive, true);
+  assert.equal(redacted.key.recovery, undefined);
+  assert.deepEqual(await (await owner.get(vaultPath)).json(), { id: vault, ...redacted });
+  assert.equal((await owner.write(route, "POST", {}, "https://wrong.invalid")).status, 403);
+  const submitted = await owner.write(route, "POST", {});
+  assert.equal(submitted.status, 200);
+  const request = await submitted.json() as { id: string; state: string };
+  assert.equal(request.state, "pending");
+  assert.deepEqual(await (await owner.write(route, "POST", {})).json(), request);
+  const materials = route + "/material";
+  const requested = { id: request.id };
+  assert.equal((await owner.write(materials, "POST", requested)).status, 403);
+
+  for (const actor of refused) {
+    const queue = await (await actor.get(route)).json() as { pending: unknown[] };
+    assert.deepEqual(queue.pending, []);
+    assert.equal((await actor.write(route + "/approve", "POST", { id: request.id })).status, 403);
+  }
+  const visible = await (await approver.get(route)).json() as { pending: Array<{ id: string; subject: string }> };
+  assert.equal(visible.pending.length, 1);
+  assert.equal(visible.pending[0]?.subject, subject);
+  assert.equal(visible.pending[0]?.id, request.id);
+  assert.equal(JSON.stringify(visible).includes(code), false);
+  assert.equal((await approver.get(itemPath)).status, 403);
+  assert.equal((await approver.write(route + "/approve", "POST", { id: request.id }, "https://wrong.invalid")).status, 403);
+  assert.equal((await approver.write(route + "/approve", "POST", { id: request.id })).status, 200);
+  assert.equal((await approver.write(route + "/approve", "POST", { id: request.id })).status, 200);
+  assert.equal((await approver.write(materials, "POST", requested)).status, 403);
+  assert.equal((await owner.write(materials, "POST", requested, "https://wrong.invalid")).status, 403);
+  const released = await owner.write(materials, "POST", requested);
+  assert.equal(released.status, 200);
+  assert.equal(released.headers.get("Cache-Control"), "no-store");
+  const { key: enrolled } = await released.json() as { key: VaultKey };
+  const withoutApproval = await prepareVaultRecovery(vault, enrolled, code, next);
+  assert.equal((await owner.write(completion, "POST", withoutApproval)).status, 403);
+  const withApproval = await prepareVaultRecovery(vault, enrolled, code, next, request.id);
+  assert.equal((await approver.write(completion, "POST", withApproval)).status, 403);
+  assert.equal((await owner.write(completion, "POST", { ...withoutApproval, approval: request.id })).status, 403);
+  const recovered = await owner.write(completion, "POST", withApproval);
+  assert.equal(recovered.status, 200);
+  assert.equal((await owner.write(completion, "POST", withApproval)).status, 409);
+  const ownerStatus = await (await owner.get(route)).json() as { own: unknown };
+  assert.equal(ownerStatus.own, null);
+  assert.equal((await owner.write(materials, "POST", requested)).status, 403);
+  const { key: saved, recoveryKitActive } = await recovered.json() as { key: VaultKey; recoveryKitActive: boolean };
+  assert.equal(recoveryKitActive, false);
+  assert.equal(saved.recovery, undefined);
+  const reopened = await unlockKey(vault, saved, next);
+  const revisions = await (await owner.get(itemPath)).json() as Revision[];
+  assert.ok(await openPassword(reopened, vault, item, revisions[0]!) === itemPassword);
+  return request.id;
 }
 
 function fixtureKeyParameters(vault: string, iv: Buffer) {

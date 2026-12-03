@@ -15,7 +15,8 @@ export function verifyKitUpdate(vault: string, generation: number, kit: Recovery
 }
 
 export function verifyRecovery(vault: string, generation: number, next: VaultKeyWrap, kit: RecoveryKit,
-  rotation: RotationVerifier, kitSignature: string, vaultSignature: string): boolean {
+  rotation: RotationVerifier, kitSignature: string, vaultSignature: string, approval?: string): boolean {
   const payload = ["openpass-vault-recovery-complete-v1", vault, generation, next.salt, next.wrapped.iv, next.wrapped.data];
+  if (approval !== undefined) payload.push(approval);
   return verifyVaultSignature(payload, kit, kitSignature) && verifyVaultSignature(payload, rotation, vaultSignature);
 }

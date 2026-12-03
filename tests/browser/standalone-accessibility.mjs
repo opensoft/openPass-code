@@ -466,6 +466,10 @@ async function verifyIdleLockAndSignOut(context, page, value) {
 async function activateEmergencyKit(page, passphrase) {
   await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
   await unlock(page, false, passphrase);
+  return saveEmergencyKit(page, passphrase);
+}
+
+async function saveEmergencyKit(page, passphrase) {
   await activate(page, page.getByText("Emergency kit", { exact: true }));
   await enterText(page, page.locator("#kit-passphrase"), passphrase);
   await activate(page, page.getByRole("button", { name: "Prepare emergency kit" }));
@@ -531,6 +535,58 @@ async function verifyEmergencyRecovery(page, passphrase) {
   }
 }
 
+async function verifyScopedRecovery(issuer, now) {
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const original = randomBytes(24).toString("base64url");
+  const next = randomBytes(24).toString("base64url");
+  const item = "Household vault item";
+  async function signIn(subject) {
+    issuer.setClaims({ sub: subject, acr: providerAcr, auth_time: now, exp: now + 1200 });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(origin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await page.locator("#unlock").waitFor();
+    return page;
+  }
+  try {
+    const member = await signIn("household-member");
+    await unlock(member, true, original);
+    await activate(member, member.getByRole("button", { name: "New item" }));
+    await enterText(member, member.locator("#title"), item);
+    await enterText(member, member.locator("#item-field-password"), password);
+    await activate(member, member.getByRole("button", { name: "Save item" }));
+    await member.getByRole("heading", { name: item, exact: true }).waitFor();
+    const code = await saveEmergencyKit(member, original);
+
+    const replacement = await signIn("household-member");
+    await activate(replacement, replacement.getByText("Forgot your vault passphrase?", { exact: true }));
+    assert.equal(await replacement.locator("#recovery-form").isVisible(), false);
+    await activate(replacement, replacement.getByRole("button", { name: "Request recovery approval" }));
+    await replacement.getByText("Waiting for recovery approval.", { exact: true }).waitFor();
+    await scan(replacement, "pending household recovery");
+    assert.equal(await replacement.locator("#recovery-form").isVisible(), false);
+
+    const organizer = await signIn("household-organizer");
+    await activate(organizer, organizer.getByText("Recovery approvals", { exact: true }));
+    await scan(organizer, "household recovery approvals");
+    await activate(organizer, organizer.getByRole("button", { name: "Approve recovery for household-member" }));
+    await organizer.getByText("Recovery approved.", { exact: true }).waitFor();
+    await organizer.getByText("No pending requests in your recovery group.").waitFor();
+
+    await activate(replacement, replacement.getByRole("button", { name: "Check recovery status" }));
+    await replacement.getByText("Recovery approved. Use your emergency kit below.", { exact: true }).waitFor();
+    await submitRecovery(replacement, code, next);
+    await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+    await unlock(replacement, false, next);
+    await replacement.getByRole("button", { name: item, exact: true }).waitFor();
+    assert.equal(await member.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 401);
+  } finally {
+    await browser.close();
+  }
+}
+
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -549,7 +605,11 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     vault = createVaultServer({
       dbPath: join(directory, "vault.sqlite"), tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-      accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" }],
+      accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" },
+        { subject: "household-member", tenant: "synthetic-household",
+          recoveryScope: { kind: "household", id: "home", role: "member" } },
+        { subject: "household-organizer", tenant: "synthetic-household",
+          recoveryScope: { kind: "household", id: "home", role: "approver" } }],
     });
     vault.listen(8443, "127.0.0.1");
     await once(vault, "listening");
@@ -569,6 +629,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyTrustedBrowsers(context, next);
     await verifyIdleLockAndSignOut(context, page, next);
     await verifyEmergencyRecovery(page, next);
+    await verifyScopedRecovery(issuer, now);
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

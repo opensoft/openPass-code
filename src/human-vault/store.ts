@@ -3,6 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import { verifyKitUpdate, verifyRecovery } from "./recovery.ts";
 import type { RecoveryKit } from "./recovery.ts";
+import { initializeRecoveryRequests, recoveryRequests } from "./recovery-requests.ts";
+import type { RecoveryPolicy } from "./recovery-scope.ts";
 import { verifyRotation } from "./rotation.ts";
 import type { RotationVerifier } from "./rotation.ts";
 
@@ -56,8 +58,9 @@ function deviceProofHash(proof: string) {
 // A tombstone at the normal limit still has one reserved restoration revision.
 export const maxItemVersion = normalRevisionLimit + 1;
 
-export function openHumanVault(path: string, clock: () => number = Date.now) {
+export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined) {
   const db = new DatabaseSync(path);
+  let requests: ReturnType<typeof recoveryRequests>;
   try {
     db.exec(`
       PRAGMA journal_mode = WAL;
@@ -96,6 +99,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
       ) STRICT;
     `);
     initializeTrash();
+    initializeRecoveryRequests(db);
+    requests = recoveryRequests(db, clock, policy);
   } catch (error) {
     db.close();
     throw error;
@@ -223,15 +228,40 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
     });
   }
 
+  function recoveryStatus(actor: Actor) {
+    return requests.status(actor, getVault(actor));
+  }
+
+  function submitRecoveryRequest(actor: Actor, operation: string) {
+    return atomic(() => requests.submit(actor, getVault(actor), operation));
+  }
+
+  function approveRecoveryRequest(actor: Actor, id: string, operation: string) {
+    return atomic(() => requests.approve(actor, id, operation));
+  }
+
+  function recoveryMaterial(actor: Actor, approval: string, operation: string) {
+    return atomic(() => {
+      const vault = getVault(actor);
+      if (!vault?.key.rotation || !vault.key.recovery) throw new Problem(403);
+      const authorized = requests.authorize(actor, vault, approval);
+      if (!authorized) throw new Problem(403);
+      requests.recordRelease(actor, authorized, operation);
+      return { id: vault.id, key: { rotation: vault.key.rotation, recovery: vault.key.recovery } };
+    });
+  }
+
   function completeRecovery(actor: Actor, vault: string, expected: number, next: VaultKeyWrap,
-    kitSignature: string, vaultSignature: string, request: string): VaultKey {
+    kitSignature: string, vaultSignature: string, request: string, approval?: string): VaultKey {
     return atomic(() => {
       const { key, rotation } = currentKeyForUpdate(actor, vault, expected);
-      if (!key.recovery || !verifyRecovery(vault, expected, next, key.recovery, rotation, kitSignature, vaultSignature)) {
+      const authorized = requests.authorize(actor, { id: vault, key }, approval);
+      if (!key.recovery || !verifyRecovery(vault, expected, next, key.recovery, rotation, kitSignature, vaultSignature, approval)) {
         throw new Problem(403);
       }
       const saved = saveKeyUpdate(vault, next, rotation, null);
       db.prepare("DELETE FROM offline_devices WHERE vault = ?").run(vault);
+      if (authorized) requests.consume(actor, authorized, request);
       audit(actor, request, "recover_vault", 200, null);
       return saved;
     });
@@ -445,6 +475,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now) {
   return {
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice,
-    updateRecoveryKit, completeRecovery, audit, close: () => db.close(),
+    updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
+    audit, close: () => db.close(),
   };
 }

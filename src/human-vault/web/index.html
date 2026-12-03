@@ -21,6 +21,12 @@
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
     <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a></section>
+    <details id="review-recovery" hidden>
+      <summary>Recovery approvals</summary>
+      <p id="review-recovery-empty">No pending requests in your recovery group.</p>
+      <ul id="review-recovery-list"></ul>
+      <button id="refresh-recovery-requests" type="button">Refresh recovery requests</button>
+    </details>
     <section id="locked" hidden>
       <h1 id="unlock-heading">Unlock your vault</h1>
       <p id="unlock-help"></p>
@@ -32,6 +38,11 @@
       <details id="passphrase-help" hidden>
         <summary>Forgot your vault passphrase?</summary>
         <p id="no-recovery-kit">Vault recovery requires an emergency kit you activated before losing the passphrase.</p>
+        <div id="managed-recovery" hidden>
+          <p id="managed-recovery-status" role="status"></p>
+          <button id="request-recovery" type="button">Request recovery approval</button>
+          <button id="refresh-recovery-status" type="button">Check recovery status</button>
+        </div>
         <form id="recovery-form" aria-describedby="recovery-help" hidden>
           <p id="recovery-help">Enter the code from your emergency kit and choose a new vault passphrase of at least 16 characters. Recovery uses up the kit, signs out other openPass sessions, and revokes their trusted-browser access.</p>
           <label>Emergency kit code<input id="recovery-code" type="password" maxlength="80" autocomplete="off" required></label>
