@@ -1,0 +1,396 @@
+import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
+import { createVaultAutoLock } from "./vault-lock.mjs";
+
+const byId = id => document.getElementById(id);
+const status = text => { byId("status").textContent = text; };
+const basePath = "/v1/shared-vaults";
+const vaultPath = id => basePath + "/" + encodeURIComponent(id);
+const accessChanges = new BroadcastChannel("openpass-offline-vault");
+const recheckMs = 15_000;
+const canEdit = role => role === "owner" || role === "editor";
+
+let session;
+let view;
+let selected;
+let editing;
+let busy = false;
+let epoch = 0;
+let expiryTimer;
+let accessTimer;
+const autoLock = createVaultAutoLock(() => lockWithMessage("Shared vault locked after inactivity."));
+
+class RequestError extends Error {
+  constructor(code) {
+    super("Shared vault request failed");
+    this.code = code;
+  }
+}
+
+async function api(path, method = "GET", payload) {
+  const headers = payload === undefined ? {} : { "Content-Type": "application/json" };
+  if (method !== "GET") headers["X-CSRF-Token"] = session?.csrf;
+  const response = await fetch(path, { method, headers, cache: "no-store", redirect: "error",
+    signal: AbortSignal.timeout(5000), body: payload === undefined ? undefined : JSON.stringify(payload) });
+  if (!response.ok) throw new RequestError(response.status);
+  return response.json();
+}
+
+function redact() {
+  byId("secret").hidden = true;
+  byId("revealed").textContent = "";
+  byId("reveal").setAttribute("aria-expanded", "false");
+  byId("reveal").textContent = "Reveal password";
+}
+
+function closeEditor() {
+  editing = undefined;
+  byId("item-form").reset();
+  byId("item-form").hidden = true;
+}
+
+function lock() {
+  epoch++;
+  autoLock.stop();
+  clearInterval(accessTimer);
+  view = undefined;
+  selected = undefined;
+  closeEditor();
+  redact();
+  byId("items").replaceChildren();
+  byId("members").replaceChildren();
+  byId("member-form").reset();
+  byId("membership").open = false;
+  byId("detail").hidden = true;
+  for (const id of ["item-title", "username", "website", "vault-title"]) byId(id).textContent = "";
+  byId("unlock-form").reset();
+  byId("create-form").reset();
+  byId("create").disabled = true;
+  byId("creation").open = false;
+  byId("unlocked").hidden = true;
+  byId("locked").hidden = !session;
+  byId("lock").hidden = true;
+}
+
+function lockWithMessage(message) {
+  const previous = view?.id;
+  lock();
+  if (previous) byId("vault").value = previous;
+  if (session) byId("vault").focus();
+  status(message);
+}
+
+function signedOut(message) {
+  session = undefined;
+  clearTimeout(expiryTimer);
+  lock();
+  byId("vault").replaceChildren();
+  byId("sign-out").hidden = true;
+  byId("sign-in").hidden = false;
+  status(message);
+}
+
+function handleFailure(error, fallback) {
+  if (error instanceof RequestError && error.code === 401) {
+    signedOut("Your session ended. Sign in again.");
+  } else if (error instanceof RequestError && [403, 423].includes(error.code)) {
+    lockWithMessage("This shared vault action was denied. Refresh the vault list to check your access.");
+  } else if (error instanceof RequestError && error.code === 409) {
+    status("The record changed or the request exceeded a vault limit. Refresh to check its current state.");
+  } else {
+    status(fallback);
+  }
+}
+
+function run(operation, failure) {
+  return async event => {
+    event?.preventDefault();
+    if (!session || busy || !autoLock.check()) return;
+    const started = epoch;
+    const active = () => started === epoch && autoLock.check();
+    busy = true;
+    status("");
+    try {
+      await operation(active);
+    } catch (error) {
+      if (active()) handleFailure(error, failure);
+    } finally {
+      busy = false;
+    }
+  };
+}
+
+const vaultLabel = ({ id, role }) => "Shared vault " + id.slice(-8) + " · " + role;
+
+async function refreshVaults(active, preferred = byId("vault").value) {
+  const vaults = await api(basePath);
+  if (!active()) return;
+  const picker = byId("vault");
+  picker.replaceChildren(...vaults.map(vault => new Option(vaultLabel(vault), vault.id)));
+  if (vaults.some(vault => vault.id === preferred)) picker.value = preferred;
+  byId("open").disabled = !vaults.length;
+  byId("unlock-code").disabled = !vaults.length;
+  if (!vaults.length) status("No shared vaults are assigned to this account.");
+}
+
+function renderRole(role) {
+  view.role = role;
+  byId("vault-title").textContent = vaultLabel(view);
+  byId("membership").hidden = role !== "owner";
+  if (role !== "owner") {
+    byId("member-form").reset();
+    byId("members").replaceChildren();
+  }
+  byId("new-login").hidden = !canEdit(role);
+  byId("edit").hidden = !canEdit(role);
+  if (!canEdit(role)) closeEditor();
+}
+
+async function recheck(current) {
+  let latest;
+  try {
+    latest = await api(vaultPath(current.id));
+  } catch (error) {
+    if (view === current) {
+      if (error instanceof RequestError && error.code === 401) signedOut("Your session ended. Sign in again.");
+      else lockWithMessage("Shared vault locked because access could not be confirmed.");
+    }
+    return false;
+  }
+  if (view !== current || !autoLock.check()) return false;
+  if (current.role !== latest.role) renderRole(latest.role);
+  return true;
+}
+
+function observeAccess() {
+  if (!busy && view) void recheck(view);
+}
+
+async function loadItems(current, active) {
+  const rows = await api(vaultPath(current.id) + "/items");
+  if (!active()) return;
+  return Promise.all(rows.map(async row => ({
+    ...row, summary: await openItemSummary(current.key, current.id, row.id, row),
+  })));
+}
+
+function selectItem(item) {
+  selected = item;
+  closeEditor();
+  redact();
+  byId("detail").hidden = false;
+  byId("item-title").textContent = item.summary.title;
+  byId("username").textContent = item.summary.username;
+  byId("website").textContent = item.summary.website;
+  byId("item-title").focus();
+}
+
+function paintItems(items) {
+  selected = undefined;
+  closeEditor();
+  redact();
+  byId("detail").hidden = true;
+  byId("item-title").textContent = "";
+  byId("username").textContent = "";
+  byId("website").textContent = "";
+  byId("items").replaceChildren(...items.map(item => {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = item.summary.title;
+    button.onclick = () => {
+      if (!busy && view && autoLock.check()) selectItem(item);
+    };
+    row.append(button);
+    return row;
+  }));
+}
+
+async function loadMembers(current, active) {
+  const members = await api(vaultPath(current.id) + "/members");
+  if (!active()) return;
+  byId("members").replaceChildren(...members.map(({ subject, role }) => {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Remove " + subject;
+    button.onclick = run(async comesBack => {
+      if (!confirm("Remove this account's online access to this shared vault?")) return;
+      await setMember(current, subject, null, comesBack);
+    }, "Could not remove this member.");
+    row.append(subject + " · " + role + " ", button);
+    return row;
+  }));
+}
+
+async function setMember(current, subject, role, active) {
+  if (!await recheck(current) || !active() || current.role !== "owner") return;
+  await api(vaultPath(current.id) + "/members", "PUT", { subject, role });
+  if (!active()) return;
+  byId("member-form").reset();
+  await loadMembers(current, active);
+  if (active()) status(role === null ? "Member access removed." : "Member role saved.");
+}
+
+byId("refresh").onclick = run(async active => refreshVaults(active), "Could not refresh the vault list.");
+
+byId("generate").onclick = () => {
+  if (!session || session.sharedGuest || busy) return;
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  byId("new-code").value = btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=$/, "");
+  bytes.fill(0);
+  byId("new-code").focus();
+  byId("new-code").select();
+  byId("create").disabled = false;
+  autoLock.start();
+};
+
+byId("create-form").onsubmit = run(async active => {
+  const code = byId("new-code").value;
+  if (session.sharedGuest || !code) return;
+  const id = crypto.randomUUID();
+  const { salt, wrapped } = await createKey(id, code);
+  if (!active()) return;
+  await api(vaultPath(id), "PUT", { salt, wrapped });
+  if (!active()) return;
+  await refreshVaults(active, id);
+  if (!active()) return;
+  byId("create-form").reset();
+  byId("create").disabled = true;
+  byId("creation").open = false;
+  autoLock.stop();
+  byId("unlock-code").focus();
+  status("Shared vault created. Enter its unlock code to open it.");
+}, "Could not create the shared vault.");
+
+byId("unlock-form").onsubmit = run(async active => {
+  const id = byId("vault").value;
+  const code = byId("unlock-code").value.trim();
+  byId("unlock-code").value = "";
+  if (!id || !code) return;
+  const current = await api(vaultPath(id));
+  if (!active()) return;
+  try {
+    current.key = await unlockKey(id, current.key, code);
+  } catch {
+    if (active()) status("Could not unlock the shared vault. Check its unlock code.");
+    return;
+  }
+  if (!active()) return;
+  const items = await loadItems(current, active);
+  if (!active()) return;
+  if (current.role === "owner") await loadMembers(current, active);
+  if (!active()) return;
+  view = current;
+  renderRole(current.role);
+  paintItems(items);
+  byId("locked").hidden = true;
+  byId("unlocked").hidden = false;
+  byId("lock").hidden = false;
+  autoLock.start();
+  accessTimer = setInterval(observeAccess, recheckMs);
+  byId("vault-title").focus();
+}, "Could not open this shared vault.");
+
+byId("refresh-items").onclick = run(async active => {
+  if (!view) return;
+  const current = view;
+  if (!await recheck(current) || !active()) return;
+  const items = await loadItems(current, active);
+  if (active()) paintItems(items);
+}, "Could not refresh shared logins.");
+
+byId("reveal").onclick = run(async active => {
+  if (!byId("secret").hidden) return redact();
+  const current = view;
+  const item = selected;
+  if (!current || !item || !await recheck(current) || !active()) return;
+  const { password } = await openItemSecret(current.key, current.id, item.id, item, "login");
+  if (!active()) return;
+  byId("revealed").textContent = password;
+  byId("secret").hidden = false;
+  byId("reveal").setAttribute("aria-expanded", "true");
+  byId("reveal").textContent = "Hide password";
+}, "Could not reveal this password.");
+
+function openEditor(item) {
+  if (!view || busy || !canEdit(view.role) || !autoLock.check()) return;
+  redact();
+  closeEditor();
+  byId("detail").hidden = true;
+  editing = item;
+  byId("title").value = item?.summary.title ?? "";
+  byId("input-username").value = item?.summary.username ?? "";
+  byId("input-website").value = item?.summary.website ?? "";
+  byId("password").required = !item;
+  byId("password").placeholder = item ? "Leave blank to keep current password" : "";
+  byId("item-form").hidden = false;
+  byId("title").focus();
+}
+
+byId("new-login").onclick = () => openEditor();
+byId("edit").onclick = () => openEditor(selected);
+byId("cancel").onclick = () => {
+  if (busy) return;
+  closeEditor();
+  if (selected) selectItem(selected);
+  else byId("new-login").focus();
+};
+
+byId("item-form").onsubmit = run(async active => {
+  const current = view;
+  const item = editing;
+  if (!current || !await recheck(current) || !active() || !canEdit(current.role)) return;
+  const title = byId("title").value.trim();
+  if (!title) return status("Enter a title for the shared login.");
+  const id = item?.id ?? crypto.randomUUID();
+  const expectedVersion = item?.version ?? 0;
+  const replacement = byId("password").value;
+  const secret = replacement ? { password: replacement } : item
+    ? await openItemSecret(current.key, current.id, id, item, "login") : null;
+  if (!active() || !secret) return;
+  const summary = { type: "login", title, username: byId("input-username").value.trim(), website: byId("input-website").value.trim() };
+  const envelope = await sealItem(current.key, current.id, id, expectedVersion + 1, { summary, secret });
+  if (!active()) return;
+  await api(vaultPath(current.id) + "/items/" + id, "PUT", { expectedVersion, envelope });
+  if (!active()) return;
+  const items = await loadItems(current, active);
+  if (active()) {
+    paintItems(items);
+    status("Shared login saved.");
+  }
+}, "Could not save the shared login.");
+
+byId("member-form").onsubmit = run(async active => {
+  if (!view) return;
+  const subject = byId("member-subject").value.trim();
+  if (!subject) return status("Enter the configured account subject.");
+  await setMember(view, subject, byId("member-role").value, active);
+}, "Could not update this member.");
+
+byId("lock").onclick = () => lockWithMessage("Shared vault locked.");
+byId("sign-out").onclick = async () => {
+  const request = api("/v1/sign-out", "POST");
+  signedOut("Signed out of openPass.");
+  accessChanges.postMessage("sign-out");
+  await request.catch(() => status("The vault is locked. The server did not confirm sign-out."));
+};
+accessChanges.onmessage = event => {
+  if (event.data === "sign-out") signedOut("Signed out of openPass.");
+};
+window.addEventListener("offline", () => {
+  if (view) lockWithMessage("Shared vault locked while disconnected.");
+});
+window.addEventListener("pagehide", lock);
+try {
+  session = await api("/v1/session");
+  byId("personal").hidden = Boolean(session.sharedGuest);
+  byId("creation").hidden = Boolean(session.sharedGuest);
+  byId("sign-out").hidden = false;
+  expiryTimer = setTimeout(() => signedOut("Your session ended. Sign in again."), Math.max(0, session.expires - Date.now()));
+  lock();
+  await refreshVaults(() => Boolean(session));
+} catch (error) {
+  if (error instanceof RequestError && error.code === 401) signedOut("");
+  else if (session) handleFailure(error, "Could not load shared vaults.");
+  else signedOut("Could not check the current session.");
+}

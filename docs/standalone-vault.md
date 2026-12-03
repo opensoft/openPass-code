@@ -63,6 +63,18 @@ Choose **New item** and an item type. Secure notes store up to 4,000 characters 
 The item view shows a type and title. Select **Reveal protected fields** to read a note or the protected identity or license fields. In the editor, **Edit protected fields** loads saved values for deliberate editing. Changing the title alone preserves the protected values. Use **Version history** to recover a prior version, including after moving an item to trash.
 
 
+## Share a login vault
+
+1. Sign in with a configured account and choose **Shared vaults → Create a shared vault**. Generate the unlock code and keep it in a secure place before creating the vault.
+2. Unlock the new vault with its code and open **Manage members**. Enter a configured OIDC subject from the same tenant and assign **Editor**, **Viewer**, or **Guest**. Share the unlock code with that person through a trusted channel separately from membership setup.
+3. The member signs in as that subject, selects the assigned vault, and unlocks it with the code. Use the eight-character vault reference in the picker to distinguish vaults.
+
+An owner can manage roles, read logins, and save changes. Editors can create and edit logins. Viewers and guests can read and reveal passwords. A dedicated guest account must have `"sharedGuest": true` in the protected account configuration. It can have one active guest membership and opens the Shared vaults screen after sign-in. Existing configured accounts continue as regular accounts when the setting is omitted. The guest can be subject to managed travel as a member and has no personal vault or administrative operations.
+
+Choose **Remove** beside a member to stop their online access. An open shared vault rechecks membership every 15 seconds while idle, as well as before revealing or saving a password. When access can no longer be confirmed, the browser clears the working key and visible values. The protected database audit records the actor, target, role, vault and outcome as applicable. People may retain values or encrypted copies they saved during earlier access. This slice uses one unlock code per vault, so automatic rotation and per-recipient key delivery remain open.
+
+Shared vaults are online and cover current login revisions. Shared item history, organization group membership, scoped links, recovery, offline copies, autofill and native clients remain open. Personal vault workflows continue standalone and passkeys stay in openWallet.
+
 ## Check credential health
 
 Unlock the online vault, open **Credential health**, and select **Scan logins**. The browser checks active login items for short or easily guessed passwords, exact password reuse, and dates that have passed or are coming up within 30 calendar days. To track a known password expiry, set **Password expires on** in the login editor. Earlier logins can still be scanned without a date. Select a finding's item title to review the login, then scan again after making changes.

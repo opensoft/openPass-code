@@ -11,6 +11,7 @@ export interface RecoveryScope {
 export type VaultAccount = Omit<Actor, "issuer"> & {
   recoveryScope?: RecoveryScope;
   managedTravel?: ManagedTravelMembership;
+  sharedGuest?: boolean;
 };
 export type RecoveryPolicy = (actor: Actor) => RecoveryScope | undefined;
 

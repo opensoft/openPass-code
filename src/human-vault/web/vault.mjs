@@ -1349,26 +1349,30 @@ byId("history-button").onclick = run(async active => {
 const pendingCheckout = checkoutRequest();
 try {
   const session = await api("/v1/session");
-  csrf = session.csrf;
-  await refreshTravel();
-  if (!travelClosed) {
-    try {
-      vault = await api("/v1/vault");
-      await recoveryControls.refresh(() => Boolean(csrf)).catch(() => {});
-      configureUnlock();
-    } catch (error) {
-      if (!(error instanceof RequestError && error.statusCode === 423)) throw error;
-      await handleTravelDenial(error);
-      observeTravel();
+  if (session.sharedGuest) {
+    location.replace("/shared/");
+  } else {
+    csrf = session.csrf;
+    await refreshTravel();
+    if (!travelClosed) {
+      try {
+        vault = await api("/v1/vault");
+        await recoveryControls.refresh(() => Boolean(csrf)).catch(() => {});
+        configureUnlock();
+      } catch (error) {
+        if (!(error instanceof RequestError && error.statusCode === 423)) throw error;
+        await handleTravelDenial(error);
+        observeTravel();
+      }
     }
+    lock();
+    travelPoll = setInterval(observeTravel, 30_000);
+    expirationTimer = setTimeout(() => {
+      signedOut();
+      byId("sign-in-link").focus();
+      status("Your session ended. Sign in again to unlock your vault.");
+    }, Math.max(0, session.expires - Date.now()));
   }
-  lock();
-  travelPoll = setInterval(observeTravel, 30_000);
-  expirationTimer = setTimeout(() => {
-    signedOut();
-    byId("sign-in-link").focus();
-    status("Your session ended. Sign in again to unlock your vault.");
-  }, Math.max(0, session.expires - Date.now()));
 } catch (error) {
   const needsSignIn = error instanceof RequestError && error.statusCode === 401;
   signedOut({ preserveCheckout: needsSignIn });

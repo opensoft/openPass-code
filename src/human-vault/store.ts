@@ -9,6 +9,7 @@ import { verifyRotation } from "./rotation.ts";
 import type { RotationVerifier } from "./rotation.ts";
 import { initializeTravel, travelPolicies } from "./travel.ts";
 import type { TravelMembership } from "./travel.ts";
+import { initializeSharedVaults, sharedVaults } from "./shared-vaults.ts";
 
 export interface Actor {
   issuer: string;
@@ -61,10 +62,11 @@ function deviceProofHash(proof: string) {
 export const maxItemVersion = normalRevisionLimit + 1;
 
 export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined,
-  travelMembership: TravelMembership = () => undefined) {
+  travelMembership: TravelMembership = () => undefined, sharedGuest: (actor: Actor) => boolean = () => false) {
   const db = new DatabaseSync(path);
   let requests: ReturnType<typeof recoveryRequests>;
   let travel: ReturnType<typeof travelPolicies>;
+  let shared: ReturnType<typeof sharedVaults>;
   try {
     db.exec(`
       PRAGMA journal_mode = WAL;
@@ -107,6 +109,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     requests = recoveryRequests(db, clock, policy);
     initializeTravel(db);
     travel = travelPolicies(db, clock, travelMembership);
+    initializeSharedVaults(db);
+    shared = sharedVaults(db, clock, sharedGuest, atomic);
   } catch (error) {
     db.close();
     throw error;
@@ -492,6 +496,6 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    audit, close: () => db.close(),
+    shared, audit, close: () => db.close(),
   };
 }
