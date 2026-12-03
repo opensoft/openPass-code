@@ -117,6 +117,25 @@ Use `organization` for a team or business scope. The scope ID may contain lowerc
 
 A request lasts 24 hours. Recovery requires the same key generation and an approver who remains eligible when the owner completes recovery. The service releases the encrypted recovery material only to the owner with a current approval. It records requester, approver, material release, and completion against the same request identifier. Previously copied material follows the limits of the original encrypted vault copy. Approvers see the provider subject for requests in their scope. The role provides no ability to decrypt other members' vaults. This is a development workflow for personal vaults under static group configuration. Directory membership, shared vaults, kit-independent delegated recovery, and native clients remain open.
 
+## Restrict your vault during travel
+
+Sign in and open **Travel settings**, then select **Turn on personal travel**. The vault locks and the browser removes its encrypted offline copy and unsynced local edits. Other supported browser profiles remove their copy when they see the policy. Sync pending edits before enabling travel and connect each profile you need to update.
+
+Choose **Turn off personal travel** after travel. If the organization has also enabled managed travel, vault access returns after the administrator clears that restriction. Unlock online with the existing passphrase, then explicitly enroll a fresh offline copy if needed. The server keeps the encrypted vault and its version history.
+
+For managed travel, an administrator and the selected member must have the same tenant and organization in the protected account configuration. For example:
+
+```json
+"accounts": [
+  { "subject": "member-at-provider", "tenant": "travel-demo",
+    "managedTravel": { "organization": "business", "role": "member" } },
+  { "subject": "administrator-at-provider", "tenant": "travel-demo",
+    "managedTravel": { "organization": "business", "role": "administrator" } }
+]
+```
+
+The administrator chooses the member under **Travel settings**, then **Managed travel**. The role gives no access to the member's vault. Personal travel is available without enrollment in managed travel. The server records the actor and target of each policy change. A disconnected browser can retain its existing offline window until it learns about the new policy. This Chromium development workflow covers one personal vault. Shared vaults, a safe-for-travel list, directory-managed membership, native clients, and extension qualification remain open.
+
 ## Save one-time codes and service recovery codes
 
 Choose **New item**, then **One-time code**. Paste the site's Base32 setup key and use its algorithm, digit count, and time step. The defaults are SHA-1, six digits, and 30 seconds. The editor accepts SHA-256 and SHA-512, eight-digit codes, and intervals from 1 to 300 seconds. The setup key must contain at least 16 Base32 characters. The vault accepts lower-case, grouped, and correctly padded keys.

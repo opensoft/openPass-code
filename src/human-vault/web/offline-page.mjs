@@ -1,9 +1,10 @@
 
 import { openItemSecret, openItemSummary, unlockKey } from "./crypto.mjs";
 import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowMs,
-  readOffline, removeOffline, saveOffline, suspendOfflineUnlock } from "./offline-cache.mjs";
+  purgeTravelCopy, readOffline, removeOffline, saveOffline, suspendOfflineUnlock, travelExcludes } from "./offline-cache.mjs";
 import { checkConnection, checkOfflineDevice, draftVersion, enrollOfflineDevice, listOfflineDevices,
-  OfflineRequestError, readOfflineRows, removeOfflineDevice, sealDraft, synchronizeDrafts } from "./offline-sync.mjs";
+  OfflineRequestError, readOfflineRows, readTravelPolicy, removeOfflineDevice, sealDraft, synchronizeDrafts,
+  TravelAccessError } from "./offline-sync.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 
 const byId = id => document.getElementById(id);
@@ -78,6 +79,37 @@ async function suspendAndLock() {
   }
 }
 
+function travelDenied(error) {
+  return error instanceof OfflineRequestError && error.status === 423;
+}
+
+async function showRestricted(active, known) {
+  byId("offline-unlock").hidden = true;
+  byId("sign-in-link").hidden = true;
+  byId("trusted-browsers").hidden = true;
+  byId("browser-list").replaceChildren();
+  status("This vault is unavailable during travel.");
+  const policy = known ?? await readTravelPolicy();
+  await purgeTravelCopy(policy);
+  const remaining = await readOffline();
+  if (active()) byId("forget").hidden = !remaining;
+}
+
+async function lockForTravel(policy) {
+  lock();
+  const stopped = epoch;
+  const active = () => stopped === epoch;
+  try {
+    if (policy?.restricted || !policy) await showRestricted(active, policy);
+    else {
+      const removed = await purgeTravelCopy(policy);
+      if (active()) startLocked(true, removed ? "The previous offline copy was removed. Enroll again to enable offline access." : "");
+    }
+  } catch {
+    if (active()) status("Vault locked. Offline browser storage could not be checked.");
+  }
+}
+
 function renderDevices(devices, cached, online) {
   const list = byId("browser-list");
   list.replaceChildren();
@@ -105,12 +137,18 @@ async function configureLocked(active, lockMessage) {
   byId("sign-in-link").hidden = true;
   byId("trusted-browsers").hidden = true;
   byId("browser-list").replaceChildren();
-  const cached = await readOffline();
+  let cached = await readOffline();
   if (!active()) return;
   byId("forget").hidden = !cached;
   try {
     const online = await checkConnection();
     if (!active()) return;
+    if (travelExcludes(cached, online?.travel)) {
+      await purgeTravelCopy(online.travel);
+      cached = await readOffline();
+      if (!active()) return;
+      byId("forget").hidden = !cached;
+    }
     if (cached && online && !sameVault(cached.vault, online.vault)) {
       await suspendOffline();
       if (!active()) return;
@@ -147,6 +185,10 @@ async function configureLocked(active, lockMessage) {
       : accessMessage);
   } catch (error) {
     if (!active()) return;
+    if (travelDenied(error)) {
+      await showRestricted(active, error.policy);
+      return;
+    }
     if (cached && signInRequired(error)) await suspendOffline();
     if (!active()) return;
     byId("sign-in-link").hidden = !signInRequired(error);
@@ -181,7 +223,9 @@ function run(operation, failure) {
       await operation(active);
     } catch (error) {
       if (!active()) return;
-      if (error instanceof DeviceRemovedError || signInRequired(error)) {
+      if (travelDenied(error)) {
+        await lockForTravel(error.policy);
+      } else if (error instanceof DeviceRemovedError || signInRequired(error)) {
         await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
       } else {
         status(error instanceof AccessError ? error.message : failure);
@@ -235,13 +279,17 @@ async function checkOpenDevice() {
   try {
     const online = await checkConnection();
     if (!online || opened !== epoch) return;
+    if (travelExcludes(snapshot, online.travel)) {
+      await lockForTravel(online.travel);
+      return;
+    }
     const authorized = sameVault(snapshot.vault, online.vault) &&
       await checkOfflineDevice(snapshot.vault.id, snapshot.device);
     if (!authorized && opened === epoch) await suspendAndLock();
   } catch (error) {
-    if (opened === epoch && signInRequired(error)) {
-      await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
-    }
+    if (opened !== epoch) return;
+    if (travelDenied(error)) await lockForTravel(error.policy);
+    else if (signInRequired(error)) await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
   }
 }
 
@@ -302,7 +350,7 @@ async function onlineSnapshot(cached, online, vaultKey, existingDevice, active) 
   // A closed view must not renew offline access, but the owner can unlock it again when connected.
   const snapshot = {
     vault: { id, key: { salt, wrapped } }, device: { id: device.id, proof: device.proof },
-    checkedAt: active() ? Date.now() : null, rows, drafts: cached?.drafts ?? [],
+    checkedAt: active() ? Date.now() : null, travelGeneration: online.travel.generation, rows, drafts: cached?.drafts ?? [],
   };
   await saveOffline(snapshot);
   return snapshot;
@@ -326,6 +374,7 @@ byId("offline-unlock").onsubmit = run(async active => {
     const cached = await readOffline();
     const online = await checkConnection();
     if (!active()) return;
+    if (travelExcludes(cached, online?.travel)) throw new TravelAccessError(online.travel);
     const vault = online ? online.vault : cached?.vault;
 
     await suspendOutdatedSnapshot(cached, online);
@@ -441,6 +490,7 @@ byId("sync").onclick = run(async active => {
     if (!active()) return;
     requireCurrent(snapshot);
     if (!online) throw new AccessError("Connect to the vault service to sync. Local edits are still stored.");
+    if (travelExcludes(snapshot, online.travel)) throw new TravelAccessError(online.travel);
     if (!sameVault(snapshot.vault, online.vault)) {
       throw new OfflineRequestError(403);
     }
@@ -487,7 +537,14 @@ byId("recover").onclick = run(async active => {
 
 
 changes.onmessage = event => {
-  if (["lock", "rotation", "sign-out"].includes(event.data)) startLocked(!byId("unlocked").hidden);
+  if (event.data?.type === "travel") {
+    const { vaultId, generation } = event.data;
+    if (vaultId && (profile?.vault.id === vaultId || !profile)) {
+      void lockForTravel({ vaultId, generation, restricted: false });
+    }
+  } else if (["lock", "rotation", "sign-out"].includes(event.data)) {
+    startLocked(!byId("unlocked").hidden);
+  }
 };
 window.addEventListener("online", () => startLocked(!byId("unlocked").hidden));
 window.addEventListener("pagehide", lock);

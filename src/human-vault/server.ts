@@ -14,6 +14,7 @@ import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
 import { recoveryScope } from "./recovery-scope.ts";
 import type { VaultAccount } from "./recovery-scope.ts";
+import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
 import { requireVaultAssurance, requiredAcrValues, vaultAuthenticationMaxAgeSeconds } from "./assurance.ts";
 
@@ -58,6 +59,7 @@ const assetTypes = {
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
+  "/assets/travel-controls.mjs": ["travel-controls.mjs", "text/javascript"],
   "/assets/managed-recovery.mjs": ["managed-recovery.mjs", "text/javascript"],
   "/assets/vault-lock.mjs": ["vault-lock.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
@@ -151,8 +153,8 @@ export function createVaultServer(options: VaultServerOptions) {
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
   const clock = options.clock ?? Date.now;
   const sessions = new Map<string, Session>();
-  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope }) =>
-    [subject, { subject, tenant, recoveryScope: recoveryScope(scope) }]));
+  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel }) =>
+    [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel) }]));
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
   const allowedAcr = requiredAcrValues(options.oidc.requiredAcrValues);
   const jwks = createLocalJWKSet(options.jwks);
@@ -187,7 +189,16 @@ export function createVaultServer(options: VaultServerOptions) {
     if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.recoveryScope;
   }
 
-  const db = openHumanVault(options.dbPath, clock, configuredScope);
+  function travelMembership(actor: Actor) {
+    const account = bySubject.get(actor.subject);
+    if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.managedTravel;
+  }
+
+  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership);
+
+  function requireTravelAccess(actor: Actor) {
+    if (db.travelRestricted(actor)) throw new Problem(423);
+  }
 
   function presentVault(actor: Actor, vault: ReturnType<typeof db.getVault>) {
     if (!vault || !configuredScope(actor)) return vault;
@@ -245,10 +256,17 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
 
-  async function readWrite(request: IncomingMessage, access: AuthorizedSession, keys: readonly string[], limit: number,
-    optionalKeys: readonly string[] = []) {
+  async function readAuthenticatedBody(request: IncomingMessage, access: AuthorizedSession,
+    keys: readonly string[], limit: number, optionalKeys: readonly string[] = []) {
     const body = await readObject(request, keys, limit, optionalKeys);
     if (sessions.get(access.id) !== access.session || access.session.expires <= clock()) throw new Problem(401);
+    return body;
+  }
+
+  async function readWrite(request: IncomingMessage, access: AuthorizedSession, keys: readonly string[], limit: number,
+    optionalKeys: readonly string[] = []) {
+    const body = await readAuthenticatedBody(request, access, keys, limit, optionalKeys);
+    requireTravelAccess(access.session.actor);
     return body;
   }
 
@@ -420,6 +438,31 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  async function serveTravel(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    switch (request.method + " " + path) {
+      case "GET /v1/travel":
+        return sendJson(response, 200, db.travelStatus(actor));
+      case "GET /v1/travel/managed":
+        return sendJson(response, 200, db.managedTravelStatus(actor, [...bySubject.keys()]));
+      case "PUT /v1/travel/personal": {
+        audit.action = "set_personal_travel";
+        const { enabled } = await readAuthenticatedBody(request, access, ["enabled"], 64);
+        if (typeof enabled !== "boolean") throw new Problem(400);
+        return sendJson(response, 200, db.setPersonalTravel(actor, enabled, audit.requestId));
+      }
+      case "PUT /v1/travel/managed": {
+        audit.action = "set_managed_travel";
+        const { subject, enabled } = await readAuthenticatedBody(request, access, ["subject", "enabled"], 4096);
+        if (typeof enabled !== "boolean" || typeof subject !== "string" || !bySubject.has(subject)) throw new Problem(403);
+        return sendJson(response, 200, db.setManagedTravel(actor, subject, enabled, audit.requestId));
+      }
+      default:
+        throw new Problem(400);
+    }
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
@@ -483,6 +526,12 @@ export function createVaultServer(options: VaultServerOptions) {
       const access = currentSession(request);
       audit.actor = access.session.actor;
       if (request.method !== "GET") requireCsrf(request, access.session);
+      if (path === "/v1/travel" || path.startsWith("/v1/travel/")) {
+        await serveTravel(request, response, path, access, audit);
+        return;
+      }
+      const operation = request.method + " " + path;
+      if (operation !== "GET /v1/session" && operation !== "POST /v1/sign-out") requireTravelAccess(access.session.actor);
       await serveVault(request, response, path, access, audit);
     } catch (error) {
       sendProblem(response, recordRefusal(audit, error), audit.requestId);

@@ -21,6 +21,20 @@
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
     <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a></section>
+    <details id="travel-settings" hidden>
+      <summary>Travel settings</summary>
+      <p id="managed-travel-note" hidden>Your organization has turned on managed travel for this account.</p>
+      <button id="personal-travel-toggle" type="button">Turn on personal travel</button>
+      <details id="admin-travel" hidden>
+        <summary>Managed travel</summary>
+        <button id="refresh-managed-travel" type="button">Refresh managed travel members</button>
+        <ul id="managed-travel-members"></ul>
+      </details>
+    </details>
+    <section id="travel-blocked" hidden>
+      <h1>Vault unavailable during travel</h1>
+      <p>Use Travel settings to check the current policy.</p>
+    </section>
     <details id="review-recovery" hidden>
       <summary>Recovery approvals</summary>
       <p id="review-recovery-empty">No pending requests in your recovery group.</p>

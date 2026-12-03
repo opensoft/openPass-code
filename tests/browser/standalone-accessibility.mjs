@@ -234,7 +234,8 @@ async function verifyOfflineStorage(page, sensitiveValues) {
       cachedPaths: entries.flat().map(request => new URL(request.url).pathname),
     };
   });
-  assertFields(snapshot, ["checkedAt", "device", "drafts", "rows", "vault"]);
+  assertFields(snapshot, ["checkedAt", "device", "drafts", "rows", "travelGeneration", "vault"]);
+  assert.equal(snapshot.travelGeneration, 0);
   assertFields(snapshot.device, ["id", "proof"]);
   assert.equal(Buffer.from(snapshot.device.proof, "base64url").length, 32);
   assert.equal(JSON.stringify(browsingStorage).includes(snapshot.device.proof), false);
@@ -587,6 +588,92 @@ async function verifyScopedRecovery(issuer, now) {
   }
 }
 
+async function verifyTravel(issuer, now) {
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const passwordForVault = randomBytes(24).toString("base64url");
+  const title = "Travel fixture login";
+  async function signIn(subject) {
+    issuer.setClaims({ sub: subject, acr: providerAcr, auth_time: now, exp: now + 1200 });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(origin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await page.getByText("Travel settings", { exact: true }).waitFor();
+    return page;
+  }
+  async function confirmAction(page, name) {
+    page.once("dialog", dialog => { void dialog.accept(); });
+    await activate(page, page.getByRole("button", { name, exact: true }));
+  }
+  try {
+    const device = await signIn("travel-member");
+    await unlock(device, true, passwordForVault);
+    await activate(device, device.getByRole("button", { name: "New item" }));
+    await enterText(device, device.locator("#title"), title);
+    await enterText(device, device.locator("#item-field-password"), password);
+    await activate(device, device.getByRole("button", { name: "Save item" }));
+    await device.getByRole("heading", { name: title, exact: true }).waitFor();
+    await activate(device, device.getByRole("button", { name: "Show password", exact: true }));
+    await device.locator("#protected-fields").waitFor();
+
+    const offline = await device.context().newPage();
+    await offline.goto(origin + "/offline/");
+    await unlock(offline, false, passwordForVault);
+    await offline.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    const saved = await readCachedVault(offline);
+    assert.ok(saved?.vault?.key?.wrapped && saved.rows.length === 1);
+    await device.context().setOffline(true);
+    await offline.reload();
+    await unlock(offline, false, passwordForVault);
+    await activate(offline, offline.getByRole("button", { name: title, exact: true }));
+    await enterText(offline, offline.getByRole("textbox", { name: "Title" }), "Unsynced travel draft");
+    await activate(offline, offline.getByRole("button", { name: "Save local edit" }));
+    await offline.getByRole("button", { name: "Unsynced travel draft · Pending sync" }).waitFor();
+
+    const controller = await signIn("travel-member");
+    await activate(controller, controller.getByText("Travel settings", { exact: true }));
+    await confirmAction(controller, "Turn on personal travel");
+    await controller.getByRole("heading", { name: "Vault unavailable during travel" }).waitFor();
+    await scan(controller, "personal travel restriction");
+    assert.equal((await readCachedVault(offline)).drafts.length, 1);
+
+    await device.context().setOffline(false);
+    await device.getByRole("heading", { name: "Vault unavailable during travel" }).waitFor();
+    await offline.getByText("This vault is unavailable during travel.", { exact: true }).waitFor();
+    await offline.waitForFunction(async () => {
+      const { readOffline } = await import("../assets/offline-cache.mjs");
+      return await readOffline() === undefined;
+    });
+    assert.equal(await device.locator("#protected-fields dd").count(), 0);
+    assert.equal(await offline.getByRole("button", { name: "Unsynced travel draft · Pending sync" }).count(), 0);
+
+    const admin = await signIn("travel-administrator");
+    await activate(admin, admin.getByText("Travel settings", { exact: true }));
+    await activate(admin, admin.getByText("Managed travel", { exact: true }));
+    await confirmAction(admin, "Turn on managed travel for travel-member");
+    await admin.getByRole("button", { name: "Turn off managed travel for travel-member", exact: true }).waitFor();
+    await activate(controller, controller.getByRole("button", { name: "Turn off personal travel", exact: true }));
+    await controller.getByText("Your organization has turned on managed travel for this account.").waitFor();
+    assert.equal(await controller.locator("#unlock").isVisible(), false);
+
+    await activate(admin, admin.getByRole("button", { name: "Turn off managed travel for travel-member", exact: true }));
+    await admin.getByRole("button", { name: "Turn on managed travel for travel-member", exact: true }).waitFor();
+    await controller.reload();
+    await unlock(controller, false, passwordForVault);
+    await controller.getByRole("button", { name: title, exact: true }).waitFor();
+    await offline.reload();
+    await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
+    await unlock(offline, false, passwordForVault);
+    const restored = await readCachedVault(offline);
+    assert.notEqual(restored.device.id, saved.device.id);
+    assert.equal(restored.travelGeneration, 2);
+    assert.equal(restored.drafts.length, 0);
+  } finally {
+    await browser.close();
+  }
+}
+
 test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
@@ -609,7 +696,11 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
         { subject: "household-member", tenant: "synthetic-household",
           recoveryScope: { kind: "household", id: "home", role: "member" } },
         { subject: "household-organizer", tenant: "synthetic-household",
-          recoveryScope: { kind: "household", id: "home", role: "approver" } }],
+          recoveryScope: { kind: "household", id: "home", role: "approver" } },
+        { subject: "travel-member", tenant: "synthetic-travel",
+          managedTravel: { organization: "team", role: "member" } },
+        { subject: "travel-administrator", tenant: "synthetic-travel",
+          managedTravel: { organization: "team", role: "administrator" } }],
     });
     vault.listen(8443, "127.0.0.1");
     await once(vault, "listening");
@@ -630,6 +721,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyIdleLockAndSignOut(context, page, next);
     await verifyEmergencyRecovery(page, next);
     await verifyScopedRecovery(issuer, now);
+    await verifyTravel(issuer, now);
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);

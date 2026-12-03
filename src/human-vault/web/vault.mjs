@@ -10,9 +10,10 @@ import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, se
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
 
 
-import { suspendOfflineUnlock } from "./offline-cache.mjs";
+import { purgeTravelCopy, suspendOfflineUnlock } from "./offline-cache.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
+import { createTravelControls } from "./travel-controls.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -30,8 +31,13 @@ let expirationTimer;
 let stopTotp;
 let checkout;
 let pendingKit;
+let travel;
+let travelClosed = false;
+let travelPoll;
+let travelRead = 0;
 const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
 const recoveryControls = createRecoveryControls({ api, run, status, currentVault: () => vault });
+const travelControls = createTravelControls({ api, run, status, refresh: refreshTravel });
 
 for (const [value, { label }] of Object.entries(itemTypes)) {
   byId("item-type").add(new Option(label, value));
@@ -129,13 +135,19 @@ function lock() {
   concealDetail();
   byId("unlocked").hidden = true;
   byId("lock").hidden = true;
-  byId("locked").hidden = !csrf;
+  byId("locked").hidden = !csrf || travelClosed;
+  byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
   byId("sign-in").hidden = Boolean(csrf);
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
   clearTimeout(expirationTimer);
+  clearInterval(travelPoll);
+  travelRead++;
+  travel = undefined;
+  travelClosed = false;
+  travelControls.render(undefined);
   csrf = undefined;
   vault = undefined;
   recoveryControls.clear();
@@ -173,6 +185,73 @@ function showUnlockError(id, message) {
 
 for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockError);
 
+function closeForTravel() {
+  if (travelClosed && !vault && !key) return;
+  travelClosed = true;
+  vault = undefined;
+  recoveryControls.clear();
+  checkout = undefined;
+  clearCheckout();
+  renderCheckout();
+  lock();
+}
+
+async function refreshTravel({ announce = false } = {}) {
+  if (!csrf) return;
+  const read = ++travelRead;
+  const policy = await api("/v1/travel");
+  if (read !== travelRead) return;
+  const changed = travel && (travel.generation !== policy.generation || travel.restricted !== policy.restricted);
+  const wasClosed = travelClosed;
+  travel = policy;
+  travelControls.render(policy);
+
+  if (policy.restricted || changed) closeForTravel();
+  if (policy.vaultId && (changed || (policy.restricted && !wasClosed))) {
+    vaultChanges?.postMessage({ type: "travel", vaultId: policy.vaultId, generation: policy.generation });
+  }
+  try {
+    await purgeTravelCopy(policy);
+  } catch {
+    if (read === travelRead) status("Could not verify removal of the offline vault copy.");
+    return policy;
+  }
+  if (read !== travelRead) return;
+  if (policy.restricted) {
+    if (announce || changed || !wasClosed) status("This vault is unavailable during travel.");
+  } else if (travelClosed) {
+    await reopenAfterTravel(read);
+  } else if (announce) {
+    status("Travel settings updated.");
+  }
+  return policy;
+}
+
+async function reopenAfterTravel(read) {
+  const latest = await api("/v1/vault");
+  if (read !== travelRead) return;
+  vault = latest;
+  await recoveryControls.refresh(() => read === travelRead).catch(() => {});
+  if (read !== travelRead) return;
+  travelClosed = false;
+  configureUnlock();
+  lock();
+  status("Travel restrictions are off. Unlock to restore vault access.");
+}
+
+function observeTravel() {
+  if (!csrf || !navigator.onLine) return;
+  const session = csrf;
+  void refreshTravel().catch(error => {
+    if (csrf !== session || !(error instanceof RequestError)) return;
+    if (error.statusCode === 423) closeForTravel();
+    if (error.statusCode === 401) {
+      signedOut();
+      status("Your session ended. Sign in again to unlock your vault.");
+    }
+  });
+}
+
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
@@ -189,6 +268,10 @@ function run(operation, failure) {
         signedOut();
         byId("sign-in-link").focus();
         status("Your session ended. Sign in again to unlock your vault.");
+      } else if (error instanceof RequestError && error.statusCode === 423) {
+        closeForTravel();
+        status("This vault is unavailable during travel.");
+        observeTravel();
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
       } else if (error instanceof AttachmentError || error instanceof OrganizationError) {
@@ -531,6 +614,8 @@ byId("sign-out").onclick = async () => {
   }
 };
 window.addEventListener("pagehide", lock);
+window.addEventListener("online", observeTravel);
+window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
 byId("search").oninput = renderList;
 byId("tag-filter").onchange = renderList;
 byId("view-filter").onchange = () => {
@@ -680,6 +765,9 @@ vaultChanges?.addEventListener("message", event => {
       byId("sign-in-link").focus();
       status("Signed out of openPass.");
     }
+  } else if (event.data?.type === "travel") {
+    if (event.data.vaultId === vault?.id) closeForTravel();
+    observeTravel();
   } else if (event.data === "rotation" && key) {
     lockWithMessage("Vault passphrase changed. Unlock again to continue.");
   }
@@ -1174,10 +1262,20 @@ const pendingCheckout = checkoutRequest();
 try {
   const session = await api("/v1/session");
   csrf = session.csrf;
-  vault = await api("/v1/vault");
-  await recoveryControls.refresh(() => Boolean(csrf)).catch(() => {});
-  configureUnlock();
+  await refreshTravel();
+  if (!travelClosed) {
+    try {
+      vault = await api("/v1/vault");
+      await recoveryControls.refresh(() => Boolean(csrf)).catch(() => {});
+      configureUnlock();
+    } catch (error) {
+      if (!(error instanceof RequestError && error.statusCode === 423)) throw error;
+      closeForTravel();
+      observeTravel();
+    }
+  }
   lock();
+  travelPoll = setInterval(observeTravel, 30_000);
   expirationTimer = setTimeout(() => {
     signedOut();
     byId("sign-in-link").focus();
@@ -1189,7 +1287,7 @@ try {
   if (!needsSignIn) status("Could not open the vault.");
 }
 const request = await pendingCheckout;
-if (request && csrf) {
+if (request && csrf && !travelClosed) {
   checkout = request;
   renderCheckout();
 }

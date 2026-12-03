@@ -68,6 +68,17 @@ test("offline unlock has an exact deadline and rejects an observed revocation or
 });
 
 
+test("travel discards only the excluded vault and invalidates a copy that missed the restriction window", async () => {
+  const { travelExcludes } = await import(new URL("../../src/human-vault/web/offline-cache.mjs", import.meta.url).href);
+  const vault = { id: randomUUID() };
+  const snapshot = { vault, travelGeneration: 2 };
+  assert.equal(travelExcludes(snapshot, { vaultId: vault.id, generation: 2, restricted: true }), true);
+  assert.equal(travelExcludes(snapshot, { vaultId: vault.id, generation: 2, restricted: false }), false);
+  assert.equal(travelExcludes(snapshot, { vaultId: vault.id, generation: 3, restricted: false }), true);
+  assert.equal(travelExcludes({ vault }, { vaultId: vault.id, generation: 1, restricted: false }), true);
+  assert.equal(travelExcludes(snapshot, { vaultId: randomUUID(), generation: 3, restricted: true }), false);
+});
+
 test("offline browser requests reject IDs containing path or query delimiters before sending a request", async t => {
   const { listOfflineDevices, removeOfflineDevice } = await import(
     new URL("../../src/human-vault/web/offline-sync.mjs", import.meta.url).href);

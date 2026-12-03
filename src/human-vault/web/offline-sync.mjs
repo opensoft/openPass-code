@@ -8,6 +8,13 @@ export class OfflineRequestError extends Error {
   }
 }
 
+export class TravelAccessError extends OfflineRequestError {
+  constructor(policy) {
+    super(423);
+    this.policy = policy;
+  }
+}
+
 async function request(path, { method = "GET", body, csrf, proof, vault } = {}) {
   const headers = new Headers();
   if (vault) headers.set("x-openpass-vault", vault);
@@ -28,6 +35,10 @@ async function request(path, { method = "GET", body, csrf, proof, vault } = {}) 
   return response.json();
 }
 
+export function readTravelPolicy() {
+  return request("/v1/travel");
+}
+
 export async function checkConnection() {
   let session;
   try {
@@ -36,7 +47,9 @@ export async function checkConnection() {
     if (error instanceof OfflineRequestError && error.status === null) return null;
     throw error;
   }
-  return { csrf: session.csrf, vault: await request("/v1/vault") };
+  const travel = await readTravelPolicy();
+  if (travel.restricted) throw new TravelAccessError(travel);
+  return { csrf: session.csrf, travel, vault: await request("/v1/vault") };
 }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
