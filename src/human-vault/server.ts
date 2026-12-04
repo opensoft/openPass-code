@@ -6,6 +6,8 @@ import type { ServerOptions } from "node:https";
 import type { JSONWebKeySet } from "jose";
 import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
+import { browserHandoffs } from "./browser-handoff.ts";
+import type { BrowserHandoffGrant } from "./browser-handoff.ts";
 import { eventSubscribers } from "./reporting-config.ts";
 import type { EventSubscriber } from "./reporting-config.ts";
 import { directoryPolicy, directoryState } from "./directory.ts";
@@ -34,6 +36,7 @@ export interface VaultServerOptions {
   providers?: readonly AdditionalVaultProvider[];
   directories?: readonly DirectoryConnector[];
   eventSubscribers?: readonly EventSubscriber[];
+  browserHandoffGrants?: readonly BrowserHandoffGrant[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
   clock?: () => number;
@@ -85,6 +88,8 @@ const assetTypes = {
   "/organization/reports/": ["organization-reports.html", "text/html"],
   "/assets/organization-reports.mjs": ["organization-reports.mjs", "text/javascript"],
   "/assets/organization-page.mjs": ["organization-page.mjs", "text/javascript"],
+  "/browser-handoff/": ["browser-handoff.html", "text/html"],
+  "/assets/browser-handoff.mjs": ["browser-handoff.mjs", "text/javascript"],
   "/family/": ["family.html", "text/html"],
   "/family/benefit/": ["family-benefit.html", "text/html"],
   "/assets/family-benefit.mjs": ["family-benefit.mjs", "text/javascript"],
@@ -248,6 +253,16 @@ export function createVaultServer(options: VaultServerOptions) {
   function configuredOrganization(actor: Actor) {
     return activeAccount(actor)?.organization;
   }
+
+  const handoffs = browserHandoffs({
+    entries: options.browserHandoffGrants ?? [], accounts: options.accounts, issuer: options.oidc.issuer, clock,
+    reservedTokens: [...directories, ...(options.eventSubscribers ?? [])].map(({ token }) => token),
+    eligibleEpoch(actor) {
+      const epoch = accountEpoch(actor);
+      return epoch === undefined || db.travelRestricted(actor) ? undefined : epoch;
+    },
+    audit: (...entry) => db.browserHandoffAudit(...entry),
+  });
 
   const db = openHumanVault(options.dbPath, clock, actor => activeAccount(actor)?.recoveryScope,
     actor => activeAccount(actor)?.managedTravel, sharedGuest, regularAccount,
@@ -693,6 +708,19 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  async function serveBrowserHandoffAgent(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
+    if (target !== path || request.headersDistinct.origin || request.headersDistinct.cookie) throw new Problem(400);
+    const match = /^\/v1\/browser-handoff\/agents\/([a-z][a-z0-9-]{0,47})(?:\/([^/]+))?$/.exec(path);
+    if (!match) throw new Problem(400);
+    const grant = handoffs.authorize(match[1]!, request.headersDistinct.authorization);
+    if (request.method === "POST" && !match[2]) {
+      const { site, action } = await readObject(request, ["site", "action"], 2048);
+      return sendJson(response, 201, handoffs.request(grant, site, action));
+    }
+    if (request.method === "GET" && match[2]) return sendJson(response, 200, handoffs.status(grant, uuid(match[2])));
+    throw new Problem(400);
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (path.startsWith("/v1/item-links/")) return serveItemLinks(request, response, path, access, audit);
@@ -725,7 +753,16 @@ export function createVaultServer(options: VaultServerOptions) {
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),
           ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
+          ...(handoffs.available(actor) && { browserHandoffAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
+      case "GET /v1/browser-handoff":
+        return sendJson(response, 200, handoffs.list(actor));
+      case "POST /v1/browser-handoff": {
+        audit.action = "browser_handoff_decision";
+        const { id, decision } = await readWrite(request, access, ["id", "decision"], 512);
+        if (decision !== "approved" && decision !== "declined") throw new Problem(400);
+        return sendJson(response, 200, handoffs.decide(actor, uuid(id), decision));
+      }
       case "POST /v1/sign-out":
         sessions.delete(access.id);
         response.setHeader("Set-Cookie", cookieName + "=; " + cookieAttributes + "; Max-Age=0");
@@ -863,6 +900,10 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       if (path.startsWith("/v1/directory/")) {
         await serveDirectory(request, response, path, audit.requestId);
+        return;
+      }
+      if (path.startsWith("/v1/browser-handoff/agents/")) {
+        await serveBrowserHandoffAgent(request, response, path, target);
         return;
       }
       const access = currentSession(request);

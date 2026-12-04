@@ -54,3 +54,5 @@ textarea { resize: vertical; }
 #otp-countdown { display: block; margin-top: .35rem; }
 #load-edit-fields, #show { margin-bottom: .8rem; }
 @media (max-width: 38rem) { .workspace { grid-template-columns: 1fr; } }
+
+#handoffs { overflow-wrap: anywhere; }
