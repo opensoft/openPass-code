@@ -1,50 +1,14 @@
 import { spawn } from "node:child_process";
 import { lstatSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { createInterface } from "node:readline/promises";
-import { Writable } from "node:stream";
 import { readBounded } from "../config/protected-file.ts";
-import { decodeInput, environmentName, EnvironmentError, inputLimit, openEnvironment, requestedSecrets, sealEnvironment } from "./environment.ts";
+import { environmentName, EnvironmentError, openEnvironment, requestedSecrets, sealEnvironment } from "./environment.ts";
+import { privateInput } from "./private-input.ts";
 
 const usage = [
   "node src/developer/env-cli.ts seal <file> <environment>",
   "node src/developer/env-cli.ts run <file> <environment> NAME=openpass://<environment>/<secret> [...] -- <absolute-executable> [args...]",
 ].join("\n");
-
-async function privateInput(prompt: string) {
-  if (process.stdin.isTTY) {
-    const output = new Writable({ write(_chunk, _encoding, done) { done(); } });
-    const terminal = createInterface({ input: process.stdin, output, terminal: true, historySize: 0 });
-    const cancel = new AbortController();
-    terminal.once("SIGINT", () => cancel.abort());
-    terminal.once("close", () => cancel.abort());
-    process.stderr.write(prompt);
-    try {
-      const input = await terminal.question("", { signal: cancel.signal });
-      if (Buffer.byteLength(input) > inputLimit) throw new EnvironmentError("Input exceeds the size limit.");
-      return input;
-    } finally {
-      terminal.close();
-      process.stderr.write("\n");
-    }
-  }
-
-  const input = Buffer.alloc(inputLimit);
-  let used = 0;
-  try {
-    for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-      try {
-        if (used + chunk.length > inputLimit) throw new EnvironmentError("Input exceeds the size limit.");
-        used += chunk.copy(input, used);
-      } finally {
-        chunk.fill(0);
-      }
-    }
-    return decodeInput(input.subarray(0, used));
-  } finally {
-    input.fill(0);
-  }
-}
 
 function launch(executable: string, args: string[], env: NodeJS.ProcessEnv) {
   return new Promise<number>(resolve => {
