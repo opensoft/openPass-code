@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Family · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/family-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Family</span></div>
+    <nav aria-label="Session"><a class="primary" href="/">Personal vault</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <h1>Family</h1>
+    <output id="status" aria-atomic="true" tabindex="-1"></output>
+    <p id="sign-in" hidden><a class="primary" href="/auth/login">Sign in</a></p>
+    <section id="family" aria-label="Family membership" hidden>
+      <p id="membership"></p>
+      <button id="accept" type="button" hidden>Accept invitation</button>
+      <section id="organizer" hidden>
+        <h2>Manage members</h2>
+        <form id="invite">
+          <label for="subject">Configured account subject</label>
+          <input id="subject" required maxlength="512" autocomplete="off">
+          <button type="submit">Invite member</button>
+        </form>
+        <ul id="members"></ul>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

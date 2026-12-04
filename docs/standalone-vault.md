@@ -255,6 +255,16 @@ Open the checkout page over HTTPS and invoke **openPass: use vault on this page*
 
 The development client fills supported HTML autocomplete fields on a single same-origin form in the original top-level document. It leaves fields with existing values alone and sends only the requested fields from the selected record. Payment forms can use separate month and year fields. Review and submit the form on the checkout page. If the page navigates or the form changes, start again from the checkout tab. The vault can save, search, and restore the same records with the extension absent.
 
+## Manage a standalone family
+
+In the protected account configuration, give each eligible account a `family` object with an `id`. Use the same family ID for accounts in one tenant. Set `"bootstrapOrganizer": true` in at least one of those objects to establish organizer access through protected configuration. A shared guest cannot have family scope.
+
+Sign in and open **Family**. A configured organizer can invite an eligible account by its exact OIDC subject. The invitation appears in that account's Family view for 48 hours. The account holder signs in through the provider and accepts it. Organizers can cancel invitations, promote or demote active members, and remove a member or delegated organizer. A configured bootstrap organizer is managed through configuration.
+
+Removing someone revokes their online family membership and removes their organizer actions. The personal vault remains available under their own sign-in and unlock credentials. Family roles are independent of shared-vault membership and recovery approval. Successful changes are recorded with the actor, target, family, entry ID, and action in the protected SQLite audit. Restore retires saved invitations and dynamic roles.
+
+This development workflow uses in-app invitations and supports one configured family per account. Email delivery, family-vault entitlement, billing, and native-client workflows are outside this slice. openWallet remains the passkey store.
+
 ## Trust boundary and limits
 
 - The configured issuer and exact immutable subject identify and namespace the account. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.

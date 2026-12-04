@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { createVaultServer } from "./server.ts";
 import { requiredAcrValues } from "./assurance.ts";
+import { familyScope } from "./families.ts";
 import { recoveryScope } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
 import { RestoreHoldError } from "./restore-hold.ts";
@@ -30,11 +31,12 @@ try {
   }
   const accounts = config.accounts.map(raw => {
     const account = record(raw);
-    const optional = ["recoveryScope", "managedTravel", "sharedGuest"].filter(key => Object.hasOwn(account, key));
+    const optional = ["recoveryScope", "managedTravel", "sharedGuest", "family"].filter(key => Object.hasOwn(account, key));
     exact(account, ["subject", "tenant", ...optional]);
     if (account.sharedGuest !== undefined && typeof account.sharedGuest !== "boolean") throw new TypeError("Invalid shared guest");
     return { subject: string(account.subject), tenant: string(account.tenant), sharedGuest: account.sharedGuest,
-      recoveryScope: recoveryScope(account.recoveryScope), managedTravel: managedTravelMembership(account.managedTravel) };
+      recoveryScope: recoveryScope(account.recoveryScope), managedTravel: managedTravelMembership(account.managedTravel),
+      family: familyScope(account.family) };
   });
   const server = createVaultServer({
     dbPath: configuredPath(config.dbPath), origin: url.origin,

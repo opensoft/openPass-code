@@ -12,6 +12,7 @@ import axe from "axe-core";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
+import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 const origin = "https://127.0.0.1:8443";
@@ -1654,5 +1655,79 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("standalone Chromium family invitations and organizer controls", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const familyOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, familyOrigin + "/auth/callback", identities);
+  let vault, browser;
+  const family = { id: "browser-family" };
+  const tenant = "family-fixture";
+  const organizer = "test-organizer";
+  const member = "test-member";
+
+  async function openFamily(subject) {
+    issuer.setClaims({ sub: subject });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    const unexpected = [];
+    await context.route("**/*", route => {
+      const requested = new URL(route.request().url()).origin;
+      if ([familyOrigin, issuer.issuer].includes(requested)) return route.continue();
+      unexpected.push(requested);
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.goto(familyOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("link", { name: "Family", exact: true }));
+    return { page, unexpected };
+  }
+
+  try {
+    vault = createVaultServer({
+      dbPath: ":memory:", origin: familyOrigin, tls, oidc: issuer, jwks: identities.operatorJwks,
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+      accounts: [{ subject: organizer, tenant, family: { ...family, bootstrapOrganizer: true } },
+        { subject: member, tenant, family }],
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+
+    const admin = await openFamily(organizer);
+    await admin.page.getByRole("heading", { name: "Manage members" }).waitFor();
+    await enterText(admin.page, admin.page.getByLabel("Configured account subject"), member);
+    await activate(admin.page, admin.page.getByRole("button", { name: "Invite member" }));
+    await admin.page.getByText("Invitation created for the account.").waitFor();
+    await assertFocus(admin.page.locator("#status"));
+    await assertReflow(admin.page);
+    await scan(admin.page, "family organizer");
+
+    const invited = await openFamily(member);
+    await activate(invited.page, invited.page.getByRole("button", { name: "Accept invitation" }));
+    await invited.page.getByText("Invitation accepted.").waitFor();
+    assert.equal(await invited.page.getByRole("heading", { name: "Manage members" }).isVisible(), false);
+
+    await admin.page.reload();
+    await activate(admin.page, admin.page.getByRole("button", { name: "Make organizer for " + member }));
+    await admin.page.getByText("Organizer role granted.").waitFor();
+    await invited.page.reload();
+    await invited.page.getByRole("heading", { name: "Manage members" }).waitFor();
+
+    await activate(admin.page, admin.page.getByRole("button", { name: "Remove member for " + member }));
+    await admin.page.getByText("Access removed.").waitFor();
+    await invited.page.reload();
+    await invited.page.getByText(/No active membership/).waitFor();
+    assert.equal(await invited.page.getByRole("heading", { name: "Manage members" }).isVisible(), false);
+    await activate(invited.page, invited.page.getByRole("link", { name: "Personal vault" }));
+    await invited.page.locator("#unlock").waitFor();
+    assert.deepEqual([...admin.unexpected, ...invited.unexpected], []);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
   }
 });
