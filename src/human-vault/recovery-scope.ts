@@ -20,6 +20,7 @@ export type VaultAccount = Omit<Actor, "issuer"> & {
   organization?: OrganizationScope;
   signIn?: SignInPolicy;
   directory?: DirectoryBinding;
+  familyBenefit?: { personalSubject: string };
 };
 export type RecoveryPolicy = (actor: Actor) => RecoveryScope | undefined;
 

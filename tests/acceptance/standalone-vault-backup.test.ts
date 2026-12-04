@@ -92,6 +92,13 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const target = provisioner.authenticate("fixture", ["Bearer " + token])("peer-id");
   const directoryState = { externalId: "peer-id", revision: 4, active: true, groups: ["backup-group"] };
   source.directory.reconcile(target, directoryState, randomUUID());
+  const pair = { work: peer, personal: { ...owner, tenant: "backup-personal" } };
+  const sponsor = { pair, side: "work" as const };
+  const eligible = () => source!.directory.epoch(target);
+  source.familyBenefits.offer(sponsor, eligible, randomUUID());
+  const benefit = source.familyBenefits.view(sponsor, eligible);
+  assert.ok("id" in benefit && benefit.id);
+  source.familyBenefits.change({ pair, side: "personal" }, eligible, benefit.id, "accept", randomUUID());
   const membership = source.family.invite(owner, peer.subject, randomUUID());
   source.family.change(peer, membership.id, "accept", randomUUID());
   source.family.change(owner, membership.id, "promote", randomUUID());
@@ -199,7 +206,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
     links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
@@ -211,6 +218,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   try {
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_members").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_audit").get()?.total, 4);
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_benefits").get()?.total, 0);
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_benefit_audit").get()?.total, 2);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_organization_members").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT access_limit FROM vault_organization_policies WHERE vault = ?").get(sharedId)?.access_limit, "viewer");
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_organization_audit").get()?.total, 2);
@@ -324,6 +333,7 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
     legacy.exec("DROP TABLE vault_directory_users; DROP TABLE vault_directory_audit;");
     legacy.exec("DROP TABLE vault_report_events;");
+    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit;");
   } finally {
     legacy.close();
   }

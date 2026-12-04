@@ -2073,3 +2073,105 @@ test("standalone Chromium enforces the offline window and locks on directory sus
     await issuer.close();
   }
 });
+
+test("standalone Chromium links a family benefit and keeps the personal vault after work offboarding", { timeout: 60_000 }, async () => {
+  const [port, tls, personalKeys, workKeys] = await Promise.all([
+    reservePort(), createOidcTls(), createIdentityFixture(), createIdentityFixture(),
+  ]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const primary = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", personalKeys);
+  const work = await startOidcIssuer(tls, vaultOrigin + "/auth/callback/work", workKeys);
+  const allowed = [vaultOrigin, primary.issuer, work.issuer];
+  const unexpected = [];
+  const https = trustedLoopbackFetch(tls.cert, allowed);
+  const token = randomBytes(32).toString("base64url");
+  const tenant = "work-fixture";
+  const externalId = "employee-object";
+  const personalSubject = "home-owner";
+  const item = "Personal item after offboarding";
+  let browser, vault;
+
+  async function reconcile(revision, active) {
+    const response = await https(vaultOrigin + "/v1/directory/work/user", {
+      method: "PUT", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({ externalId, revision, active, groups: [] }), signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+  }
+
+  async function signIn(label) {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    await context.route("**/*", route => {
+      const origin = new URL(route.request().url()).origin;
+      if (allowed.includes(origin)) return route.continue();
+      unexpected.push(origin);
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.goto(vaultOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("link", { name: label, exact: true }));
+    await page.getByRole("link", { name: "Family benefit", exact: true }).waitFor();
+    return page;
+  }
+
+  try {
+    vault = createVaultServer({
+      dbPath: ":memory:", origin: vaultOrigin, tls, oidc: primary, jwks: personalKeys.operatorJwks, oidcFetch: https,
+      providers: [{ ...work, id: "work", label: "Work SSO", algorithm: "ES256", jwks: workKeys.operatorJwks }],
+      directories: [{ id: "work", tenant, organization: "fixture", groups: [], token }],
+      accounts: [{ subject: "employee", tenant, organization: { id: "fixture", role: "member" },
+        directory: { connector: "work", externalId }, familyBenefit: { personalSubject },
+        signIn: { allowPrimary: false, bindings: [{ issuer: work.issuer, subject: "work-user" }] } },
+      { subject: personalSubject, tenant: "home-fixture", family: { id: "family", bootstrapOrganizer: true } }],
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    await reconcile(1, true);
+    primary.setClaims({ sub: personalSubject });
+    work.setClaims({ sub: "work-user" });
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+
+    const personal = await signIn("Primary sign-in");
+    await unlock(personal, true);
+    await activate(personal, personal.getByRole("button", { name: "New item", exact: true }));
+    await enterText(personal, personal.locator("#title"), item);
+    await enterText(personal, personal.locator("#item-field-password"), password);
+    await activate(personal, personal.getByRole("button", { name: "Save item" }));
+    await personal.getByRole("heading", { name: item, exact: true }).waitFor();
+
+    const worker = await signIn("Work SSO");
+    await activate(worker, worker.getByRole("link", { name: "Family benefit", exact: true }));
+    await activate(worker, worker.getByRole("button", { name: "Offer family benefit" }));
+    await worker.getByText("Family benefit offered.", { exact: false }).waitFor();
+    assert.equal(await worker.getByRole("button", { name: "Accept family benefit" }).isVisible(), false);
+
+    await activate(personal, personal.getByRole("link", { name: "Family benefit", exact: true }));
+    await personal.getByRole("link", { name: "Manage family" }).waitFor();
+    await assertReflow(personal);
+    await scan(personal, "family benefit offer");
+    await activate(personal, personal.getByRole("button", { name: "Accept family benefit" }));
+    await personal.getByText("Family benefit active.", { exact: true }).waitFor();
+
+    await reconcile(2, false);
+    await worker.reload();
+    await worker.getByText("Sign in to view this benefit.", { exact: true }).waitFor();
+    await personal.reload();
+    await personal.getByText("Family benefit ended.", { exact: true }).waitFor();
+    await activate(personal, personal.getByRole("link", { name: "Personal vault", exact: true }));
+    await unlock(personal);
+    await personal.getByRole("button", { name: item, exact: true }).waitFor();
+    await personal.goBack();
+    await personal.getByText("Family benefit ended.", { exact: true }).waitFor();
+    const otherTab = await personal.context().newPage();
+    await otherTab.goto(vaultOrigin);
+    await activate(otherTab, otherTab.getByRole("button", { name: "Sign out", exact: true }));
+    await personal.getByText("Sign in to view this benefit.", { exact: true }).waitFor();
+    assert.deepEqual(unexpected, []);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await Promise.all([primary.close(), work.close()]);
+  }
+});

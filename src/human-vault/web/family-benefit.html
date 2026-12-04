@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Family benefit · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/family-benefit.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Family benefit</span></div>
+    <nav aria-label="Session"><a class="primary" href="/">Personal vault</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <h1>Family benefit</h1>
+    <p>Your household membership and personal vault stay with your personal account when work sponsorship ends.</p>
+    <output id="status" aria-atomic="true">Checking family benefit…</output>
+    <p id="sign-in" hidden><a class="primary" href="/">Go to sign-in</a></p>
+    <p id="family" hidden><a href="/family/">Manage family</a></p>
+    <div>
+      <button id="offer" type="button" hidden>Offer family benefit</button>
+      <button id="accept" type="button" hidden>Accept family benefit</button>
+      <button id="unlink" type="button" hidden>Unlink family benefit</button>
+    </div>
+  </main>
+</body>
+</html>

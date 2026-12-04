@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { createVaultServer } from "./server.ts";
+import { familyBenefitConfig } from "./family-benefits.ts";
 import { configuredEventSubscribers } from "./reporting-config.ts";
 import { directoryBinding } from "./directory.ts";
 import { directoryConnectors } from "./directory-config.ts";
@@ -28,13 +29,13 @@ try {
   }
   const accounts = config.accounts.map(raw => {
     const account = record(raw);
-    const optional = ["recoveryScope", "managedTravel", "sharedGuest", "family", "organization", "signIn", "directory"].filter(key => Object.hasOwn(account, key));
+    const optional = ["recoveryScope", "managedTravel", "sharedGuest", "family", "organization", "signIn", "directory", "familyBenefit"].filter(key => Object.hasOwn(account, key));
     exact(account, ["subject", "tenant", ...optional]);
     if (account.sharedGuest !== undefined && typeof account.sharedGuest !== "boolean") throw new TypeError("Invalid shared guest");
     return { subject: string(account.subject), tenant: string(account.tenant), sharedGuest: account.sharedGuest,
       recoveryScope: recoveryScope(account.recoveryScope), managedTravel: managedTravelMembership(account.managedTravel),
       family: familyScope(account.family), organization: organizationScope(account.organization), signIn: parseSignInPolicy(account.signIn),
-      directory: directoryBinding(account.directory) };
+      directory: directoryBinding(account.directory), familyBenefit: familyBenefitConfig(account.familyBenefit) };
   });
   const server = createVaultServer({
     dbPath: configuredPath(config.dbPath), origin: url.origin,

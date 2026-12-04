@@ -4,6 +4,7 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { familyBenefitTables } from "./family-benefits.ts";
 import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
 import { organizationTables } from "./organizations.ts";
@@ -21,7 +22,7 @@ function checkStandalone(db: DatabaseSync) {
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables].map(feature => {
+  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);
@@ -137,6 +138,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
     const familyEntries = hasTable.get("vault_family_members") ? db.prepare("DELETE FROM vault_family_members").run().changes : 0;
+    const familyBenefits = hasTable.get("vault_family_benefits") ? db.prepare("DELETE FROM vault_family_benefits").run().changes : 0;
     const directoryUsers = hasTable.get("vault_directory_users") ? db.prepare(
       "UPDATE vault_directory_users SET epoch = NULL WHERE epoch IS NOT NULL",
     ).run().changes : 0;
@@ -167,7 +169,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (singleton) DO UPDATE SET sha256 = excluded.sha256, restored_at = excluded.restored_at, released_at = NULL
     `).run(digest, now);
     db.exec("COMMIT");
-    return { offlineEnrollments, sharedMemberships, familyEntries, directoryUsers, organizationMemberships, recoveryRequests, emergencyKits,
+    return { offlineEnrollments, sharedMemberships, familyEntries, familyBenefits, directoryUsers, organizationMemberships, recoveryRequests, emergencyKits,
       rotationGenerations, links, travelHolds };
   } catch (error) {
     db.exec("ROLLBACK");
