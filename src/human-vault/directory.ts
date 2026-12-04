@@ -10,7 +10,7 @@ export type DirectoryBinding = { connector: string; externalId: string };
 export type DirectoryConnector = { id: string; tenant: string; organization: string; groups: string[]; token: string };
 type Scope = Omit<DirectoryConnector, "token">;
 type State = { externalId: string; revision: number; active: boolean; groups: string[] };
-type Row = { subject: string; organization: string; revision: number; epoch: string | null; groups: string };
+type Row = { subject: string; organization: string; revision: number; active: number; epoch: string | null; groups: string };
 type Target = { account: Actor; binding: DirectoryBinding; scope: Scope };
 type Key = [string, string, string, string];
 
@@ -97,7 +97,8 @@ export function initializeDirectory(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS vault_directory_users (
       issuer TEXT NOT NULL, tenant TEXT NOT NULL, connector TEXT NOT NULL, external_id TEXT NOT NULL,
-      organization TEXT NOT NULL, subject TEXT NOT NULL, revision INTEGER NOT NULL, epoch TEXT, groups TEXT NOT NULL,
+      organization TEXT NOT NULL, subject TEXT NOT NULL, revision INTEGER NOT NULL,
+      active INTEGER NOT NULL CHECK (active IN (0, 1)), epoch TEXT, groups TEXT NOT NULL,
       PRIMARY KEY (issuer, tenant, connector, external_id)
     ) STRICT;
     CREATE TABLE IF NOT EXISTS vault_directory_audit (
@@ -110,7 +111,7 @@ export function initializeDirectory(db: DatabaseSync) {
 
 export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T>(operation: () => T) => T) {
   const query = db.prepare(`
-    SELECT organization, subject, revision, epoch, groups FROM vault_directory_users
+    SELECT organization, subject, revision, active, epoch, groups FROM vault_directory_users
     WHERE issuer = ? AND tenant = ? AND connector = ? AND external_id = ?
   `);
 
@@ -176,7 +177,9 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
       if (current) {
         if (!matches(current, target) || state.revision < current.revision) throw new Problem(409);
         if (state.revision === current.revision) {
-          if (Boolean(current.epoch) !== state.active || current.groups !== groups) throw new Problem(409);
+          if (Boolean(current.active) !== state.active || current.groups !== groups || (state.active && !current.epoch)) {
+            throw new Problem(409);
+          }
           return state;
         }
       }
@@ -187,10 +190,10 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
       const { organization } = target.scope;
       const { subject } = target.account;
       db.prepare(`
-        INSERT INTO vault_directory_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO vault_directory_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (issuer, tenant, connector, external_id) DO UPDATE
-          SET revision = excluded.revision, epoch = excluded.epoch, groups = excluded.groups
-      `).run(...identity, organization, subject, state.revision, generation, groups);
+          SET revision = excluded.revision, active = excluded.active, epoch = excluded.epoch, groups = excluded.groups
+      `).run(...identity, organization, subject, state.revision, Number(state.active), generation, groups);
       db.prepare("INSERT INTO vault_directory_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(request, now, ...identity, organization, subject, state.revision, Number(state.active), groups);
       return state;

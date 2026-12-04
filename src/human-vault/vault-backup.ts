@@ -137,7 +137,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
     const familyEntries = hasTable.get("vault_family_members") ? db.prepare("DELETE FROM vault_family_members").run().changes : 0;
     const directoryUsers = hasTable.get("vault_directory_users") ? db.prepare(
-      "UPDATE vault_directory_users SET epoch = NULL, groups = '[]' WHERE epoch IS NOT NULL",
+      "UPDATE vault_directory_users SET epoch = NULL WHERE epoch IS NOT NULL",
     ).run().changes : 0;
     const organizationMemberships = hasTable.get("vault_organization_members")
       ? db.prepare("DELETE FROM vault_organization_members").run().changes : 0;

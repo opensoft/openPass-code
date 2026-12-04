@@ -89,8 +89,9 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const provisioner = directoryPolicy([{ id: "fixture", tenant: owner.tenant, organization: organization.id,
     groups: ["backup-group"], token }], [{ ...peer, organization: { ...organization, role: "member" },
     directory: { connector: "fixture", externalId: "peer-id" } }], owner.issuer);
-  source.directory.reconcile(provisioner.authenticate("fixture", ["Bearer " + token])("peer-id"),
-    { externalId: "peer-id", revision: 4, active: true, groups: ["backup-group"] }, randomUUID());
+  const target = provisioner.authenticate("fixture", ["Bearer " + token])("peer-id");
+  const directoryState = { externalId: "peer-id", revision: 4, active: true, groups: ["backup-group"] };
+  source.directory.reconcile(target, directoryState, randomUUID());
   const membership = source.family.invite(owner, peer.subject, randomUUID());
   source.family.change(peer, membership.id, "accept", randomUUID());
   source.family.change(owner, membership.id, "promote", randomUUID());
@@ -208,11 +209,20 @@ test("operator backup recovers a live standalone vault without restoring prior a
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_organization_members").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT access_limit FROM vault_organization_policies WHERE vault = ?").get(sharedId)?.access_limit, "viewer");
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_organization_audit").get()?.total, 2);
-    const state = reconciled.prepare("SELECT revision, epoch, groups FROM vault_directory_users").get();
-    assert.deepEqual(Object.values(state!), [4, null, "[]"]);
+    const state = reconciled.prepare("SELECT revision, active, epoch, groups FROM vault_directory_users").get();
+    assert.deepEqual(Object.values(state!), [4, 1, null, '["backup-group"]']);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_directory_audit").get()?.total, 1);
   } finally {
     reconciled.close();
+  }
+  const restoredDirectory = openHumanVault(restoredPath);
+  try {
+    assert.equal(restoredDirectory.directory.epoch(target), null);
+    assert.throws(() => restoredDirectory.directory.reconcile(target, directoryState, randomUUID()), { status: 409 });
+    assert.throws(() => restoredDirectory.directory.reconcile(target,
+      { ...directoryState, groups: [], active: false }, randomUUID()), { status: 409 });
+  } finally {
+    restoredDirectory.close();
   }
   const rawRestored = await readFile(restoredPath);
   for (const value of [contents.password, contents.title, contents.username, collections[0]!.name,
