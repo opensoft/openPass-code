@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,8 +15,13 @@ import { reservePort } from "../fixtures/oidc.ts";
 import { createOidcTls, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 const launcher = fileURLToPath(new URL("../../src/developer/application-start.ts", import.meta.url));
+const ciReader = fileURLToPath(new URL("../fixtures/ci-application-reader.ts", import.meta.url));
 const newToken = () => randomBytes(32).toString("base64url");
 const digest = (token: string) => machineTokenDigest(token).toString("hex");
+const stamp = (time: number) => new Date(time).toISOString();
+const lease = (token: string, issuedAt: number, expiresAt: number) => ({
+  sha256: digest(token), issuedAt: stamp(issuedAt), expiresAt: stamp(expiresAt),
+});
 
 test("standalone HTTPS application clients read scoped secrets and cut over credentials without a restart", { timeout: 25_000 }, async t => {
   const [port, tls, directory] = await Promise.all([
@@ -119,13 +124,42 @@ test("standalone HTTPS application clients read scoped secrets and cut over cred
   await assert.rejects(next.readSecret(reference), { status: 503 });
   await replacePolicy({ applications: [] });
   await assert.rejects(next.readSecret(reference), { status: 401 });
+  const ciToken = newToken(), expired = newToken(), staged = newToken();
+  const now = Date.now();
+  const ciPolicy = (...credentials: ReturnType<typeof lease>[]) => ({
+    applications: [{ id: "ci-job", aliases: ["api"], credentials }, separate],
+  });
+  function runCi(token: string, status: number) {
+    const result = spawnSync(process.execPath, [ciReader], {
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: certificatePath,
+        OPENPASS_CI_ORIGIN: origin, OPENPASS_CI_TOKEN: token,
+        OPENPASS_CI_EXPECTED: createHash("sha256").update(api).digest("hex") },
+      encoding: "utf8", timeout: 5500, windowsHide: true,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, status);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+  }
+  const active = lease(ciToken, now - 1000, now + 60_000);
+  await replacePolicy(ciPolicy(active, lease(expired, now - 2000, now - 1000)));
+  runCi(ciToken, 0);
+  runCi(expired, 2);
+  await replacePolicy(ciPolicy(active, lease(staged, now + 60_000, now + 120_000)));
+  runCi(staged, 2);
+  await replacePolicy({ applications: [separate] });
+  runCi(ciToken, 2);
+  assert.equal(await separateClient.readSecret("openpass://fixture/private"), otherValue);
+
   assert.equal(service.exitCode, null);
 
-  for (const value of [api, otherValue, passphrase, oldToken, replacement, other]) assert.ok(!audit.includes(value));
+  for (const value of [api, otherValue, passphrase, oldToken, replacement, other, ciToken, expired, staged]) assert.ok(!audit.includes(value));
   const events = audit.split("\n").flatMap(line => line.startsWith("{") ? [JSON.parse(line)] : []);
   assert.ok(events.some(event => event.application === "reader" && event.status === 200));
   assert.ok(events.some(event => event.application === "reader" && event.status === 403));
   assert.ok(events.some(event => !event.application && event.status === 401));
+  assert.deepEqual(events.filter(event => event.application === "ci-job").map(event => event.status), [200, 403, 401, 401]);
+  assert.ok(events.every(event => Number.isFinite(Date.parse(event.at))));
   assert.ok(events.every(event => event.requestId && event.action === "application_secret_read" && !("value" in event)));
 });
 
@@ -156,4 +190,31 @@ test("application SDK rejects insecure destinations, redirects and invalid secre
     { id: "one", aliases: ["key"], tokenSha256: [digest(token)] },
     { id: "two", aliases: ["key"], tokenSha256: [digest(token)] },
   ] }));
+});
+
+test("service account credentials have an inclusive start and exclusive expiration", () => {
+  const token = newToken();
+  const start = Date.parse("2026-12-04T17:00:00.000Z");
+  const expires = start + 60_000;
+  const entry = { id: "build", aliases: ["api"], credentials: [lease(token, start, expires)] };
+  const bearer = ["Bearer " + token];
+  let now = start - 1;
+  const authenticate = applicationPolicy({ applications: [entry] }, () => now);
+  assert.equal(authenticate(bearer).active, false);
+  now = start;
+  assert.equal(authenticate(bearer).active, true);
+  now = expires - 1;
+  assert.equal(authenticate(bearer).active, true);
+  now = expires;
+  assert.equal(authenticate(bearer).active, false);
+  const invalid = [
+    { ...entry, tokenSha256: [digest(token)] },
+    { ...entry, credentials: [lease(token, start, start)] },
+    { ...entry, credentials: [lease(token, start, start + 86_400_001)] },
+    { ...entry, credentials: [{ ...entry.credentials[0], issuedAt: "2026-12-04T17:00:00Z" }] },
+  ];
+  for (const record of invalid) assert.throws(() => applicationPolicy({ applications: [record] }));
+  assert.throws(() => applicationPolicy({ applications: [entry, {
+    id: "duplicate", aliases: ["other"], tokenSha256: [digest(token)],
+  }] }));
 });
