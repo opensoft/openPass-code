@@ -1,4 +1,5 @@
 import { exact, record } from "../config/protected-file.ts";
+import type { FamilyScope } from "./families.ts";
 import type { Actor } from "./store.ts";
 import type { ManagedTravelMembership } from "./travel.ts";
 
@@ -12,6 +13,7 @@ export type VaultAccount = Omit<Actor, "issuer"> & {
   recoveryScope?: RecoveryScope;
   managedTravel?: ManagedTravelMembership;
   sharedGuest?: boolean;
+  family?: FamilyScope;
 };
 export type RecoveryPolicy = (actor: Actor) => RecoveryScope | undefined;
 
