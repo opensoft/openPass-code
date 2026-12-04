@@ -1896,3 +1896,88 @@ test("standalone Chromium opens the same vault through approved SSO and primary 
     await Promise.all([primary.close(), work.close()]);
   }
 });
+
+test("standalone Chromium enforces the offline window and locks on directory suspension", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const directoryOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, directoryOrigin + "/auth/callback", identities);
+  const https = trustedLoopbackFetch(tls.cert, [directoryOrigin, issuer.issuer]);
+  const token = randomBytes(32).toString("base64url");
+  const tenant = "directory-fixture";
+  const organization = "fixture-org";
+  const subject = "fixture-user";
+  const externalId = "fixture-object";
+  let vault, browser;
+
+  async function reconcile(revision, active) {
+    const response = await https(directoryOrigin + "/v1/directory/work/user", {
+      method: "PUT", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({ externalId, revision, active, groups: [] }), signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+  }
+
+  async function enroll(create = false) {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(directoryOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await page.locator("#unlock").waitFor();
+    if (create) {
+      await unlock(page, true);
+      await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+      await enterText(page, page.locator("#title"), "Directory offline fixture");
+      await enterText(page, page.locator("#item-field-password"), password);
+      await activate(page, page.getByRole("button", { name: "Save item" }));
+      await page.getByRole("heading", { name: "Directory offline fixture" }).waitFor();
+    }
+    await page.goto(directoryOrigin + "/offline/");
+    await page.getByRole("button", { name: "Enable offline access" }).waitFor();
+    await unlock(page);
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    const snapshot = await readCachedVault(page);
+    assert.ok(Number.isSafeInteger(snapshot.checkedAt));
+    await context.setOffline(true);
+    return { page, context, checkedAt: snapshot.checkedAt };
+  }
+
+  try {
+    vault = createVaultServer({
+      origin: directoryOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
+      directories: [{ id: "work", tenant, organization, groups: [], token }],
+      accounts: [{ subject, tenant, organization: { id: organization, role: "member" },
+        directory: { connector: "work", externalId } }],
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    await reconcile(1, true);
+    issuer.setClaims({ sub: subject });
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    const reconnect = await enroll(true);
+    const expiry = await enroll();
+
+    await reconcile(2, false);
+    await reconnect.page.reload();
+    await unlock(reconnect.page);
+    await reconnect.page.getByRole("button", { name: "Directory offline fixture", exact: true }).waitFor();
+
+    await expiry.page.clock.install({ time: new Date(expiry.checkedAt + 24 * 60 * 60 * 1000 + 1) });
+    await expiry.page.reload();
+    await expiry.page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+    assert.equal(await expiry.page.locator("#offline-unlock").isVisible(), false);
+
+    await reconnect.context.setOffline(false);
+    await reconnect.page.getByText("Sign in to the same vault to continue.", { exact: false }).waitFor();
+    assert.equal(await reconnect.page.locator("#unlocked").isVisible(), false);
+    assert.equal((await readCachedVault(reconnect.page)).checkedAt, null);
+    await reconnect.context.setOffline(true);
+    await reconnect.page.reload();
+    await reconnect.page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+    assert.equal(await reconnect.page.locator("#offline-unlock").isVisible(), false);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
+  }
+});

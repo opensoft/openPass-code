@@ -1,6 +1,7 @@
 import { exact, record } from "../config/protected-file.ts";
 import type { OrganizationScope } from "./organizations.ts";
 import type { FamilyScope } from "./families.ts";
+import type { DirectoryBinding } from "./directory.ts";
 import type { SignInPolicy } from "./sign-in.ts";
 import type { Actor } from "./store.ts";
 import type { ManagedTravelMembership } from "./travel.ts";
@@ -18,6 +19,7 @@ export type VaultAccount = Omit<Actor, "issuer"> & {
   family?: FamilyScope;
   organization?: OrganizationScope;
   signIn?: SignInPolicy;
+  directory?: DirectoryBinding;
 };
 export type RecoveryPolicy = (actor: Actor) => RecoveryScope | undefined;
 

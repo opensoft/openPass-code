@@ -1,0 +1,201 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { Problem } from "../api/problems.ts";
+import { exact, record } from "../config/protected-file.ts";
+import { isOrganizationId } from "./organizations.ts";
+import type { VaultAccount } from "./recovery-scope.ts";
+import type { Actor } from "./store.ts";
+
+export type DirectoryBinding = { connector: string; externalId: string };
+export type DirectoryConnector = { id: string; tenant: string; organization: string; groups: string[]; token: string };
+type Scope = Omit<DirectoryConnector, "token">;
+type State = { externalId: string; revision: number; active: boolean; groups: string[] };
+type Row = { subject: string; organization: string; revision: number; epoch: string | null; groups: string };
+type Target = { account: Actor; binding: DirectoryBinding; scope: Scope };
+type Key = [string, string, string, string];
+
+export const directoryTables = ["vault_directory_users", "vault_directory_audit"] as const;
+
+function isExternalId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim() && !/\p{Cc}/u.test(value);
+}
+
+export function directoryBinding(raw: unknown): DirectoryBinding | undefined {
+  if (raw === undefined) return;
+  const binding = record(raw);
+  exact(binding, ["connector", "externalId"]);
+  const { connector, externalId } = binding;
+  if (!isOrganizationId(connector) || !isExternalId(externalId)) throw new TypeError("Invalid directory account binding");
+  return { connector, externalId };
+}
+
+function isToken(value: unknown): value is string {
+  return typeof value === "string" && value.length === 43 && Buffer.from(value, "base64url").toString("base64url") === value;
+}
+
+const tokenDigest = (token: string) => createHash("sha256").update(token).digest();
+
+function groupList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 64 && value.every(isOrganizationId) && new Set(value).size === value.length;
+}
+
+export function directoryState(body: Record<string, unknown>): State {
+  const { externalId, revision, active, groups } = body;
+  if (!isExternalId(externalId) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
+      typeof active !== "boolean" || !groupList(groups) || (!active && groups.length > 0)) throw new Problem(400);
+  return { externalId, revision, active, groups: [...groups].sort() };
+}
+
+export function directoryPolicy(connectors: readonly DirectoryConnector[], accounts: VaultAccount[], issuer: string) {
+  if (connectors.length > 16) throw new TypeError("Too many directory connectors");
+  const routes = new Map<string, { scope: Scope; digest: Buffer; targets: Map<string, Target> }>();
+  const usedTokens = new Set<string>();
+  for (const { id, tenant, organization, groups, token } of connectors) {
+    if (!isOrganizationId(id) || !isExternalId(tenant) || !isOrganizationId(organization) || !groupList(groups) ||
+        !isToken(token) || routes.has(id)) throw new TypeError("Invalid directory connector");
+    const digest = tokenDigest(token);
+    const hex = digest.toString("hex");
+    if (usedTokens.has(hex)) throw new TypeError("Directory connector tokens must be distinct");
+    usedTokens.add(hex);
+    routes.set(id, { scope: { id, tenant, organization, groups: [...groups] }, digest, targets: new Map() });
+  }
+
+  const actors = new Map<string, Target>();
+  for (const account of accounts) {
+    const binding = directoryBinding(account.directory);
+    if (!binding) continue;
+    const route = routes.get(binding.connector);
+    if (!route || route.scope.tenant !== account.tenant || route.scope.organization !== account.organization?.id ||
+        account.organization.role !== "member" || account.sharedGuest || account.recoveryScope?.role === "approver" ||
+        account.family?.bootstrapOrganizer || account.managedTravel?.role === "administrator" ||
+        route.targets.has(binding.externalId)) throw new TypeError("Invalid directory managed account");
+    const target = { account: { issuer, tenant: account.tenant, subject: account.subject }, binding, scope: route.scope };
+    actors.set(account.subject, target);
+    route.targets.set(binding.externalId, target);
+  }
+
+  function targetFor(actor: Actor) {
+    const target = actors.get(actor.subject);
+    return target?.account.issuer === actor.issuer && target.account.tenant === actor.tenant ? target : undefined;
+  }
+
+  function authenticate(id: string, headers: string[] | undefined) {
+    const token = headers?.length === 1 && /^Bearer /i.test(headers[0]!) ? headers[0]!.slice(7) : undefined;
+    const route = routes.get(id);
+    if (!route || !isToken(token) || !timingSafeEqual(route.digest, tokenDigest(token))) throw new Problem(401);
+    return (externalId: string) => {
+      const target = route.targets.get(externalId);
+      if (!target) throw new Problem(403);
+      return target;
+    };
+  }
+
+  return { targetFor, authenticate };
+}
+
+export function initializeDirectory(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS vault_directory_users (
+      issuer TEXT NOT NULL, tenant TEXT NOT NULL, connector TEXT NOT NULL, external_id TEXT NOT NULL,
+      organization TEXT NOT NULL, subject TEXT NOT NULL, revision INTEGER NOT NULL, epoch TEXT, groups TEXT NOT NULL,
+      PRIMARY KEY (issuer, tenant, connector, external_id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS vault_directory_audit (
+      request TEXT PRIMARY KEY, at INTEGER NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL, connector TEXT NOT NULL,
+      external_id TEXT NOT NULL, organization TEXT NOT NULL, subject TEXT NOT NULL, revision INTEGER NOT NULL,
+      active INTEGER NOT NULL, groups TEXT NOT NULL
+    ) STRICT;
+  `);
+}
+
+export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T>(operation: () => T) => T) {
+  const query = db.prepare(`
+    SELECT organization, subject, revision, epoch, groups FROM vault_directory_users
+    WHERE issuer = ? AND tenant = ? AND connector = ? AND external_id = ?
+  `);
+
+  function key({ account, scope, binding }: Target): Key {
+    return [account.issuer, account.tenant, scope.id, binding.externalId];
+  }
+
+  function matches(row: Row, target: Target) {
+    return row.subject === target.account.subject && row.organization === target.scope.organization;
+  }
+
+  function epoch(target: Target) {
+    const row = query.get(...key(target)) as Row | undefined;
+    return row && matches(row, target) ? row.epoch : null;
+  }
+
+  function setGroups({ account: { issuer, tenant, subject }, scope }: Target, oldGroups: string[], groups: string[]) {
+    for (const group of groups) {
+      if (!scope.groups.includes(group) || !db.prepare(`
+        SELECT 1 FROM vault_organization_groups WHERE issuer = ? AND tenant = ? AND organization = ? AND group_id = ?
+      `).get(issuer, tenant, scope.organization, group)) throw new Problem(403);
+    }
+    const managed = JSON.stringify([...new Set([...oldGroups, ...scope.groups])]);
+    db.prepare(`
+      DELETE FROM vault_organization_members WHERE issuer = ? AND tenant = ? AND organization = ? AND subject = ?
+      AND group_id IN (SELECT value FROM json_each(?))
+    `).run(issuer, tenant, scope.organization, subject, managed);
+    const insert = db.prepare("INSERT INTO vault_organization_members VALUES (?, ?, ?, ?, ?)");
+    for (const group of groups) insert.run(issuer, tenant, scope.organization, group, subject);
+  }
+
+  function suspend({ account: { issuer, tenant, subject } }: Target, now: number) {
+    db.prepare(`
+      DELETE FROM offline_devices WHERE vault IN (SELECT id FROM vaults WHERE issuer = ? AND tenant = ? AND subject = ?)
+    `).run(issuer, tenant, subject);
+    db.prepare("DELETE FROM vault_organization_members WHERE issuer = ? AND tenant = ? AND subject = ?")
+      .run(issuer, tenant, subject);
+    db.prepare(`
+      DELETE FROM shared_vault_members WHERE subject = ? AND vault IN (
+        SELECT id FROM shared_vaults WHERE issuer = ? AND tenant = ?
+      )
+    `).run(subject, issuer, tenant);
+    db.prepare("DELETE FROM vault_family_members WHERE issuer = ? AND tenant = ? AND subject = ?")
+      .run(issuer, tenant, subject);
+    db.prepare(`
+      DELETE FROM vault_recovery_requests WHERE vault IN (
+        SELECT id FROM vaults WHERE issuer = ? AND tenant = ? AND subject = ?
+      )
+    `).run(issuer, tenant, subject);
+    db.prepare(`
+      UPDATE item_links SET revoked_at = CASE WHEN expires_at > ? THEN ? ELSE revoked_at END, sealed = NULL
+      WHERE sealed IS NOT NULL AND revoked_at IS NULL AND vault IN (
+        SELECT id FROM vaults WHERE issuer = ? AND tenant = ? AND (subject = ? OR item_links.recipient = ?)
+      )
+    `).run(now, now, issuer, tenant, subject, subject);
+  }
+
+  function reconcile(target: Target, state: State, request: string) {
+    return atomic(() => {
+      const identity = key(target);
+      const current = query.get(...identity) as Row | undefined;
+      const groups = JSON.stringify(state.groups);
+      if (current) {
+        if (!matches(current, target) || state.revision < current.revision) throw new Problem(409);
+        if (state.revision === current.revision) {
+          if (Boolean(current.epoch) !== state.active || current.groups !== groups) throw new Problem(409);
+          return state;
+        }
+      }
+      const now = clock();
+      if (state.active) setGroups(target, current ? JSON.parse(current.groups) as string[] : [], state.groups);
+      else suspend(target, now);
+      const generation = state.active ? current?.epoch ?? randomUUID() : null;
+      const { organization } = target.scope;
+      const { subject } = target.account;
+      db.prepare(`
+        INSERT INTO vault_directory_users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (issuer, tenant, connector, external_id) DO UPDATE
+          SET revision = excluded.revision, epoch = excluded.epoch, groups = excluded.groups
+      `).run(...identity, organization, subject, state.revision, generation, groups);
+      db.prepare("INSERT INTO vault_directory_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(request, now, ...identity, organization, subject, state.revision, Number(state.active), groups);
+      return state;
+    });
+  }
+
+  return { epoch, reconcile };
+}

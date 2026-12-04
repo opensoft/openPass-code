@@ -6,6 +6,8 @@ import type { ServerOptions } from "node:https";
 import type { JSONWebKeySet } from "jose";
 import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
+import { directoryPolicy, directoryState } from "./directory.ts";
+import type { DirectoryConnector } from "./directory.ts";
 import { createVaultSignIn } from "./sign-in.ts";
 import type { AdditionalVaultProvider, VaultOidc } from "./sign-in.ts";
 import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
@@ -27,6 +29,7 @@ export interface VaultServerOptions {
   origin: string;
   oidc: VaultOidc;
   providers?: readonly AdditionalVaultProvider[];
+  directories?: readonly DirectoryConnector[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
   clock?: () => number;
@@ -35,6 +38,7 @@ export interface VaultServerOptions {
 
 interface Session {
   actor: Actor;
+  epoch: string | null;
   expires: number;
   csrf: string;
 }
@@ -191,54 +195,51 @@ export function createVaultServer(options: VaultServerOptions) {
     throw new TypeError("Invalid shared guest account");
   }
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
+  const directory = directoryPolicy(options.directories ?? [], options.accounts, options.oidc.issuer);
   const signIn = createVaultSignIn({
     origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
     accounts: options.accounts, clock, fetch: options.oidcFetch,
     openSession(actor, tokenExpires, now) {
       const expires = Math.min(tokenExpires, now + 900_000);
-      if (expires <= now) throw new Problem(401);
+      const epoch = accountEpoch(actor);
+      if (expires <= now || epoch === undefined) throw new Problem(401);
       for (const [key, session] of sessions) {
         if (session.expires <= now) sessions.delete(key);
       }
       if (sessions.size >= 128) throw new Problem(503);
       const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, csrf: randomBytes(32).toString("base64url") });
+      sessions.set(id, { actor, expires, epoch, csrf: randomBytes(32).toString("base64url") });
       return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
     },
   });
 
-  function configuredScope(actor: Actor) {
+  function accountEpoch(actor: Actor): string | null | undefined {
     const account = bySubject.get(actor.subject);
-    if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.recoveryScope;
+    if (actor.issuer !== options.oidc.issuer || account?.tenant !== actor.tenant) return;
+    const managed = directory.targetFor(actor);
+    return managed ? db.directory.epoch(managed) ?? undefined : null;
   }
 
-  function travelMembership(actor: Actor) {
-    const account = bySubject.get(actor.subject);
-    if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.managedTravel;
+  function activeAccount(actor: Actor) {
+    if (accountEpoch(actor) !== undefined) return bySubject.get(actor.subject);
   }
 
   function sharedGuest(actor: Actor) {
-    const account = bySubject.get(actor.subject);
-    return actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant && account.sharedGuest === true;
+    return activeAccount(actor)?.sharedGuest === true;
   }
 
   function regularAccount(actor: Actor) {
-    const account = bySubject.get(actor.subject);
-    return actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant && account.sharedGuest !== true;
-  }
-
-  function configuredFamily(actor: Actor) {
-    const account = bySubject.get(actor.subject);
-    if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.family;
+    const account = activeAccount(actor);
+    return !!account && account.sharedGuest !== true;
   }
 
   function configuredOrganization(actor: Actor) {
-    const account = bySubject.get(actor.subject);
-    if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.organization;
+    return activeAccount(actor)?.organization;
   }
 
-  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership, sharedGuest, regularAccount,
-    configuredFamily, configuredOrganization);
+  const db = openHumanVault(options.dbPath, clock, actor => activeAccount(actor)?.recoveryScope,
+    actor => activeAccount(actor)?.managedTravel, sharedGuest, regularAccount,
+    actor => activeAccount(actor)?.family, configuredOrganization);
 
   function requireTravelAccess(actor: Actor) {
     if (!db.travelRestricted(actor)) return;
@@ -247,7 +248,7 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   function presentVault(actor: Actor, vault: ReturnType<typeof db.getVault>) {
-    if (!vault || !configuredScope(actor)) return vault;
+    if (!vault || !activeAccount(actor)?.recoveryScope) return vault;
     const { recovery, ...key } = vault.key;
     return { id: vault.id, key, recoveryKitActive: Boolean(recovery) };
   }
@@ -275,13 +276,17 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  function validSession(session: Session) {
+    return session.expires > clock() && session.epoch === accountEpoch(session.actor);
+  }
+
   function currentSession(request: IncomingMessage): AuthorizedSession {
     const prefix = cookieName + "=";
     const cookies = request.headers.cookie?.split(";").map(value => value.trim())
       .filter(value => value.startsWith(prefix)) ?? [];
     const id = cookies.length === 1 ? cookies[0]!.slice(prefix.length) : "";
     const session = sessions.get(id);
-    if (!session || session.expires <= clock()) {
+    if (!session || !validSession(session)) {
       sessions.delete(id);
       throw new Problem(401);
     }
@@ -300,7 +305,7 @@ export function createVaultServer(options: VaultServerOptions) {
   async function readAuthenticatedBody(request: IncomingMessage, access: AuthorizedSession,
     keys: readonly string[], limit: number, optionalKeys: readonly string[] = []) {
     const body = await readObject(request, keys, limit, optionalKeys);
-    if (sessions.get(access.id) !== access.session || access.session.expires <= clock()) throw new Problem(401);
+    if (sessions.get(access.id) !== access.session || !validSession(access.session)) throw new Problem(401);
     return body;
   }
 
@@ -595,6 +600,8 @@ export function createVaultServer(options: VaultServerOptions) {
         const { group, subject, active } = await readWrite(request, access, ["group", "subject", "active"], 4096);
         if (!isOrganizationId(group) || typeof subject !== "string" || !subject || subject.length > 512 ||
             typeof active !== "boolean") throw new Problem(400);
+        const managed = directory.targetFor({ ...actor, subject });
+        if (managed?.scope.groups.includes(group)) throw new Problem(403);
         db.organization.setMembership(actor, group, subject, active, audit.requestId);
         return sendJson(response, 200, {});
       }
@@ -667,7 +674,7 @@ export function createVaultServer(options: VaultServerOptions) {
     switch (request.method + " " + path) {
       case "GET /v1/session":
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
-          ...(configuredFamily(actor) && { familyAvailable: true }),
+          ...(activeAccount(actor)?.family && { familyAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
       case "POST /v1/sign-out":
         sessions.delete(access.id);
@@ -728,7 +735,7 @@ export function createVaultServer(options: VaultServerOptions) {
         audit.action = role === null ? "remove_shared_member" : "set_shared_member";
         if (role !== null && !isMemberRole(role)) throw new Problem(400);
         if (typeof subject !== "string" || !subject || subject.length > 512) throw new Problem(400);
-        const sameTenant = bySubject.get(subject)?.tenant === actor.tenant;
+        const sameTenant = activeAccount({ ...actor, subject }) !== undefined;
         if (sameTenant) audit.target = subject;
         if (role !== null) {
           audit.sharedRole = role;
@@ -770,6 +777,14 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  async function serveDirectory(request: IncomingMessage, response: ServerResponse, path: string, requestId: string) {
+    const connector = /^\/v1\/directory\/([a-z0-9_-]{1,64})\/user$/.exec(path);
+    if (request.method !== "PUT" || !connector) throw new Problem(400);
+    const target = directory.authenticate(connector[1]!, request.headersDistinct.authorization);
+    const state = directoryState(await readObject(request, ["externalId", "revision", "active", "groups"], 8192));
+    return sendJson(response, 200, db.directory.reconcile(target(state.externalId), state, requestId));
+  }
+
   async function handle(request: IncomingMessage, response: ServerResponse) {
     const audit: RequestAudit = { requestId: randomUUID(), action: "vault_request", item: null };
     try {
@@ -778,6 +793,10 @@ export function createVaultServer(options: VaultServerOptions) {
           target.startsWith("/\\")) throw new Problem(400);
       const path = target.split("?", 1)[0]!;
       if (request.method === "GET" && await servePublic(request, response, path, target)) return;
+      if (path.startsWith("/v1/directory/")) {
+        await serveDirectory(request, response, path, audit.requestId);
+        return;
+      }
       const access = currentSession(request);
       audit.actor = access.session.actor;
       if (request.method !== "GET") requireCsrf(request, access.session);
