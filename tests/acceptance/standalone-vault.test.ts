@@ -180,6 +180,18 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     expectedVersion: 0, envelope: { ...first, plaintext: password },
   })).status, 400);
   assert.equal((await signedIn.write(itemPath, "PUT", { expectedVersion: 0, envelope: first })).status, 201);
+  const brokerRequest = { request_id: randomUUID(), item_id: item, grant_id: "test-grant", operation: identities.ids.operation };
+  const brokerProof = await identities.signExercise({ itemId: item, requestId: brokerRequest.request_id,
+    grantId: brokerRequest.grant_id, destination: "https://synthetic-upstream.invalid/v1/status" });
+  const brokerHeaders = { Authorization: "Bearer " + await identities.signWorkload(),
+    "X-OpenPass-Wallet-Proof": brokerProof };
+  assert.equal((await send(itemPath, { headers: brokerHeaders })).status, 401);
+  assert.equal((await send("/v1/agent/uses", {
+    method: "POST", headers: { ...brokerHeaders, "Content-Type": "application/json" }, body: JSON.stringify(brokerRequest),
+  })).status, 401);
+  assert.equal((await signedIn.write("/v1/agent/uses", "POST", brokerRequest, origin, brokerHeaders)).status, 400);
+  const stillReadable = await (await signedIn.get(itemPath)).json() as Revision[];
+  assert.equal(await openPassword(reopened, vault, item, stillReadable[0]!), password);
   const secondLogin = { ...login, password: "replacement-" + randomUUID() };
   const second = await sealItem(key, vault, item, 2, {
     summary: { type: "login", title, username, website }, secret: { password: secondLogin.password },
