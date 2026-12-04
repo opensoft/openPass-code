@@ -333,6 +333,56 @@ Persist and deduplicate events by their IDs. Save `nextCursor` only after succes
 
 This development workflow supports authenticated pull delivery. Live SIEM integrations, scheduled reports, and organization-wide password-health aggregation remain open. Reporting works without openWallet, which retains passkey storage.
 
+## Approve and revoke standalone partner integrations
+
+A deployment operator can register a local partner to read redacted organization
+events, managed directory status, or both. Put the partner ID, organization and
+operations in the protected vault configuration. Give each partner its own
+random 32-byte base64url bearer and keep it in a protected token file.
+
+```json
+{
+  "partnerIntegrations": [{
+    "id": "security-tool",
+    "tenant": "example-tenant",
+    "organization": "example-org",
+    "operations": ["events", "users"],
+    "tokenFile": "/protected/openpass/security-tool-token"
+  }]
+}
+```
+
+Use the exact tenant and organization of a configured organization
+administrator. Keep the partner bearer separate from directory connectors,
+event subscribers, and agent handoff credentials. After restarting with the new
+configuration, sign in as that administrator, open **Organization → Partner
+integrations**, review the displayed scope, and select **Approve access**.
+
+Call the vault over trusted loopback HTTPS with `Authorization: Bearer …`.
+
+- `GET /v1/partners/security-tool/events?limit=50` returns redacted organization
+  events with `nextCursor` and `hasMore`. Resume with the same `after` cursor
+  convention as the standalone event feed. The approval covers the
+  organization's retained redacted events.
+- `GET /v1/partners/security-tool/users` returns `{"users":[{"id":"…","active":true}]}`
+  for configured directory-managed users in that organization. `active` means
+  current directory admission. The identifier is stable for the current
+  approval and changes on reapproval. Account names, email addresses, directory
+  references, group membership, and vault data are excluded.
+
+The same administrator screen offers **Revoke access**. Revocation blocks new
+reads with that credential immediately. The protected database audit records
+the scope and partner, administrator decisions, and successful reads. It
+excludes credentials, identifier keys, and the returned data. Revoke access
+before removing a configuration entry. On restart, a changed or removed configuration retires its previous approval.
+Reintroducing an older configuration requires fresh approval. Rotate a
+compromised credential before reapproving. A restored database keeps audit history and requires fresh approval
+for partner access.
+
+This development profile works without openWallet. Live partner connections,
+OAuth interoperability, partner billing lifecycle operations, and user
+mutations remain unqualified. Passkey storage stays in openWallet.
+
 ## Trust boundary and limits
 
 - The original configured issuer and exact immutable account subject define the stored account namespace. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
