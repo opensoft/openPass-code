@@ -1,6 +1,8 @@
 import { loginFieldsInPage } from "./login-fields.mjs";
 
 const approvalKey = "loginPromptOrigins";
+const pendingApprovalKey = "pendingLoginPromptApproval";
+const approvalMs = 120000;
 const offerMs = 90000;
 const noForm = "The form or vault changed. Return to the populated login page and start again.";
 const origins = new Map();
@@ -272,6 +274,40 @@ async function changeApproval(url, enable, tabId) {
   }
 }
 
+async function completeApproval() {
+  const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
+  if (!pending) return;
+  const { origin, tabId, expires } = pending;
+  const site = link(origin);
+  const tab = expires > Date.now() && await activeTab();
+  if (!site || !tab || tab.id !== tabId || link(tab.url)?.origin !== site.origin) {
+    await chrome.storage.session.remove(pendingApprovalKey);
+    return;
+  }
+  if (!await chrome.permissions.contains({ origins: [pattern(site)] })) return;
+  await changeApproval(site, true, tab.id);
+  await chrome.storage.session.remove(pendingApprovalKey);
+}
+
+async function beginApproval(message, vaultOrigin) {
+  const tab = await activeTab();
+  const site = link(tab?.url);
+  if (!Number.isInteger(tab?.id) || !site || site.origin === vaultOrigin || site.origin !== message.origin ||
+      typeof message.id !== "string") return asError("Return to the original site and try again.");
+  await chrome.storage.session.set({
+    [pendingApprovalKey]: { id: message.id, origin: site.origin, tabId: tab.id, expires: Date.now() + approvalMs },
+  });
+  // The permission change can reach the worker before this message or after the toolbar popup closes.
+  await completeApproval();
+  return {};
+}
+
+async function cancelApproval(id) {
+  const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
+  if (pending?.id === id) await chrome.storage.session.remove(pendingApprovalKey);
+  return {};
+}
+
 function asError(message) { return { error: message }; }
 
 function connectPopup(port, vaultOrigin, beginCheckout) {
@@ -285,12 +321,12 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const site = url?.origin !== vaultOrigin && url;
     const origin = site?.origin;
 
-    if (message.type === "approve" && origin === message.origin) {
-      await changeApproval(site, message.approved === true, tab.id);
-      if (!message.approved) {
-        review = undefined;
-        picker = undefined;
-      }
+    if (message.type === "disable-approval" && origin && origin === message.origin) {
+      const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
+      if (pending?.origin === origin) await chrome.storage.session.remove(pendingApprovalKey);
+      await changeApproval(site, false, tab.id);
+      review = undefined;
+      picker = undefined;
       return {};
     }
     if (message.type === "manual") {
@@ -428,6 +464,7 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
     }
     await scriptRegistration();
     await restorePickerTabs();
+    await completeApproval();
   }).catch(() => {});
   void setBadge();
 
@@ -444,6 +481,9 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
       if (details.status === "loading" && !pickerTabs.get(id)?.port) forgetPicker(id);
     }
   });
+  chrome.permissions.onAdded.addListener(() => {
+    void queue(completeApproval).catch(() => {});
+  });
   chrome.permissions.onRemoved.addListener(() => {
     void queue(async () => {
       for (const origin of origins.keys()) if (!await allowed(origin)) origins.delete(origin);
@@ -456,6 +496,12 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     const type = message?.type;
+    if (type === "begin-site-approval" || type === "cancel-site-approval") {
+      if (sender.url !== chrome.runtime.getURL("popup.html")) return;
+      void queue(() => type === "begin-site-approval" ? beginApproval(message, vaultOrigin) :
+        cancelApproval(message.id)).then(reply, () => reply(asError("Could not change save prompts for this site.")));
+      return true;
+    }
     if (!["login-edited", "choose-login-inline"].includes(type)) return;
     void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender)).then(reply, () => reply(false));
     return true;

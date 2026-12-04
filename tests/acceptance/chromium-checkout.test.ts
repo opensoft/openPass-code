@@ -35,7 +35,7 @@ test("checkout approval binds the vault tab and consumes one request for the sel
       async setBadgeBackgroundColor() {},
       async setTitle() {},
     },
-    permissions: { onRemoved: { addListener() {} } },
+    permissions: { onAdded: { addListener() {} }, onRemoved: { addListener() {} } },
     runtime: {
       onMessage: { addListener() {} },
       onConnect: { addListener() {} },
@@ -130,4 +130,84 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   const pending = state.get("pendingCheckout") as { expires: number };
   pending.expires = 0;
   assert.equal(await request({ ...capture, nonce: staleCapture }), null);
+});
+
+test("Chrome site access commits the exact site approval after the popup closes", async t => {
+  const site = "https://127.0.0.2:51101";
+  const otherPort = "https://127.0.0.2:51102";
+  const host = "https://127.0.0.2/*";
+  const popup = "chrome-extension://fixture/popup.html";
+  const session = new Map<string, unknown>();
+  const installed: string[] = [];
+  let activeUrl = site + "/";
+  let allowed = false;
+  let receive: (message: object, sender: { url: string }, reply: (result: unknown) => void) => boolean | undefined;
+  let grant!: () => void;
+  let record: (origins: string[]) => void;
+  const recorded = new Promise<string[]>(resolve => { record = resolve; });
+  const stub = {
+    action: { async setBadgeText() {}, async setBadgeBackgroundColor() {}, async setTitle() {} },
+    runtime: {
+      getURL() { return popup; },
+      onMessage: { addListener(listener: typeof receive) { receive = listener; } },
+      onConnect: { addListener() {} },
+    },
+    tabs: {
+      async query() { return [{ id: 7, url: activeUrl }]; },
+      async get() { return { id: 7, url: activeUrl, active: true }; },
+      onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
+    },
+    permissions: {
+      async contains({ origins }: { origins: string[] }) { return allowed && origins[0] === host; },
+      onAdded: { addListener(listener: typeof grant) { grant = listener; } },
+      onRemoved: { addListener() {} },
+    },
+    storage: {
+      local: {
+        async get() { return {}; },
+        async set({ loginPromptOrigins }: { loginPromptOrigins: string[] }) { record(loginPromptOrigins); },
+      },
+      session: {
+        async get(key: string) { return { [key]: session.get(key) }; },
+        async set(value: Record<string, unknown>) {
+          for (const [key, entry] of Object.entries(value)) session.set(key, entry);
+        },
+        async remove(key: string) { session.delete(key); },
+      },
+    },
+    scripting: {
+      async getRegisteredContentScripts() { return []; },
+      async registerContentScripts() {},
+      async executeScript({ files }: { files: string[] }) { installed.push(...files); },
+    },
+  };
+  Object.defineProperty(globalThis, "chrome", { configurable: true, value: stub });
+  t.after(() => Reflect.deleteProperty(globalThis, "chrome"));
+  const module = new URL("../../extensions/chromium/vault-popup-worker.mjs?site-approval", import.meta.url);
+  const { installVaultPopup } = await import(module.href);
+  installVaultPopup("https://127.0.0.1:8443");
+
+  const begin = (origin: string, id: string) => new Promise(resolve =>
+    receive({ type: "begin-site-approval", origin, id }, { url: popup }, resolve));
+  assert.deepEqual(await begin(site, "first"), {});
+  assert.equal(installed.length, 0);
+  activeUrl = otherPort + "/";
+  allowed = true;
+  grant();
+  assert.deepEqual(await begin(site, "stale"), { error: "Return to the original site and try again." });
+  assert.equal(installed.length, 0);
+  assert.equal(session.size, 0);
+
+  activeUrl = site + "/";
+  allowed = false;
+  assert.deepEqual(await begin(site, "second"), {});
+  assert.equal(installed.length, 0);
+  // No popup port or callback remains when Chrome grants the optional host permission.
+  allowed = true;
+  grant();
+  assert.deepEqual(await recorded, [site]);
+  await begin(otherPort, "flush");
+  assert.deepEqual(installed, ["site-offer.js"]);
+  assert.equal(session.size, 0);
 });

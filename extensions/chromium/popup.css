@@ -11,5 +11,8 @@ button { margin-top: 4px; cursor: pointer; }
 :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 #vault-state { display: inline-flex; gap: 5px; align-items: center; border-radius: 5px; padding: 3px 7px; font-weight: 600; }
 #vault-state[data-state="unlocked"], .primary { color: white; background: #157347; }
+#approval { display: inline-flex; align-items: center; gap: 7px; }
+#approval-state { min-width: 2em; padding: 1px 5px; border-radius: 4px; font-weight: 700; }
+#approval[aria-checked="true"] #approval-state { color: white; background: #157347; }
 #item, #fill-item { display: block; margin: 4px 0; }
 #feedback:empty { display: none; }

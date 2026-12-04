@@ -20,7 +20,9 @@
   <section id="site" hidden aria-labelledby="site-label">
     <h2 id="site-label">Current site</h2>
     <p id="origin"></p>
-    <button id="approval" aria-describedby="origin">Enable save prompts</button>
+    <button id="approval" role="switch" aria-label="Save prompts for this site" aria-checked="false" aria-describedby="origin">
+      Save prompts <span id="approval-state" aria-hidden="true">Off</span>
+    </button>
     <button id="choose" hidden>Choose a saved login</button>
     <button id="manual">Open form tools in vault</button>
     <button id="review" class="primary" hidden>Save or update login</button>
