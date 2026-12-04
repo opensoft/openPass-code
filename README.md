@@ -58,6 +58,11 @@ without openWallet. See [standalone vault setup](docs/standalone-vault.md) and
 [release assurance runbook](docs/release-assurance.md) to prepare evidence
 for an independent reviewer.
 
+## Standalone developer environments
+
+Use [the developer environment CLI](docs/developer-environments.md) to seal a
+local environment and give a process only its selected secret references.
+
 ## Workflow log data
 
 The [public workflow log export](https://github.com/opensoft/openPass-code-public/blob/main/docs/workflow-log-data.json)
