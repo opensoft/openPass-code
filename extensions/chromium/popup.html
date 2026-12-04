@@ -21,8 +21,20 @@
     <h2 id="site-label">Current site</h2>
     <p id="origin"></p>
     <button id="approval" aria-describedby="origin">Enable save prompts</button>
-    <button id="manual">Capture or fill manually</button>
-    <button id="review" class="primary" hidden>Review login</button>
+    <button id="choose" hidden>Choose a saved login</button>
+    <button id="manual">Open form tools in vault</button>
+    <button id="review" class="primary" hidden>Save or update login</button>
+  </section>
+  <section id="picker" hidden aria-labelledby="picker-label">
+    <h2 id="picker-label">Fill a saved login</h2>
+    <p id="fill-origin"></p>
+    <p id="no-items" hidden>No saved logins for this site.</p>
+    <label id="fill-item-label" for="fill-item">Saved login</label>
+    <select id="fill-item"></select>
+    <div class="actions">
+      <button id="fill" class="primary">Fill selected login</button>
+      <button id="cancel-fill">Close picker</button>
+    </div>
   </section>
   <section id="confirmation" hidden aria-labelledby="confirmation-label">
     <h2 id="confirmation-label">Confirm login</h2>

@@ -1409,6 +1409,13 @@ async function extensionRequest({ type, token, origin, item, credential, usernam
       return snapshots.filter(entry => isMatchingLogin(entry, origin, username))
         .map(({ id, version, summary }) => ({ id, version, title: summary.title, username: summary.username }));
     }
+    if (type === "fill") {
+      const entry = item && snapshots.find(entry => entry.id === item.id && entry.version === item.version &&
+        isMatchingLogin(entry, origin));
+      if (!entry) return null;
+      const secret = await openItemSecret(key, vault.id, entry.id, entry, "login");
+      return active() ? { username: entry.summary.username, password: secret.password } : null;
+    }
     if (type !== "save" || !matchesLoginOrigin(origin, origin) ||
         typeof credential?.password !== "string" || !credential.password || credential.password.length > 400 ||
         !(credential.username === null || (typeof credential.username === "string" && credential.username.length <= 240))) {
@@ -1484,6 +1491,6 @@ if (request && csrf && !travelClosed) {
   checkout = request;
   renderCheckout();
 } else if (checkoutExpired && csrf && !travelClosed) {
-  status("The form request expired. Return to the login page, open the openPass popup, and choose Capture or fill manually.");
+  status("The form request expired. Return to the login page, open the openPass popup, and choose Open form tools in vault.");
 }
 announceExtensionState();
