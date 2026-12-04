@@ -265,6 +265,18 @@ Removing someone revokes their online family membership and removes their organi
 
 This development workflow uses in-app invitations and supports one configured family per account. Email delivery, family-vault entitlement, billing, and native-client workflows are outside this slice. openWallet remains the passkey store.
 
+## Manage standalone organization access
+
+In the protected account configuration, give each eligible identity an `organization` object such as `{"id":"example","role":"member"}`. Assign `administrator` to identities authorized to manage the organization. The issuer, tenant and organization ID scope the role. A shared guest cannot have an organization role.
+
+An administrator can open **Organization**, create groups, and add or remove configured accounts by their exact OIDC subjects. To apply the first policy, create a shared vault using an administrator account in the organization and select its matching vault ID in the Organization page. Choose the required group and the highest allowed role. Administrators in the same organization can update that policy.
+
+Access for a non-owner requires both a direct vault grant and current membership in the required group. A viewer policy reduces an editor grant to viewer. A viewer grant stays read-only under an editor policy. Only the vault owner can assign the direct role and share the unlock code. A member who loses group eligibility cannot fetch the wrapped key or items, including from an existing session. The browser rechecks a vault while it is open and clears it when it observes loss of access. A prior recipient can retain copied data, so revoke or rotate exposed credentials separately as needed.
+
+This development slice covers one group requirement and role cap per online shared vault. Restore keeps those restrictions and retires saved group memberships. Policy and membership changes are recorded in protected SQLite audit. Personal-vault access stays owner-scoped, and openWallet owns passkey storage.
+
+Before rolling back to a version that predates organization policies, keep the service offline and retire direct member grants on affected vaults. Reapply approved access only after the policy-aware service returns.
+
 ## Trust boundary and limits
 
 - The configured issuer and exact immutable subject identify and namespace the account. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.

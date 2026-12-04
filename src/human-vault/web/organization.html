@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Organization · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/organization-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Organization</span></div>
+    <nav aria-label="Session"><a class="primary" href="/">Personal vault</a><a class="primary" href="/shared/">Shared vaults</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <h1 id="title">Organization access</h1>
+    <output id="status" aria-atomic="true"></output>
+    <p id="sign-in" hidden><a class="primary" href="/auth/login">Sign in</a></p>
+    <div id="organization" hidden>
+      <section aria-labelledby="groups-heading">
+        <h2 id="groups-heading">Groups</h2>
+        <ul id="groups"></ul>
+        <form id="create-group">
+          <label for="group-id">Group ID</label>
+          <input id="group-id" required maxlength="64" pattern="[a-z0-9][a-z0-9_\-]*" aria-describedby="group-format">
+          <p id="group-format">Use lowercase letters, digits, hyphens, or underscores. Start with a letter or digit.</p>
+          <button type="submit">Create group</button>
+        </form>
+        <form id="membership" hidden>
+          <label for="membership-group">Group</label>
+          <select id="membership-group" required></select>
+          <label for="subject">Configured account subject</label>
+          <input id="subject" required maxlength="512" autocomplete="off">
+          <div class="actions">
+            <button type="submit" value="add">Add member</button>
+            <button type="submit" value="remove">Remove member</button>
+          </div>
+        </form>
+      </section>
+      <section aria-labelledby="policies-heading">
+        <h2 id="policies-heading">Shared vault policies</h2>
+        <p>Members need a direct vault grant and must belong to the selected group.</p>
+        <p id="policy-empty"></p>
+        <form id="policy" hidden>
+          <label for="policy-vault">Shared vault</label>
+          <select id="policy-vault" required></select>
+          <label for="policy-group">Required group</label>
+          <select id="policy-group" required></select>
+          <label for="policy-limit">Maximum access</label>
+          <select id="policy-limit">
+            <option value="viewer">Viewer</option>
+            <option value="editor">Editor</option>
+          </select>
+          <button type="submit">Save policy</button>
+        </form>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

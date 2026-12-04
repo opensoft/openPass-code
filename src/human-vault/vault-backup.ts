@@ -4,6 +4,7 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { organizationTables } from "./organizations.ts";
 import { familyTables } from "./families.ts";
 
 const dbSidecars = ["-wal", "-shm", "-journal"];
@@ -17,10 +18,12 @@ function checkStandalone(db: DatabaseSync) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'")
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
-  // Accept pre-family snapshots as well as databases with the complete family schema.
-  const familyCount = familyTables.filter(table => tables.delete(table)).length;
-  if ((familyCount !== 0 && familyCount !== familyTables.length) || tables.size !== standaloneTables.length ||
-      standaloneTables.some(table => !tables.has(table))) {
+  // Older snapshots may lack an entire feature schema.
+  const incomplete = [familyTables, organizationTables].map(feature => {
+    const present = feature.filter(table => tables.delete(table)).length;
+    return present !== 0 && present !== feature.length;
+  }).some(Boolean);
+  if (incomplete || tables.size !== standaloneTables.length || standaloneTables.some(table => !tables.has(table))) {
     throw new BackupFormatError("Use a standalone vault database initialized by this version of openPass.");
   }
 }
@@ -130,8 +133,10 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     `);
     const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
     const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
-    const hasFamily = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vault_family_members'").get();
-    const familyEntries = hasFamily ? db.prepare("DELETE FROM vault_family_members").run().changes : 0;
+    const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    const familyEntries = hasTable.get("vault_family_members") ? db.prepare("DELETE FROM vault_family_members").run().changes : 0;
+    const organizationMemberships = hasTable.get("vault_organization_members")
+      ? db.prepare("DELETE FROM vault_organization_members").run().changes : 0;
     const recoveryRequests = db.prepare("DELETE FROM vault_recovery_requests").run().changes;
     const emergencyKits = db.prepare("UPDATE vaults SET key = json_remove(key, '$.recovery') WHERE json_type(key, '$.recovery') IS NOT NULL")
       .run().changes;
@@ -157,7 +162,8 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (singleton) DO UPDATE SET sha256 = excluded.sha256, restored_at = excluded.restored_at, released_at = NULL
     `).run(digest, now);
     db.exec("COMMIT");
-    return { offlineEnrollments, sharedMemberships, familyEntries, recoveryRequests, emergencyKits, rotationGenerations, links, travelHolds };
+    return { offlineEnrollments, sharedMemberships, familyEntries, organizationMemberships, recoveryRequests, emergencyKits,
+      rotationGenerations, links, travelHolds };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

@@ -79,8 +79,12 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const sourcePath = join(directory, "source.sqlite");
   const family = { id: "backup-home" };
   const familyCandidate = { ...owner, subject: "backup-fixture-candidate" };
+  const organization = { id: "backup-org" };
   source = openHumanVault(sourcePath, Date.now, actor => actor.subject === owner.subject ? ownerScope : undefined,
-    undefined, undefined, undefined, actor => actor.subject === owner.subject ? { ...family, bootstrapOrganizer: true } : family);
+    undefined, undefined, undefined, actor => actor.subject === owner.subject ? { ...family, bootstrapOrganizer: true } : family,
+    actor => ({ ...organization, role: actor.subject === owner.subject ? "administrator" : "member" }));
+  source.organization.addGroup(owner, "backup-group", randomUUID());
+  source.organization.setMembership(owner, "backup-group", peer.subject, true, randomUUID());
   const membership = source.family.invite(owner, peer.subject, randomUUID());
   source.family.change(peer, membership.id, "accept", randomUUID());
   source.family.change(owner, membership.id, "promote", randomUUID());
@@ -116,6 +120,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   source.shared.setMember(owner, sharedId, peer.subject, "viewer", {
     requestId: randomUUID(), action: "set_shared_member", vault: sharedId, item: null, target: peer.subject, role: "viewer",
   });
+  source.organization.setPolicy(owner, sharedId, "backup-group", "viewer", randomUUID());
   const sharedLogin = await cryptoClient.sealLogin(sharedKey, sharedId, sharedItem, 1, contents);
   source.shared.write(owner, sharedId, sharedItem, 0, sharedLogin, {
     requestId: randomUUID(), action: "write_shared_item", vault: sharedId, item: sharedItem, target: null, role: null,
@@ -182,7 +187,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
     links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
@@ -194,6 +199,9 @@ test("operator backup recovers a live standalone vault without restoring prior a
   try {
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_members").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_audit").get()?.total, 4);
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_organization_members").get()?.total, 0);
+    assert.equal(reconciled.prepare("SELECT access_limit FROM vault_organization_policies WHERE vault = ?").get(sharedId)?.access_limit, "viewer");
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_organization_audit").get()?.total, 3);
   } finally {
     reconciled.close();
   }
@@ -201,8 +209,9 @@ test("operator backup recovers a live standalone vault without restoring prior a
   for (const value of [contents.password, contents.title, contents.username, collections[0]!.name,
     file.name, passphrase, recoveryCode, linkKey, sharedCode, oldDevice.proof]) assert.equal(rawRestored.includes(value), false);
 
-  const accounts = [{ subject: owner.subject, tenant: owner.tenant, recoveryScope: ownerScope },
-    { subject: peer.subject, tenant: peer.tenant }];
+  const accounts = [{ subject: owner.subject, tenant: owner.tenant, recoveryScope: ownerScope,
+    organization: { ...organization, role: "administrator" as const } },
+    { subject: peer.subject, tenant: peer.tenant, organization: { ...organization, role: "member" as const } }];
   restoredServer = createVaultServer({
     dbPath: restoredPath, tls, origin, oidc: issuer, jwks: identities.operatorJwks, accounts,
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
@@ -284,6 +293,8 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
   openHumanVault(sourcePath).close();
   const legacy = new DatabaseSync(sourcePath);
   try {
+    legacy.exec("DROP TABLE vault_organization_policies; DROP TABLE vault_organization_members;");
+    legacy.exec("DROP TABLE vault_organization_groups; DROP TABLE vault_organization_audit;");
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
   } finally {
     legacy.close();

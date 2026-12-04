@@ -1015,6 +1015,32 @@ async function verifyCredentialHealth(issuer, now) {
 
 
 
+async function createSharedVault(page) {
+  await activate(page, page.getByText("Create a shared vault", { exact: true }));
+  await activate(page, page.getByRole("button", { name: "Generate unlock code" }));
+  const code = await page.getByLabel("New unlock code", { exact: true }).inputValue();
+  assert.match(code, /^[A-Za-z0-9_-]{43}$/);
+  await activate(page, page.getByRole("button", { name: "Create shared vault", exact: true }));
+  await page.getByText("Shared vault created. Enter its unlock code to open it.").waitFor();
+  assert.equal(await page.getByLabel("New unlock code", { exact: true }).inputValue(), "");
+  return { code, id: await page.getByLabel("Shared vault", { exact: true }).inputValue() };
+}
+
+async function openSharedVault(page, { id, code }) {
+  await page.getByLabel("Shared vault", { exact: true }).selectOption(id);
+  await enterText(page, page.getByLabel("Shared vault unlock code", { exact: true }), code);
+  await activate(page, page.getByRole("button", { name: "Unlock shared vault", exact: true }));
+  await page.locator("#unlocked").waitFor();
+}
+
+async function grantSharedVault(page, subject, role) {
+  await enterText(page, page.getByLabel("Account subject"), subject);
+  await page.getByLabel("Role", { exact: true }).selectOption(role);
+  await activate(page, page.getByRole("button", { name: "Save member role" }));
+  await page.getByText("Member role saved.").waitFor();
+}
+
+
 async function verifySharedVaults(issuer, now, dbPath) {
   const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
   const firstTitle = "Shared login fixture";
@@ -1043,35 +1069,10 @@ async function verifySharedVaults(issuer, now, dbPath) {
     }, { path, method, payload });
   }
 
-  async function create(page) {
-    await activate(page, page.getByText("Create a shared vault", { exact: true }));
-    await activate(page, page.getByRole("button", { name: "Generate unlock code" }));
-    const code = await page.getByLabel("New unlock code", { exact: true }).inputValue();
-    assert.match(code, /^[A-Za-z0-9_-]{43}$/);
-    await activate(page, page.getByRole("button", { name: "Create shared vault", exact: true }));
-    await page.getByText("Shared vault created. Enter its unlock code to open it.").waitFor();
-    assert.equal(await page.getByLabel("New unlock code", { exact: true }).inputValue(), "");
-    return { code, id: await page.getByLabel("Shared vault", { exact: true }).inputValue() };
-  }
-
-  async function open(page, { id, code }) {
-    await page.getByLabel("Shared vault", { exact: true }).selectOption(id);
-    await enterText(page, page.getByLabel("Shared vault unlock code", { exact: true }), code);
-    await activate(page, page.getByRole("button", { name: "Unlock shared vault", exact: true }));
-    await page.locator("#unlocked").waitFor();
-  }
-
-  async function grant(page, subject, role) {
-    await enterText(page, page.getByLabel("Account subject"), subject);
-    await page.getByLabel("Role", { exact: true }).selectOption(role);
-    await activate(page, page.getByRole("button", { name: "Save member role" }));
-    await page.getByText("Member role saved.").waitFor();
-  }
-
   try {
     const owner = await signIn("shared-owner");
-    const shared = await create(owner);
-    const unrelated = await create(owner);
+    const shared = await createSharedVault(owner);
+    const unrelated = await createSharedVault(owner);
     assert.notEqual(shared.id, unrelated.id);
     const sharedPath = route + "/" + shared.id;
     const unrelatedPath = route + "/" + unrelated.id;
@@ -1079,11 +1080,11 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await enterText(owner, owner.getByLabel("Shared vault unlock code"), unrelated.code);
     await activate(owner, owner.getByRole("button", { name: "Unlock shared vault" }));
     await owner.getByText("Could not unlock the shared vault. Check its unlock code.").waitFor();
-    await open(owner, shared);
+    await openSharedVault(owner, shared);
     await activate(owner, owner.getByText("Manage members", { exact: true }));
-    await grant(owner, "shared-editor", "editor");
-    await grant(owner, "shared-viewer", "viewer");
-    await grant(owner, "shared-guest", "guest");
+    await grantSharedVault(owner, "shared-editor", "editor");
+    await grantSharedVault(owner, "shared-viewer", "viewer");
+    await grantSharedVault(owner, "shared-guest", "guest");
     assert.equal((await request(owner, unrelatedPath + "/members", "PUT", { subject: "shared-guest", role: "guest" })).status, 409);
     assert.equal((await request(owner, sharedPath + "/members", "PUT", { subject: "shared-guest", role: "editor" })).status, 403);
     assert.equal((await request(owner, sharedPath + "/members", "PUT", { subject: "shared-foreign", role: "viewer" })).status, 403);
@@ -1095,7 +1096,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await owner.getByText("Shared login saved.").waitFor();
 
     const editor = await signIn("shared-editor");
-    await open(editor, shared);
+    await openSharedVault(editor, shared);
     await activate(editor, editor.getByRole("button", { name: firstTitle, exact: true }));
     await activate(editor, editor.getByRole("button", { name: "Edit shared login" }));
     await enterText(editor, editor.getByLabel("Title", { exact: true }), editedTitle);
@@ -1110,7 +1111,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal((await request(editor, sharedPath + "/members", "PUT", { subject: "shared-viewer", role: "editor" })).status, 403);
 
     const viewer = await signIn("shared-viewer");
-    await open(viewer, shared);
+    await openSharedVault(viewer, shared);
     await activate(viewer, viewer.getByRole("button", { name: editedTitle, exact: true }));
     assert.equal(await viewer.locator("#edit").isVisible(), false);
     await activate(viewer, viewer.getByRole("button", { name: "Reveal password", exact: true }));
@@ -1129,7 +1130,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     }
     const { value: { key: wrappedKey } } = await request(owner, sharedPath);
     assert.equal((await request(guest, route + "/" + crypto.randomUUID(), "PUT", wrappedKey)).status, 403);
-    await open(guest, shared);
+    await openSharedVault(guest, shared);
     await activate(guest, guest.getByRole("button", { name: editedTitle, exact: true }));
     await activate(guest, guest.getByRole("button", { name: "Reveal password", exact: true }));
     await guest.locator("#secret").waitFor();
@@ -1725,6 +1726,100 @@ test("standalone Chromium family invitations and organizer controls", { timeout:
     await activate(invited.page, invited.page.getByRole("link", { name: "Personal vault" }));
     await invited.page.locator("#unlock").waitFor();
     assert.deepEqual([...admin.unexpected, ...invited.unexpected], []);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
+  }
+});
+
+test("standalone Chromium applies organization policy changes to an open shared vault", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const policyOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, policyOrigin + "/auth/callback", identities);
+  let vault, browser;
+  const org = { id: "browser-org" };
+  const tenant = "org-fixture";
+  const member = "test-member";
+  const unexpected = [];
+
+  async function signIn(subject) {
+    issuer.setClaims({ sub: subject });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    await context.route("**/*", route => {
+      const requested = new URL(route.request().url()).origin;
+      if ([policyOrigin, issuer.issuer].includes(requested)) return route.continue();
+      unexpected.push(requested);
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.goto(policyOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    return page;
+  }
+
+  try {
+    vault = createVaultServer({
+      dbPath: ":memory:", origin: policyOrigin, tls, oidc: issuer, jwks: identities.operatorJwks,
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+      accounts: [{ subject: "test-admin", tenant, organization: { ...org, role: "administrator" } },
+        { subject: member, tenant, organization: { ...org, role: "member" } }],
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    const admin = await signIn("test-admin");
+    await activate(admin, admin.getByRole("link", { name: "Shared vaults", exact: true }));
+    const sharedVault = await createSharedVault(admin);
+    await openSharedVault(admin, sharedVault);
+    await activate(admin, admin.getByText("Manage members", { exact: true }));
+    await grantSharedVault(admin, member, "editor");
+    await activate(admin, admin.getByRole("button", { name: "New shared login" }));
+    await enterText(admin, admin.getByLabel("Title", { exact: true }), "Policy test login");
+    await enterText(admin, admin.getByLabel("Password", { exact: true }), password);
+    await activate(admin, admin.getByRole("button", { name: "Save shared login" }));
+    await admin.getByText("Shared login saved.").waitFor();
+    await activate(admin, admin.getByRole("link", { name: "Personal vault", exact: true }));
+    await activate(admin, admin.getByRole("link", { name: "Organization", exact: true }));
+
+    await enterText(admin, admin.getByLabel("Group ID"), "qa-readers");
+    await activate(admin, admin.getByRole("button", { name: "Create group" }));
+    await admin.getByText("Group created.").waitFor();
+    await enterText(admin, admin.getByLabel("Configured account subject"), member);
+    await activate(admin, admin.getByRole("button", { name: "Add member" }));
+    await admin.getByText("Group member added.").waitFor();
+    await admin.getByLabel("Maximum access").selectOption("editor");
+    await activate(admin, admin.getByRole("button", { name: "Save policy" }));
+    await admin.getByText("Shared vault policy saved.").waitFor();
+    await assertReflow(admin);
+    await scan(admin, "organization access administration");
+
+    const user = await signIn(member);
+    await user.clock.install();
+    await activate(user, user.getByRole("link", { name: "Shared vaults", exact: true }));
+    await openSharedVault(user, sharedVault);
+    await activate(user, user.getByRole("button", { name: "Policy test login" }));
+    await user.getByRole("button", { name: "Edit shared login" }).waitFor();
+    await activate(user, user.getByRole("button", { name: "Reveal password", exact: true }));
+    await user.locator("#secret").waitFor();
+    assert.equal(await user.locator("#revealed").textContent(), password);
+
+    await admin.getByLabel("Maximum access").selectOption("viewer");
+    const save = admin.waitForResponse(response => response.url().endsWith("/v1/organization/policy") && response.status() === 200);
+    await activate(admin, admin.getByRole("button", { name: "Save policy" }));
+    await save;
+    await admin.locator("#policy-vault option").filter({ hasText: "qa-readers · viewer" }).waitFor({ state: "attached" });
+    await user.clock.fastForward(15_000);
+    await user.getByRole("heading", { name: /Shared vault .* viewer/ }).waitFor();
+    assert.equal(await user.getByRole("button", { name: "Edit shared login" }).isVisible(), false);
+
+    await activate(admin, admin.getByRole("button", { name: "Remove member" }));
+    await admin.getByText("Group member removed.").waitFor();
+    await user.clock.fastForward(15_000);
+    await user.getByText("Shared vault locked because access could not be confirmed.").waitFor();
+    assert.equal(await user.locator("#revealed").textContent(), "");
+    assert.deepEqual(unexpected, []);
   } finally {
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);

@@ -1453,6 +1453,7 @@ try {
     csrf = session.csrf;
     sessionExpires = session.expires;
     byId("family-link").hidden = !session.familyAvailable;
+    byId("organization-link").hidden = !session.organizationAdmin;
     await refreshTravel();
     if (!travelClosed) {
       try {

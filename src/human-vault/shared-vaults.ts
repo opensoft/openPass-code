@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
+import type { organizations } from "./organizations.ts";
 import type { Actor, ItemEnvelope, VaultKeyWrap } from "./store.ts";
 
 export type MemberRole = "editor" | "viewer" | "guest";
-type Role = MemberRole | "owner";
+export type SharedVaultRole = MemberRole | "owner";
 type GuestPolicy = (actor: Actor) => boolean;
 type VaultRow = { id: string; owner: string; key: string; membership: MemberRole | null };
 type Audit = {
@@ -36,6 +37,7 @@ export function initializeSharedVaults(db: DatabaseSync) {
 }
 
 export function sharedVaults(db: DatabaseSync, clock: () => number, guest: GuestPolicy,
+  organization: Pick<ReturnType<typeof organizations>, "effectiveRole" | "canGrant">,
   atomic: <T>(operation: () => T) => T) {
   const readVault = db.prepare(`
     SELECT v.id, v.owner, v.key, m.role AS membership FROM shared_vaults v
@@ -48,13 +50,14 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     WHERE v.issuer = ? AND v.tenant = ? AND (v.owner = ? OR m.role IS NOT NULL) ORDER BY v.id
   `);
 
-  function roleAllowed(actor: Actor, role: Role) {
+  function roleAllowed(actor: Actor, role: SharedVaultRole) {
     return guest(actor) === (role === "guest");
   }
 
   function authorized(actor: Actor, id: string, scope?: "owner" | "editor") {
     const row = readVault.get(actor.subject, actor.issuer, actor.tenant, id) as VaultRow | undefined;
-    const role: Role | null | undefined = row?.owner === actor.subject ? "owner" : row?.membership;
+    const granted = row?.owner === actor.subject ? "owner" : row?.membership;
+    const role = granted && organization.effectiveRole(actor, id, granted);
     if (!row || !role || !roleAllowed(actor, role) ||
         (scope === "owner" && role !== "owner") || (scope === "editor" && role !== "owner" && role !== "editor")) {
       throw new Problem(403);
@@ -69,9 +72,14 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
   }
 
   function list(actor: Actor) {
-    const { issuer, tenant, subject } = actor;
-    const rows = scanVaults.all(subject, subject, issuer, tenant, subject) as Array<{ id: string; role: Role }>;
-    return rows.filter(row => roleAllowed(actor, row.role));
+    return atomic(() => {
+      const { issuer, tenant, subject } = actor;
+      const rows = scanVaults.all(subject, subject, issuer, tenant, subject) as Array<{ id: string; role: SharedVaultRole }>;
+      return rows.flatMap(({ id, role }) => {
+        const effective = organization.effectiveRole(actor, id, role);
+        return effective && roleAllowed(actor, effective) ? [{ id, role: effective }] : [];
+      });
+    });
   }
 
   function create(actor: Actor, id: string, key: VaultKeyWrap, event: Audit) {
@@ -86,8 +94,10 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
   }
 
   function open(actor: Actor, id: string) {
-    const { role, key } = authorized(actor, id);
-    return { id, role, key: JSON.parse(key) as VaultKeyWrap };
+    return atomic(() => {
+      const { role, key } = authorized(actor, id);
+      return { id, role, key: JSON.parse(key) as VaultKeyWrap };
+    });
   }
 
   function members(actor: Actor, id: string) {
@@ -102,7 +112,7 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
       authorized(actor, id, "owner");
       if (subject === actor.subject) throw new Problem(403);
       const target = { ...actor, subject };
-      if (role !== null && !roleAllowed(target, role)) throw new Problem(403);
+      if (role !== null && (!roleAllowed(target, role) || !organization.canGrant(target, id, role))) throw new Problem(403);
       if (role === "guest" && db.prepare(`
         SELECT 1 FROM shared_vault_members m JOIN shared_vaults v ON v.id = m.vault
         WHERE v.issuer = ? AND v.tenant = ? AND m.subject = ? AND v.id <> ? AND m.role = 'guest'
