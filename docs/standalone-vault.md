@@ -374,9 +374,9 @@ The same administrator screen offers **Revoke access**. Revocation blocks new
 reads with that credential immediately. The protected database audit records
 the scope and partner, administrator decisions, and successful reads. It
 excludes credentials, identifier keys, and the returned data. Revoke access
-before removing a configuration entry. A changed organization, operation set,
-or credential requires a new approval. Rotate a compromised credential before
-reapproving. A restored database keeps audit history and requires fresh approval
+before removing a configuration entry. On restart, a changed or removed configuration retires its previous approval.
+Reintroducing an older configuration requires fresh approval. Rotate a
+compromised credential before reapproving. A restored database keeps audit history and requires fresh approval
 for partner access.
 
 This development profile works without openWallet. Live partner connections,

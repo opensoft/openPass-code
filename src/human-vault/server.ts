@@ -127,6 +127,17 @@ const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => 
   path, { type, body: readFileSync(new URL("./web/" + file, import.meta.url)) },
 ]));
 
+function eventPage(path: string, target: string) {
+  const params = new URLSearchParams(target.slice(path.length + 1));
+  if ([...params.keys()].some(key => key !== "after" && key !== "limit") ||
+      params.getAll("after").length > 1 || params.getAll("limit").length > 1) throw new Problem(400);
+  const after = params.get("after");
+  const limit = params.get("limit") ?? "50";
+  if ((after !== null && (after.length !== 32 || /[^a-f0-9]/.test(after))) || !/^[1-9][0-9]{0,2}$/.test(limit) ||
+      /[^0-9]/.test(limit) || Number(limit) > 100) throw new Problem(400);
+  return [after, Number(limit)] as const;
+}
+
 function uuid(value: unknown): string {
   if (typeof value !== "string" || !UUID_PATTERN.test(value) || value !== value.toLowerCase()) throw new Problem(400);
   return value;
@@ -274,6 +285,13 @@ export function createVaultServer(options: VaultServerOptions) {
   const db = openHumanVault(options.dbPath, clock, actor => activeAccount(actor)?.recoveryScope,
     actor => activeAccount(actor)?.managedTravel, sharedGuest, regularAccount,
     actor => activeAccount(actor)?.family, configuredOrganization);
+
+  try {
+    db.partners.retireUnconfigured(partners.versions);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 
   function requireTravelAccess(actor: Actor) {
     if (!db.travelRestricted(actor)) return;
@@ -894,17 +912,6 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "GET" || !subscriber) throw new Problem(400);
     const scope = authenticateSubscriber(subscriber[1]!, request.headersDistinct.authorization);
     return sendJson(response, 200, db.reporting.events(scope, ...eventPage(path, target)));
-  }
-
-  function eventPage(path: string, target: string) {
-    const params = new URLSearchParams(target.slice(path.length + 1));
-    if ([...params.keys()].some(key => key !== "after" && key !== "limit") ||
-        params.getAll("after").length > 1 || params.getAll("limit").length > 1) throw new Problem(400);
-    const after = params.get("after");
-    const limit = params.get("limit") ?? "50";
-    if ((after !== null && (after.length !== 32 || /[^a-f0-9]/.test(after))) || !/^[1-9][0-9]{0,2}$/.test(limit) ||
-        /[^0-9]/.test(limit) || Number(limit) > 100) throw new Problem(400);
-    return [after, Number(limit)] as const;
   }
 
   function servePartner(request: IncomingMessage, response: ServerResponse, path: string, target: string, requestId: string) {

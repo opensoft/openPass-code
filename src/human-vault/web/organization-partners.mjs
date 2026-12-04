@@ -24,7 +24,8 @@ function render(integration, csrf, signal) {
 
   function show() {
     const approved = integration.status === "approved";
-    state.textContent = approved ? "Approved" : integration.status === "revoked" ? "Revoked" : "Awaiting approval";
+    const inactiveLabel = integration.status === "revoked" ? "Revoked" : "Awaiting approval";
+    state.textContent = approved ? "Approved" : inactiveLabel;
     change.textContent = approved ? "Revoke access" : "Approve access";
     change.setAttribute("aria-label", change.textContent + " for " + integration.id);
   }

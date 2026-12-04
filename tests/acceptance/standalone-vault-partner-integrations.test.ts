@@ -82,7 +82,7 @@ test("standalone partners require current scoped approval for redacted user and 
     return (path: string, method = "GET", body?: object, proof = csrf) =>
       http(path, { Cookie, "X-CSRF-Token": proof, "Content-Type": "application/json", Origin: origin }, method, body);
   }
-  async function expect<T = unknown>(pending: Promise<Response>, status: number): Promise<T> {
+  async function assertResponse<T = unknown>(pending: Promise<Response>, status: number): Promise<T> {
     const result = await pending;
     assert.equal(result.status, status);
     assert.equal(result.headers.get("Cache-Control"), "no-store");
@@ -97,39 +97,39 @@ test("standalone partners require current scoped approval for redacted user and 
   const other = await login("other-admin");
   const decision = ({ id, revision, version }: Integration, action: string) => ({ id, revision, version, decision: action });
 
-  await expect(http(manage), 401);
-  await expect(member(manage), 403);
-  assert.deepEqual(await expect(foreign(manage), 200), []);
-  assert.deepEqual(await expect(other(manage), 200), []);
-  const [pending, pendingFeed] = await expect<Integration[]>(admin(manage), 200);
+  await assertResponse(http(manage), 401);
+  await assertResponse(member(manage), 403);
+  assert.deepEqual(await assertResponse(foreign(manage), 200), []);
+  assert.deepEqual(await assertResponse(other(manage), 200), []);
+  const [pending, pendingFeed] = await assertResponse<Integration[]>(admin(manage), 200);
   assert.equal(pending!.status, "pending");
   assert.deepEqual(pending!.operations, ["events", "users"]);
-  await expect(machine(security + "users", directoryToken), 401);
-  await expect(machine(security + "users"), 403);
-  await expect(machine(security + "events"), 403);
-  await expect(admin(manage, "POST", decision(pending!, "approve"), "invalid"), 403);
-  await expect(member(manage, "POST", decision(pending!, "approve")), 403);
-  await expect(foreign(manage, "POST", decision(pending!, "approve")), 403);
-  await expect(other(manage, "POST", decision(pending!, "approve")), 403);
+  await assertResponse(machine(security + "users", directoryToken), 401);
+  await assertResponse(machine(security + "users"), 403);
+  await assertResponse(machine(security + "events"), 403);
+  await assertResponse(admin(manage, "POST", decision(pending!, "approve"), "invalid"), 403);
+  await assertResponse(member(manage, "POST", decision(pending!, "approve")), 403);
+  await assertResponse(foreign(manage, "POST", decision(pending!, "approve")), 403);
+  await assertResponse(other(manage, "POST", decision(pending!, "approve")), 403);
 
-  const approved = await expect<Integration>(admin(manage, "POST", decision(pending!, "approve")), 200);
+  const approved = await assertResponse<Integration>(admin(manage, "POST", decision(pending!, "approve")), 200);
   assert.equal(approved.status, "approved");
-  await expect(admin(manage, "POST", decision(pending!, "approve")), 409);
-  await expect(admin(manage, "POST", decision(pendingFeed!, "approve")), 200);
-  await expect(machine(feed + "users", eventsToken), 403);
-  await expect(machine(security + "users", eventsToken), 401);
-  await expect(machine(security + "users", bearer, "PUT"), 400);
-  await expect(machine("/v1/vault"), 401);
+  await assertResponse(admin(manage, "POST", decision(pending!, "approve")), 409);
+  await assertResponse(admin(manage, "POST", decision(pendingFeed!, "approve")), 200);
+  await assertResponse(machine(feed + "users", eventsToken), 403);
+  await assertResponse(machine(security + "users", eventsToken), 401);
+  await assertResponse(machine(security + "users", bearer, "PUT"), 400);
+  await assertResponse(machine("/v1/vault"), 401);
 
   const reconcile = (id: string, secret: string, externalId: string, revision: number, active: boolean) =>
-    expect(http("/v1/directory/" + id + "/user", { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
+    assertResponse(http("/v1/directory/" + id + "/user", { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
       "PUT", { externalId, revision, active, groups: [] }), 200);
   await reconcile("local", directoryToken, "private-directory-id", 1, true);
   await reconcile("foreign", options.directories[1]!.token, "private-foreign-id", 1, true);
-  const users = await expect<Users>(machine(security + "users"), 200);
+  const users = await assertResponse<Users>(machine(security + "users"), 200);
   assert.match(users.users[0]!.id, /^[a-f0-9]{64}$/);
   assert.deepEqual(users, { users: [{ id: users.users[0]!.id, active: true }] });
-  const page = await expect<Events>(machine(security + "events?limit=1"), 200);
+  const page = await assertResponse<Events>(machine(security + "events?limit=1"), 200);
   assert.equal(page.hasMore, false);
   assert.equal(page.events[0]!.action, "reconcile_user");
   assert.deepEqual(Object.keys(page.events[0]!).sort(), ["action", "at", "category", "id", "outcome"]);
@@ -137,32 +137,47 @@ test("standalone partners require current scoped approval for redacted user and 
     assert.equal(JSON.stringify({ users, page }).includes(privateValue), false);
   }
   await reconcile("local", directoryToken, "private-directory-id", 2, false);
-  assert.deepEqual(await expect(machine(security + "users"), 200), { users: [{ id: users.users[0]!.id, active: false }] });
-  const tail = await expect<Events>(machine(security + "events?after=" + page.nextCursor), 200);
+  assert.deepEqual(await assertResponse(machine(security + "users"), 200), { users: [{ id: users.users[0]!.id, active: false }] });
+  const tail = await assertResponse<Events>(machine(security + "events?after=" + page.nextCursor), 200);
   assert.deepEqual(tail.events.map(event => event.action), ["suspend_user"]);
 
-  const revoked = await expect<Integration>(admin(manage, "POST", decision(approved, "revoke")), 200);
+  const revoked = await assertResponse<Integration>(admin(manage, "POST", decision(approved, "revoke")), 200);
   assert.equal(revoked.status, "revoked");
-  await expect(admin(manage, "POST", decision(approved, "revoke")), 409);
-  await expect(machine(security + "users"), 403);
-  await expect(machine(security + "events?after=" + page.nextCursor), 403);
-  await expect(machine(feed + "events", eventsToken), 200);
+  await assertResponse(admin(manage, "POST", decision(approved, "revoke")), 409);
+  await assertResponse(machine(security + "users"), 403);
+  await assertResponse(machine(security + "events?after=" + page.nextCursor), 403);
+  await assertResponse(machine(feed + "events", eventsToken), 200);
 
   await closeHttpsServer(vault!);
   await start([...configured, eventsOnly]);
-  await expect(machine(security + "users"), 403);
+  await assertResponse(machine(security + "users"), 403);
   await closeHttpsServer(vault!);
   const rotated = token();
   await start([{ ...configured[0]!, token: rotated }, eventsOnly]);
   const nextAdmin = await login("admin");
-  await expect(machine(security + "users"), 401);
-  await expect(machine(security + "users", rotated), 403);
-  await expect(nextAdmin(manage, "POST", decision(revoked, "approve")), 409);
-  const [next] = await expect<Integration[]>(nextAdmin(manage), 200);
+  await assertResponse(machine(security + "users"), 401);
+  await assertResponse(machine(security + "users", rotated), 403);
+  await assertResponse(nextAdmin(manage, "POST", decision(revoked, "approve")), 409);
+  const [next] = await assertResponse<Integration[]>(nextAdmin(manage), 200);
   assert.equal(next!.status, "pending");
-  await expect(nextAdmin(manage, "POST", decision(next!, "approve")), 200);
-  const newUsers = await expect<Users>(machine(security + "users", rotated), 200);
+  await assertResponse(nextAdmin(manage, "POST", decision(next!, "approve")), 200);
+  const newUsers = await assertResponse<Users>(machine(security + "users", rotated), 200);
   assert.notEqual(newUsers.users[0]!.id, users.users[0]!.id);
+
+  // Narrowing a currently approved policy must retire it even if configuration is rolled back later.
+  const broad = { ...configured[0]!, token: rotated };
+  await closeHttpsServer(vault!);
+  await start([{ ...broad, operations: ["events"] }, eventsOnly]);
+  await assertResponse(machine(security + "events", rotated), 403);
+  const narrowerAdmin = await login("admin");
+  const [narrow] = await assertResponse<Integration[]>(narrowerAdmin(manage), 200);
+  const narrower = await assertResponse<Integration>(narrowerAdmin(manage, "POST", decision(narrow!, "approve")), 200);
+  await assertResponse(machine(security + "users", rotated), 403);
+  await assertResponse(narrowerAdmin(manage, "POST", decision(narrower, "revoke")), 200);
+  await closeHttpsServer(vault!);
+  await start([broad, eventsOnly]);
+  await assertResponse(machine(security + "users", rotated), 403);
+  await assertResponse(machine(security + "events", rotated), 403);
 
   const audit = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -173,6 +188,7 @@ test("standalone partners require current scoped approval for redacted user and 
       ["security-tool", null, "read_users"], ["security-tool", null, "read_events"],
       ["security-tool", "admin", "revoke"], ["audit-feed", null, "read_events"],
       ["security-tool", "admin", "approve"], ["security-tool", null, "read_users"],
+      ["security-tool", null, "retire_policy"], ["security-tool", "admin", "approve"], ["security-tool", "admin", "revoke"],
     ]);
   } finally {
     audit.close();

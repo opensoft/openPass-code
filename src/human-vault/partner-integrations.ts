@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import { exact, record, string } from "../config/protected-file.ts";
@@ -21,7 +21,7 @@ export function isPartnerOperation(value: unknown): value is PartnerOperation {
 function operations(value: unknown): PartnerOperation[] {
   if (!Array.isArray(value) || !value.length || value.length > 2 || !value.every(isPartnerOperation) ||
       new Set(value).size !== value.length) throw new TypeError("Invalid partner operations");
-  return [...value].sort();
+  return [...value].sort((left, right) => left.localeCompare(right, "en-US"));
 }
 
 export function configuredPartnerIntegrations(raw: unknown): PartnerIntegration[] {
@@ -69,13 +69,13 @@ export function partnerPolicy(entries: readonly PartnerIntegration[], accounts: 
     return partner;
   }
 
-  return { list, authenticate };
+  return { list, authenticate, versions: [...partners.values()].map(partner => partner.version) };
 }
 
 export function initializePartnerAccess(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS vault_partner_approvals (
-      version TEXT PRIMARY KEY, revision TEXT NOT NULL, active INTEGER NOT NULL CHECK (active IN (0,1)),
+      partner TEXT PRIMARY KEY, version TEXT NOT NULL, revision TEXT NOT NULL, active INTEGER NOT NULL CHECK (active IN (0,1)),
       user_key BLOB CHECK ((active = 1 AND user_key IS NOT NULL AND length(user_key) = 32) OR (active = 0 AND user_key IS NULL))
     ) STRICT;
     CREATE TABLE IF NOT EXISTS vault_partner_audit (
@@ -86,19 +86,41 @@ export function initializePartnerAccess(db: DatabaseSync) {
 }
 
 export function partnerAccess(db: DatabaseSync, clock: () => number, atomic: <T>(operation: () => T) => T) {
-  const lookup = db.prepare("SELECT revision, active, user_key FROM vault_partner_approvals WHERE version = ?");
+  const lookup = db.prepare("SELECT revision, active, user_key FROM vault_partner_approvals WHERE partner = ? AND version = ?");
   const save = db.prepare(`
-    INSERT INTO vault_partner_approvals (version, revision, active, user_key) VALUES (?, ?, ?, ?)
-    ON CONFLICT (version) DO UPDATE SET revision = excluded.revision, active = excluded.active, user_key = excluded.user_key
+    INSERT INTO vault_partner_approvals (partner, version, revision, active, user_key) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (partner) DO UPDATE SET version = excluded.version, revision = excluded.revision,
+      active = excluded.active, user_key = excluded.user_key
   `);
   const audit = db.prepare("INSERT INTO vault_partner_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
 
-  const current = (partner: Partner) => lookup.get(partner.version) as Approval | undefined;
+  const obsolete = db.prepare(`
+    SELECT approval.partner, audit.issuer, audit.tenant, audit.organization
+    FROM vault_partner_approvals approval JOIN vault_partner_audit audit ON audit.request = approval.revision
+    WHERE approval.active = 1 AND approval.version NOT IN (SELECT value FROM json_each(?))
+  `);
+  const retire = db.prepare("UPDATE vault_partner_approvals SET revision = ?, active = 0, user_key = NULL WHERE partner = ?");
+
+  const current = (partner: Partner) => lookup.get(partner.id, partner.version) as Approval | undefined;
+
+  function retireUnconfigured(versions: readonly string[]) {
+    atomic(() => {
+      const rows = obsolete.all(JSON.stringify(versions)) as {
+        partner: string; issuer: string; tenant: string; organization: string;
+      }[];
+      for (const { partner, issuer, tenant, organization } of rows) {
+        const request = randomUUID();
+        retire.run(request, partner);
+        audit.run(request, clock(), issuer, tenant, organization, partner, null, "retire_policy");
+      }
+    });
+  }
 
   function view(partner: Partner) {
     const approval = current(partner);
+    const decidedStatus = approval?.active ? "approved" : "revoked";
     return { id: partner.id, operations: partner.operations, version: partner.version, revision: approval?.revision ?? null,
-      status: approval?.active ? "approved" : approval ? "revoked" : "pending" };
+      status: approval ? decidedStatus : "pending" };
   }
 
   function decide(partner: Partner, actor: string, version: unknown, revision: unknown, decision: Decision, request: string) {
@@ -108,7 +130,7 @@ export function partnerAccess(db: DatabaseSync, clock: () => number, atomic: <T>
       if (version !== partner.version || revision !== (approval?.revision ?? null) || Boolean(approval?.active) === active) {
         throw new Problem(409);
       }
-      save.run(partner.version, request, Number(active), active ? randomBytes(32) : null);
+      save.run(partner.id, partner.version, request, Number(active), active ? randomBytes(32) : null);
       audit.run(request, clock(), ...scopeKey(partner.scope), partner.id, actor, decision);
       return view(partner);
     });
@@ -124,5 +146,5 @@ export function partnerAccess(db: DatabaseSync, clock: () => number, atomic: <T>
     });
   }
 
-  return { view, decide, read };
+  return { view, decide, read, retireUnconfigured };
 }
