@@ -12,6 +12,7 @@ import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
 import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
+import { familyScope } from "./families.ts";
 import { recoveryScope } from "./recovery-scope.ts";
 import type { VaultAccount } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
@@ -72,6 +73,8 @@ const assetTypes = {
   "/": ["index.html", "text/html"],
   "/offline/": ["offline.html", "text/html"],
   "/shared/": ["shared.html", "text/html"],
+  "/family/": ["family.html", "text/html"],
+  "/assets/family-page.mjs": ["family-page.mjs", "text/javascript"],
   "/share/": ["item-link.html", "text/html"],
   "/assets/item-link-page.mjs": ["item-link-page.mjs", "text/javascript"],
   "/assets/item-link-controls.mjs": ["item-link-controls.mjs", "text/javascript"],
@@ -178,10 +181,11 @@ export function createVaultServer(options: VaultServerOptions) {
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
   const clock = options.clock ?? Date.now;
   const sessions = new Map<string, Session>();
-  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest }) =>
-    [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel), sharedGuest }]));
+  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family }) =>
+    [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel),
+      sharedGuest, family: familyScope(family) }]));
   if (options.accounts.some(account => (account.sharedGuest !== undefined && typeof account.sharedGuest !== "boolean") ||
-      (account.sharedGuest && (account.recoveryScope || account.managedTravel?.role === "administrator")))) {
+      (account.sharedGuest && (account.recoveryScope || account.managedTravel?.role === "administrator" || account.family)))) {
     throw new TypeError("Invalid shared guest account");
   }
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
@@ -233,7 +237,12 @@ export function createVaultServer(options: VaultServerOptions) {
     return actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant && account.sharedGuest !== true;
   }
 
-  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership, sharedGuest, regularAccount);
+  function configuredFamily(actor: Actor) {
+    const account = bySubject.get(actor.subject);
+    if (actor.issuer === options.oidc.issuer && account?.tenant === actor.tenant) return account.family;
+  }
+
+  const db = openHumanVault(options.dbPath, clock, configuredScope, travelMembership, sharedGuest, regularAccount, configuredFamily);
 
   function requireTravelAccess(actor: Actor) {
     if (!db.travelRestricted(actor)) return;
@@ -576,9 +585,42 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 201, db.importMigration(actor, vault, encoded(marker, 32), checked, audit.requestId));
   }
 
+  async function serveFamily(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const actor = access.session.actor;
+    const action = path.slice("/v1/family/".length);
+    audit.action = "family_request";
+    if (request.method === "GET" && path === "/v1/family") {
+      return sendJson(response, 200, db.family.view(actor));
+    }
+    if (request.method !== "POST") throw new Problem(400);
+    if (action === "invite") {
+      audit.action = "family_invite";
+      const { subject } = await readWrite(request, access, ["subject"], 4096);
+      if (typeof subject !== "string" || !subject || subject.length > 512) throw new Problem(400);
+      return sendJson(response, 201, db.family.invite(actor, subject, audit.requestId));
+    }
+    switch (action) {
+      case "accept":
+      case "remove":
+      case "promote":
+      case "demote": {
+        audit.action = "family_" + action;
+        const { id } = await readWrite(request, access, ["id"], 256);
+        db.family.change(actor, uuid(id), action, audit.requestId);
+        return sendJson(response, 200, {});
+      }
+      default:
+        throw new Problem(400);
+    }
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (path.startsWith("/v1/item-links/")) return serveItemLinks(request, response, path, access, audit);
+    if (path === "/v1/family" || path.startsWith("/v1/family/")) {
+      return serveFamily(request, response, path, access, audit);
+    }
     const migration = /^\/v1\/vault\/([^/]+)\/migration$/.exec(path);
     if (migration) return serveMigration(request, response, uuid(migration[1]), access, audit);
     const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
@@ -596,7 +638,8 @@ export function createVaultServer(options: VaultServerOptions) {
     const { actor, csrf, expires } = access.session;
     switch (request.method + " " + path) {
       case "GET /v1/session":
-        return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }) });
+        return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
+          ...(configuredFamily(actor) && { familyAvailable: true }) });
       case "POST /v1/sign-out":
         sessions.delete(access.id);
         response.setHeader("Set-Cookie", cookieName + "=; " + cookieAttributes + "; Max-Age=0");

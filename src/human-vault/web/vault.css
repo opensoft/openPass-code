@@ -34,6 +34,7 @@ input, select, textarea { min-width: 0; width: 100%; padding: .6rem; border: 1px
 aside, #content { padding: 1rem; border-radius: .7rem; border: 1px solid #cddbd6; background: #fff; }
 ul { padding: 0; list-style: none; display: grid; gap: .5rem; }
 li button { text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+#family p { overflow-wrap: anywhere; }
 li button[aria-current] { background: #ddecdf; border-color: #357267; }
 #items button { width: 100%; }
 #empty-results { display: block; margin-block: .5rem; }

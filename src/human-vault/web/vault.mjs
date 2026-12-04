@@ -1362,6 +1362,7 @@ try {
     location.replace("/shared/");
   } else {
     csrf = session.csrf;
+    byId("family-link").hidden = !session.familyAvailable;
     await refreshTravel();
     if (!travelClosed) {
       try {

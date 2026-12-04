@@ -11,6 +11,8 @@ import { initializeTravel, travelPolicies } from "./travel.ts";
 import type { TravelMembership } from "./travel.ts";
 import { initializeSharedVaults, sharedVaults } from "./shared-vaults.ts";
 import { initializeItemLinks, itemLinks } from "./item-links.ts";
+import { families, initializeFamilies } from "./families.ts";
+import type { FamilyPolicy } from "./families.ts";
 import { assertRestoreReleased } from "./restore-hold.ts";
 
 export interface Actor {
@@ -73,7 +75,7 @@ export const maxItemVersion = normalRevisionLimit + 1;
 
 export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined,
   travelMembership: TravelMembership = () => undefined, sharedGuest: (actor: Actor) => boolean = () => false,
-  mayShare: (actor: Actor) => boolean = () => true) {
+  mayShare: (actor: Actor) => boolean = () => true, familyPolicy: FamilyPolicy = () => undefined) {
   const db = new DatabaseSync(path);
   let requests: ReturnType<typeof recoveryRequests>;
   let travel: ReturnType<typeof travelPolicies>;
@@ -128,6 +130,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     travel = travelPolicies(db, clock, travelMembership);
     initializeSharedVaults(db);
     shared = sharedVaults(db, clock, sharedGuest, atomic);
+    initializeFamilies(db);
     initializeItemLinks(db);
     links = itemLinks(db, clock, atomic, ownedVault, actor => mayShare(actor) && !travel.restricted(actor), audit);
   } catch (error) {
@@ -564,6 +567,6 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    shared, links, readMigration, importMigration, audit, close: () => db.close(),
+    shared, links, family: families(db, clock, familyPolicy, atomic), readMigration, importMigration, audit, close: () => db.close(),
   };
 }

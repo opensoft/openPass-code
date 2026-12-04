@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { Server } from "node:https";
+import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 import { RestoreHoldError } from "../../src/human-vault/restore-hold.ts";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openHumanVault } from "../../src/human-vault/store.ts";
@@ -76,7 +77,14 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const peer = { ...owner, subject: "backup-fixture-peer" };
   const ownerScope = { kind: "household" as const, id: "backup-home", role: "member" as const };
   const sourcePath = join(directory, "source.sqlite");
-  source = openHumanVault(sourcePath, Date.now, actor => actor.subject === owner.subject ? ownerScope : undefined);
+  const family = { id: "backup-home" };
+  const familyCandidate = { ...owner, subject: "backup-fixture-candidate" };
+  source = openHumanVault(sourcePath, Date.now, actor => actor.subject === owner.subject ? ownerScope : undefined,
+    undefined, undefined, undefined, actor => actor.subject === owner.subject ? { ...family, bootstrapOrganizer: true } : family);
+  const membership = source.family.invite(owner, peer.subject, randomUUID());
+  source.family.change(peer, membership.id, "accept", randomUUID());
+  source.family.change(owner, membership.id, "promote", randomUUID());
+  source.family.invite(owner, familyCandidate.subject, randomUUID());
 
   const passphrase = randomBytes(24).toString("base64url");
   const latestPassphrase = randomBytes(24).toString("base64url");
@@ -174,7 +182,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
     links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
@@ -182,6 +190,13 @@ test("operator backup recovers a live standalone vault without restoring prior a
   await assert.rejects(run("release", restoredPath, "1".repeat(64)));
   assert.throws(() => openHumanVault(restoredPath), RestoreHoldError);
   assert.equal(JSON.parse((await run("release", restoredPath, digest)).stdout).hold, "released");
+  const reconciled = new DatabaseSync(restoredPath, { readOnly: true });
+  try {
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_members").get()?.total, 0);
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_audit").get()?.total, 4);
+  } finally {
+    reconciled.close();
+  }
   const rawRestored = await readFile(restoredPath);
   for (const value of [contents.password, contents.title, contents.username, collections[0]!.name,
     file.name, passphrase, recoveryCode, linkKey, sharedCode, oldDevice.proof]) assert.equal(rawRestored.includes(value), false);
@@ -260,4 +275,25 @@ test("operator backup recovers a live standalone vault without restoring prior a
   } finally {
     receiptDb.close();
   }
+});
+
+test("standalone restore accepts a pre-family S12 archive", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-legacy-backup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sourcePath = join(directory, "legacy.sqlite");
+  openHumanVault(sourcePath).close();
+  const legacy = new DatabaseSync(sourcePath);
+  try {
+    legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
+  } finally {
+    legacy.close();
+  }
+  const archive = join(directory, "legacy.opb");
+  const target = join(directory, "restored.sqlite");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const { sha256: digest } = await createVaultBackup(sourcePath, archive, publicKey);
+  assert.equal((await restoreVaultBackup(archive, target, privateKey, digest)).retired.familyEntries, 0);
+  await releaseVaultRestore(target, digest);
+  const restored = openHumanVault(target);
+  restored.close();
 });
