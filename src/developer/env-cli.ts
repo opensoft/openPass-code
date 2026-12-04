@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { lstatSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { readBounded } from "../config/protected-file.ts";
-import { environmentName, EnvironmentError, openEnvironment, requestedSecrets, sealEnvironment } from "./environment.ts";
+import { environmentName, EnvironmentError, openEnvironment, requestedSecrets, resolveEnvironmentSecrets, sealEnvironment } from "./environment.ts";
 import { privateInput } from "./private-input.ts";
 
 const usage = [
@@ -42,14 +42,7 @@ async function main([action, file, environment, ...rest]: string[]) {
   const passphrase = (await privateInput("Environment passphrase (hidden): ")).replace(/\r?\n$/, "");
   if (!lstatSync(file).isFile()) throw new EnvironmentError("Choose a regular encrypted environment file.");
   const opened = openEnvironment(readBounded(file), passphrase);
-  if (opened.environment !== environment) throw new EnvironmentError("The encrypted file belongs to another environment.");
-
-  const env: NodeJS.ProcessEnv = Object.create(null);
-  for (const [variable, name] of references) {
-    const value = opened.secrets.get(name);
-    if (value === undefined) throw new EnvironmentError("A requested secret is unavailable.");
-    env[variable] = value;
-  }
+  const env = resolveEnvironmentSecrets(opened, environment, references);
   const code = await launch(executable, rest.slice(separator + 2), env);
   process.stderr.write(code === 0 ? "openPass child completed.\n" : "openPass child failed.\n");
   return code;
