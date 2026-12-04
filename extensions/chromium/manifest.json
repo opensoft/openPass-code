@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "openPass vault fill",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minimum_chrome_version": "120",
   "description": "Capture a login or fill an approved form using your standalone openPass vault.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAi0eQHN/UwhDJkPfNFjE0z+qHojIdXcUcW9Zwgz7NfaWM9hUrx0rsZS1mbf5zbx5tE8vh5JzU6/mjN+ZUVdPJ/+i5BLjZJmRfLKDXVHF2nRssb2LAQw41Ziti0k/P0wdIQu67BlrgrU4efXGkkdZgh+Q6lyig/b6s8CJBm/aInDzWIJsL+IRHgEpaWI4wbTe1v8fq0YBSXe56L6bad+6w+PpCYj65+pj4suxKNGbw/V0phEklQ5u8R1XWsjRzVz2m5a02ZG3IRpRlSTP8xo9/FJMNj9WqdUQp/e52gX42tCR0HSofGirZrOQoJAf2uY1Qi2jM5FGnLIwyPjA0mhVxZwIDAQAB",
@@ -15,9 +15,9 @@
     "type": "module"
   },
   "action": {
-    "default_title": "openPass: use vault on this page"
+    "default_title": "openPass · Vault locked or signed out",
+    "default_popup": "popup.html"
   },
-
   "commands": {
     "_execute_action": {}
   },
@@ -25,5 +25,19 @@
     "matches": [
       "https://127.0.0.1/*"
     ]
-  }
+  },
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://127.0.0.1/*"
+      ],
+      "js": [
+        "vault-bridge.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
 }

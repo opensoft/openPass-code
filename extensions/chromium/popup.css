@@ -1,0 +1,15 @@
+[hidden] { display: none !important; }
+:root { color-scheme: light dark; font: 14px/1.45 system-ui, sans-serif; }
+body { box-sizing: border-box; width: 320px; margin: 0; padding: 16px; color: CanvasText; background: Canvas; }
+h1 { font-size: 19px; margin: 0 0 8px; }
+h2 { font-size: 14px; margin: 0; }
+p { margin: 6px 0; overflow-wrap: anywhere; }
+section { margin-top: 14px; padding-top: 12px; border-top: 1px solid GrayText; }
+button, select { font: inherit; padding: 6px 9px; border-radius: 5px; max-width: 100%; }
+button { margin-top: 4px; cursor: pointer; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+#vault-state { display: inline-flex; gap: 5px; align-items: center; border-radius: 5px; padding: 3px 7px; font-weight: 600; }
+#vault-state[data-state="unlocked"], .primary { color: white; background: #157347; }
+#item { display: block; margin: 4px 0; }
+#feedback:empty { display: none; }

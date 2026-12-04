@@ -104,6 +104,11 @@ async function isolatedExtension(directory) {
   // Only the disposable loopback site receives this permission so the test can invoke the toolbar handler.
   manifest.host_permissions = ["https://127.0.0.2/*"];
   await writeFile(manifestPath, JSON.stringify(manifest));
+  const popupWorker = join(extension, "vault-popup-worker.mjs");
+  const workerSource = await readFile(popupWorker, "utf8");
+  // Playwright renders the real action document as a tab. Keep the fixture's source tab explicit.
+  await writeFile(popupWorker, workerSource.replace("async function activeTab() {",
+    "async function activeTab() { if (globalThis.popupTestSite) return chrome.tabs.get(globalThis.popupTestSite);"));
   await writeFile(join(extension, "worker.mjs"), `
 globalThis.startCheckoutForTest = url => serialize(async () => {
   const tabs = await chrome.tabs.query({ url });
@@ -210,6 +215,128 @@ async function verifyFill(context, loginOrigin) {
 }
 
 
+
+async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
+  const worker = context.serviceWorkers()[0];
+  const extensionOrigin = new URL(worker.url());
+  const popupUrl = extensionOrigin.protocol + "//" + extensionOrigin.host + "/popup.html";
+  assert.equal(await worker.evaluate(() => chrome.action.getPopup({})), popupUrl);
+
+  const site = await context.newPage();
+  await site.goto(loginOrigin);
+  const useSite = page => worker.evaluate(async url => {
+    const [tab] = await chrome.tabs.query({ url });
+    globalThis.popupTestSite = tab.id;
+  }, page.url());
+  await useSite(site);
+
+  let popup;
+  async function openPopup() {
+    popup = await context.newPage();
+    await popup.goto(popupUrl);
+    await popup.locator("#state-label").getByText("Vault unlocked").waitFor();
+    await popup.getByText(loginOrigin, { exact: true }).waitFor();
+  }
+
+  const account = "popup-fixture@example.test";
+  const secret = randomBytes(24).toString("base64url");
+  const nextSecret = randomBytes(24).toString("base64url");
+  const editPassword = async (page, value) => {
+    await page.locator("#secret").fill("");
+    await page.locator("#secret").pressSequentially(value);
+  };
+  const button = name => popup.getByRole("button", { name, exact: true });
+  const review = () => button("Review login").click();
+  const status = value => popup.getByText(value, { exact: true }).waitFor();
+
+  try {
+    await unlock(vault);
+    await openPopup();
+    await scan(popup, "Chromium toolbar popup");
+    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "ON");
+    await site.locator("#account").fill(account);
+    await editPassword(site, secret);
+    assert.equal(await button("Review login").isVisible(), false);
+
+    await activate(popup, button("Enable save prompts"));
+    await button("Disable save prompts").waitFor();
+    await editPassword(site, secret);
+    await button("Review login").waitFor();
+    await review();
+    await status("Account: " + account);
+    assert.ok(!(await popup.locator("body").innerText()).includes(secret));
+    await button("Save login").click();
+    await status("Login saved.");
+    await vault.getByRole("button", { name: "127.0.0.2", exact: true }).waitFor();
+
+    await popup.close();
+    await openPopup();
+    await site.reload();
+    await site.locator("#account").fill(account);
+    await editPassword(site, nextSecret);
+    await review();
+    await button("Update login").click();
+    await status("Login updated.");
+    await vault.getByRole("button", { name: "Version history" }).click();
+    await vault.getByText("Version 2 · current", { exact: true }).waitFor();
+    assert.equal(await vault.getByRole("button", { name: "127.0.0.2", exact: true }).count(), 1);
+
+    await site.reload();
+    await site.locator("#account").fill("replacement-fixture@example.test");
+    await editPassword(site, secret);
+    await review();
+    await status("Account: replacement-fixture@example.test");
+    await site.evaluate(() => {
+      const previous = document.querySelector("#secret");
+      previous.replaceWith(previous.cloneNode());
+    });
+    await button("Save login").click();
+    await status("The form or vault changed. Return to the populated login page and start again.");
+    const stored = await worker.evaluate(async () =>
+      JSON.stringify([await chrome.storage.local.get(null), await chrome.storage.session.get(null)]));
+    assert.ok(!stored.includes(secret) && !stored.includes(nextSecret) && !stored.includes(account));
+
+    const sibling = await context.newPage();
+    try {
+      await sibling.goto(otherOrigin);
+      await useSite(sibling);
+      await editPassword(sibling, secret);
+      await popup.getByText(otherOrigin, { exact: true }).waitFor();
+      await button("Enable save prompts").waitFor();
+      assert.equal(await button("Review login").isVisible(), false);
+    } finally {
+      await sibling.close();
+      await useSite(site);
+    }
+
+    await button("Disable save prompts").click();
+    await button("Enable save prompts").waitFor();
+    await site.reload();
+    await button("Capture or fill manually").waitFor();
+    const approvalOpened = context.waitForEvent("page");
+    await button("Capture or fill manually").click();
+    const approval = await approvalOpened;
+    await approval.waitForURL(url => url.origin === origin);
+    await unlock(approval);
+    await approval.getByRole("button", { name: "127.0.0.2", exact: true }).click();
+    await approval.getByRole("button", { name: "Fill login" }).click();
+    await approval.getByText("Filled the approved fields on " + loginOrigin + ".").waitFor();
+    assert.equal(await site.locator("#account").inputValue(), account);
+    assert.ok(await site.locator("#secret").inputValue() === nextSecret);
+    await approval.close();
+
+    vault.once("dialog", dialog => dialog.accept());
+    await vault.getByRole("button", { name: "Move to trash" }).click();
+    await vault.getByRole("heading", { name: "Deleted item" }).waitFor();
+    await button("Lock").click();
+    await status("Vault locked");
+    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
+    assert.equal(await button("Review login").isVisible(), false);
+  } finally {
+    await popup?.close();
+    await site.close();
+  }
+}
 
 function assertFields(value, fields) {
   assert.equal(Object.keys(value).length, fields.length);
@@ -1458,6 +1585,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
   let issuer;
   let vault;
   let site;
+  let siblingSite;
   let context;
   try {
     const tls = await createOidcTls();
@@ -1496,7 +1624,9 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     vault.listen(8443, "127.0.0.1");
     await once(vault, "listening");
     site = await startLoginSite(tls);
+    siblingSite = await startLoginSite(tls);
     const loginOrigin = "https://127.0.0.2:" + site.address().port;
+    const otherOrigin = "https://127.0.0.2:" + siblingSite.address().port;
     const extension = await isolatedExtension(directory);
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
       channel: "chromium", headless: true, ignoreHTTPSErrors: true,
@@ -1506,6 +1636,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     const page = context.pages()[0] ?? await context.newPage();
     await verifyOnlineVault(context, page, loginOrigin);
     await verifyFill(context, loginOrigin);
+    await verifyLoginPopup(context, page, loginOrigin, otherOrigin);
     await verifyOfflineVault(context);
     const next = await verifyRotation(page);
     await verifyTrustedBrowsers(context, next);
@@ -1520,6 +1651,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);
+    if (siblingSite?.listening) await closeHttpsServer(siblingSite);
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

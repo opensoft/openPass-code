@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>openPass</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.mjs"></script>
+</head>
+<body>
+  <header>
+    <h1>openPass</h1>
+    <p id="vault-state" role="status" data-state="locked"><span id="lock-icon" aria-hidden="true">🔒</span> <span id="state-label">Checking vault…</span></p>
+  </header>
+  <div class="actions">
+    <button id="start" hidden>Sign in</button>
+    <button id="lock" hidden>Lock</button>
+    <button id="vault">Open vault</button>
+  </div>
+  <section id="site" hidden aria-labelledby="site-label">
+    <h2 id="site-label">Current site</h2>
+    <p id="origin"></p>
+    <button id="approval" aria-describedby="origin">Enable save prompts</button>
+    <button id="manual">Capture or fill manually</button>
+    <button id="review" class="primary" hidden>Review login</button>
+  </section>
+  <section id="confirmation" hidden aria-labelledby="confirmation-label">
+    <h2 id="confirmation-label">Confirm login</h2>
+    <p id="review-origin"></p>
+    <p id="account"></p>
+    <label id="update-label" hidden>Save to
+      <select id="item"><option value="">New login</option></select>
+    </label>
+    <div class="actions">
+      <button id="save" class="primary">Save login</button>
+      <button id="cancel">Cancel</button>
+    </div>
+  </section>
+  <p id="feedback" role="status"></p>
+</body>
+</html>

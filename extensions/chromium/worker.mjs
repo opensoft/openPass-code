@@ -1,6 +1,7 @@
 import { checkoutFields, checkoutFieldsInPage } from "./checkout-fields.mjs";
 
 import { loginFieldsInPage } from "./login-fields.mjs";
+import { installVaultPopup } from "./vault-popup-worker.mjs";
 
 const vaultOrigin = "https://127.0.0.1:8443";
 const requestKey = "pendingCheckout";
@@ -13,7 +14,7 @@ function serialize(operation) {
   return result;
 }
 
-async function beginCheckout(tab) {
+export async function beginCheckout(tab) {
   if (!Number.isInteger(tab.id) || !tab.url) return false;
   const url = new URL(tab.url);
   if (url.protocol !== "https:" || url.origin === vaultOrigin) return false;
@@ -85,14 +86,7 @@ async function respond(message, sender) {
   return document.result;
 }
 
-chrome.action.onClicked.addListener(tab => {
-  void serialize(async () => {
-    const started = await beginCheckout(tab).catch(() => false);
-    if (Number.isInteger(tab.id)) {
-      await chrome.action.setBadgeText({ tabId: tab.id, text: started ? "" : "!" }).catch(() => {});
-    }
-  });
-});
+installVaultPopup(vaultOrigin, tab => serialize(() => beginCheckout(tab)));
 
 chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
   void serialize(() => respond(message, sender)).then(reply, () => reply(null));
