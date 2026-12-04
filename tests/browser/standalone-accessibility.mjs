@@ -260,8 +260,12 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await editPassword(site, secret);
     assert.equal(await button("Save or update login").isVisible(), false);
 
-    await activate(popup, button("Enable save prompts"));
-    await button("Disable save prompts").waitFor();
+    await activate(popup, popup.getByRole("switch", { name: "Save prompts for this site", checked: false }));
+    await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).waitFor();
+    assert.equal(await popup.locator("#approval-state").textContent(), "On");
+    await popup.close();
+    await openPopup();
+    await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).waitFor();
     await editPassword(site, secret);
     await button("Save or update login").waitFor();
     await review();
@@ -325,6 +329,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
       assert.ok(extensionWorker, "the browser exposes the active extension worker");
       await devtools.send("Target.closeTarget", { targetId: extensionWorker.targetId });
       await inline.waitFor({ state: "hidden" });
+      await inline.waitFor();
       // Playwright keeps the worker handle across a Manifest V3 restart.
       assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), undefined);
     } finally {
@@ -359,15 +364,16 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
       await useSite(sibling);
       await editPassword(sibling, secret);
       await popup.getByText(otherOrigin, { exact: true }).waitFor();
-      await button("Enable save prompts").waitFor();
+      await popup.getByRole("switch", { name: "Save prompts for this site", checked: false }).waitFor();
       assert.equal(await button("Save or update login").isVisible(), false);
     } finally {
       await sibling.close();
       await useSite(site);
     }
 
-    await button("Disable save prompts").click();
-    await button("Enable save prompts").waitFor();
+    await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).click();
+    await popup.getByRole("switch", { name: "Save prompts for this site", checked: false }).waitFor();
+    assert.equal(await popup.locator("#approval-state").textContent(), "Off");
     await site.reload();
     await button("Open form tools in vault").waitFor();
     const approvalOpened = context.waitForEvent("page");

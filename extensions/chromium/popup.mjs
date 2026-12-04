@@ -39,7 +39,8 @@ function render(next) {
   $("lock").hidden = next.state !== "unlocked";
   $("site").hidden = !next.origin;
   $("origin").textContent = next.origin ?? "";
-  $("approval").textContent = next.approved ? "Disable save prompts" : "Enable save prompts";
+  $("approval").setAttribute("aria-checked", String(Boolean(next.approved)));
+  $("approval-state").textContent = next.approved ? "On" : "Off";
   $("review").hidden = !next.offer || Boolean(review);
   $("choose").hidden = !next.canFill || Boolean(picker);
   if (picker && (!next.canFill || next.origin !== picker.origin)) clearPicker();
@@ -149,11 +150,22 @@ act("lock", async () => {
 act("approval", async () => {
   if (!view?.origin) return;
   const { approved, origin, pattern } = view;
-  if (!approved && !await chrome.permissions.request({ origins: [pattern] })) {
-    $("feedback").textContent = "Chrome site access was declined.";
+  if (approved) {
+    await call("disable-approval", { origin });
     return;
   }
-  await call("approve", { approved: !approved, origin });
+
+  const id = crypto.randomUUID();
+  const started = chrome.runtime.sendMessage({ type: "begin-site-approval", origin, id });
+  // Request access in the click handler. The worker completes approval even if Chrome closes this popup.
+  const permission = chrome.permissions.request({ origins: [pattern] });
+  const [result, granted] = await Promise.all([started, permission.catch(() => false)]);
+  if (!granted) {
+    await chrome.runtime.sendMessage({ type: "cancel-site-approval", id });
+    $("feedback").textContent = "Chrome site access was not granted.";
+    return;
+  }
+  if (!result || result.error) throw new Error(result?.error ?? "Could not enable save prompts for this site.");
 });
 act("manual", async () => {
   await call("manual");
