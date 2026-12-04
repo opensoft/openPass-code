@@ -111,6 +111,8 @@ test("organization reports and retryable event pages expose only scoped redacted
     { expectedVersion: 0, envelope: { summary: sealed, secret: sealed } });
   await admin(organizationPath + "/membership", 200, "PUT", { group, subject: memberSubject, active: true });
   await admin(organizationPath + "/policy", 200, "PUT", { vault: sharedId, group, limit: "editor" });
+  await member(shared, 200);
+  await admin(shared + "/members", 200);
   await member(shared + "/items/" + itemId, 201, "PUT", { expectedVersion: 0, envelope: { summary: sealed, secret: sealed } });
   await member(shared + "/items", 200);
   await outsider(shared + "/items", 403);
@@ -152,7 +154,7 @@ test("organization reports and retryable event pages expose only scoped redacted
   assert.deepEqual(all.events.slice(0, 4), [...first.events, ...second.events]);
   assert.deepEqual(all.events.map(({ action, outcome }) => [action, outcome]), [
     ["create_group", "succeeded"], ["add_member", "succeeded"], ["set_vault_policy", "succeeded"],
-    ["write_shared_item", "succeeded"], ["list_shared_items", "succeeded"], ["list_shared_items", "denied"],
+    ["open_shared_vault", "succeeded"], ["list_shared_members", "succeeded"], ["write_shared_item", "succeeded"], ["list_shared_items", "succeeded"], ["list_shared_items", "denied"],
     ["reconcile_user", "succeeded"], ["suspend_user", "succeeded"],
   ]);
   assert.equal(new Set(all.events.map(({ id }) => id)).size, all.events.length);

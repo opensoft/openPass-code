@@ -734,7 +734,7 @@ export function createVaultServer(options: VaultServerOptions) {
     switch (request.method + " " + section) {
       case "GET vault":
         audit.action = "open_shared_vault";
-        return sendJson(response, 200, db.shared.open(actor, vault));
+        return sendJson(response, 200, db.shared.open(actor, vault, sharedEvent(audit)));
       case "PUT vault": {
         audit.action = "create_shared_vault";
         const { salt, wrapped } = await readWrite(request, access, ["salt", "wrapped"], 512);
@@ -743,7 +743,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       case "GET members":
         audit.action = "list_shared_members";
-        return sendJson(response, 200, db.shared.members(actor, vault));
+        return sendJson(response, 200, db.shared.members(actor, vault, sharedEvent(audit)));
       case "PUT members": {
         const { subject, role } = await readWrite(request, access, ["subject", "role"], 2048);
         audit.action = role === null ? "remove_shared_member" : "set_shared_member";

@@ -93,17 +93,21 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  function open(actor: Actor, id: string) {
+  function open(actor: Actor, id: string, event?: Audit) {
     return atomic(() => {
       const { role, key } = authorized(actor, id);
-      return { id, role, key: JSON.parse(key) as VaultKeyWrap };
+      const wrap = JSON.parse(key) as VaultKeyWrap;
+      if (event) audit(actor, event, 200);
+      return { id, role, key: wrap };
     });
   }
 
-  function members(actor: Actor, id: string) {
+  function members(actor: Actor, id: string, event?: Audit) {
     return atomic(() => {
       authorized(actor, id, "owner");
-      return db.prepare("SELECT subject, role FROM shared_vault_members WHERE vault = ? ORDER BY subject").all(id);
+      const rows = db.prepare("SELECT subject, role FROM shared_vault_members WHERE vault = ? ORDER BY subject").all(id);
+      if (event) audit(actor, event, 200);
+      return rows;
     });
   }
 
