@@ -106,3 +106,16 @@ export function requestedSecrets(environment: string, assignments: string[]) {
   }
   return references;
 }
+
+export function resolveEnvironmentSecrets(
+  opened: ReturnType<typeof openEnvironment>, environment: string, references: ReadonlyMap<string, string>,
+) {
+  if (opened.environment !== environment) throw new EnvironmentError("The encrypted file belongs to another environment.");
+  const env: NodeJS.ProcessEnv = Object.create(null);
+  for (const [variable, name] of references) {
+    const value = opened.secrets.get(name);
+    if (value === undefined) throw new EnvironmentError("A requested secret is unavailable.");
+    env[variable] = value;
+  }
+  return env;
+}

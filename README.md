@@ -63,7 +63,9 @@ for an independent reviewer.
 Use [the developer environment CLI](docs/developer-environments.md) to seal a
 local environment and give a process only its selected secret references.
 For scoped reads from an approved local Node application, use the
-[standalone application API](docs/application-api.md).
+[standalone application API](docs/application-api.md). To review and
+approve a script from an IDE or shell, use an
+[attended developer task](docs/developer-tasks.md).
 
 ## Workflow log data
 
