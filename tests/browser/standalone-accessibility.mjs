@@ -1286,7 +1286,18 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
 
   async function createLink(page) {
     const panel = page.locator("#item-links");
-    if (await panel.getAttribute("open") === null) await activate(page, panel.getByText("Item links", { exact: true }));
+    if (await panel.getAttribute("open") === null) {
+      const history = panel.getByRole("list", { name: "Item link history", includeHidden: true });
+      const before = await history.evaluateHandle(list => list.firstElementChild);
+      try {
+        await activate(page, panel.getByText("Item links", { exact: true }));
+        // Opening the panel loads history and temporarily owns the vault's action lock.
+        await page.waitForFunction(previous =>
+          document.querySelector("#item-link-history").firstElementChild !== previous, before);
+      } finally {
+        await before.dispose();
+      }
+    }
     await enterText(page, page.getByLabel("Recipient account subject", { exact: true }), recipient);
     await page.getByLabel("Link expires in", { exact: true }).selectOption("300");
     await activate(page, page.getByRole("button", { name: "Create item link", exact: true }));
