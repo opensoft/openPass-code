@@ -15,6 +15,8 @@ export interface OperatorOidcOptions {
   clock?: () => number;
 
   fetch?: typeof globalThis.fetch;
+  callbackPath?: string;
+  clientSecret?: string;
   authenticationContext?: { acrValues: readonly string[]; maxAgeSeconds: number };
 }
 
@@ -96,7 +98,15 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
   if (httpsUrl(operatorOrigin).origin !== operatorOrigin || authorizationEndpoint.origin !== issuerOrigin
     || tokenEndpoint.origin !== issuerOrigin || typeof clientId !== "string" || !clientId.trim()
     || clientId.length > 256) throw new Problem(503);
-  const redirectUri = operatorOrigin + "/auth/callback";
+  const callbackPath = options.callbackPath ?? "/auth/callback";
+  if (!/^\/auth\/callback(?:\/[a-z][a-z0-9-]{0,31})?$/.test(callbackPath) || /[^a-z0-9/-]/.test(callbackPath)) {
+    throw new TypeError("Invalid OIDC callback path");
+  }
+  const secret = options.clientSecret;
+  if (secret !== undefined && (typeof secret !== "string" || !secret.length || secret.length > 4096 || /\p{Cc}/u.test(secret))) {
+    throw new TypeError("Invalid OIDC client secret");
+  }
+  const redirectUri = operatorOrigin + callbackPath;
   const transactions = new Map<string, Transaction>();
   const clock = options.clock ?? Date.now;
   const fetchToken = options.fetch ?? globalThis.fetch;
@@ -109,11 +119,13 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       controller.abort();
     }, 5_000);
     try {
+      const body = new URLSearchParams({ grant_type: "authorization_code", client_id: clientId, code,
+        redirect_uri: redirectUri, code_verifier: verifier });
+      if (secret !== undefined) body.set("client_secret", secret);
       const request = fetchToken(tokenEndpoint.href, {
         method: "POST", redirect: "error", credentials: "omit", cache: "no-store", signal: controller.signal,
         headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ grant_type: "authorization_code", client_id: clientId, code,
-          redirect_uri: redirectUri, code_verifier: verifier }),
+        body,
       }).then(readAssertion);
       return await Promise.race([request, deadline.promise]);
     } catch (error) {
@@ -124,16 +136,21 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
     }
   }
 
+  function cancel(request: IncomingMessage): void {
+    const previous = correlation(request);
+    if (previous) transactions.delete(previous);
+  }
+
   return {
     clear(): void { transactions.clear(); },
+    cancel,
 
     start(request: IncomingMessage, response: ServerResponse): void {
       baseHeaders(response);
       if (request.method !== "GET") throw new Problem(400);
       const now = clock();
       for (const [key, tx] of transactions) if (tx.expiresAt <= now) transactions.delete(key);
-      const previous = correlation(request);
-      if (previous) transactions.delete(previous);
+      cancel(request);
       if (transactions.size >= 128) throw new Problem(503);
       const browser = randomValue();
       const tx = { state: randomValue(), verifier: randomValue(), nonce: randomValue(), expiresAt: now + ttl };

@@ -1850,3 +1850,73 @@ test("standalone Chromium applies organization policy changes to an open shared 
     await issuer.close();
   }
 });
+
+test("standalone Chromium opens the same vault through approved SSO and primary fallback", { timeout: 60_000 }, async () => {
+  const [port, tls, originalKeys, workKeys] = await Promise.all([
+    reservePort(), createOidcTls(), createIdentityFixture(), createIdentityFixture(),
+  ]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const primary = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", originalKeys);
+  const work = await startOidcIssuer(tls, vaultOrigin + "/auth/callback/work", workKeys);
+  let vault, browser;
+  const allowed = [vaultOrigin, primary.issuer, work.issuer];
+  const unexpected = [];
+  const item = "Sign-in continuity fixture";
+
+  async function openBrowser() {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    await context.route("**/*", route => {
+      const requested = new URL(route.request().url()).origin;
+      if (allowed.includes(requested)) return route.continue();
+      unexpected.push(requested);
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.goto(vaultOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await page.getByRole("heading", { name: "Choose a sign-in provider" }).waitFor();
+    return page;
+  }
+
+  try {
+    vault = createVaultServer({
+      dbPath: ":memory:", origin: vaultOrigin, tls, oidc: primary, jwks: originalKeys.operatorJwks,
+      providers: [{ ...work, id: "work", label: "Work SSO", algorithm: "ES256", jwks: workKeys.operatorJwks }],
+      accounts: [{ tenant: "sign-in-fixture", subject: "primary-owner",
+        signIn: { allowPrimary: true, bindings: [{ issuer: work.issuer, subject: "work-owner" }] } }],
+      oidcFetch: trustedLoopbackFetch(tls.cert, allowed),
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    primary.setClaims({ sub: "primary-owner" });
+    work.setClaims({ sub: "work-owner" });
+    const setup = await openBrowser();
+    await assertReflow(setup);
+    await scan(setup, "provider choice");
+    await activate(setup, setup.getByRole("link", { name: "Work SSO" }));
+    await unlock(setup, true);
+    await activate(setup, setup.getByRole("button", { name: "New item", exact: true }));
+    await enterText(setup, setup.locator("#title"), item);
+    await enterText(setup, setup.locator("#item-field-password"), password);
+    await activate(setup, setup.getByRole("button", { name: "Save item" }));
+    await setup.getByRole("heading", { name: item, exact: true }).waitFor();
+
+    work.setMode("failure");
+    const fallback = await openBrowser();
+    await activate(fallback, fallback.getByRole("link", { name: "Work SSO" }));
+    await fallback.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    await activate(fallback, fallback.getByRole("link", { name: "Choose a sign-in provider" }));
+    await activate(fallback, fallback.getByRole("link", { name: "Primary sign-in", exact: true }));
+    await fallback.locator("#unlock").waitFor();
+    assert.equal(await fallback.getByText(item, { exact: true }).isVisible(), false);
+    await unlock(fallback);
+    await fallback.getByRole("button", { name: item, exact: true }).waitFor();
+    assert.deepEqual(unexpected, []);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await Promise.all([primary.close(), work.close()]);
+  }
+});
