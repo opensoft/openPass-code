@@ -145,6 +145,9 @@ test("operator backup recovers a live standalone vault without restoring prior a
   await writeFile(wrongPath, generateKeyPairSync("rsa", { modulusLength: 3072 })
     .privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 });
 
+  const scope = { issuer: owner.issuer, tenant: owner.tenant, organization: organization.id };
+  const reportBefore = source.reporting.events(scope, null, 100);
+  assert.equal(reportBefore.events.length, 4);
   const archive = join(directory, "snapshot.opb");
   const restoredPath = join(directory, "restored.sqlite");
   await assert.rejects(run("create", sourcePath, archive, privatePath));
@@ -163,6 +166,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   source.shared.setMember(owner, sharedId, peer.subject, null, {
     requestId: randomUUID(), action: "remove_shared_member", vault: sharedId, item: null, target: peer.subject, role: null,
   });
+  const lostCursor = source.reporting.events(scope, null, 100).nextCursor;
+  assert.ok(lostCursor && lostCursor !== reportBefore.nextCursor);
   source.links.revoke(owner, item, linkId, randomUUID());
   const latest = await cryptoClient.prepareVaultRotation(vault, source.getVault(owner)!.key, passphrase, latestPassphrase);
   source.rotateVaultKey(owner, vault, latest.expectedGeneration, latest, latest.signature, randomUUID());
@@ -218,6 +223,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const restoredDirectory = openHumanVault(restoredPath);
   try {
     assert.equal(restoredDirectory.directory.epoch(target), null);
+    assert.deepEqual(restoredDirectory.reporting.events(scope, null, 100), reportBefore);
+    assert.throws(() => restoredDirectory.reporting.events(scope, lostCursor, 100), { status: 409 });
     assert.throws(() => restoredDirectory.directory.reconcile(target, directoryState, randomUUID()), { status: 409 });
     assert.throws(() => restoredDirectory.directory.reconcile(target,
       { ...directoryState, groups: [], active: false }, randomUUID()), { status: 409 });
@@ -316,6 +323,7 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
     legacy.exec("DROP TABLE vault_organization_groups; DROP TABLE vault_organization_audit;");
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
     legacy.exec("DROP TABLE vault_directory_users; DROP TABLE vault_directory_audit;");
+    legacy.exec("DROP TABLE vault_report_events;");
   } finally {
     legacy.close();
   }
