@@ -208,11 +208,52 @@ test("Phase 2 staged broker admits the fixed read and refuses invalid, expired, 
   assert.deepEqual(custody.readAttempts, [enrollmentRead]);
   assert.equal(upstreamCalls, 1);
 
-  assert.deepEqual(await use(permitted, proof), { status: 200, body: { request_id: permitted.request_id, status: "ready" } });
-  assert.deepEqual(useEvidence.at(-1), { request_id: permitted.request_id, custody_reads: 1, connector_calls: 1 });
-  assert.equal((await use(permitted, proof)).status, 409);
+  const previousTraceCount = useEvidence.length;
+  const concurrent = await Promise.all([use(permitted, proof), use(permitted, proof)]);
+  assert.deepEqual(concurrent.map(result => result.status).sort((a, b) => a - b), [200, 409]);
+  assert.deepEqual(concurrent.find(result => result.status === 200)?.body,
+    { request_id: permitted.request_id, status: "ready" });
+  const concurrentTrace = useEvidence.slice(previousTraceCount);
+  assert.equal(concurrentTrace.length, 2);
+  assert.ok(concurrentTrace.every(trace => trace.request_id === permitted.request_id));
+  assert.deepEqual(concurrentTrace.map(trace => [trace.custody_reads, trace.connector_calls])
+    .sort((first, second) => first[0]! - second[0]!), [[0, 0], [1, 1]]);
   assert.deepEqual(custody.readAttempts, [enrollmentRead, enrollmentRead]);
   assert.equal(upstreamCalls, 2);
+
+  const expiry = Math.floor(now / 1000) + 1;
+  const proofRequest = permitted;
+  const workloadRequest = exercise();
+  const shortSignerToken = await github.sign(SIGNER_AUDIENCE, { exp: expiry });
+  const shortBrokerToken = await github.sign(BROKER_AUDIENCE, { exp: expiry });
+  const shortProof = await proofFor(shortSignerToken, proofRequest);
+  const currentProof = await proofFor(signerToken, workloadRequest);
+  assert.equal(decodeJwt(shortProof).exp, expiry);
+  assert.ok(decodeJwt(currentProof).exp! > expiry);
+  now = expiry * 1000 - 1;
+  assert.equal((await use(proofRequest, shortProof, shortBrokerToken)).status, 409);
+  assert.deepEqual(useEvidence.at(-1), { request_id: proofRequest.request_id, custody_reads: 0, connector_calls: 0 });
+  now = expiry * 1000;
+  assert.equal((await use(proofRequest, shortProof)).status, 403);
+  assert.deepEqual(useEvidence.at(-1), { request_id: proofRequest.request_id, custody_reads: 0, connector_calls: 0 });
+  assert.equal((await use(workloadRequest, currentProof, shortBrokerToken)).status, 401);
+  assert.deepEqual(useEvidence.at(-1), { request_id: workloadRequest.request_id, custody_reads: 0, connector_calls: 0 });
+
+  const auditResponse = await client(operatorOrigin + "/v1/operator/audit?item_id=" + itemId,
+    { headers: asOperator, signal: AbortSignal.timeout(3000) });
+  assert.equal(auditResponse.status, 200);
+  const auditText = await auditResponse.text();
+  const { items: audit } = JSON.parse(auditText) as { items: Record<string, unknown>[] };
+  const successfulUse = audit.filter(row => row.request_id === permitted.request_id &&
+    (row.outcome === "admitted" || row.outcome === "succeeded")).reverse();
+  assert.deepEqual(successfulUse.map(row => [row.outcome, row.grant_id, row.version_id]), [
+    ["admitted", assignmentId, enrolled.body.active_version_id],
+    ["succeeded", assignmentId, enrolled.body.active_version_id],
+  ]);
+  assert.ok(audit.some(row => row.request_id === proofRequest.request_id && row.outcome === "denied"));
+  for (const material of [secret, proof, shortProof, signerToken, shortBrokerToken, brokerToken]) {
+    assert.ok(!auditText.includes(material));
+  }
 
   const denied = exercise();
   const deniedProof = await proofFor(signerToken, denied);

@@ -97,3 +97,15 @@ assignment references as variables on the live GitHub environment. Verify
 TLS, GitHub OIDC pins, Key Vault scope, and the operator route before anyone
 dispatches an exercise. The run uses one provisioned assignment and returns
 the request ID for the independently observed QA receipt.
+
+## Reproduce the D05 federation checks
+
+Use the existing disposable acceptance suites to verify the broker and standalone vault boundaries:
+
+```sh
+node --test tests/qualification/phase2.test.ts tests/security/grant-admission.test.ts tests/acceptance/standalone-vault.test.ts
+```
+
+The broker fixture uses the GitHub Actions claim verifier with synthetic signing keys, the separately signed grant snapshot and wallet proof, a stubbed exact-version custody client, and a fixture Metadata read. It expects one custody read and one fixed upstream call for the accepted request. A concurrent duplicate returns 409 with zero additional reads or calls. A controlled clock exercises the workload and request-bound proof cutoffs. The audit correlates the admitted and successful events with the same request, assignment, and active version. The standalone HTTPS vault checks that a workload assertion and proof cannot substitute for a human session or invoke broker use through the vault listener. The signed-in vault owner still reads and unlocks the item.
+
+Hosted runs exercise these fixtures without a live account or pilot runner. Use the [live pilot runbook](phase3-pilot-operations.md) for the separately approved target and closeout evidence. Keep passkey custody in openWallet.
