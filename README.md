@@ -62,6 +62,8 @@ for an independent reviewer.
 
 Use [the developer environment CLI](docs/developer-environments.md) to seal a
 local environment and give a process only its selected secret references.
+For scoped reads from an approved local Node application, use the
+[standalone application API](docs/application-api.md).
 
 ## Workflow log data
 
