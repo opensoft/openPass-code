@@ -300,6 +300,24 @@ The browser offers the configured providers at **Sign in**. If an issuer fails d
 
 To deprovision someone from online access, remove the account or the affected provider binding from protected configuration and restart the standalone service. Restart ends existing online sessions. Retire any other grants that should end before restoring or reassigning access. Previously enrolled disconnected browsers continue under the documented offline window. The development profile uses pinned provider settings and keys. Live provider qualification, discovery and automatic key refresh, and directory-driven lifecycle remain separate.
 
+## Reconcile standalone directory membership
+
+In the protected launcher configuration, add a `directories` array. Each connector has an `id`, `tenant`, `organization`, a `groups` allowlist, and an absolute `tokenFile` path. Give each connector its own 32-byte random bearer token encoded as unpadded Base64url. Create the allowed groups in **Organization**. To opt in an existing non-admin organization member, add `"directory": {"connector":"work","externalId":"DIRECTORY_OBJECT_ID"}` to that account. Configure its normal OIDC identity and sign-in policy separately. Cross-tenant mappings, shared guests, and configured administrator or recovery-approver roles are refused.
+
+The authenticated connector sends `PUT /v1/directory/<id>/user` with `Content-Type: application/json`, its bearer token, and the full desired directory state for one opted-in account. For example:
+
+```json
+{"externalId":"DIRECTORY_OBJECT_ID","revision":7,"active":true,"groups":["engineering"]}
+```
+
+A new binding stays suspended until its first active update. With every change, send a strictly higher positive integer revision and the full set of desired groups from the connector allowlist. The response includes the accepted state and sorts group IDs. Retrying an identical state and revision returns the same result. A stale revision or different state for the same revision returns HTTP 409. Organization administrators can continue to manage groups outside the connector's allowlist for active members. The vault owner still manages direct shared-vault grants.
+
+To suspend the account, send `active: false` and an empty group list at a higher revision. This denies new sign-ins and requests from existing sessions, removes its group and direct shared-vault memberships, retires inbound and outbound item links and open recovery requests, and removes trusted-browser enrollments. Vault ownership and encrypted records are retained. Higher-revision reactivation requires fresh sign-in. Direct grants and browser enrollments need to be explicitly renewed. A disconnected Chromium profile can use its existing encrypted copy until it observes denial or reaches the documented 24-hour limit.
+
+SQLite restore preserves the directory revision and audit history while retiring active directory admission. Reconcile the current directory state at a higher revision before directing users to the restored instance. If rolling back to code that predates directory admission, remove the affected accounts from any legacy configuration used during the rollback.
+
+This development endpoint supports a scoped connector and prebound identities. Standard SCIM client interoperability, directory discovery, and live directory qualification remain open. The workflow runs without openWallet. openWallet owns passkey storage.
+
 ## Trust boundary and limits
 
 - The original configured issuer and exact immutable account subject define the stored account namespace. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
