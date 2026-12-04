@@ -6,6 +6,8 @@ import type { ServerOptions } from "node:https";
 import type { JSONWebKeySet } from "jose";
 import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
+import { isPartnerOperation, partnerPolicy } from "./partner-integrations.ts";
+import type { PartnerIntegration } from "./partner-integrations.ts";
 import { browserHandoffs } from "./browser-handoff.ts";
 import type { BrowserHandoffGrant } from "./browser-handoff.ts";
 import { eventSubscribers } from "./reporting-config.ts";
@@ -37,6 +39,7 @@ export interface VaultServerOptions {
   directories?: readonly DirectoryConnector[];
   eventSubscribers?: readonly EventSubscriber[];
   browserHandoffGrants?: readonly BrowserHandoffGrant[];
+  partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
   clock?: () => number;
@@ -85,6 +88,8 @@ const assetTypes = {
   "/offline/": ["offline.html", "text/html"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
+  "/organization/partners/": ["organization-partners.html", "text/html"],
+  "/assets/organization-partners.mjs": ["organization-partners.mjs", "text/javascript"],
   "/organization/reports/": ["organization-reports.html", "text/html"],
   "/assets/organization-reports.mjs": ["organization-reports.mjs", "text/javascript"],
   "/assets/organization-page.mjs": ["organization-page.mjs", "text/javascript"],
@@ -213,6 +218,8 @@ export function createVaultServer(options: VaultServerOptions) {
   const directory = directoryPolicy(directories, options.accounts, options.oidc.issuer);
   const familyBenefit = familyBenefitPolicy(options.accounts, options.oidc.issuer);
   const authenticateSubscriber = eventSubscribers(options.eventSubscribers ?? [], options.oidc.issuer, directories.map(({ token }) => token));
+  const partners = partnerPolicy(options.partnerIntegrations ?? [], options.accounts, options.oidc.issuer,
+    [...directories, ...(options.eventSubscribers ?? []), ...(options.browserHandoffGrants ?? [])].map(({ token }) => token));
   const signIn = createVaultSignIn({
     origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
     accounts: options.accounts, clock, fetch: options.oidcFetch,
@@ -608,6 +615,21 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 201, db.importMigration(actor, vault, encoded(marker, 32), checked, audit.requestId));
   }
 
+  async function serveOrganizationPartners(request: IncomingMessage, response: ServerResponse,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    const organization = configuredOrganization(actor);
+    if (organization?.role !== "administrator") throw new Problem(403);
+    const configured = partners.list({ issuer: actor.issuer, tenant: actor.tenant, organization: organization.id });
+    if (request.method === "GET") return sendJson(response, 200, configured.map(db.partners.view));
+    audit.action = "organization_partner_decision";
+    const { id, version, revision, decision } = await readWrite(request, access, ["id", "version", "revision", "decision"], 512);
+    if (!isOrganizationId(id) || (decision !== "approve" && decision !== "revoke")) throw new Problem(400);
+    const partner = configured.find(entry => entry.id === id);
+    if (!partner) throw new Problem(403);
+    return sendJson(response, 200, db.partners.decide(partner, actor.subject, version, revision, decision, audit.requestId));
+  }
+
   async function serveOrganization(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const actor = access.session.actor;
@@ -622,6 +644,9 @@ export function createVaultServer(options: VaultServerOptions) {
         const { issuer, tenant } = actor;
         return sendJson(response, 200, db.reporting.report({ issuer, tenant, organization: organization.id }));
       }
+      case "GET /v1/organization/partners":
+      case "POST /v1/organization/partners":
+        return serveOrganizationPartners(request, response, access, audit);
       case "POST /v1/organization/group": {
         audit.action = "organization_create_group";
         const { group } = await readWrite(request, access, ["group"], 512);
@@ -868,6 +893,10 @@ export function createVaultServer(options: VaultServerOptions) {
     const subscriber = /^\/v1\/events\/([a-z0-9_-]{1,64})$/.exec(path);
     if (request.method !== "GET" || !subscriber) throw new Problem(400);
     const scope = authenticateSubscriber(subscriber[1]!, request.headersDistinct.authorization);
+    return sendJson(response, 200, db.reporting.events(scope, ...eventPage(path, target)));
+  }
+
+  function eventPage(path: string, target: string) {
     const params = new URLSearchParams(target.slice(path.length + 1));
     if ([...params.keys()].some(key => key !== "after" && key !== "limit") ||
         params.getAll("after").length > 1 || params.getAll("limit").length > 1) throw new Problem(400);
@@ -875,7 +904,27 @@ export function createVaultServer(options: VaultServerOptions) {
     const limit = params.get("limit") ?? "50";
     if ((after !== null && (after.length !== 32 || /[^a-f0-9]/.test(after))) || !/^[1-9][0-9]{0,2}$/.test(limit) ||
         /[^0-9]/.test(limit) || Number(limit) > 100) throw new Problem(400);
-    return sendJson(response, 200, db.reporting.events(scope, after, Number(limit)));
+    return [after, Number(limit)] as const;
+  }
+
+  function servePartner(request: IncomingMessage, response: ServerResponse, path: string, target: string, requestId: string) {
+    const match = /^\/v1\/partners\/([a-z0-9_-]{1,64})\/([^/]+)$/.exec(path);
+    if (request.method !== "GET" || request.headersDistinct.origin || request.headersDistinct.cookie ||
+        !match || !isPartnerOperation(match[2])) throw new Problem(400);
+    const operation = match[2];
+    const partner = partners.authenticate(match[1]!, request.headersDistinct.authorization);
+    const { issuer, tenant, organization } = partner.scope;
+    if (operation === "events") {
+      return sendJson(response, 200, db.partners.read(partner, operation, requestId,
+        () => db.reporting.events(partner.scope, ...eventPage(path, target))));
+    }
+    if (path !== target) throw new Problem(400);
+    const users = db.partners.read(partner, operation, requestId, identify => options.accounts.flatMap(account => {
+      if (account.tenant !== tenant || account.organization?.id !== organization) return [];
+      const managed = directory.targetFor({ issuer, tenant, subject: account.subject });
+      return managed ? [{ id: identify(account.subject), active: db.directory.epoch(managed) !== null }] : [];
+    }).sort((left, right) => left.id.localeCompare(right.id)));
+    return sendJson(response, 200, { users });
   }
 
   async function serveDirectory(request: IncomingMessage, response: ServerResponse, path: string, requestId: string) {
@@ -894,6 +943,10 @@ export function createVaultServer(options: VaultServerOptions) {
           target.startsWith("/\\")) throw new Problem(400);
       const path = target.split("?", 1)[0]!;
       if (request.method === "GET" && await servePublic(request, response, path, target)) return;
+      if (path.startsWith("/v1/partners/")) {
+        servePartner(request, response, path, target, audit.requestId);
+        return;
+      }
       if (path.startsWith("/v1/events/")) {
         serveEvents(request, response, path, target);
         return;

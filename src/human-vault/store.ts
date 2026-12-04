@@ -15,6 +15,7 @@ import { initializeReporting, organizationReporting } from "./reporting.ts";
 import { directoryUsers, initializeDirectory } from "./directory.ts";
 import { organizations, initializeOrganizations } from "./organizations.ts";
 import type { OrganizationPolicy } from "./organizations.ts";
+import { initializePartnerAccess, partnerAccess } from "./partner-integrations.ts";
 import { browserHandoffAudit, initializeBrowserHandoffAudit } from "./browser-handoff.ts";
 import { familyBenefits, initializeFamilyBenefits } from "./family-benefits.ts";
 import { families, initializeFamilies } from "./families.ts";
@@ -145,6 +146,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     initializeFamilies(db);
     initializeFamilyBenefits(db);
     initializeBrowserHandoffAudit(db);
+    initializePartnerAccess(db);
     initializeItemLinks(db);
     links = itemLinks(db, clock, atomic, ownedVault, actor => mayShare(actor) && !travel.restricted(actor), audit);
   } catch (error) {
@@ -582,7 +584,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
     shared, links, directory: directoryUsers(db, clock, atomic), reporting: organizationReporting(db, clock), organization,
-    browserHandoffAudit: browserHandoffAudit(db),
+    browserHandoffAudit: browserHandoffAudit(db), partners: partnerAccess(db, clock, atomic),
     family: families(db, clock, familyPolicy, atomic), familyBenefits: familyBenefits(db, clock, atomic), readMigration, importMigration, audit, close: () => db.close(),
   };
 }

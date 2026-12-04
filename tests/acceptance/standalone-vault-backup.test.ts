@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { Server } from "node:https";
 import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
+import { partnerPolicy } from "../../src/human-vault/partner-integrations.ts";
 import { directoryPolicy } from "../../src/human-vault/directory.ts";
 import { RestoreHoldError } from "../../src/human-vault/restore-hold.ts";
 import { createVaultServer } from "../../src/human-vault/server.ts";
@@ -85,6 +86,12 @@ test("operator backup recovers a live standalone vault without restoring prior a
     undefined, undefined, undefined, actor => actor.subject === owner.subject ? { ...family, bootstrapOrganizer: true } : family,
     actor => ({ ...organization, role: actor.subject === owner.subject ? "administrator" : "member" }));
   source.organization.addGroup(owner, "backup-group", randomUUID());
+  const partnerToken = randomBytes(32).toString("base64url");
+  const partner = partnerPolicy([{ id: "fixture-partner", tenant: owner.tenant, organization: organization.id,
+    operations: ["events"], token: partnerToken }],
+  [{ ...owner, organization: { ...organization, role: "administrator" } }], owner.issuer, [])
+    .authenticate("fixture-partner", ["Bearer " + partnerToken]);
+  source.partners.decide(partner, owner.subject, partner.version, null, "approve", randomUUID());
   const token = randomBytes(32).toString("base64url");
   const provisioner = directoryPolicy([{ id: "fixture", tenant: owner.tenant, organization: organization.id,
     groups: ["backup-group"], token }], [{ ...peer, organization: { ...organization, role: "member" },
@@ -206,7 +213,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, partnerApprovals: 1, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
     links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
@@ -216,6 +223,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   assert.equal(JSON.parse((await run("release", restoredPath, digest)).stdout).hold, "released");
   const reconciled = new DatabaseSync(restoredPath, { readOnly: true });
   try {
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_partner_approvals").get()?.total, 0);
+    assert.equal(reconciled.prepare("SELECT action FROM vault_partner_audit").get()?.action, "approve");
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_members").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_audit").get()?.total, 4);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_benefits").get()?.total, 0);
@@ -333,7 +342,7 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
     legacy.exec("DROP TABLE vault_directory_users; DROP TABLE vault_directory_audit;");
     legacy.exec("DROP TABLE vault_report_events;");
-    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit; DROP TABLE vault_browser_handoff_audit;");
+    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit; DROP TABLE vault_browser_handoff_audit; DROP TABLE vault_partner_approvals; DROP TABLE vault_partner_audit;");
   } finally {
     legacy.close();
   }

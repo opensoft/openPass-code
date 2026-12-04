@@ -2331,3 +2331,54 @@ test("standalone Chromium opens an agent sign-in page only after owner approval"
     await issuer.close();
   }
 });
+
+test("standalone Chromium administrator approves and revokes a partner", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+  const token = randomBytes(32).toString("base64url");
+  let vault, browser;
+  try {
+    issuer.setClaims({ sub: "partner-admin" });
+    const https = trustedLoopbackFetch(tls.cert, [vaultOrigin, issuer.issuer]);
+    vault = createVaultServer({
+      origin: vaultOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
+      accounts: [{ tenant: "partner-tenant", subject: "partner-admin", organization: { id: "partner-org", role: "administrator" } }],
+      partnerIntegrations: [{ id: "fixture-partner", tenant: "partner-tenant", organization: "partner-org", operations: ["events"], token }],
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    const machineRead = async () => (await https(vaultOrigin + "/v1/partners/fixture-partner/events", {
+      headers: { Authorization: "Bearer " + token },
+    })).status;
+
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(vaultOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    const organization = page.getByRole("link", { name: "Organization", exact: true });
+    await organization.waitFor();
+    await activate(page, organization);
+    const partners = page.getByRole("link", { name: "Partner integrations" });
+    await partners.waitFor();
+    await activate(page, partners);
+    await page.getByText("Redacted events", { exact: true }).waitFor();
+    const approve = page.getByRole("button", { name: "Approve access for fixture-partner" });
+    const revoke = page.getByRole("button", { name: "Revoke access for fixture-partner" });
+    await assertReflow(page);
+    await scan(page, "configured partner awaiting administrator approval");
+    assert.equal(await machineRead(), 403);
+    await activate(page, approve);
+    await assertFocus(revoke);
+    assert.equal(await machineRead(), 200);
+    await page.keyboard.press("Enter");
+    await page.getByText("Partner access revoked.", { exact: true }).waitFor();
+    assert.equal(await machineRead(), 403);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
+  }
+});
