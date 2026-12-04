@@ -333,7 +333,7 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
     legacy.exec("DROP TABLE vault_directory_users; DROP TABLE vault_directory_audit;");
     legacy.exec("DROP TABLE vault_report_events;");
-    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit;");
+    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit; DROP TABLE vault_browser_handoff_audit;");
   } finally {
     legacy.close();
   }

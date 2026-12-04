@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { createVaultServer } from "./server.ts";
+import { configuredBrowserHandoffs } from "./browser-handoff.ts";
 import { familyBenefitConfig } from "./family-benefits.ts";
 import { configuredEventSubscribers } from "./reporting-config.ts";
 import { directoryBinding } from "./directory.ts";
@@ -16,7 +17,7 @@ import { RestoreHoldError } from "./restore-hold.ts";
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
   exact(config, ["origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
-    ...["providers", "directories", "eventSubscribers"].filter(key => Object.hasOwn(config, key))]);
+    ...["providers", "directories", "eventSubscribers", "browserHandoffs"].filter(key => Object.hasOwn(config, key))]);
   const url = new URL(string(config.origin));
   if (url.hostname !== "127.0.0.1" || url.origin !== config.origin) throw new TypeError("Expected a canonical IPv4 loopback origin");
   const port = url.port ? Number(url.port) : 443;
@@ -24,6 +25,7 @@ try {
   const providers = additionalProviders(config.providers);
   const directories = directoryConnectors(config.directories);
   const eventSubscribers = configuredEventSubscribers(config.eventSubscribers);
+  const browserHandoffGrants = configuredBrowserHandoffs(config.browserHandoffs);
   if (!Array.isArray(config.accounts) || !config.accounts.length || config.accounts.length > 128) {
     throw new TypeError("Expected explicit human vault account mappings");
   }
@@ -43,7 +45,7 @@ try {
       cert: readFileSync(configuredPath(config.certificatePath)),
       key: readFileSync(configuredPath(config.privateKeyPath)),
     },
-    oidc, jwks, providers, directories, eventSubscribers, accounts,
+    oidc, jwks, providers, directories, eventSubscribers, browserHandoffGrants, accounts,
   });
   server.on("error", () => {
     console.error("Standalone vault listener failed");

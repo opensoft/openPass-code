@@ -1460,6 +1460,7 @@ try {
     csrf = session.csrf;
     sessionExpires = session.expires;
     byId("family-link").hidden = !session.familyAvailable;
+    byId("browser-handoff-link").hidden = !session.browserHandoffAvailable;
     byId("family-benefit-link").hidden = !session.familyBenefitAvailable;
     byId("organization-link").hidden = !session.organizationAdmin;
     await refreshTravel();

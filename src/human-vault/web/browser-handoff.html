@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Browser sign-in requests · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/browser-handoff.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Browser sign-in requests</span></div>
+    <nav aria-label="Session"><a class="primary" href="/">Personal vault</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <h1>Browser sign-in requests</h1>
+    <p>Review the requesting agent and exact address before opening the site. Complete sign-in yourself in a browser profile only you control.</p>
+    <button id="refresh" type="button">Refresh requests</button>
+    <p><output id="status" aria-atomic="true">Checking requests…</output></p>
+    <ul id="handoffs"></ul>
+  </main>
+</body>
+</html>

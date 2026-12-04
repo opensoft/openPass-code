@@ -352,3 +352,55 @@ In the protected account configuration, give the eligible work account a non-adm
 3. From the personal account, choose **Manage family** to use the existing household invitations and roster. The sponsor sees the benefit state. The household roster and personal vault are visible only through their existing authorizations.
 
 Either participant can cancel a pending offer or unlink an active benefit. Directory suspension ends sponsorship and work access. The personal organizer can still sign in, unlock the same vault, and manage the household. Reactivation requires a fresh offer and acceptance. The current implementation links preconfigured identities and records their sponsorship state. Account registration, billing and conversion to a paid personal plan, and live provider qualification are future work.
+
+## Review an agent browser sign-in request
+
+The standalone vault can let an enrolled local agent request that a specific
+owner open one exact HTTPS sign-in page. The owner signs in to openPass,
+reviews the agent, address, and expiry under **Browser sign-in requests**,
+and chooses **Approve and open** or **Decline**. After approval, openPass
+opens the page in the current browser tab. The owner completes sign-in in a
+browser profile the agent cannot access. The agent receives only a decision
+status. Approval records the owner's decision to open the page. It gives no
+confirmation that the owner signed in to the site.
+
+Add an optional `browserHandoffs` array to the protected standalone configuration.
+
+```json
+{
+  "browserHandoffs": [{
+    "agent": "setup-agent",
+    "ownerSubject": "configured-owner",
+    "site": "https://portal.example.test/sign-in",
+    "expiresAt": "2027-01-01T12:00:00.000Z",
+    "tokenFile": "/protected/openpass/setup-agent-token"
+  }]
+}
+```
+
+Set the owner to an existing regular account subject and choose the exact
+canonical HTTPS URL, including its path. Use a sign-in page you trust. URLs
+containing credentials, a query, or a fragment are refused. Choose a short
+expiry in canonical UTC. Store a separate random 32-byte base64url bearer
+for each agent in its protected token file and supply it to that agent
+through a protected channel. Keep these credentials out of logs and arguments.
+Removing the entry and restarting the vault ends the grant.
+
+The agent calls the loopback vault over trusted TLS. Its bearer authorizes only
+these machine endpoints. Each request uses `Authorization: Bearer …`.
+
+- `POST /v1/browser-handoff/agents/setup-agent` with JSON
+  `{"site":"https://portal.example.test/sign-in","action":"open-sign-in"}`
+  returns an ID, a Unix-epoch expiry in milliseconds, and `pending`.
+- `GET /v1/browser-handoff/agents/setup-agent/{id}` returns only the status
+  `pending`, `approved`, or `declined`.
+
+Each agent has one current request. The request expires after two minutes or at
+the grant expiry, whichever comes first. It accepts a single decision and can be
+polled until expiry. A vault restart discards current requests. The protected
+SQLite audit retains request and decision events with the agent, owner, and exact
+destination. It carries no bearer, password, or site session data.
+
+This attended flow works without openWallet. It gives the agent no browser
+control, autofill, credentials, or site session. Passkey storage remains in
+openWallet.
