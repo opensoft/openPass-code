@@ -141,7 +141,8 @@ export function createVaultSignIn(options: {
 
   async function serve(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
     if (path === "/auth/login" && selectProvider) {
-      html(response, 200, "Choose a sign-in provider", "<ul>" + choices + "</ul>");
+      html(response, 200, "Choose a sign-in provider",
+        "<ul>" + choices + '</ul><p><a href="/help/#sign-in">Get help with sign-in</a></p>');
       return true;
     }
     const start = signInRoutes.get(path);
@@ -159,7 +160,8 @@ export function createVaultSignIn(options: {
     } catch (error) {
       if (!selectProvider || !(error instanceof Problem) || (error.status !== 401 && error.status !== 503)) throw error;
       html(response, error.status, "Could not sign in",
-        '<p>Try again or use another provider approved for your account.</p><a href="/auth/login">Choose a sign-in provider</a>');
+        '<p>Try again or use another provider approved for your account.</p><p><a href="/auth/login">Choose a sign-in provider</a></p>'
+        + '<p><a href="/help/#sign-in">Get help with sign-in</a></p>');
     }
     return true;
   }

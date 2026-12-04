@@ -2,6 +2,9 @@
 
 The first Phase 5 slice runs the human vault as a separate HTTPS service. It uses a configured OpenID Connect provider for sign-in and a local vault passphrase for decryption. Create one personal vault per allowed account. Save, search, edit, trash, and restore logins, secure notes, identities, software licenses, shipping addresses, payment cards, one-time codes, recovery codes, and documents. Reveal protected fields on request. These browser flows have no openWallet dependency. The separate openWallet provider owns passkey storage and first-party passkey ceremonies.
 
+For first-use steps, help with sign-in and recovery, and escalation, use
+[standalone onboarding and support](standalone-support.md).
+
 ## Start on a development machine
 
 Use the Node and npm versions in this repository. Install dependencies with `npm ci`. Create a disposable public OIDC client using authorization code with PKCE S256, a single audience, and ES256 ID tokens. Register the exact callback `https://127.0.0.1:8443/auth/callback`. Use the issuer's actual HTTPS endpoints and a public ES256 key pinned by its `kid`. Use an HTTPS certificate trusted by the browser and valid for 127.0.0.1.
