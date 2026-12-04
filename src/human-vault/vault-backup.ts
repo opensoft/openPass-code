@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -128,6 +129,11 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     const recoveryRequests = db.prepare("DELETE FROM vault_recovery_requests").run().changes;
     const emergencyKits = db.prepare("UPDATE vaults SET key = json_remove(key, '$.recovery') WHERE json_type(key, '$.recovery') IS NOT NULL")
       .run().changes;
+    // An independent generation refuses signed key updates from either side of the snapshot.
+    const rotationGenerations = db.prepare(`
+      UPDATE vaults SET key = json_set(key, '$.rotation.generation', ?)
+      WHERE json_type(key, '$.rotation.generation') = 'integer'
+    `).run(randomInt(2 ** 47, 2 ** 48)).changes;
     const links = db.prepare(`
       UPDATE item_links SET revoked_at = CASE WHEN expires_at > ? THEN ? ELSE revoked_at END, sealed = NULL
       WHERE sealed IS NOT NULL AND revoked_at IS NULL
@@ -145,7 +151,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (singleton) DO UPDATE SET sha256 = excluded.sha256, restored_at = excluded.restored_at, released_at = NULL
     `).run(digest, now);
     db.exec("COMMIT");
-    return { offlineEnrollments, sharedMemberships, recoveryRequests, emergencyKits, links, travelHolds };
+    return { offlineEnrollments, sharedMemberships, recoveryRequests, emergencyKits, rotationGenerations, links, travelHolds };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

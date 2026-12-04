@@ -174,7 +174,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, recoveryRequests: 1, emergencyKits: 1, links: 1, travelHolds: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
   assert.throws(() => openHumanVault(restoredPath), RestoreHoldError);
@@ -219,6 +220,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const { id, key: restoredKey } = await (await client.get("/v1/vault")).json() as { id: string; key: VaultKey };
   assert.equal(id, vault);
   assert.equal(restoredKey.recovery, undefined);
+  assert.notEqual(restoredKey.rotation?.generation, latest.expectedGeneration);
+  assert.equal((await client.write("/v1/vault/" + id + "/key", "PUT", latest)).status, 409);
   await assert.rejects(cryptoClient.unlockKey(vault, restoredKey, latestPassphrase));
   const unlocked = await cryptoClient.unlockKey(id, restoredKey, passphrase);
   const itemPath = "/v1/vault/" + id + "/items/" + item;
