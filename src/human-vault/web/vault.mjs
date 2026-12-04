@@ -31,6 +31,8 @@ let editing;
 let epoch = 0;
 let busy = false;
 let expirationTimer;
+let sessionExpires;
+let extensionUnlock;
 let stopTotp;
 let checkout;
 let pendingKit;
@@ -123,6 +125,7 @@ function lock() {
   autoLock.stop();
   epoch++;
   key = undefined;
+  extensionUnlock = undefined;
   entries = [];
   selected = undefined;
   byId("items").replaceChildren();
@@ -152,6 +155,7 @@ function lock() {
   byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
   byId("sign-in").hidden = Boolean(csrf);
+  announceExtensionState();
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
@@ -162,6 +166,7 @@ function signedOut({ preserveCheckout = false } = {}) {
   travelClosed = false;
   travelControls.render(undefined);
   csrf = undefined;
+  sessionExpires = undefined;
   vault = undefined;
   recoveryControls.clear();
   checkout = undefined;
@@ -673,7 +678,7 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   if (!active()) return;
   const envelope = attachment ? { ...sealed, attachment } : sealed;
   await api(itemPath(id), { method: "PUT", payload: { expectedVersion, envelope } });
-  if (!active()) return;
+  if (!active()) return true;
   await reload(active);
   if (active()) {
     const entry = entries.find(candidate => candidate.id === id);
@@ -681,6 +686,7 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
     else byId("search").focus();
     status("Vault updated.");
   }
+  return true;
 }
 
 function lockWithMessage(message) {
@@ -847,6 +853,8 @@ byId("unlock-form").onsubmit = run(async active => {
   renderKitSettings();
   byId("lock").hidden = false;
   autoLock.start();
+  extensionUnlock = crypto.randomUUID();
+  announceExtensionState();
   byId(checkout ? "checkout-context" : "search").focus();
 }, "Could not open the vault. Try again.");
 
@@ -1355,13 +1363,95 @@ byId("history-button").onclick = run(async active => {
   byId("history-button").setAttribute("aria-expanded", "true");
 }, "Could not load version history.");
 
-const pendingCheckout = checkoutRequest();
+const extensionDemoOrigin = "https://127.0.0.1:8443";
+
+function extensionState() {
+  if (!csrf || sessionExpires <= Date.now()) return { mode: "signedOut" };
+  if (extensionUnlock && key && !travelClosed && autoLock.check()) {
+    return { mode: "unlocked", token: extensionUnlock };
+  }
+  return { mode: "locked" };
+}
+
+function announceExtensionState() {
+  if (location.origin === extensionDemoOrigin) {
+    window.postMessage({ channel: "openpass-vault-state", state: extensionState() }, extensionDemoOrigin);
+  }
+}
+
+function isMatchingLogin(entry, origin, username) {
+  return entry.envelope && !entry.archived && entry.summary?.type === "login" &&
+    matchesLoginOrigin(entry.summary.website, origin) &&
+    (!username || username.trim() === entry.summary.username);
+}
+
+async function extensionRequest({ type, token, origin, item, credential, username }) {
+  if (type === "state") return extensionState();
+  if (type === "lock") {
+    lockWithMessage("Vault locked.");
+    return true;
+  }
+  if (busy || !token || extensionState().token !== token) return null;
+  const started = epoch;
+  const active = () => epoch === started && extensionState().token === token;
+  busy = true;
+  try {
+    const session = await api("/v1/session");
+    if (session.csrf !== csrf) {
+      signedOut();
+      return null;
+    }
+    if (!active()) return null;
+    if (type === "verify") return true;
+    const snapshots = await readEntries(active);
+    if (!active()) return null;
+    if (type === "matches") {
+      return snapshots.filter(entry => isMatchingLogin(entry, origin, username))
+        .map(({ id, version, summary }) => ({ id, version, title: summary.title, username: summary.username }));
+    }
+    if (type !== "save" || !matchesLoginOrigin(origin, origin) ||
+        typeof credential?.password !== "string" || !credential.password || credential.password.length > 400 ||
+        !(credential.username === null || (typeof credential.username === "string" && credential.username.length <= 240))) {
+      return null;
+    }
+    const existing = item && snapshots.find(entry => entry.id === item.id && entry.version === item.version &&
+      isMatchingLogin(entry, origin, credential.username));
+    if (item && !existing) return null;
+    const summary = existing ? { ...existing.summary } : {
+      type: "login", title: new URL(origin).hostname, website: origin, username: credential.username?.trim() ?? "",
+    };
+    return await write(active, existing?.id ?? crypto.randomUUID(), existing?.version ?? 0,
+      { summary, secret: { password: credential.password } }, existing?.hasAttachment ? existing : undefined);
+  } catch (error) {
+    if (error instanceof RequestError && error.statusCode === 401) signedOut();
+    if (error instanceof RequestError && error.statusCode === 423) await handleTravelDenial(error);
+    return null;
+  } finally {
+    busy = false;
+  }
+}
+
+if (location.origin === extensionDemoOrigin && window === window.top) {
+  window.addEventListener("message", async event => {
+    if (event.source !== window || event.origin !== extensionDemoOrigin ||
+        event.data?.channel !== "openpass-extension-request") return;
+    const { id } = event.data;
+    const result = await extensionRequest(event.data);
+    window.postMessage({ channel: "openpass-vault-response", id, result }, extensionDemoOrigin);
+  });
+  window.addEventListener("pageshow", announceExtensionState);
+  document.addEventListener("visibilitychange", announceExtensionState);
+}
+
+let checkoutExpired = false;
+const pendingCheckout = checkoutRequest(() => { checkoutExpired = true; });
 try {
   const session = await api("/v1/session");
   if (session.sharedGuest) {
     location.replace("/shared/");
   } else {
     csrf = session.csrf;
+    sessionExpires = session.expires;
     await refreshTravel();
     if (!travelClosed) {
       try {
@@ -1391,4 +1481,7 @@ const request = await pendingCheckout;
 if (request && csrf && !travelClosed) {
   checkout = request;
   renderCheckout();
+} else if (checkoutExpired && csrf && !travelClosed) {
+  status("The form request expired. Return to the login page, open the openPass popup, and choose Capture or fill manually.");
 }
+announceExtensionState();

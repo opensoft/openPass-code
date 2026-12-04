@@ -86,6 +86,20 @@ export function loginFieldsInPage(origin, request = null) {
   if (!request) {
     return { kind, fields: kind === "login" && username ? ["username", "password"] : ["password"], rules };
   }
+  if (request.type === "offer" || request.type === "review") {
+    const edit = globalThis.openPassEditedLogin;
+    if (edit?.field !== password || edit.form !== password.form ||
+        Math.abs(Date.now() - edit.editedAt) > 90_000) return null;
+    const action = Reflect.get(HTMLFormElement.prototype, "action", edit.form);
+    if (request.type === "offer") {
+      edit.description = { username, kind, action, url: location.href };
+      return edit.id;
+    }
+    const saved = edit.description;
+    if (request.offerId !== edit.id || !saved || saved.username !== username || saved.kind !== kind ||
+        saved.action !== action || saved.url !== location.href) return null;
+    return capture(fields);
+  }
   if (request.kind !== kind) return null;
   if (request.type === "capture") return capture(fields);
   if (request.type === "fill") return fill(fields, request.values, rules);

@@ -4,7 +4,7 @@ const vaultOrigin = "https://127.0.0.1:8443";
 const storageKey = "openpass-checkout";
 const fragment = /^#checkout=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 
-export async function checkoutRequest() {
+export async function checkoutRequest(onExpired = () => {}) {
   if (location.origin !== vaultOrigin) return null;
   try {
     const nonce = fragment.exec(location.hash)?.[1];
@@ -16,6 +16,7 @@ export async function checkoutRequest() {
     if (!pending) return null;
     const description = await globalThis.chrome?.runtime?.sendMessage(extensionId, { type: "describe", nonce: pending });
     if (!description?.fields) {
+      onExpired();
       clearCheckout();
       return null;
     }

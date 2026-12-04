@@ -14,11 +14,9 @@ interface Injection {
   args: unknown[];
 }
 
-type Action = (tab: { id: number; url: string; windowId: number }) => void;
 type External = (message: unknown, sender: Sender, reply: (result: unknown) => void) => boolean;
 
 test("checkout approval binds the vault tab and consumes one request for the selected document", async t => {
-  let action: Action;
   let external: External;
   let routeToVault: () => void;
   let vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
@@ -33,13 +31,18 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   const state = new Map<string, unknown>();
   const stub = {
     action: {
-      onClicked: { addListener(listener: Action) { action = listener; } },
       async setBadgeText() {},
+      async setBadgeBackgroundColor() {},
+      async setTitle() {},
     },
+    permissions: { onRemoved: { addListener() {} } },
     runtime: {
+      onMessage: { addListener() {} },
+      onConnect: { addListener() {} },
       onMessageExternal: { addListener(listener: External) { external = listener; } },
     },
     storage: {
+      local: { async get() { return {}; } },
       session: {
         async set(record: Record<string, unknown>) {
           for (const [key, value] of Object.entries(record)) state.set(key, value);
@@ -49,12 +52,15 @@ test("checkout approval binds the vault tab and consumes one request for the sel
       },
     },
     tabs: {
+      onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
       async create() { return { id: 8 }; },
       async update(_tab: number, options: { url?: string }) {
         if (options.url) routeToVault();
       },
     },
     scripting: {
+      async getRegisteredContentScripts() { return []; },
       async executeScript(options: Injection) {
         operations.push(options);
         if (!options.target.documentIds) {
@@ -72,12 +78,12 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   };
   Object.defineProperty(globalThis, "chrome", { configurable: true, value: stub });
   t.after(() => Reflect.deleteProperty(globalThis, "chrome"));
-  await import(new URL("../../extensions/chromium/worker.mjs", import.meta.url).href);
+  const { beginCheckout } = await import(new URL("../../extensions/chromium/worker.mjs", import.meta.url).href);
   const tab = { id: 7, url: checkoutOrigin + "/checkout", windowId: 1 };
   const sender = { tab: { id: 8 }, frameId: 0, origin: vaultOrigin, url: vaultOrigin + "/" };
   const request = (message: unknown, from = sender) => new Promise(resolve => external(message, from, resolve));
   async function start() {
-    action(tab);
+    assert.equal(await beginCheckout(tab), true);
     await vaultOpened;
     return (state.get("pendingCheckout") as { nonce: string }).nonce;
   }
