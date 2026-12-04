@@ -339,3 +339,13 @@ This development workflow supports authenticated pull delivery. Live SIEM integr
 - The personal development service supports standalone recovery with a previously activated emergency kit and the configured account sign-in. Sharing, provider-account recovery, actual provider passkey acceptance, and wallet handoff require separate qualification.
 
 Run the existing repository checks with `npm run typecheck` and `npm test`. The standalone acceptance test uses a disposable HTTPS issuer and storage and exercises the same versioned API and browser crypto module.
+
+## Link a work-sponsored family benefit
+
+In the protected account configuration, give the eligible work account a non-admin organization role and an explicit directory binding. Use an approved work sign-in provider with `"allowPrimary": false`, and set `"familyBenefit": { "personalSubject": "PERSONAL_ORGANIZER_SUBJECT" }`. The matching account must be a configured bootstrap family organizer in a separate tenant and use only the independent primary provider. Keep the primary identity outside employer control. A directory connector must activate the work account before it can offer the benefit.
+
+1. Sign in through work SSO, open **Family benefit**, and choose **Offer family benefit**.
+2. Sign in separately as the configured personal organizer. Open **Family benefit** and choose **Accept family benefit** within 48 hours.
+3. From the personal account, choose **Manage family** to use the existing household invitations and roster. The sponsor sees the benefit state. The household roster and personal vault are visible only through their existing authorizations.
+
+Either participant can cancel a pending offer or unlink an active benefit. Directory suspension ends sponsorship and work access. The personal organizer can still sign in, unlock the same vault, and manage the household. Reactivation requires a fresh offer and acceptance. The current implementation links preconfigured identities and records their sponsorship state. Account registration, billing and conversion to a paid personal plan, and live provider qualification are future work.

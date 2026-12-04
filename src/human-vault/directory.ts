@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { retireWorkFamilyBenefit } from "./family-benefits.ts";
 import { isMachineToken, machineTokenDigest, matchesBearer } from "./machine-credentials.ts";
 import { Problem } from "../api/problems.ts";
 import { exact, record } from "../config/protected-file.ts";
@@ -138,7 +139,9 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
     for (const group of groups) insert.run(issuer, tenant, scope.organization, group, subject);
   }
 
-  function suspend({ account: { issuer, tenant, subject } }: Target, now: number) {
+  function suspend({ account }: Target, now: number, request: string) {
+    const { issuer, tenant, subject } = account;
+    retireWorkFamilyBenefit(db, account, now, request);
     db.prepare(`
       DELETE FROM offline_devices WHERE vault IN (SELECT id FROM vaults WHERE issuer = ? AND tenant = ? AND subject = ?)
     `).run(issuer, tenant, subject);
@@ -180,7 +183,7 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
       }
       const now = clock();
       if (state.active) setGroups(target, current ? JSON.parse(current.groups) as string[] : [], state.groups);
-      else suspend(target, now);
+      else suspend(target, now, request);
       const generation = state.active ? current?.epoch ?? randomUUID() : null;
       const { organization } = target.scope;
       const { subject } = target.account;

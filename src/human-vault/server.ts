@@ -16,6 +16,7 @@ import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault 
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
 import { isOrganizationId, organizationScope } from "./organizations.ts";
+import { familyBenefitPolicy } from "./family-benefits.ts";
 import { familyScope } from "./families.ts";
 import { recoveryScope } from "./recovery-scope.ts";
 import type { VaultAccount } from "./recovery-scope.ts";
@@ -85,6 +86,8 @@ const assetTypes = {
   "/assets/organization-reports.mjs": ["organization-reports.mjs", "text/javascript"],
   "/assets/organization-page.mjs": ["organization-page.mjs", "text/javascript"],
   "/family/": ["family.html", "text/html"],
+  "/family/benefit/": ["family-benefit.html", "text/html"],
+  "/assets/family-benefit.mjs": ["family-benefit.mjs", "text/javascript"],
   "/assets/family-page.mjs": ["family-page.mjs", "text/javascript"],
   "/share/": ["item-link.html", "text/html"],
   "/assets/item-link-page.mjs": ["item-link-page.mjs", "text/javascript"],
@@ -202,6 +205,7 @@ export function createVaultServer(options: VaultServerOptions) {
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
   const directories = options.directories ?? [];
   const directory = directoryPolicy(directories, options.accounts, options.oidc.issuer);
+  const familyBenefit = familyBenefitPolicy(options.accounts, options.oidc.issuer);
   const authenticateSubscriber = eventSubscribers(options.eventSubscribers ?? [], options.oidc.issuer, directories.map(({ token }) => token));
   const signIn = createVaultSignIn({
     origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
@@ -631,6 +635,33 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  async function serveFamilyBenefit(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    audit.action = "family_benefit_request";
+    const participant = familyBenefit(access.session.actor);
+    if (!participant) throw new Problem(403);
+    const eligibility = () => accountEpoch(participant.pair.work);
+    switch (request.method + " " + path) {
+      case "GET /v1/family-benefit":
+        return sendJson(response, 200, db.familyBenefits.view(participant, eligibility));
+      case "POST /v1/family-benefit/offer":
+        audit.action = "family_benefit_offer";
+        await readWrite(request, access, [], 32);
+        db.familyBenefits.offer(participant, eligibility, audit.requestId);
+        return sendJson(response, 201, {});
+      case "POST /v1/family-benefit/accept":
+      case "POST /v1/family-benefit/unlink": {
+        const action = path.endsWith("/accept") ? "accept" : "unlink";
+        audit.action = "family_benefit_" + action;
+        const { id } = await readWrite(request, access, ["id"], 256);
+        db.familyBenefits.change(participant, eligibility, uuid(id), action, audit.requestId);
+        return sendJson(response, 200, {});
+      }
+      default:
+        throw new Problem(400);
+    }
+  }
+
   async function serveFamily(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const actor = access.session.actor;
@@ -667,6 +698,9 @@ export function createVaultServer(options: VaultServerOptions) {
     if (path === "/v1/organization" || path.startsWith("/v1/organization/")) {
       return serveOrganization(request, response, path, access, audit);
     }
+    if (path === "/v1/family-benefit" || path.startsWith("/v1/family-benefit/")) {
+      return serveFamilyBenefit(request, response, path, access, audit);
+    }
     if (path === "/v1/family" || path.startsWith("/v1/family/")) {
       return serveFamily(request, response, path, access, audit);
     }
@@ -689,6 +723,7 @@ export function createVaultServer(options: VaultServerOptions) {
       case "GET /v1/session":
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),
+          ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
       case "POST /v1/sign-out":
         sessions.delete(access.id);
