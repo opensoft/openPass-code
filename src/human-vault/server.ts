@@ -3,12 +3,11 @@ import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { ServerOptions } from "node:https";
-import { createLocalJWKSet, jwtVerify } from "jose";
 import type { JSONWebKeySet } from "jose";
 import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
-import { createOperatorOidc } from "../auth/operator-oidc.ts";
-import type { OperatorOidcConfig } from "../auth/operator-oidc.ts";
+import { createVaultSignIn } from "./sign-in.ts";
+import type { AdditionalVaultProvider, VaultOidc } from "./sign-in.ts";
 import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
@@ -21,13 +20,13 @@ import { rotationPublicKey } from "./rotation.ts";
 import { isMemberRole } from "./shared-vaults.ts";
 import type { MemberRole } from "./shared-vaults.ts";
 import { itemLinkDurations, maxItemLinkCiphertext } from "./item-links.ts";
-import { requireVaultAssurance, requiredAcrValues, vaultAuthenticationMaxAgeSeconds } from "./assurance.ts";
 
 export interface VaultServerOptions {
   dbPath: string;
   tls: ServerOptions;
   origin: string;
-  oidc: Omit<OperatorOidcConfig, "operatorOrigin"> & { requiredAcrValues?: readonly string[] };
+  oidc: VaultOidc;
+  providers?: readonly AdditionalVaultProvider[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
   clock?: () => number;
@@ -192,32 +191,20 @@ export function createVaultServer(options: VaultServerOptions) {
     throw new TypeError("Invalid shared guest account");
   }
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
-  const allowedAcr = requiredAcrValues(options.oidc.requiredAcrValues);
-  const jwks = createLocalJWKSet(options.jwks);
-  const oidc = createOperatorOidc({ ...options.oidc, operatorOrigin: options.origin }, async (token, nonce) => {
-    const now = clock();
-    const { payload } = await jwtVerify(token, jwks, {
-      algorithms: ["ES256"], issuer: options.oidc.issuer, audience: options.oidc.clientId,
-      requiredClaims: ["sub", "iat", "exp", "nonce"], maxTokenAge: "10 minutes", currentDate: new Date(now),
-    });
-    const actor = payload.sub === undefined ? undefined : bySubject.get(payload.sub);
-    if (!actor || payload.nonce !== nonce || payload.aud !== options.oidc.clientId ||
-        (payload.azp !== undefined && payload.azp !== options.oidc.clientId)) throw new Problem(401);
-    requireVaultAssurance(payload, allowedAcr, now);
-    const expires = Math.min(payload.exp! * 1000, now + 900_000);
-    if (expires <= now) throw new Problem(401);
-    for (const [key, session] of sessions) {
-      if (session.expires <= now) sessions.delete(key);
-    }
-    if (sessions.size >= 128) throw new Problem(503);
-    const id = randomBytes(32).toString("base64url");
-    sessions.set(id, { actor: { subject: actor.subject, tenant: actor.tenant, issuer: options.oidc.issuer },
-      expires, csrf: randomBytes(32).toString("base64url") });
-    return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
-
-  }, {
-    clock, fetch: options.oidcFetch,
-    authenticationContext: allowedAcr && { acrValues: allowedAcr, maxAgeSeconds: vaultAuthenticationMaxAgeSeconds },
+  const signIn = createVaultSignIn({
+    origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
+    accounts: options.accounts, clock, fetch: options.oidcFetch,
+    openSession(actor, tokenExpires, now) {
+      const expires = Math.min(tokenExpires, now + 900_000);
+      if (expires <= now) throw new Problem(401);
+      for (const [key, session] of sessions) {
+        if (session.expires <= now) sessions.delete(key);
+      }
+      if (sessions.size >= 128) throw new Problem(503);
+      const id = randomBytes(32).toString("base64url");
+      sessions.set(id, { actor, expires, csrf: randomBytes(32).toString("base64url") });
+      return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
+    },
   });
 
   function configuredScope(actor: Actor) {
@@ -266,15 +253,10 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
+    if (await signIn.serve(request, response, path, target)) return true;
     switch (path) {
       case "/healthz":
         sendJson(response, 200, { status: "ready" });
-        return true;
-      case "/auth/login":
-        oidc.start(request, response);
-        return true;
-      case "/auth/callback":
-        await oidc.finish(request, response, new URLSearchParams(target.slice(path.length + 1)));
         return true;
       case "/auth/complete":
         baseHeaders(response);
@@ -828,7 +810,7 @@ export function createVaultServer(options: VaultServerOptions) {
 
   const server = createServer({ ...options.tls, requestTimeout: 15_000 }, (request, response) => { void handle(request, response); });
   server.on("close", () => {
-    oidc.clear();
+    signIn.clear();
     sessions.clear();
     db.close();
   });
