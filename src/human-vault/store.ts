@@ -11,6 +11,8 @@ import { initializeTravel, travelPolicies } from "./travel.ts";
 import type { TravelMembership } from "./travel.ts";
 import { initializeSharedVaults, sharedVaults } from "./shared-vaults.ts";
 import { initializeItemLinks, itemLinks } from "./item-links.ts";
+import { organizations, initializeOrganizations } from "./organizations.ts";
+import type { OrganizationPolicy } from "./organizations.ts";
 import { families, initializeFamilies } from "./families.ts";
 import type { FamilyPolicy } from "./families.ts";
 import { assertRestoreReleased } from "./restore-hold.ts";
@@ -75,11 +77,13 @@ export const maxItemVersion = normalRevisionLimit + 1;
 
 export function openHumanVault(path: string, clock: () => number = Date.now, policy: RecoveryPolicy = () => undefined,
   travelMembership: TravelMembership = () => undefined, sharedGuest: (actor: Actor) => boolean = () => false,
-  mayShare: (actor: Actor) => boolean = () => true, familyPolicy: FamilyPolicy = () => undefined) {
+  mayShare: (actor: Actor) => boolean = () => true, familyPolicy: FamilyPolicy = () => undefined,
+  organizationPolicy: OrganizationPolicy = () => undefined) {
   const db = new DatabaseSync(path);
   let requests: ReturnType<typeof recoveryRequests>;
   let travel: ReturnType<typeof travelPolicies>;
   let shared: ReturnType<typeof sharedVaults>;
+  let organization: ReturnType<typeof organizations>;
   let links: ReturnType<typeof itemLinks>;
   try {
     assertRestoreReleased(db);
@@ -129,7 +133,9 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     initializeTravel(db);
     travel = travelPolicies(db, clock, travelMembership);
     initializeSharedVaults(db);
-    shared = sharedVaults(db, clock, sharedGuest, atomic);
+    initializeOrganizations(db);
+    organization = organizations(db, clock, organizationPolicy, atomic);
+    shared = sharedVaults(db, clock, sharedGuest, organization, atomic);
     initializeFamilies(db);
     initializeItemLinks(db);
     links = itemLinks(db, clock, atomic, ownedVault, actor => mayShare(actor) && !travel.restricted(actor), audit);
@@ -567,6 +573,6 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    shared, links, family: families(db, clock, familyPolicy, atomic), readMigration, importMigration, audit, close: () => db.close(),
+    shared, links, organization, family: families(db, clock, familyPolicy, atomic), readMigration, importMigration, audit, close: () => db.close(),
   };
 }

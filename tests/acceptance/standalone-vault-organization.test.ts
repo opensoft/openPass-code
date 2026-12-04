@@ -1,0 +1,150 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { createVaultServer } from "../../src/human-vault/server.ts";
+import { createIdentityFixture } from "../fixtures/identity.ts";
+import { reservePort } from "../fixtures/oidc.ts";
+import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+
+test("organization restrictions cap direct grants and apply to existing sessions within the configured scope", async t => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const origin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+  const directory = await mkdtemp(join(tmpdir(), "openpass-organization-"));
+  const dbPath = join(directory, "vault.sqlite");
+  const https = trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]);
+  const permission = (subject: string, role: "administrator" | "member", id = "acme", tenant = "tenant-a") =>
+    ({ subject, tenant, organization: { id, role } });
+  const server = createVaultServer({
+    tls, origin, dbPath, oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
+    accounts: [permission("owner", "administrator"), permission("admin", "administrator"), permission("member", "member"),
+      permission("viewer", "member"), permission("other-org", "administrator", "other"),
+      permission("other-tenant", "administrator", "acme", "tenant-b"),
+      { subject: "unconfigured", tenant: "tenant-a" }, { subject: "guest", tenant: "tenant-a", sharedGuest: true }],
+  });
+  t.after(async () => {
+    try {
+      if (server.listening) await closeHttpsServer(server);
+      await issuer.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  server.listen(port, "127.0.0.1");
+  await once(server, "listening");
+
+  const transport = (path: string, headers?: Record<string, string>, method = "GET", body?: object) =>
+    https(new URL(path, origin), { headers, method, redirect: "manual",
+      body: body && JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+
+  async function signIn(subject: string) {
+    issuer.setClaims({ sub: subject });
+    const begin = await transport("/auth/login");
+    assert.equal(begin.status, 303);
+    const redirect = await transport(begin.headers.get("Location")!);
+    const finish = await transport(redirect.headers.get("Location")!, { Cookie: begin.headers.getSetCookie()[0]!.split(";", 1)[0]! });
+    assert.equal(finish.status, 303);
+    const Cookie = finish.headers.getSetCookie().find(value => value.startsWith("__Host-openpass-vault="))!.split(";", 1)[0]!;
+    const { csrf, organizationAdmin } = await (await transport("/v1/session", { Cookie })).json() as
+      { csrf: string; organizationAdmin?: boolean };
+    return { organizationAdmin, request: async <T = unknown>(path: string, status: number, method = "GET", body?: object, withCsrf = true) => {
+      const headers: Record<string, string> = { Cookie, Origin: origin, "Content-Type": "application/json" };
+      if (withCsrf) headers["X-CSRF-Token"] = csrf;
+      const result = await transport(path, headers, method, body);
+      assert.equal(result.status, status, `${subject} ${method} ${path}`);
+      return await result.json() as T;
+    } };
+  }
+
+  const owner = await signIn("owner");
+  const admin = await signIn("admin");
+  const member = await signIn("member");
+  const viewer = await signIn("viewer");
+  const foreignOrg = await signIn("other-org");
+  const foreignTenant = await signIn("other-tenant");
+  const unconfigured = await signIn("unconfigured");
+  const guest = await signIn("guest");
+  assert.equal(owner.organizationAdmin, true);
+  assert.equal(member.organizationAdmin, undefined);
+  const organization = "/v1/organization";
+  const shared = "/v1/shared-vaults";
+  const id = randomUUID();
+  const legacy = randomUUID();
+  const vault = shared + "/" + id;
+  const item = vault + "/items/" + randomUUID();
+  const group = "qa-readers";
+  const payload = (subject: string, active = true) => ({ group, subject, active });
+  const policy = { vault: id, group, limit: "viewer" };
+  const encoded = (size: number) => Buffer.alloc(size).toString("base64url");
+  const wrap = { salt: encoded(16), wrapped: { iv: encoded(12), data: encoded(48) } };
+
+  await owner.request(vault, 201, "PUT", wrap);
+  await owner.request(shared + "/" + legacy, 201, "PUT", wrap);
+  await owner.request(vault + "/members", 200, "PUT", { subject: "member", role: "editor" });
+  await owner.request(vault + "/members", 200, "PUT", { subject: "viewer", role: "viewer" });
+  await owner.request(vault + "/members", 200, "PUT", { subject: "other-org", role: "editor" });
+  await owner.request(vault + "/members", 200, "PUT", { subject: "guest", role: "guest" });
+  await owner.request(shared + "/" + legacy + "/members", 200, "PUT", { subject: "member", role: "editor" });
+
+  for (const actor of [member, unconfigured, guest]) {
+    await actor.request(organization, 403);
+    await actor.request(organization + "/group", 403, "POST", { group });
+  }
+  await owner.request(organization + "/group", 403, "POST", { group }, false);
+  await owner.request(organization + "/group", 201, "POST", { group });
+  await owner.request(organization + "/group", 409, "POST", { group });
+  for (const actor of [foreignOrg, foreignTenant]) {
+    await actor.request(organization + "/group", 201, "POST", { group });
+    await actor.request(organization + "/policy", 403, "PUT", policy);
+    assert.deepEqual((await actor.request<{ vaults: unknown[] }>(organization, 200)).vaults, []);
+  }
+  for (const subject of ["other-org", "other-tenant", "guest", "unconfigured"]) {
+    await admin.request(organization + "/membership", 403, "PUT", payload(subject));
+  }
+  await admin.request(organization + "/policy", 403, "PUT", policy);
+  await owner.request(organization + "/policy", 200, "PUT", policy);
+  await owner.request(vault + "/members", 403, "PUT", { subject: "other-org", role: "editor" });
+  for (const actor of [member, foreignOrg, guest]) await actor.request(vault, 403);
+
+  await admin.request(organization + "/membership", 200, "PUT", payload("admin"));
+  await admin.request(vault, 403);
+  await admin.request(vault + "/items", 403);
+  for (const subject of ["member", "viewer"]) {
+    await admin.request(organization + "/membership", 200, "PUT", payload(subject));
+  }
+  assert.equal((await member.request<{ role: string }>(vault, 200)).role, "viewer");
+  assert.ok((await member.request<{ id: string; role: string }[]>(shared, 200)).some((row) => row.id === id && row.role === "viewer"));
+  const sealed = { iv: encoded(12), data: encoded(32) };
+  const write = { expectedVersion: 0, envelope: { summary: sealed, secret: sealed } };
+  await member.request(item, 403, "PUT", write);
+  await admin.request(organization + "/policy", 200, "PUT", { ...policy, limit: "editor" });
+  assert.equal((await member.request<{ role: string }>(vault, 200)).role, "editor");
+  assert.equal((await viewer.request<{ role: string }>(vault, 200)).role, "viewer");
+  await member.request(item, 201, "PUT", write);
+  await admin.request(organization + "/membership", 200, "PUT", payload("member", false));
+  await member.request(vault, 403);
+  await member.request(vault + "/items", 403);
+  await member.request(item, 403, "PUT", { ...write, expectedVersion: 1 });
+  assert.deepEqual(await member.request(shared, 200), [{ id: legacy, role: "editor" }]);
+  assert.equal((await owner.request<{ role: string }>(vault, 200)).role, "owner");
+
+  const audit = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const events = audit.prepare(`
+      SELECT actor, action, target, organization, group_id, access_limit FROM vault_organization_audit
+      WHERE vault = ? OR (action = 'remove_member' AND target = 'member') ORDER BY rowid
+    `).all(id);
+    assert.deepEqual(events.map(Object.values), [
+      ["owner", "set_vault_policy", null, "acme", group, "viewer"],
+      ["admin", "set_vault_policy", null, "acme", group, "editor"],
+      ["admin", "remove_member", "member", "acme", group, null],
+    ]);
+  } finally {
+    audit.close();
+  }
+});
