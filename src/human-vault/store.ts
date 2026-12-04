@@ -11,6 +11,7 @@ import { initializeTravel, travelPolicies } from "./travel.ts";
 import type { TravelMembership } from "./travel.ts";
 import { initializeSharedVaults, sharedVaults } from "./shared-vaults.ts";
 import { initializeItemLinks, itemLinks } from "./item-links.ts";
+import { assertRestoreReleased } from "./restore-hold.ts";
 
 export interface Actor {
   issuer: string;
@@ -79,6 +80,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   let shared: ReturnType<typeof sharedVaults>;
   let links: ReturnType<typeof itemLinks>;
   try {
+    assertRestoreReleased(db);
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;

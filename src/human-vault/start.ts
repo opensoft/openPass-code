@@ -4,6 +4,7 @@ import { createVaultServer } from "./server.ts";
 import { requiredAcrValues } from "./assurance.ts";
 import { recoveryScope } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
+import { RestoreHoldError } from "./restore-hold.ts";
 
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
@@ -54,7 +55,7 @@ try {
     server.close();
   });
   server.listen(port, "127.0.0.1", () => console.log("Standalone vault listening at " + url.origin));
-} catch {
-  console.error("Standalone vault configuration could not be loaded");
+} catch (error) {
+  console.error(error instanceof RestoreHoldError ? error.message : "Standalone vault configuration could not be loaded");
   process.exitCode = 1;
 }
