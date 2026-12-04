@@ -120,6 +120,7 @@ export async function startOidcIssuer(
   tls: ServerOptions,
   redirectUri: string,
   identities: Awaited<ReturnType<typeof createIdentityFixture>>,
+  clientSecret?: string,
 ) {
   const clientId = identities.ids.operatorAudience;
   const pendingCodes = new Map<string, { nonce: string; challenge: string }>();
@@ -186,9 +187,12 @@ export async function startOidcIssuer(
     const validPkce = !!authorization && /^[A-Za-z0-9._~-]{43,128}$/.test(verifier)
       && createHash("sha256").update(verifier).digest("base64url") === authorization.challenge;
     tokenAttempts.push({ validPkce });
+    const suppliedSecrets = form?.getAll("client_secret") ?? [];
+    const correctClient = clientSecret === undefined ? !suppliedSecrets.length :
+      suppliedSecrets.length === 1 && suppliedSecrets[0] === clientSecret;
     if (!authorization || !validPkce || form?.get("grant_type") !== "authorization_code"
       || form.get("client_id") !== clientId || form.get("redirect_uri") !== redirectUri
-      || form.has("client_secret") || request.headers.authorization) {
+      || !correctClient || request.headers.authorization) {
       json(response, 400, { error: "invalid_grant", error_description: providerDetail });
       return;
     }

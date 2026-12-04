@@ -277,9 +277,32 @@ This development slice covers one group requirement and role cap per online shar
 
 Before rolling back to a version that predates organization policies, keep the service offline and retire direct member grants on affected vaults. Reapply approved access only after the policy-aware service returns.
 
+## Configure organization sign-in and fallback
+
+The existing `oidc` configuration is the primary sign-in route. To offer a second provider, add a `providers` array to the protected launcher configuration. Each additional provider needs a distinct issuer, a lowercase ID, a label, a client ID, the actual authorization and token endpoints on its issuer origin, and a pinned public JWK set. Set `algorithm` to `ES256` or `RS256` for that provider and register `https://127.0.0.1:8443/auth/callback/<id>` using the deployment's exact origin. Public clients use authorization code with PKCE S256. A provider that requires a confidential client can use `clientSecretFile` with an absolute protected UTF-8 file containing the secret. The additional provider must support `client_secret_post` for that configuration. Its optional `requiredAcrValues` applies to its signed ID tokens.
+
+For example, this account is eligible for the configured work provider and primary fallback:
+
+```json
+{
+  "tenant": "development",
+  "subject": "STABLE_PRIMARY_SUBJECT",
+  "signIn": {
+    "allowPrimary": true,
+    "bindings": [{ "issuer": "https://id.example.test/work", "subject": "EXACT_WORK_SUBJECT" }]
+  }
+}
+```
+
+Bind the exact issuer and subject confirmed for the configured client. Preserve the original issuer, tenant and primary subject to keep the existing vault and sharing identity. Each additional identity can map to only one openPass account. Set `allowPrimary` to `false` for an account that must use its configured SSO identity. Accounts without a `signIn` policy keep their existing primary sign-in.
+
+The browser offers the configured providers at **Sign in**. If an issuer fails during sign-in, start a fresh attempt with a provider already approved for the account. The provider verifies identity and openPass still requires the existing vault passphrase to decrypt the records. First-party passkey storage belongs to openWallet.
+
+To deprovision someone from online access, remove the account or the affected provider binding from protected configuration and restart the standalone service. Restart ends existing online sessions. Retire any other grants that should end before restoring or reassigning access. Previously enrolled disconnected browsers continue under the documented offline window. The development profile uses pinned provider settings and keys. Live provider qualification, discovery and automatic key refresh, and directory-driven lifecycle remain separate.
+
 ## Trust boundary and limits
 
-- The configured issuer and exact immutable subject identify and namespace the account. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
+- The original configured issuer and exact immutable account subject define the stored account namespace. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
 - The browser creates a random AES-256-GCM vault key. A key derived from a separate vault passphrase with PBKDF2-HMAC-SHA-256 and a per-vault salt wraps it. The server stores the wrapped key and encrypted item types and fields. Item ciphertext is tied to the vault, item, version and field group. The browser decrypts display metadata for search. Its protected fields are decrypted for explicit reveal or editing and while saving or restoring an item. An explicit credential health scan also opens login passwords locally for comparison. Changing selection, hiding fields, or locking clears the displayed values. Existing login items retain their original encrypted format.
 - SQLite exposes account and tenant mappings, item identifiers, revision numbers, attachment presence, ciphertext sizes, deletion markers, and request audit metadata to a storage administrator. It does not hold plaintext login values or usable vault keys. A party with a database copy can attempt offline passphrase guessing. Use a long, unique passphrase. Access to the application code served to clients, a compromised browser, or a malicious client is outside the storage-only threat model.
 - The service listens on IPv4 loopback. It currently supports one vault and up to 100 items with up to 100 ordinary revisions per item, counting trash revisions. A trash revision at that limit can still be restored once. Its in-memory sessions expire with the provider token or after 15 minutes, whichever comes first. Manual lock clears visible secrets and releases the client key. Server audit records storage access and refused requests. Local password reveal does not have a separate server audit event in this slice.
