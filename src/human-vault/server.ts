@@ -111,6 +111,7 @@ const assetTypes = {
   "/assets/checkout-client.mjs": ["checkout-client.mjs", "text/javascript"],
   "/assets/password-generator.mjs": ["password-generator.mjs", "text/javascript"],
   "/assets/vault.css": ["vault.css", "text/css"],
+  "/help/": ["help.html", "text/html"],
 } as const;
 const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => [
   path, { type, body: readFileSync(new URL("./web/" + file, import.meta.url)) },

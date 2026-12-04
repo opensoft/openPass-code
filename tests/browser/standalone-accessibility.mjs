@@ -1975,6 +1975,10 @@ test("standalone Chromium opens the same vault through approved SSO and primary 
     const fallback = await openBrowser();
     await activate(fallback, fallback.getByRole("link", { name: "Work SSO" }));
     await fallback.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    await activate(fallback, fallback.getByRole("link", { name: "Get help with sign-in" }));
+    await fallback.getByRole("heading", { name: "Trouble signing in" }).waitFor();
+    assert.equal(new URL(fallback.url()).hash, "#sign-in");
+    await fallback.goBack();
     await activate(fallback, fallback.getByRole("link", { name: "Choose a sign-in provider" }));
     await activate(fallback, fallback.getByRole("link", { name: "Primary sign-in", exact: true }));
     await fallback.locator("#unlock").waitFor();
@@ -2173,5 +2177,88 @@ test("standalone Chromium links a family benefit and keeps the personal vault af
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await Promise.all([primary.close(), work.close()]);
+  }
+});
+
+test("standalone Chromium gets onboarding and routes support without submitting vault data", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+  const publicIssues = "https://github.com/opensoft/openPass-code/issues";
+  const item = "Standalone onboarding fixture";
+  let vault, browser;
+  let publicNavigation = false;
+  const unexpected = [];
+  const helpTraffic = [];
+  let readingHelp = false;
+
+  try {
+    issuer.setClaims({ sub: "onboarding-fixture" });
+    vault = createVaultServer({
+      origin: vaultOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks,
+      accounts: [{ tenant: "support-fixture", subject: "onboarding-fixture" }],
+      oidcFetch: trustedLoopbackFetch(tls.cert, [vaultOrigin, issuer.issuer]),
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    await context.route("**/*", async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (readingHelp && url.origin === vaultOrigin) helpTraffic.push([request.method(), url.pathname, url.search]);
+      if ([vaultOrigin, issuer.issuer].includes(url.origin)) return route.continue();
+      if (request.url() === publicIssues && request.isNavigationRequest()) {
+        assert.equal(request.method(), "GET");
+        assert.equal(request.postData(), null);
+        assert.equal(request.headers().referer, undefined);
+        publicNavigation = true;
+        return route.fulfill({ status: 200, body: "Public issue route fixture" });
+      }
+      unexpected.push(request.url());
+      return route.abort();
+    });
+    const page = await context.newPage();
+    await page.goto(vaultOrigin);
+    await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    readingHelp = true;
+    await activate(page, page.getByRole("link", { name: "Help and support" }));
+    await page.getByRole("heading", { name: "Set up your vault", exact: true }).waitFor();
+    await assertReflow(page);
+    await scan(page, "standalone help");
+    assert.equal(await page.locator("form, script, iframe").count(), 0);
+    assert.equal(publicNavigation, false);
+    await activate(page, page.getByRole("link", { name: "Contact support", exact: true }));
+    assert.equal(new URL(page.url()).hash, "#contact");
+    await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+    assert.deepEqual(helpTraffic.filter(([, path]) => path !== "/assets/vault.css"), [["GET", "/help/", ""]]);
+    readingHelp = false;
+    await activate(page, page.getByRole("link", { name: "open the public GitHub issues", exact: true }));
+    await page.waitForURL(publicIssues);
+    assert.equal(publicNavigation, true);
+
+    await page.goto(vaultOrigin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(page, true);
+    await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+    await enterText(page, page.locator("#title"), item);
+    await enterText(page, page.locator("#item-field-password"), password);
+    await activate(page, page.getByRole("button", { name: "Save item" }));
+    await page.getByRole("heading", { name: item, exact: true }).waitFor();
+    await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
+    await activate(page, page.getByRole("link", { name: "Help and support" }));
+    await activate(page, page.getByRole("link", { name: "Recovery help", exact: true }));
+    await page.getByText(/previously activated emergency kit/).waitFor();
+    assert.equal(await page.getByText(item, { exact: true }).count(), 0);
+    await activate(page, page.getByRole("link", { name: "Open the vault", exact: true }));
+    await page.getByRole("heading", { name: "Unlock your vault", exact: true }).waitFor();
+    await unlock(page);
+    await page.getByRole("button", { name: item, exact: true }).waitFor();
+    assert.deepEqual(unexpected, []);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
   }
 });

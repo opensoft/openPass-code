@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Help and support · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Help and support</span></div>
+    <nav aria-label="Vault"><a class="primary" href="/">Open the vault</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <h1>Help and support</h1>
+    <p><a href="#sign-in">Sign-in help</a> · <a href="#recovery">Recovery help</a> · <a href="#contact">Contact support</a></p>
+    <h2>Set up your vault</h2>
+    <ol>
+      <li>Open the HTTPS vault address your deployment operator gave you. Choose <strong>Sign in</strong> and use the account and provider they approved.</li>
+      <li>Choose <strong>Create vault</strong> and set a unique vault passphrase. You use it to unlock your encrypted items after sign-in.</li>
+      <li>Choose <strong>New item</strong> to save your first login. Try <strong>Lock vault</strong> and unlock again before storing important records.</li>
+      <li>While unlocked, open <strong>Emergency kit</strong>. Activate a kit and keep its code somewhere secure outside the vault.</li>
+    </ol>
+    <p>You can use the vault on its own. Passkey storage is handled by openWallet.</p>
+    <h2 id="sign-in">Trouble signing in</h2>
+    <p>Open the vault and start a fresh sign-in with the approved provider. For a missing account, an MFA prompt you can’t complete, or a provider error, contact your deployment operator or identity-provider help desk.</p>
+    <h2 id="recovery">Trouble unlocking</h2>
+    <p>After sign-in, open <strong>Forgot your vault passphrase?</strong>. Use your previously activated emergency kit, and request approval if your household or organization requires it. Support cannot decrypt your vault or supply a recovery code.</p>
+    <h2 id="contact">Contact support</h2>
+    <p>Use the private support contact your deployment operator shared for account, recovery, or suspected security issues. If you run openPass yourself, use your own operator channel for deployment issues and contact a project maintainer privately for suspected vulnerabilities.</p>
+    <p>For a reproducible software bug that can be described with synthetic data, <a href="https://github.com/opensoft/openPass-code/issues" rel="noreferrer">open the public GitHub issues</a>.</p>
+    <p>Include the openPass version, browser and operating system, approximate time, steps, and a plain-language description of what happened. Keep passwords, passphrases, recovery codes, MFA codes, keys, tokens, vault exports, screenshots, and raw logs out of support reports.</p>
+  </main>
+</body>
+</html>
