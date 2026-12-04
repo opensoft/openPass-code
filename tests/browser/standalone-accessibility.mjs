@@ -227,7 +227,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
   const site = await context.newPage();
   await site.goto(loginOrigin);
   const useSite = page => worker.evaluate(async url => {
-    const [tab] = await chrome.tabs.query({ url });
+    const [tab] = await chrome.tabs.query({ url: url.split("#")[0] });
     globalThis.popupTestSite = tab.id;
   }, page.url());
   await useSite(site);
@@ -309,6 +309,13 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await site.evaluate(() => document.querySelector("main").append(window.detachedLoginFixture));
     await inline.waitFor();
     await button("Choose a saved login").waitFor();
+
+    await site.evaluate(() => history.pushState(null, "", "#updated-login"));
+    await site.waitForURL(url => url.hash === "#updated-login");
+    await useSite(site);
+    await button("Choose a saved login").click();
+    await popup.getByRole("heading", { name: "Fill a saved login" }).waitFor();
+    await button("Close picker").click();
 
     await popup.close();
     const devtools = await context.newCDPSession(site);

@@ -75,6 +75,11 @@ function refreshBadges() {
 }
 
 function sendPickerState(target, unlocked) {
+  if (!target.port) {
+    void chrome.tabs.sendMessage(target.tab, { type: "login-picker-state", unlocked },
+      { documentId: target.document }).catch(() => {});
+    return;
+  }
   try { target.port.postMessage({ unlocked }); }
   catch { /* A disconnected page cannot retain its confirmed unlock. */ }
 }
@@ -143,13 +148,34 @@ async function currentOffer(tab, origin) {
   return null;
 }
 
-async function inspect(offer, type, values) {
+async function inspectDocument(target, type, values) {
+  const scope = { tabId: target.tab };
+  if (target.document) scope.documentIds = [target.document];
   const [result] = await chrome.scripting.executeScript({
-    target: { tabId: offer.tab, documentIds: [offer.document] },
+    target: scope,
     func: loginFieldsInPage,
-    args: [offer.origin, { type, offerId: offer.form, values }],
+    args: [target.origin, { type, offerId: target.form, values }],
   }).catch(() => []);
-  return result?.result ?? null;
+  return result;
+}
+
+async function inspect(target, type, values) {
+  return (await inspectDocument(target, type, values))?.result ?? null;
+}
+
+async function restorePickerTabs() {
+  const matches = [...new Set(origins.values())];
+  if (!matches.length) return;
+  const tabs = await chrome.tabs.query({ url: matches });
+  for (const tab of tabs) {
+    const origin = link(tab.url)?.origin;
+    if (!Number.isInteger(tab.id) || !await allowed(origin) || pickerTabs.has(tab.id)) continue;
+    const page = await inspectDocument({ tab: tab.id, origin }, "picker-eligible");
+    if (!page?.result || !page.documentId) continue;
+    const target = { tab: tab.id, origin, document: page.documentId };
+    pickerTabs.set(tab.id, target);
+    sendPickerState(target, Boolean(getVault()?.state?.token));
+  }
 }
 
 async function signal(sender) {
@@ -302,7 +328,8 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
 
     const approved = Boolean(origin && await allowed(origin));
     const siteTarget = pickerTabs.get(tab?.id);
-    const target = approved && state === "unlocked" && siteTarget?.origin === origin ? siteTarget : null;
+    const target = approved && state === "unlocked" && siteTarget?.origin === origin &&
+      (siteTarget.port || await inspect(siteTarget, "picker-eligible")) ? siteTarget : null;
     const offer = state === "unlocked" ? await currentOffer(tab, origin) : null;
     if (message.type === "view") {
       if (review && (!offer || review.token !== vault?.state?.token)) review = undefined;
@@ -400,6 +427,7 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
       if (url?.origin === origin && origin !== vaultOrigin) origins.set(origin, pattern(url));
     }
     await scriptRegistration();
+    await restorePickerTabs();
   }).catch(() => {});
   void setBadge();
 
@@ -409,7 +437,12 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
   }
   chrome.tabs.onRemoved.addListener(forgetTab);
   chrome.tabs.onUpdated.addListener((id, details) => {
-    if (details.url || details.status === "loading") forgetTab(id);
+    if (details.url || details.status === "loading") {
+      discard(id);
+      inlineRequests.delete(id);
+      // The port owns the registration. History changes can leave the same form in the same document.
+      if (details.status === "loading" && !pickerTabs.get(id)?.port) forgetPicker(id);
+    }
   });
   chrome.permissions.onRemoved.addListener(() => {
     void queue(async () => {

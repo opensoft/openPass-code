@@ -141,6 +141,10 @@
 
   chrome.runtime.onMessage.addListener(message => {
     if (message?.type === "hide-login-offer") removeHint();
+    if (pageActive && message?.type === "login-picker-state") {
+      unlocked = message.unlocked === true;
+      showPicker();
+    }
   });
   window.addEventListener("pagehide", () => {
     pageActive = false;
