@@ -26,7 +26,7 @@ try {
   const opened = openEnvironment(readBounded(environmentFile), passphrase);
   const server = createApplicationServer({
     origin: url.origin, tls, ...opened, loadPolicy,
-    audit: event => process.stderr.write(JSON.stringify({ action: "application_secret_read", ...event }) + "\n"),
+    audit: event => process.stderr.write(JSON.stringify({ at: new Date().toISOString(), action: "application_secret_read", ...event }) + "\n"),
   });
   server.on("error", () => {
     process.stderr.write("Application API listener failed.\n");

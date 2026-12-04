@@ -42,6 +42,7 @@ export function createApplicationServer(options: {
       const target = requestAddress(request, host);
       const caller = loadPolicy()(request.headersDistinct.authorization);
       application = caller.id;
+      if (!caller.active) throw new Problem(401);
       if (target.environment !== environment || !caller.aliases.has(target.alias)) throw new Problem(403);
       value = secrets.get(target.alias);
       if (value === undefined) throw new Problem(403);
