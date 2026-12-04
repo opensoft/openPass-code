@@ -300,6 +300,33 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     assert.ok(await site.locator("#secret").inputValue() === nextSecret);
     assert.equal(await button("Save or update login").isVisible(), false, "an extension fill must not offer to recapture");
 
+    await site.evaluate(() => {
+      window.detachedLoginFixture = document.querySelector("form");
+      window.detachedLoginFixture.remove();
+    });
+    await inline.waitFor({ state: "hidden" });
+    await button("Choose a saved login").waitFor({ state: "hidden" });
+    await site.evaluate(() => document.querySelector("main").append(window.detachedLoginFixture));
+    await inline.waitFor();
+    await button("Choose a saved login").waitFor();
+
+    await popup.close();
+    const devtools = await context.newCDPSession(site);
+    try {
+      const { targetInfos } = await devtools.send("Target.getTargets");
+      const extensionWorker = targetInfos.find(target => target.type === "service_worker" && target.url === worker.url());
+      assert.ok(extensionWorker, "the browser exposes the active extension worker");
+      await devtools.send("Target.closeTarget", { targetId: extensionWorker.targetId });
+      await inline.waitFor({ state: "hidden" });
+      // Playwright keeps the worker handle across a Manifest V3 restart.
+      assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), undefined);
+    } finally {
+      await devtools.detach();
+    }
+    await useSite(site);
+    await openPopup();
+    await button("Choose a saved login").waitFor();
+    await inline.waitFor();
     await button("Lock").click();
     await inline.waitFor({ state: "hidden" });
     await unlock(vault);

@@ -75,8 +75,8 @@ function refreshBadges() {
 }
 
 function sendPickerState(target, unlocked) {
-  void chrome.tabs.sendMessage(target.tab, { type: "login-picker-state", unlocked },
-    { documentId: target.document }).catch(() => {});
+  try { target.port.postMessage({ unlocked }); }
+  catch { /* A disconnected page cannot retain its confirmed unlock. */ }
 }
 
 function forgetPicker(tab) {
@@ -172,20 +172,52 @@ async function signal(sender) {
   return previous?.document !== offer.document || previous.form !== offer.form;
 }
 
-async function pickerSignal(sender, open) {
+function pickerTarget(sender) {
   const url = link(sender.url);
   if (sender.frameId !== 0 || !sender.documentId || !Number.isInteger(sender.tab?.id) ||
-      !url || sender.origin !== url.origin || !await allowed(url.origin)) return false;
-  const target = { tab: sender.tab.id, origin: url.origin, document: sender.documentId };
-  if (!await inspect(target, "picker-eligible")) {
-    forgetPicker(target.tab);
-    return false;
+      !url || sender.origin !== url.origin) return null;
+  return { tab: sender.tab.id, origin: url.origin, document: sender.documentId };
+}
+
+function connectPicker(port) {
+  const source = pickerTarget(port.sender);
+  if (!source) return;
+  const target = { ...source, port };
+  let connected = true;
+
+  async function refresh() {
+    if (!connected) return;
+    const eligible = await allowed(target.origin) && await inspect(target, "picker-eligible");
+    if (!connected) return;
+    if (!eligible) {
+      if (pickerTabs.get(target.tab) === target) forgetPicker(target.tab);
+      else sendPickerState(target, false);
+      return;
+    }
+    pickerTabs.set(target.tab, target);
+    const vault = await freshVault();
+    if (connected && pickerTabs.get(target.tab) === target) sendPickerState(target, Boolean(vault?.state?.token));
   }
-  pickerTabs.set(target.tab, target);
+
+  port.onMessage.addListener(message => {
+    if (message?.type === "refresh") void queue(refresh).catch(() => {
+      if (pickerTabs.get(target.tab) === target) forgetPicker(target.tab);
+      else sendPickerState(target, false);
+    });
+  });
+  port.onDisconnect.addListener(() => {
+    connected = false;
+    if (pickerTabs.get(target.tab) === target) forgetPicker(target.tab);
+  });
+}
+
+async function openInlinePicker(sender) {
+  const source = pickerTarget(sender);
+  const target = pickerTabs.get(source?.tab);
+  if (!source || target?.document !== source.document || target.origin !== source.origin ||
+      !await allowed(source.origin) || !await inspect(target, "picker-eligible")) return false;
   const vault = await freshVault();
-  if (!vault?.state?.token) return false;
-  if (!open) return true;
-  if ((await activeTab())?.id !== target.tab) return false;
+  if (!vault?.state?.token || (await activeTab())?.id !== target.tab) return false;
   inlineRequests.set(target.tab, { document: target.document, expires: Date.now() + 10000 });
   try {
     await chrome.action.openPopup({ windowId: sender.tab.windowId });
@@ -391,13 +423,13 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     const type = message?.type;
-    if (!["login-edited", "login-picker-state", "choose-login-inline"].includes(type)) return;
-    void queue(() => type === "login-edited" ? signal(sender) :
-      pickerSignal(sender, type === "choose-login-inline")).then(reply, () => reply(false));
+    if (!["login-edited", "choose-login-inline"].includes(type)) return;
+    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender)).then(reply, () => reply(false));
     return true;
   });
   chrome.runtime.onConnect.addListener(port => {
     const { sender } = port;
+    if (port.name === "openpass-picker") connectPicker(port);
     if (port.name === "openpass-vault" && sender.frameId === 0 && sender.tab &&
         sender.origin === vaultOrigin && link(sender.url)?.pathname === "/") connectVault(port);
     if (port.name === "openpass-popup" && sender.url === chrome.runtime.getURL("popup.html")) {

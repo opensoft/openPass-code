@@ -6,6 +6,10 @@
   let nextSignal = 0;
   let unlocked = false;
   let field;
+  let port;
+  let reconnect;
+  let mutationRefresh;
+  let pageActive = true;
   const icon = document.createElement("span");
   icon.dataset.openpassFill = "";
   const shadow = icon.attachShadow({ mode: "closed" });
@@ -47,10 +51,56 @@
   });
 
   function refreshPicker() {
-    void chrome.runtime.sendMessage({ type: "login-picker-state" }).then(result => {
-      unlocked = result === true;
-      showPicker();
-    }, () => { unlocked = false; showPicker(); });
+    clearTimeout(mutationRefresh);
+    mutationRefresh = undefined;
+    if (!pageActive) return;
+    if (!port) {
+      clearTimeout(reconnect);
+      try {
+        port = chrome.runtime.connect({ name: "openpass-picker" });
+      } catch {
+        return;
+      }
+      const connection = port;
+      connection.onMessage.addListener(message => {
+        if (port !== connection) return;
+        unlocked = message?.unlocked === true;
+        showPicker();
+      });
+      connection.onDisconnect.addListener(() => {
+        if (port !== connection) return;
+        port = undefined;
+        unlocked = false;
+        showPicker();
+        if (pageActive) reconnect = setTimeout(refreshPicker, 1500);
+      });
+    }
+    try { port.postMessage({ type: "refresh" }); }
+    catch { /* The disconnect event clears the icon and reconnects. */ }
+  }
+
+  const formElements = "form,input,button[formaction]";
+  const touchesForm = node => node instanceof Element &&
+    (node.matches(formElements) || node.querySelector(formElements));
+  const changes = new MutationObserver(records => {
+    if (!records.some(record => record.type === "attributes"
+      ? touchesForm(record.target) || record.target.closest("form")
+      : [...record.addedNodes, ...record.removedNodes].some(touchesForm))) return;
+    if (mutationRefresh) return;
+    mutationRefresh = setTimeout(() => {
+      mutationRefresh = undefined;
+      refreshPicker();
+    }, 60);
+  });
+
+  function activatePicker() {
+    pageActive = true;
+    changes.observe(document.documentElement, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ["action", "formaction", "form", "type", "autocomplete", "disabled", "readonly",
+        "hidden", "style", "class"],
+    });
+    refreshPicker();
   }
 
   function removeHint() {
@@ -91,15 +141,22 @@
 
   chrome.runtime.onMessage.addListener(message => {
     if (message?.type === "hide-login-offer") removeHint();
-    if (message?.type === "login-picker-state") {
-      unlocked = message.unlocked === true;
-      showPicker();
-    }
   });
-  window.addEventListener("pagehide", () => { removeHint(); icon.remove(); });
-  window.addEventListener("pageshow", refreshPicker);
+  window.addEventListener("pagehide", () => {
+    pageActive = false;
+    changes.disconnect();
+    clearTimeout(reconnect);
+    clearTimeout(mutationRefresh);
+    mutationRefresh = undefined;
+    port?.disconnect();
+    port = undefined;
+    unlocked = false;
+    removeHint();
+    icon.remove();
+  });
+  window.addEventListener("pageshow", activatePicker);
   window.addEventListener("resize", showPicker);
   window.addEventListener("scroll", showPicker, { capture: true, passive: true });
   document.addEventListener("focusin", refreshPicker);
-  refreshPicker();
+  activatePicker();
 })();
