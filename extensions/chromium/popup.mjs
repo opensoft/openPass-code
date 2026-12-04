@@ -3,6 +3,8 @@ const port = chrome.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();
 let view;
 let review;
+let picker;
+let fetchingPicker = false;
 let busy = false;
 
 function call(type, fields = {}) {
@@ -39,6 +41,8 @@ function render(next) {
   $("origin").textContent = next.origin ?? "";
   $("approval").textContent = next.approved ? "Disable save prompts" : "Enable save prompts";
   $("review").hidden = !next.offer || Boolean(review);
+  $("choose").hidden = !next.canFill || Boolean(picker);
+  if (picker && (!next.canFill || next.origin !== picker.origin)) clearPicker();
   if (review && (!next.offer || next.origin !== review.origin)) {
     clearReview();
     $("feedback").textContent = "The form or vault changed. Start again from the login page.";
@@ -49,6 +53,7 @@ port.onDisconnect.addListener(() => {
   for (const resolve of pending.values()) resolve({ error: "The vault connection closed. Reopen the popup." });
   pending.clear();
   clearReview();
+  clearPicker();
   render({ state: "unknown" });
 });
 
@@ -76,8 +81,44 @@ function updateAction() {
   $("save").textContent = $("item").value ? "Update login" : "Save login";
 }
 
+function clearPicker() {
+  picker = undefined;
+  $("picker").hidden = true;
+  $("fill-item").replaceChildren();
+}
+
+async function showPicker() {
+  if (fetchingPicker) return;
+  fetchingPicker = true;
+  try {
+    picker = await call("picker");
+    clearReview();
+    $("choose").hidden = true;
+    $("fill-origin").textContent = picker.origin;
+    const options = picker.items.map(item => new Option(
+      item.username ? item.title + " · " + item.username : item.title, item.id));
+    const placeholder = new Option("Choose a login", "", false, options.length > 1);
+    placeholder.disabled = true;
+    $("fill-item").replaceChildren(...(options.length > 1 ? [placeholder, ...options] : options));
+    $("fill-item-label").hidden = !options.length;
+    $("fill-item").hidden = !options.length;
+    $("fill").hidden = !options.length;
+    $("fill").disabled = options.length !== 1;
+    $("no-items").hidden = Boolean(options.length);
+    $("picker").hidden = false;
+    $(options.length ? "fill-item" : "cancel-fill").focus();
+  } finally {
+    fetchingPicker = false;
+  }
+}
+
 async function refresh() {
-  render(await call("view"));
+  const next = await call("view");
+  render(next);
+  if (next.inlineFill && !picker) {
+    try { await showPicker(); }
+    catch (error) { $("feedback").textContent = error.message; }
+  }
 }
 
 function act(id, operation) {
@@ -97,9 +138,14 @@ function act(id, operation) {
 }
 
 $("item").onchange = updateAction;
+$("fill-item").onchange = () => { $("fill").disabled = !$("fill-item").value; };
 act("start", () => call("open", { signIn: view?.state === "signedOut" }));
 act("vault", () => call("open"));
-act("lock", async () => { await call("lock"); clearReview(); });
+act("lock", async () => {
+  await call("lock");
+  clearReview();
+  clearPicker();
+});
 act("approval", async () => {
   if (!view?.origin) return;
   const { approved, origin, pattern } = view;
@@ -113,7 +159,21 @@ act("manual", async () => {
   await call("manual");
   $("feedback").textContent = "Continue in the vault tab. If the form expires, return here to start again.";
 });
-act("review", async () => showReview(await call("review")));
+act("choose", showPicker);
+act("cancel-fill", async () => { clearPicker(); await call("cancel-fill"); });
+act("fill", async () => {
+  const item = $("fill-item").value;
+  clearPicker();
+  await call("fill", { item });
+  $("feedback").textContent = "Login filled.";
+  $("feedback").tabIndex = -1;
+  $("feedback").focus();
+});
+act("review", async () => {
+  clearPicker();
+  await call("cancel-fill");
+  showReview(await call("review"));
+});
 act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
 act("save", async () => {
   const id = $("item").value;

@@ -108,7 +108,9 @@ async function isolatedExtension(directory) {
   const workerSource = await readFile(popupWorker, "utf8");
   // Playwright renders the real action document as a tab. Keep the fixture's source tab explicit.
   await writeFile(popupWorker, workerSource.replace("async function activeTab() {",
-    "async function activeTab() { if (globalThis.popupTestSite) return chrome.tabs.get(globalThis.popupTestSite);"));
+    "async function activeTab() { if (globalThis.popupTestSite) return chrome.tabs.get(globalThis.popupTestSite);")
+    .replace("await chrome.action.openPopup({ windowId: sender.tab.windowId });",
+      "globalThis.popupOpenRequests = (globalThis.popupOpenRequests ?? 0) + 1;"));
   await writeFile(join(extension, "worker.mjs"), `
 globalThis.startCheckoutForTest = url => serialize(async () => {
   const tabs = await chrome.tabs.query({ url });
@@ -225,7 +227,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
   const site = await context.newPage();
   await site.goto(loginOrigin);
   const useSite = page => worker.evaluate(async url => {
-    const [tab] = await chrome.tabs.query({ url });
+    const [tab] = await chrome.tabs.query({ url: url.split("#")[0] });
     globalThis.popupTestSite = tab.id;
   }, page.url());
   await useSite(site);
@@ -246,7 +248,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await page.locator("#secret").pressSequentially(value);
   };
   const button = name => popup.getByRole("button", { name, exact: true });
-  const review = () => button("Review login").click();
+  const review = () => button("Save or update login").click();
   const status = value => popup.getByText(value, { exact: true }).waitFor();
 
   try {
@@ -256,12 +258,12 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "ON");
     await site.locator("#account").fill(account);
     await editPassword(site, secret);
-    assert.equal(await button("Review login").isVisible(), false);
+    assert.equal(await button("Save or update login").isVisible(), false);
 
     await activate(popup, button("Enable save prompts"));
     await button("Disable save prompts").waitFor();
     await editPassword(site, secret);
-    await button("Review login").waitFor();
+    await button("Save or update login").waitFor();
     await review();
     await status("Account: " + account);
     assert.ok(!(await popup.locator("body").innerText()).includes(secret));
@@ -280,6 +282,61 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await vault.getByRole("button", { name: "Version history" }).click();
     await vault.getByText("Version 2 · current", { exact: true }).waitFor();
     assert.equal(await vault.getByRole("button", { name: "127.0.0.2", exact: true }).count(), 1);
+
+    await site.reload();
+    const inline = site.locator("[data-openpass-fill]");
+    await inline.waitFor();
+    const [field, icon] = await Promise.all([site.locator("#secret").boundingBox(), inline.boundingBox()]);
+    assert.ok(icon.x >= field.x + field.width, "the fill icon should sit outside the password field");
+    await site.mouse.click(icon.x + icon.width / 2, icon.y + icon.height / 2);
+    await popup.getByRole("heading", { name: "Fill a saved login" }).waitFor();
+    assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), 1);
+    assert.deepEqual((await popup.locator("#fill-item option:not([disabled])").allTextContents()).sort(),
+      ["127.0.0.2 · " + account, "Keyboard fixture login · keyboard@example.test"]);
+    await popup.getByLabel("Saved login", { exact: true }).selectOption({ label: "127.0.0.2 · " + account });
+    await button("Fill selected login").click();
+    await status("Login filled.");
+    assert.equal(await site.locator("#account").inputValue(), account);
+    assert.ok(await site.locator("#secret").inputValue() === nextSecret);
+    assert.equal(await button("Save or update login").isVisible(), false, "an extension fill must not offer to recapture");
+
+    await site.evaluate(() => {
+      window.detachedLoginFixture = document.querySelector("form");
+      window.detachedLoginFixture.remove();
+    });
+    await inline.waitFor({ state: "hidden" });
+    await button("Choose a saved login").waitFor({ state: "hidden" });
+    await site.evaluate(() => document.querySelector("main").append(window.detachedLoginFixture));
+    await inline.waitFor();
+    await button("Choose a saved login").waitFor();
+
+    await site.evaluate(() => history.pushState(null, "", "#updated-login"));
+    await site.waitForURL(url => url.hash === "#updated-login");
+    await useSite(site);
+    await button("Choose a saved login").click();
+    await popup.getByRole("heading", { name: "Fill a saved login" }).waitFor();
+    await button("Close picker").click();
+
+    await popup.close();
+    const devtools = await context.newCDPSession(site);
+    try {
+      const { targetInfos } = await devtools.send("Target.getTargets");
+      const extensionWorker = targetInfos.find(target => target.type === "service_worker" && target.url === worker.url());
+      assert.ok(extensionWorker, "the browser exposes the active extension worker");
+      await devtools.send("Target.closeTarget", { targetId: extensionWorker.targetId });
+      await inline.waitFor({ state: "hidden" });
+      // Playwright keeps the worker handle across a Manifest V3 restart.
+      assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), undefined);
+    } finally {
+      await devtools.detach();
+    }
+    await useSite(site);
+    await openPopup();
+    await button("Choose a saved login").waitFor();
+    await inline.waitFor();
+    await button("Lock").click();
+    await inline.waitFor({ state: "hidden" });
+    await unlock(vault);
 
     await site.reload();
     await site.locator("#account").fill("replacement-fixture@example.test");
@@ -303,7 +360,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
       await editPassword(sibling, secret);
       await popup.getByText(otherOrigin, { exact: true }).waitFor();
       await button("Enable save prompts").waitFor();
-      assert.equal(await button("Review login").isVisible(), false);
+      assert.equal(await button("Save or update login").isVisible(), false);
     } finally {
       await sibling.close();
       await useSite(site);
@@ -312,9 +369,9 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await button("Disable save prompts").click();
     await button("Enable save prompts").waitFor();
     await site.reload();
-    await button("Capture or fill manually").waitFor();
+    await button("Open form tools in vault").waitFor();
     const approvalOpened = context.waitForEvent("page");
-    await button("Capture or fill manually").click();
+    await button("Open form tools in vault").click();
     const approval = await approvalOpened;
     await approval.waitForURL(url => url.origin === origin);
     await unlock(approval);
@@ -325,13 +382,14 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     assert.ok(await site.locator("#secret").inputValue() === nextSecret);
     await approval.close();
 
+    await vault.getByRole("button", { name: "127.0.0.2", exact: true }).click();
     vault.once("dialog", dialog => dialog.accept());
     await vault.getByRole("button", { name: "Move to trash" }).click();
     await vault.getByRole("heading", { name: "Deleted item" }).waitFor();
     await button("Lock").click();
     await status("Vault locked");
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
-    assert.equal(await button("Review login").isVisible(), false);
+    assert.equal(await button("Save or update login").isVisible(), false);
   } finally {
     await popup?.close();
     await site.close();
@@ -1262,7 +1320,18 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
 
   async function createLink(page) {
     const panel = page.locator("#item-links");
-    if (await panel.getAttribute("open") === null) await activate(page, panel.getByText("Item links", { exact: true }));
+    if (await panel.getAttribute("open") === null) {
+      const history = panel.getByRole("list", { name: "Item link history", includeHidden: true });
+      const before = await history.evaluateHandle(list => list.firstElementChild);
+      try {
+        await activate(page, panel.getByText("Item links", { exact: true }));
+        // Opening the panel loads history and temporarily owns the vault's action lock.
+        await page.waitForFunction(previous =>
+          document.querySelector("#item-link-history").firstElementChild !== previous, before);
+      } finally {
+        await before.dispose();
+      }
+    }
     await enterText(page, page.getByLabel("Recipient account subject", { exact: true }), recipient);
     await page.getByLabel("Link expires in", { exact: true }).selectOption("300");
     await activate(page, page.getByRole("button", { name: "Create item link", exact: true }));

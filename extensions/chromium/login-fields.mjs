@@ -100,6 +100,24 @@ export function loginFieldsInPage(origin, request = null) {
         saved.action !== action || saved.url !== location.href) return null;
     return capture(fields);
   }
+  if (request.type === "picker-eligible") return kind === "login";
+  if (["pick-target", "fill-target", "fill-selected"].includes(request.type)) {
+    const form = password.form;
+    const action = Reflect.get(HTMLFormElement.prototype, "action", form);
+    if (request.type === "pick-target") {
+      if (kind !== "login") return null;
+      const id = crypto.randomUUID();
+      globalThis.openPassFillTarget = { id, form, password, username, action, url: location.href };
+      return id;
+    }
+    const target = globalThis.openPassFillTarget;
+    if (kind !== "login" || !target || target.id !== request.offerId || target.form !== form ||
+        target.password !== password || target.username !== username || target.action !== action ||
+        target.url !== location.href) return null;
+    if (request.type === "fill-target") return true;
+    delete globalThis.openPassFillTarget;
+    return fill(fields, request.values, rules);
+  }
   if (request.kind !== kind) return null;
   if (request.type === "capture") return capture(fields);
   if (request.type === "fill") return fill(fields, request.values, rules);

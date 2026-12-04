@@ -5,6 +5,9 @@ const offerMs = 90000;
 const noForm = "The form or vault changed. Return to the populated login page and start again.";
 const origins = new Map();
 const offers = new Map();
+const pickerTabs = new Map();
+const inlineRequests = new Map();
+let pickerToken;
 const vaults = new Map();
 let serial = Promise.resolve();
 
@@ -64,6 +67,28 @@ function refreshBadges() {
   void setBadge();
   const token = getVault()?.state?.token;
   for (const [tabId, offer] of offers) if (token !== offer.token) discard(tabId);
+  if (pickerToken !== token) {
+    pickerToken = token;
+    inlineRequests.clear();
+    for (const target of pickerTabs.values()) sendPickerState(target, Boolean(token));
+  }
+}
+
+function sendPickerState(target, unlocked) {
+  if (!target.port) {
+    void chrome.tabs.sendMessage(target.tab, { type: "login-picker-state", unlocked },
+      { documentId: target.document }).catch(() => {});
+    return;
+  }
+  try { target.port.postMessage({ unlocked }); }
+  catch { /* A disconnected page cannot retain its confirmed unlock. */ }
+}
+
+function forgetPicker(tab) {
+  const target = pickerTabs.get(tab);
+  if (target) sendPickerState(target, false);
+  pickerTabs.delete(tab);
+  inlineRequests.delete(tab);
 }
 
 function vaultCall(vault, type, data = {}) {
@@ -123,13 +148,34 @@ async function currentOffer(tab, origin) {
   return null;
 }
 
-async function inspect(offer, type) {
+async function inspectDocument(target, type, values) {
+  const scope = { tabId: target.tab };
+  if (target.document) scope.documentIds = [target.document];
   const [result] = await chrome.scripting.executeScript({
-    target: { tabId: offer.tab, documentIds: [offer.document] },
+    target: scope,
     func: loginFieldsInPage,
-    args: [offer.origin, { type, offerId: offer.form }],
+    args: [target.origin, { type, offerId: target.form, values }],
   }).catch(() => []);
-  return result?.result ?? null;
+  return result;
+}
+
+async function inspect(target, type, values) {
+  return (await inspectDocument(target, type, values))?.result ?? null;
+}
+
+async function restorePickerTabs() {
+  const matches = [...new Set(origins.values())];
+  if (!matches.length) return;
+  const tabs = await chrome.tabs.query({ url: matches });
+  for (const tab of tabs) {
+    const origin = link(tab.url)?.origin;
+    if (!Number.isInteger(tab.id) || !await allowed(origin) || pickerTabs.has(tab.id)) continue;
+    const page = await inspectDocument({ tab: tab.id, origin }, "picker-eligible");
+    if (!page?.result || !page.documentId) continue;
+    const target = { tab: tab.id, origin, document: page.documentId };
+    pickerTabs.set(tab.id, target);
+    sendPickerState(target, Boolean(getVault()?.state?.token));
+  }
 }
 
 async function signal(sender) {
@@ -152,6 +198,63 @@ async function signal(sender) {
   return previous?.document !== offer.document || previous.form !== offer.form;
 }
 
+function pickerTarget(sender) {
+  const url = link(sender.url);
+  if (sender.frameId !== 0 || !sender.documentId || !Number.isInteger(sender.tab?.id) ||
+      !url || sender.origin !== url.origin) return null;
+  return { tab: sender.tab.id, origin: url.origin, document: sender.documentId };
+}
+
+function connectPicker(port) {
+  const source = pickerTarget(port.sender);
+  if (!source) return;
+  const target = { ...source, port };
+  let connected = true;
+
+  async function refresh() {
+    if (!connected) return;
+    const eligible = await allowed(target.origin) && await inspect(target, "picker-eligible");
+    if (!connected) return;
+    if (!eligible) {
+      if (pickerTabs.get(target.tab) === target) forgetPicker(target.tab);
+      else sendPickerState(target, false);
+      return;
+    }
+    pickerTabs.set(target.tab, target);
+    const vault = await freshVault();
+    if (connected && pickerTabs.get(target.tab) === target) sendPickerState(target, Boolean(vault?.state?.token));
+  }
+
+  port.onMessage.addListener(message => {
+    if (message?.type === "refresh") void queue(refresh).catch(() => {
+      if (pickerTabs.get(target.tab) === target) forgetPicker(target.tab);
+      else sendPickerState(target, false);
+    });
+  });
+  port.onDisconnect.addListener(() => {
+    connected = false;
+    if (pickerTabs.get(target.tab) === target) forgetPicker(target.tab);
+  });
+}
+
+async function openInlinePicker(sender) {
+  const source = pickerTarget(sender);
+  const target = pickerTabs.get(source?.tab);
+  if (!source || target?.document !== source.document || target.origin !== source.origin ||
+      !await allowed(source.origin) || !await inspect(target, "picker-eligible")) return false;
+  const vault = await freshVault();
+  if (!vault?.state?.token || (await activeTab())?.id !== target.tab) return false;
+  inlineRequests.set(target.tab, { document: target.document, expires: Date.now() + 10000 });
+  try {
+    await chrome.action.openPopup({ windowId: sender.tab.windowId });
+    return true;
+  } catch {
+    // The toolbar picker remains available if this Chrome cannot open a popup programmatically.
+    inlineRequests.delete(target.tab);
+    return false;
+  }
+}
+
 async function changeApproval(url, enable, tabId) {
   const host = pattern(url);
   if (enable) {
@@ -165,6 +268,7 @@ async function changeApproval(url, enable, tabId) {
     await chrome.scripting.executeScript({ target: { tabId }, files: ["site-offer.js"] }).catch(() => {});
   } else {
     for (const [id, offer] of offers) if (offer.origin === url.origin) discard(id);
+    for (const [id, target] of pickerTabs) if (target.origin === url.origin) forgetPicker(id);
   }
 }
 
@@ -172,6 +276,7 @@ function asError(message) { return { error: message }; }
 
 function connectPopup(port, vaultOrigin, beginCheckout) {
   let review;
+  let picker;
   let closed = false;
 
   async function dispatch(message) {
@@ -182,7 +287,10 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
 
     if (message.type === "approve" && origin === message.origin) {
       await changeApproval(site, message.approved === true, tab.id);
-      if (!message.approved) review = undefined;
+      if (!message.approved) {
+        review = undefined;
+        picker = undefined;
+      }
       return {};
     }
     if (message.type === "manual") {
@@ -195,7 +303,8 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       return {};
     }
 
-    const vault = await freshVault(message.type === "save" ? review?.vault : undefined);
+    const boundVault = message.type === "save" ? review?.vault : message.type === "fill" ? picker?.vault : undefined;
+    const vault = await freshVault(boundVault);
     const state = vault?.state?.mode ?? "signedOut";
     if (message.type === "open") {
       const signIn = message.signIn === true && state === "signedOut";
@@ -210,16 +319,55 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     }
     if (message.type === "lock") {
       review = undefined;
+      picker = undefined;
       await Promise.all([...vaults.values()].filter(connection => connection.state?.token)
         .map(connection => vaultCall(connection, "lock")));
       await freshVault(vault);
       return {};
     }
 
+    const approved = Boolean(origin && await allowed(origin));
+    const siteTarget = pickerTabs.get(tab?.id);
+    const target = approved && state === "unlocked" && siteTarget?.origin === origin &&
+      (siteTarget.port || await inspect(siteTarget, "picker-eligible")) ? siteTarget : null;
     const offer = state === "unlocked" ? await currentOffer(tab, origin) : null;
     if (message.type === "view") {
       if (review && (!offer || review.token !== vault?.state?.token)) review = undefined;
-      return { state, origin, pattern: site && pattern(site), approved: origin && await allowed(origin), offer: Boolean(offer) };
+      if (picker && (!target || picker.token !== vault?.state?.token || picker.target.document !== target.document)) {
+        picker = undefined;
+      }
+      const inline = inlineRequests.get(tab?.id);
+      return { state, origin, pattern: site && pattern(site), approved, offer: Boolean(offer), canFill: Boolean(target),
+        inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
+    }
+    if (message.type === "cancel-fill") {
+      picker = undefined;
+      return {};
+    }
+    if (message.type === "picker") {
+      inlineRequests.delete(tab?.id);
+      if (!target || closed) return asError(noForm);
+      const form = await inspect(target, "pick-target");
+      if (!form || closed) return asError("No supported sign-in form is available on this page.");
+      const token = vault.state.token;
+      const items = await vaultCall(vault, "matches", { token, origin, username: null });
+      if (!items || vault.state?.token !== token || closed) return asError(noForm);
+      picker = { target: { ...target, form }, vault, token, items, expires: Date.now() + offerMs };
+      return { origin, items };
+    }
+    if (message.type === "fill") {
+      const confirmed = picker;
+      picker = undefined;
+      if (!confirmed || !target || confirmed.token !== vault.state?.token ||
+          confirmed.target.document !== target.document || confirmed.expires < Date.now() || closed) return asError(noForm);
+      const item = confirmed.items.find(item => item.id === message.item);
+      if (!item || !await inspect(confirmed.target, "fill-target") || closed || !await allowed(origin) ||
+          (await activeTab())?.id !== target.tab) return asError(noForm);
+      const values = await vaultCall(vault, "fill", { token: confirmed.token, origin, item });
+      if (!values || closed || vault.state?.token !== confirmed.token || !await allowed(origin) ||
+          (await activeTab())?.id !== target.tab) return asError(noForm);
+      const result = await inspect(confirmed.target, "fill-selected", values);
+      return result?.filled ? {} : asError("Could not fill this form. Clear the password field and try again.");
     }
     if (!offer || offer.token !== vault.state?.token || closed) {
       review = undefined;
@@ -267,6 +415,7 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
   port.onDisconnect.addListener(() => {
     closed = true;
     review = undefined;
+    picker = undefined;
   });
 }
 
@@ -278,12 +427,22 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
       if (url?.origin === origin && origin !== vaultOrigin) origins.set(origin, pattern(url));
     }
     await scriptRegistration();
+    await restorePickerTabs();
   }).catch(() => {});
   void setBadge();
 
-  chrome.tabs.onRemoved.addListener(discard);
+  function forgetTab(id) {
+    discard(id);
+    forgetPicker(id);
+  }
+  chrome.tabs.onRemoved.addListener(forgetTab);
   chrome.tabs.onUpdated.addListener((id, details) => {
-    if (details.url || details.status === "loading") discard(id);
+    if (details.url || details.status === "loading") {
+      discard(id);
+      inlineRequests.delete(id);
+      // The port owns the registration. History changes can leave the same form in the same document.
+      if (details.status === "loading" && !pickerTabs.get(id)?.port) forgetPicker(id);
+    }
   });
   chrome.permissions.onRemoved.addListener(() => {
     void queue(async () => {
@@ -291,16 +450,19 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
       await chrome.storage.local.set({ [approvalKey]: [...origins.keys()] });
       await scriptRegistration();
       for (const [id, offer] of offers) if (!origins.has(offer.origin)) discard(id);
+      for (const [id, target] of pickerTabs) if (!origins.has(target.origin)) forgetPicker(id);
     }).catch(() => {});
   });
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    if (message?.type !== "login-edited") return;
-    void queue(() => signal(sender)).then(reply, () => reply(false));
+    const type = message?.type;
+    if (!["login-edited", "choose-login-inline"].includes(type)) return;
+    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender)).then(reply, () => reply(false));
     return true;
   });
   chrome.runtime.onConnect.addListener(port => {
     const { sender } = port;
+    if (port.name === "openpass-picker") connectPicker(port);
     if (port.name === "openpass-vault" && sender.frameId === 0 && sender.tab &&
         sender.origin === vaultOrigin && link(sender.url)?.pathname === "/") connectVault(port);
     if (port.name === "openpass-popup" && sender.url === chrome.runtime.getURL("popup.html")) {
