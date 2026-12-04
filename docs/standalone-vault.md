@@ -48,6 +48,10 @@ The browser creates a random AES-256 vault key. It wraps the key using AES-GCM w
 The service and its SQLite copies retain wrapped keys, ciphertext, and the metadata needed to authorize and manage stored records. This includes owner and tenant identifiers, item identifiers, revision and lifecycle state, ciphertext sizes, and audit events. The storage-only test checks the live database, its write-ahead log, and a consistent SQLite snapshot, and opens a representative snapshot with the owner passphrase as a control. The Chromium test also checks offline storage and the service worker cache. These development checks cover access to stored data. A compromised client or someone who can change the JavaScript delivered to it can observe data when the client unlocks it.
 
 
+## Recover a standalone vault database
+
+Use the [encrypted backup and recovery runbook](standalone-vault-backup.md) to take a consistent live database snapshot and stage a restore on a fresh path. Backup operators receive the recovery public key. Restore operators need the separate private key and the backup's protected SHA-256 receipt. Users unlock with the vault passphrase that matches the restored snapshot.
+
 ## Change the vault passphrase
 
 Use a vault passphrase distinct from the password for the configured identity provider. For a newly created personal vault, unlock it and open **Change vault passphrase**. Enter the current passphrase, enter and confirm the new one, then choose **Save vault passphrase**. Sign in as usual and use the new passphrase on each browser.

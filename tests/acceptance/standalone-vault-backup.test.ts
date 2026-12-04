@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import type { webcrypto } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import type { Server } from "node:https";
+import { RestoreHoldError } from "../../src/human-vault/restore-hold.ts";
+import { createVaultServer } from "../../src/human-vault/server.ts";
+import { openHumanVault } from "../../src/human-vault/store.ts";
+import type { Envelope, ItemEnvelope, Revision, VaultKey, VaultRotation } from "../../src/human-vault/store.ts";
+import type { RecoveryKit } from "../../src/human-vault/recovery.ts";
+import { createIdentityFixture } from "../fixtures/identity.ts";
+import { reservePort } from "../fixtures/oidc.ts";
+import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+
+type BrowserKey = webcrypto.CryptoKey;
+type Login = { title: string; username: string; website: string; password: string };
+type SavedCollection = { name: string; query: string; tag: string; mode: string };
+const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
+const cryptoClient = await import(cryptoModule.href) as {
+  createKey(id: string, passphrase: string): Promise<VaultKey & { key: BrowserKey }>;
+  enrollVaultRotation(key: BrowserKey, vault: string): Promise<Omit<VaultRotation, "generation">>;
+  unlockKey(id: string, wrap: VaultKey, passphrase: string): Promise<BrowserKey>;
+  sealLogin(key: BrowserKey, vault: string, item: string, version: number, login: Login): Promise<ItemEnvelope>;
+  openPassword(key: BrowserKey, vault: string, item: string, revision: Revision): Promise<string>;
+  sealAttachment(key: BrowserKey, vault: string, item: string, version: number,
+    file: { name: string; data: Uint8Array }): Promise<Envelope>;
+  openAttachment(key: BrowserKey, vault: string, item: string, version: number,
+    file: Envelope): Promise<{ name: string; data: Uint8Array }>;
+  sealCollections(key: BrowserKey, vault: string, version: number, collections: SavedCollection[]): Promise<Envelope>;
+  openCollections(key: BrowserKey, vault: string,
+    stored: { version: number; sealed: Envelope }): Promise<SavedCollection[]>;
+  prepareRecoveryKit(vault: string, stored: VaultKey, passphrase: string): Promise<{
+    code: string; request: { expectedGeneration: number; kit: RecoveryKit; signature: string };
+  }>;
+  prepareVaultRotation(vault: string, stored: VaultKey, current: string, next: string): Promise<{
+    expectedGeneration: number; salt: string; wrapped: Envelope; signature: string;
+  }>;
+  sealItemLink(id: string, record: Login): Promise<{ code: string; sealed: Envelope }>;
+};
+
+const exec = promisify(execFile);
+const cli = fileURLToPath(new URL("../../src/human-vault/backup-cli.ts", import.meta.url));
+const run = (...args: string[]) => exec(process.execPath, [cli, ...args], { timeout: 15_000 });
+const sha256 = (value: Buffer) => createHash("sha256").update(value).digest("hex");
+
+test("operator backup recovers a live standalone vault without restoring prior access", async t => {
+  const temp = resolve(tmpdir());
+  const directory = await mkdtemp(join(temp, "openpass-backup-test-"));
+  assert.equal(dirname(directory), temp);
+  let source: ReturnType<typeof openHumanVault> | undefined;
+  let closeIssuer: (() => Promise<void>) | undefined;
+  let restoredServer: Server | undefined;
+  t.after(async () => {
+    source?.close();
+    try {
+      if (restoredServer) await closeHttpsServer(restoredServer);
+      await closeIssuer?.();
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+    }
+  });
+
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const origin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+  closeIssuer = issuer.close;
+  const owner = { issuer: issuer.issuer, tenant: "backup-fixture-tenant", subject: identities.ids.operatorSubject };
+  const peer = { ...owner, subject: "backup-fixture-peer" };
+  const ownerScope = { kind: "household" as const, id: "backup-home", role: "member" as const };
+  const sourcePath = join(directory, "source.sqlite");
+  source = openHumanVault(sourcePath, Date.now, actor => actor.subject === owner.subject ? ownerScope : undefined);
+
+  const passphrase = randomBytes(24).toString("base64url");
+  const latestPassphrase = randomBytes(24).toString("base64url");
+  const vault = randomUUID();
+  const item = randomUUID();
+  const sharedId = randomUUID();
+  const sharedItem = randomUUID();
+  const sharedCode = randomBytes(32).toString("base64url");
+  const linkId = randomUUID();
+  const contents = { title: "Recovery fixture title", username: "backup-fixture@example.test",
+    website: "https://backup-fixture.example.test", password: randomBytes(24).toString("base64url") };
+  const file = { name: "recovery-fixture.txt", data: Uint8Array.from(randomBytes(27)) };
+  const collections = [{ name: "Backup fixture collection", query: "fixture", tag: "", mode: "items" }];
+  const { key, ...wrap } = await cryptoClient.createKey(vault, passphrase);
+  const signer = await cryptoClient.enrollVaultRotation(key, vault);
+  source.createVault(owner, vault, { ...wrap, rotation: { ...signer, generation: 1 } }, randomUUID());
+  const revision = await cryptoClient.sealLogin(key, vault, item, 1, contents);
+  const attachment = await cryptoClient.sealAttachment(key, vault, item, 1, file);
+  source.put(owner, vault, item, 0, revision, attachment, randomUUID());
+  source.writeCollections(owner, vault, 0, await cryptoClient.sealCollections(key, vault, 1, collections), randomUUID());
+  const oldDevice = source.enrollOfflineDevice(owner, vault, randomUUID());
+  const { code: recoveryCode, request } = await cryptoClient.prepareRecoveryKit(vault, source.getVault(owner)!.key, passphrase);
+  source.updateRecoveryKit(owner, vault, request.expectedGeneration, request.kit, request.signature, randomUUID());
+  source.submitRecoveryRequest(owner, randomUUID());
+  const { key: sharedKey, ...sharedWrap } = await cryptoClient.createKey(sharedId, sharedCode);
+  source.shared.create(owner, sharedId, sharedWrap, {
+    requestId: randomUUID(), action: "create_shared_vault", vault: sharedId, item: null, target: null, role: null,
+  });
+  source.shared.setMember(owner, sharedId, peer.subject, "viewer", {
+    requestId: randomUUID(), action: "set_shared_member", vault: sharedId, item: null, target: peer.subject, role: "viewer",
+  });
+  const sharedLogin = await cryptoClient.sealLogin(sharedKey, sharedId, sharedItem, 1, contents);
+  source.shared.write(owner, sharedId, sharedItem, 0, sharedLogin, {
+    requestId: randomUUID(), action: "write_shared_item", vault: sharedId, item: sharedItem, target: null, role: null,
+  });
+  const { code: linkKey, sealed } = await cryptoClient.sealItemLink(linkId, contents);
+  source.links.create(owner, { id: linkId, item, version: 1, recipient: peer.subject, duration: 3600, sealed }, randomUUID());
+  assert.ok((await stat(sourcePath + "-wal")).size > 0);
+
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const publicPath = join(directory, "public.pem");
+  const privatePath = join(directory, "private.pem");
+  const wrongPath = join(directory, "wrong.pem");
+  await writeFile(publicPath, publicKey.export({ format: "pem", type: "spki" }), { mode: 0o600 });
+  await writeFile(privatePath, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 });
+  await writeFile(wrongPath, generateKeyPairSync("rsa", { modulusLength: 3072 })
+    .privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 });
+
+  const archive = join(directory, "snapshot.opb");
+  const restoredPath = join(directory, "restored.sqlite");
+  await assert.rejects(run("create", sourcePath, archive, privatePath));
+  const { stdout } = await run("create", sourcePath, archive, publicPath);
+  const { sha256: digest } = JSON.parse(stdout) as { sha256: string };
+  const backupBytes = await readFile(archive);
+  assert.equal(digest, sha256(backupBytes));
+  const markers = [contents.password, contents.title, contents.username, owner.tenant, owner.subject,
+    collections[0]!.name, file.name, passphrase, recoveryCode, linkKey, sharedCode, oldDevice.proof];
+  for (const value of markers) assert.equal(backupBytes.includes(value), false);
+  await assert.rejects(run("create", sourcePath, archive, publicPath));
+  assert.deepEqual(await readFile(archive), backupBytes);
+
+  // Post-snapshot changes must not return with the recovered item data.
+  source.removeOfflineDevice(owner, vault, oldDevice.id, randomUUID());
+  source.shared.setMember(owner, sharedId, peer.subject, null, {
+    requestId: randomUUID(), action: "remove_shared_member", vault: sharedId, item: null, target: peer.subject, role: null,
+  });
+  source.links.revoke(owner, item, linkId, randomUUID());
+  const latest = await cryptoClient.prepareVaultRotation(vault, source.getVault(owner)!.key, passphrase, latestPassphrase);
+  source.rotateVaultKey(owner, vault, latest.expectedGeneration, latest, latest.signature, randomUUID());
+  const changed = await cryptoClient.sealLogin(key, vault, item, 2, { ...contents, password: "newer-fixture-version" });
+  source.put(owner, vault, item, 1, changed, undefined, randomUUID());
+
+  const newerArchive = join(directory, "newer.opb");
+  await run("create", sourcePath, newerArchive, publicPath);
+  await assert.rejects(run("restore", newerArchive, restoredPath, privatePath, digest));
+
+  const corrupt = Buffer.from(backupBytes);
+  corrupt[corrupt.length - 25] = corrupt[corrupt.length - 25]! ^ 0x80;
+  const corruptPath = join(directory, "corrupt.opb");
+  await writeFile(corruptPath, corrupt);
+  await assert.rejects(run("restore", archive, restoredPath, publicPath, digest));
+  await assert.rejects(run("restore", archive, restoredPath, wrongPath, digest));
+  await assert.rejects(run("restore", archive, restoredPath, privatePath, "0".repeat(64)));
+  await assert.rejects(run("restore", corruptPath, restoredPath, privatePath, sha256(corrupt)));
+  await assert.rejects(stat(restoredPath), { code: "ENOENT" });
+  const orphan = restoredPath + "-wal";
+  await writeFile(orphan, "unrelated sidecar");
+  await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
+  assert.equal(await readFile(orphan, "utf8"), "unrelated sidecar");
+  await rm(orphan);
+  assert.ok((await readdir(directory)).every(name => !name.startsWith(".openpass-backup-")));
+
+  const restored = JSON.parse((await run("restore", archive, restoredPath, privatePath, digest)).stdout) as {
+    hold: string; retired: Record<string, number>;
+  };
+  assert.equal(restored.hold, "pending");
+  assert.deepEqual(restored.retired, {
+    offlineEnrollments: 1, sharedMemberships: 1, recoveryRequests: 1, emergencyKits: 1, links: 1, travelHolds: 1,
+  });
+  await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
+  assert.throws(() => openHumanVault(restoredPath), RestoreHoldError);
+  await assert.rejects(run("release", restoredPath, "1".repeat(64)));
+  assert.throws(() => openHumanVault(restoredPath), RestoreHoldError);
+  assert.equal(JSON.parse((await run("release", restoredPath, digest)).stdout).hold, "released");
+  const rawRestored = await readFile(restoredPath);
+  for (const value of [contents.password, contents.title, contents.username, collections[0]!.name,
+    file.name, passphrase, recoveryCode, linkKey, sharedCode, oldDevice.proof]) assert.equal(rawRestored.includes(value), false);
+
+  const accounts = [{ subject: owner.subject, tenant: owner.tenant, recoveryScope: ownerScope },
+    { subject: peer.subject, tenant: peer.tenant }];
+  restoredServer = createVaultServer({
+    dbPath: restoredPath, tls, origin, oidc: issuer, jwks: identities.operatorJwks, accounts,
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+  });
+  restoredServer.listen(port, "127.0.0.1");
+  await once(restoredServer, "listening");
+  const transport = trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]);
+  const send = (path: string, options: RequestInit = {}) =>
+    transport(new URL(path, origin), { redirect: "manual", signal: AbortSignal.timeout(5000), ...options });
+
+  async function signIn(sub: string) {
+    issuer.setClaims({ sub });
+    const start = await send("/auth/login");
+    const transaction = start.headers.getSetCookie()[0]!.split(";", 1)[0]!;
+    const provider = await send(start.headers.get("Location")!);
+    const finish = await send(provider.headers.get("Location")!, { headers: { Cookie: transaction } });
+    assert.equal(finish.status, 303);
+    const cookie = finish.headers.getSetCookie().find(value => value.startsWith("__Host-openpass-vault="))!.split(";", 1)[0]!;
+    const get = (path: string, extra: Record<string, string> = {}) => send(path, { headers: { Cookie: cookie, ...extra } });
+    const { csrf } = await (await get("/v1/session")).json() as { csrf: string };
+    const write = (path: string, method: string, payload: object, extra: Record<string, string> = {}) =>
+      send(path, { method, headers: { Cookie: cookie, "X-CSRF-Token": csrf, Origin: origin,
+        "Content-Type": "application/json", ...extra }, body: JSON.stringify(payload) });
+    return { get, write };
+  }
+
+  const client = await signIn(owner.subject);
+  assert.equal((await client.get("/v1/vault")).status, 423);
+  assert.equal((await client.write("/v1/travel/personal", "PUT", { enabled: false })).status, 200);
+  const { id, key: restoredKey } = await (await client.get("/v1/vault")).json() as { id: string; key: VaultKey };
+  assert.equal(id, vault);
+  assert.equal(restoredKey.recovery, undefined);
+  await assert.rejects(cryptoClient.unlockKey(vault, restoredKey, latestPassphrase));
+  const unlocked = await cryptoClient.unlockKey(id, restoredKey, passphrase);
+  const itemPath = "/v1/vault/" + id + "/items/" + item;
+  const history = await (await client.get(itemPath)).json() as Revision[];
+  assert.equal(history.length, 1);
+  assert.equal(await cryptoClient.openPassword(unlocked, id, item, history[0]!), contents.password);
+  const storedAttachment = await (await client.get(itemPath + "/attachment/1")).json() as Envelope;
+  assert.deepEqual(await cryptoClient.openAttachment(unlocked, id, item, 1, storedAttachment), file);
+  const storedCollections = await (await client.get("/v1/vault/" + id + "/collections")).json() as { version: number; sealed: Envelope };
+  assert.deepEqual(await cryptoClient.openCollections(unlocked, id, storedCollections), collections);
+  const scoped = { "X-OpenPass-Vault": id };
+  assert.equal((await client.get("/v1/offline-devices/current", { ...scoped, "X-OpenPass-Device": oldDevice.proof })).status, 403);
+  const fresh = await client.write("/v1/offline-devices", "POST", {}, scoped);
+  assert.equal(fresh.status, 201);
+  const { id: newDevice } = await fresh.json() as { id: string };
+  assert.notEqual(newDevice, oldDevice.id);
+
+  const shared = await (await client.get("/v1/shared-vaults/" + sharedId)).json() as { key: VaultKey; role: string };
+  assert.equal(shared.role, "owner");
+  const reopenedShare = await cryptoClient.unlockKey(sharedId, shared.key, sharedCode);
+  const sharedRows = await (await client.get("/v1/shared-vaults/" + sharedId + "/items")).json() as Revision[];
+  assert.equal(await cryptoClient.openPassword(reopenedShare, sharedId, sharedItem, sharedRows[0]!), contents.password);
+
+  const formerMember = await signIn(peer.subject);
+  assert.equal((await formerMember.get("/v1/shared-vaults/" + sharedId)).status, 403);
+  assert.equal((await formerMember.get("/v1/item-links/" + linkId)).status, 403);
+  assert.equal((await formerMember.get(itemPath)).status, 403);
+  assert.equal(source.latest(owner, vault)[0]?.version, 2);
+
+  const receiptDb = new DatabaseSync(restoredPath, { readOnly: true });
+  try {
+    const receipt = receiptDb.prepare("SELECT sha256, released_at FROM vault_restore_receipt").get();
+    assert.equal(receipt?.sha256, digest);
+    assert.equal(typeof receipt?.released_at, "number");
+    assert.equal(receiptDb.prepare("SELECT COUNT(*) AS total FROM vault_recovery_requests").get()?.total, 0);
+  } finally {
+    receiptDb.close();
+  }
+});

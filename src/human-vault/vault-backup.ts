@@ -1,0 +1,197 @@
+import type { KeyObject } from "node:crypto";
+import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { backup, DatabaseSync } from "node:sqlite";
+import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+
+const dbSidecars = ["-wal", "-shm", "-journal"];
+const standaloneTables = [
+  "vaults", "revisions", "attachments", "collections", "item_lifecycle", "offline_devices", "vault_audit",
+  "vault_recovery_requests", "vault_recovery_audit", "vault_travel", "vault_travel_audit", "shared_vaults",
+  "shared_vault_members", "shared_vault_items", "shared_vault_audit", "item_links", "migration_receipts",
+];
+
+function checkStandalone(db: DatabaseSync) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'")
+    .all().map(row => row.name));
+  tables.delete("vault_restore_receipt");
+  if (tables.size !== standaloneTables.length || standaloneTables.some(table => !tables.has(table))) {
+    throw new BackupFormatError("Use a standalone vault database initialized by this version of openPass.");
+  }
+}
+
+function checkIntegrity(db: DatabaseSync) {
+  const rows = db.prepare("PRAGMA integrity_check").all();
+  if (rows.length !== 1 || rows[0]?.integrity_check !== "ok" || db.prepare("PRAGMA foreign_key_check").get()) {
+    throw new BackupFormatError("The vault database failed SQLite integrity validation.");
+  }
+}
+
+async function requireFile(path: string) {
+  if (!(await stat(path)).isFile()) throw new BackupFormatError("Choose an existing regular file.");
+}
+
+async function requireAbsent(path: string) {
+  try {
+    await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  throw new BackupFormatError("Choose a new destination without existing files or SQLite sidecars.");
+}
+
+async function requireNewDestination(path: string) {
+  await requireAbsent(path);
+  await Promise.all(dbSidecars.map(suffix => requireAbsent(path + suffix)));
+}
+
+async function stage<T>(target: string, operation: (snapshot: string, artifact: string, target: string) => Promise<T>) {
+  const absolute = resolve(target);
+  const parent = await realpath(dirname(absolute));
+  const destination = join(parent, basename(absolute));
+  await requireNewDestination(destination);
+  const staging = await mkdtemp(join(parent, ".openpass-backup-"));
+  const snapshot = join(staging, "snapshot.sqlite");
+  const artifact = join(staging, "archive.opb");
+  try {
+    return await operation(snapshot, artifact, destination);
+  } finally {
+    for (const path of [snapshot, artifact, ...dbSidecars.map(suffix => snapshot + suffix)]) {
+      await rm(path, { force: true });
+    }
+    await rmdir(staging);
+  }
+}
+
+async function publish(source: string, target: string) {
+  const file = await open(source, "r+");
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await requireNewDestination(target);
+  // A hard link in the destination directory publishes atomically and refuses replacement.
+  await link(source, target);
+  if (process.platform !== "win32") {
+    const directory = await open(dirname(target), "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  }
+}
+
+async function snapshotOf(source: string, target: string) {
+  await requireFile(source);
+  const input = new DatabaseSync(source, { readOnly: true });
+  try {
+    checkStandalone(input);
+    // Precreate a private file in the private staging directory.
+    await (await open(target, "wx", 0o600)).close();
+    await backup(input, target);
+  } finally {
+    input.close();
+  }
+  const copy = new DatabaseSync(target, { readOnly: true });
+  try {
+    checkStandalone(copy);
+    checkIntegrity(copy);
+  } finally {
+    copy.close();
+  }
+}
+
+export function createVaultBackup(source: string, target: string, recipient: KeyObject) {
+  requireRecoveryKey(recipient, "public");
+  return stage(target, async (snapshot, artifact, destination) => {
+    await snapshotOf(source, snapshot);
+    const sha256 = await sealBackup(snapshot, artifact, recipient);
+    await publish(artifact, destination);
+    return { sha256 };
+  });
+}
+
+function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
+  db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; BEGIN IMMEDIATE;");
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS vault_restore_receipt (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sha256 TEXT NOT NULL,
+        restored_at INTEGER NOT NULL, released_at INTEGER
+      ) STRICT;
+    `);
+    const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
+    const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
+    const recoveryRequests = db.prepare("DELETE FROM vault_recovery_requests").run().changes;
+    const emergencyKits = db.prepare("UPDATE vaults SET key = json_remove(key, '$.recovery') WHERE json_type(key, '$.recovery') IS NOT NULL")
+      .run().changes;
+    const links = db.prepare(`
+      UPDATE item_links SET revoked_at = CASE WHEN expires_at > ? THEN ? ELSE revoked_at END, sealed = NULL
+      WHERE sealed IS NOT NULL AND revoked_at IS NULL
+    `).run(now, now).changes;
+    const travelHolds = db.prepare(`
+      INSERT INTO vault_travel (issuer, tenant, subject, personal, managed_organization, generation)
+      SELECT issuer, tenant, subject, 1, NULL, ? FROM (
+        SELECT issuer, tenant, subject FROM vaults
+        UNION SELECT issuer, tenant, owner AS subject FROM shared_vaults
+      ) WHERE true
+      ON CONFLICT (issuer, tenant, subject) DO UPDATE SET personal = 1, generation = MAX(vault_travel.generation + 1, excluded.generation)
+    `).run(now).changes;
+    db.prepare(`
+      INSERT INTO vault_restore_receipt VALUES (1, ?, ?, NULL)
+      ON CONFLICT (singleton) DO UPDATE SET sha256 = excluded.sha256, restored_at = excluded.restored_at, released_at = NULL
+    `).run(digest, now);
+    db.exec("COMMIT");
+    return { offlineEnrollments, sharedMemberships, recoveryRequests, emergencyKits, links, travelHolds };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function restoreVaultBackup(source: string, target: string, recipient: KeyObject, digest: string) {
+  requireRecoveryKey(recipient, "private");
+  requireBackupDigest(digest);
+  return stage(target, async (snapshot, _artifact, destination) => {
+    await requireFile(source);
+    await unsealBackup(source, snapshot, recipient, digest);
+    const db = new DatabaseSync(snapshot);
+    let retired;
+    const now = Date.now();
+    try {
+      db.exec("PRAGMA trusted_schema = OFF");
+      checkStandalone(db);
+      checkIntegrity(db);
+      retired = retireSnapshotAccess(db, digest, now);
+      checkIntegrity(db);
+    } finally {
+      db.close();
+    }
+    await publish(snapshot, destination);
+    return { sha256: digest, restoredAt: new Date(now).toISOString(), hold: "pending", retired };
+  });
+}
+
+export async function releaseVaultRestore(path: string, digest: string) {
+  requireBackupDigest(digest);
+  await requireFile(path);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2500;");
+    checkStandalone(db);
+    checkIntegrity(db);
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vault_restore_receipt'").get()) {
+      throw new BackupFormatError("Choose a database staged by the standalone restore command.");
+    }
+    const { changes } = db.prepare(`
+      UPDATE vault_restore_receipt SET released_at = COALESCE(released_at, ?) WHERE singleton = 1 AND sha256 = ?
+    `).run(Date.now(), digest);
+    if (!changes) throw new BackupFormatError("The release digest does not match the staged restore.");
+    return { sha256: digest, hold: "released" };
+  } finally {
+    db.close();
+  }
+}
