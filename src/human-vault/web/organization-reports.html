@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Organization reports · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/organization-reports.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Reports</span></div>
+    <nav aria-label="Session"><a class="primary" href="/organization/">Organization</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <h1>Organization reports</h1>
+    <output id="status" aria-atomic="true"></output>
+    <p id="sign-in" hidden><a class="primary" href="/auth/login">Sign in</a></p>
+    <div id="report" hidden>
+      <h2 id="organization"></h2>
+      <p id="period"></p>
+      <dl>
+        <dt>Managed shared vaults</dt><dd id="managed-vaults"></dd>
+        <dt>Shared item-list reads</dt><dd id="shared-reads"></dd>
+        <dt>Shared item writes</dt><dd id="shared-writes"></dd>
+        <dt>Denied shared-vault requests</dt><dd id="denied-access"></dd>
+        <dt>Directory suspensions</dt><dd id="directory-suspensions"></dd>
+      </dl>
+      <button id="refresh" type="button">Refresh report</button>
+    </div>
+  </main>
+</body>
+</html>

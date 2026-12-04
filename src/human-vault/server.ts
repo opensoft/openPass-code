@@ -6,6 +6,8 @@ import type { ServerOptions } from "node:https";
 import type { JSONWebKeySet } from "jose";
 import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
+import { eventSubscribers } from "./reporting-config.ts";
+import type { EventSubscriber } from "./reporting-config.ts";
 import { directoryPolicy, directoryState } from "./directory.ts";
 import type { DirectoryConnector } from "./directory.ts";
 import { createVaultSignIn } from "./sign-in.ts";
@@ -30,6 +32,7 @@ export interface VaultServerOptions {
   oidc: VaultOidc;
   providers?: readonly AdditionalVaultProvider[];
   directories?: readonly DirectoryConnector[];
+  eventSubscribers?: readonly EventSubscriber[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
   clock?: () => number;
@@ -78,6 +81,8 @@ const assetTypes = {
   "/offline/": ["offline.html", "text/html"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
+  "/organization/reports/": ["organization-reports.html", "text/html"],
+  "/assets/organization-reports.mjs": ["organization-reports.mjs", "text/javascript"],
   "/assets/organization-page.mjs": ["organization-page.mjs", "text/javascript"],
   "/family/": ["family.html", "text/html"],
   "/assets/family-page.mjs": ["family-page.mjs", "text/javascript"],
@@ -195,7 +200,9 @@ export function createVaultServer(options: VaultServerOptions) {
     throw new TypeError("Invalid shared guest account");
   }
   if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
-  const directory = directoryPolicy(options.directories ?? [], options.accounts, options.oidc.issuer);
+  const directories = options.directories ?? [];
+  const directory = directoryPolicy(directories, options.accounts, options.oidc.issuer);
+  const authenticateSubscriber = eventSubscribers(options.eventSubscribers ?? [], options.oidc.issuer, directories.map(({ token }) => token));
   const signIn = createVaultSignIn({
     origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
     accounts: options.accounts, clock, fetch: options.oidcFetch,
@@ -588,6 +595,13 @@ export function createVaultServer(options: VaultServerOptions) {
     switch (request.method + " " + path) {
       case "GET /v1/organization":
         return sendJson(response, 200, db.organization.view(actor));
+      case "GET /v1/organization/reports": {
+        audit.action = "read_organization_report";
+        const organization = configuredOrganization(actor);
+        if (organization?.role !== "administrator") throw new Problem(403);
+        const { issuer, tenant } = actor;
+        return sendJson(response, 200, db.reporting.report({ issuer, tenant, organization: organization.id }));
+      }
       case "POST /v1/organization/group": {
         audit.action = "organization_create_group";
         const { group } = await readWrite(request, access, ["group"], 512);
@@ -720,7 +734,7 @@ export function createVaultServer(options: VaultServerOptions) {
     switch (request.method + " " + section) {
       case "GET vault":
         audit.action = "open_shared_vault";
-        return sendJson(response, 200, db.shared.open(actor, vault));
+        return sendJson(response, 200, db.shared.open(actor, vault, sharedEvent(audit)));
       case "PUT vault": {
         audit.action = "create_shared_vault";
         const { salt, wrapped } = await readWrite(request, access, ["salt", "wrapped"], 512);
@@ -729,7 +743,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       case "GET members":
         audit.action = "list_shared_members";
-        return sendJson(response, 200, db.shared.members(actor, vault));
+        return sendJson(response, 200, db.shared.members(actor, vault, sharedEvent(audit)));
       case "PUT members": {
         const { subject, role } = await readWrite(request, access, ["subject", "role"], 2048);
         audit.action = role === null ? "remove_shared_member" : "set_shared_member";
@@ -777,6 +791,20 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  function serveEvents(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
+    const subscriber = /^\/v1\/events\/([a-z0-9_-]{1,64})$/.exec(path);
+    if (request.method !== "GET" || !subscriber) throw new Problem(400);
+    const scope = authenticateSubscriber(subscriber[1]!, request.headersDistinct.authorization);
+    const params = new URLSearchParams(target.slice(path.length + 1));
+    if ([...params.keys()].some(key => key !== "after" && key !== "limit") ||
+        params.getAll("after").length > 1 || params.getAll("limit").length > 1) throw new Problem(400);
+    const after = params.get("after");
+    const limit = params.get("limit") ?? "50";
+    if ((after !== null && (after.length !== 32 || /[^a-f0-9]/.test(after))) || !/^[1-9][0-9]{0,2}$/.test(limit) ||
+        /[^0-9]/.test(limit) || Number(limit) > 100) throw new Problem(400);
+    return sendJson(response, 200, db.reporting.events(scope, after, Number(limit)));
+  }
+
   async function serveDirectory(request: IncomingMessage, response: ServerResponse, path: string, requestId: string) {
     const connector = /^\/v1\/directory\/([a-z0-9_-]{1,64})\/user$/.exec(path);
     if (request.method !== "PUT" || !connector) throw new Problem(400);
@@ -793,6 +821,10 @@ export function createVaultServer(options: VaultServerOptions) {
           target.startsWith("/\\")) throw new Problem(400);
       const path = target.split("?", 1)[0]!;
       if (request.method === "GET" && await servePublic(request, response, path, target)) return;
+      if (path.startsWith("/v1/events/")) {
+        serveEvents(request, response, path, target);
+        return;
+      }
       if (path.startsWith("/v1/directory/")) {
         await serveDirectory(request, response, path, audit.requestId);
         return;

@@ -4,6 +4,7 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
 import { organizationTables } from "./organizations.ts";
 import { familyTables } from "./families.ts";
@@ -20,7 +21,7 @@ function checkStandalone(db: DatabaseSync) {
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables].map(feature => {
+  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);

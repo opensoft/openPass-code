@@ -11,6 +11,7 @@ import { initializeTravel, travelPolicies } from "./travel.ts";
 import type { TravelMembership } from "./travel.ts";
 import { initializeSharedVaults, sharedVaults } from "./shared-vaults.ts";
 import { initializeItemLinks, itemLinks } from "./item-links.ts";
+import { initializeReporting, organizationReporting } from "./reporting.ts";
 import { directoryUsers, initializeDirectory } from "./directory.ts";
 import { organizations, initializeOrganizations } from "./organizations.ts";
 import type { OrganizationPolicy } from "./organizations.ts";
@@ -136,6 +137,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     initializeSharedVaults(db);
     initializeOrganizations(db);
     initializeDirectory(db);
+    initializeReporting(db);
     organization = organizations(db, clock, organizationPolicy, atomic);
     shared = sharedVaults(db, clock, sharedGuest, organization, atomic);
     initializeFamilies(db);
@@ -575,6 +577,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    shared, links, directory: directoryUsers(db, clock, atomic), organization, family: families(db, clock, familyPolicy, atomic), readMigration, importMigration, audit, close: () => db.close(),
+    shared, links, directory: directoryUsers(db, clock, atomic), reporting: organizationReporting(db, clock), organization,
+    family: families(db, clock, familyPolicy, atomic), readMigration, importMigration, audit, close: () => db.close(),
   };
 }

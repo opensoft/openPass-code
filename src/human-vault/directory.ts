@@ -1,5 +1,6 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isMachineToken, machineTokenDigest, matchesBearer } from "./machine-credentials.ts";
 import { Problem } from "../api/problems.ts";
 import { exact, record } from "../config/protected-file.ts";
 import { isOrganizationId } from "./organizations.ts";
@@ -29,12 +30,6 @@ export function directoryBinding(raw: unknown): DirectoryBinding | undefined {
   return { connector, externalId };
 }
 
-function isToken(value: unknown): value is string {
-  return typeof value === "string" && value.length === 43 && Buffer.from(value, "base64url").toString("base64url") === value;
-}
-
-const tokenDigest = (token: string) => createHash("sha256").update(token).digest();
-
 function groupList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 64 && value.every(isOrganizationId) && new Set(value).size === value.length;
 }
@@ -52,8 +47,8 @@ export function directoryPolicy(connectors: readonly DirectoryConnector[], accou
   const usedTokens = new Set<string>();
   for (const { id, tenant, organization, groups, token } of connectors) {
     if (!isOrganizationId(id) || !isExternalId(tenant) || !isOrganizationId(organization) || !groupList(groups) ||
-        !isToken(token) || routes.has(id)) throw new TypeError("Invalid directory connector");
-    const digest = tokenDigest(token);
+        !isMachineToken(token) || routes.has(id)) throw new TypeError("Invalid directory connector");
+    const digest = machineTokenDigest(token);
     const hex = digest.toString("hex");
     if (usedTokens.has(hex)) throw new TypeError("Directory connector tokens must be distinct");
     usedTokens.add(hex);
@@ -80,9 +75,8 @@ export function directoryPolicy(connectors: readonly DirectoryConnector[], accou
   }
 
   function authenticate(id: string, headers: string[] | undefined) {
-    const token = headers?.length === 1 && /^Bearer /i.test(headers[0]!) ? headers[0]!.slice(7) : undefined;
     const route = routes.get(id);
-    if (!route || !isToken(token) || !timingSafeEqual(route.digest, tokenDigest(token))) throw new Problem(401);
+    if (!route || !matchesBearer(headers, route.digest)) throw new Problem(401);
     return (externalId: string) => {
       const target = route.targets.get(externalId);
       if (!target) throw new Problem(403);

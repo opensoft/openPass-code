@@ -1888,6 +1888,23 @@ test("standalone Chromium applies organization policy changes to an open shared 
     await user.clock.fastForward(15_000);
     await user.getByText("Shared vault locked because access could not be confirmed.").waitFor();
     assert.equal(await user.locator("#revealed").textContent(), "");
+
+    await activate(admin, admin.getByRole("link", { name: "Reports", exact: true }));
+    await admin.getByRole("heading", { name: org.id, exact: true }).waitFor();
+    assert.equal(await admin.locator("#managed-vaults").textContent(), "1");
+    assert.equal(await admin.locator("#shared-reads").textContent(), "1");
+    assert.ok(Number(await admin.locator("#denied-access").textContent()) >= 1);
+    await assertReflow(admin);
+    await scan(admin, "organization reports");
+    await user.goto(policyOrigin + "/organization/reports/");
+    await user.getByText("Reports are unavailable for this account.").waitFor();
+    assert.equal(await user.locator("#report").isVisible(), false);
+
+    const account = await admin.context().newPage();
+    await account.goto(policyOrigin);
+    await activate(account, account.getByRole("button", { name: "Sign out", exact: true }));
+    await admin.getByText("Signed out of openPass.").waitFor();
+    assert.equal(await admin.locator("#managed-vaults").textContent(), "");
     assert.deepEqual(unexpected, []);
   } finally {
     await browser?.close();

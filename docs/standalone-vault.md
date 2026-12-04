@@ -318,6 +318,18 @@ SQLite restore preserves the directory revision and audit history while retiring
 
 This development endpoint supports a scoped connector and prebound identities. Standard SCIM client interoperability, directory discovery, and live directory qualification remain open. The workflow runs without openWallet. openWallet owns passkey storage.
 
+## View organization reports and collect events
+
+Sign in as a configured organization administrator and open **Organization → Reports**. The report shows the current number of managed shared vaults and seven days of recorded shared item-list reads, item writes, shared-vault access denials, and directory suspensions. Figures cover the administrator's issuer, tenant, and organization. Personal credential health stays in the unlocked browser.
+
+To connect a SIEM collector, add a protected `eventSubscribers` entry with an `id`, `tenant`, `organization`, and an absolute `tokenFile` path. Give the subscriber a distinct 32-byte random bearer token encoded as unpadded Base64url. Event credentials provide read-only access to the configured organization.
+
+The collector starts at `GET /v1/events/<id>?limit=50` using `Authorization: Bearer <token>`. It receives `events`, `nextCursor`, and `hasMore`. Each event carries an opaque ID, UTC timestamp, category, action, and outcome. Capture covers selected organization and directory changes and activity on policy-managed shared vaults from the time the reporting schema is installed. A vault open records delivery of the wrapped key, including a browser access recheck. The feed excludes personal-vault activity and event payloads, actor and item identifiers, raw credentials, and ciphertext.
+
+Persist and deduplicate events by their IDs. Save `nextCursor` only after successful ingestion, then pass it as `after` for the next page. On retry, reuse the last saved cursor. A tail page can include new events. If a cursor is unavailable after database restore, the feed returns HTTP 409. Reconcile the gap with the collector and replay the available history by ID.
+
+This development workflow supports authenticated pull delivery. Live SIEM integrations, scheduled reports, and organization-wide password-health aggregation remain open. Reporting works without openWallet, which retains passkey storage.
+
 ## Trust boundary and limits
 
 - The original configured issuer and exact immutable account subject define the stored account namespace. Server-side account mappings set the tenant and give owners access to their own vault only. A protected session cookie, a same-origin check and a session-bound CSRF token guard writes.
