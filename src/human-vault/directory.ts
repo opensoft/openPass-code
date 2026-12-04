@@ -43,7 +43,7 @@ export function directoryState(body: Record<string, unknown>): State {
   const { externalId, revision, active, groups } = body;
   if (!isExternalId(externalId) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
       typeof active !== "boolean" || !groupList(groups) || (!active && groups.length > 0)) throw new Problem(400);
-  return { externalId, revision, active, groups: [...groups].sort() };
+  return { externalId, revision, active, groups: [...groups].sort((left, right) => left.localeCompare(right, "en-US")) };
 }
 
 export function directoryPolicy(connectors: readonly DirectoryConnector[], accounts: VaultAccount[], issuer: string) {
@@ -65,7 +65,7 @@ export function directoryPolicy(connectors: readonly DirectoryConnector[], accou
     const binding = directoryBinding(account.directory);
     if (!binding) continue;
     const route = routes.get(binding.connector);
-    if (!route || route.scope.tenant !== account.tenant || route.scope.organization !== account.organization?.id ||
+    if (route?.scope.tenant !== account.tenant || route.scope.organization !== account.organization?.id ||
         account.organization.role !== "member" || account.sharedGuest || account.recoveryScope?.role === "approver" ||
         account.family?.bootstrapOrganizer || account.managedTravel?.role === "administrator" ||
         route.targets.has(binding.externalId)) throw new TypeError("Invalid directory managed account");
@@ -109,23 +109,24 @@ export function initializeDirectory(db: DatabaseSync) {
   `);
 }
 
+function targetKey({ account, scope, binding }: Target): Key {
+  return [account.issuer, account.tenant, scope.id, binding.externalId];
+}
+
+function matchesAccount(row: Row, target: Target) {
+  return row.subject === target.account.subject && row.organization === target.scope.organization;
+}
+
+
 export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T>(operation: () => T) => T) {
   const query = db.prepare(`
     SELECT organization, subject, revision, active, epoch, groups FROM vault_directory_users
     WHERE issuer = ? AND tenant = ? AND connector = ? AND external_id = ?
   `);
 
-  function key({ account, scope, binding }: Target): Key {
-    return [account.issuer, account.tenant, scope.id, binding.externalId];
-  }
-
-  function matches(row: Row, target: Target) {
-    return row.subject === target.account.subject && row.organization === target.scope.organization;
-  }
-
   function epoch(target: Target) {
-    const row = query.get(...key(target)) as Row | undefined;
-    return row && matches(row, target) ? row.epoch : null;
+    const row = query.get(...targetKey(target)) as Row | undefined;
+    return row && matchesAccount(row, target) ? row.epoch : null;
   }
 
   function setGroups({ account: { issuer, tenant, subject }, scope }: Target, oldGroups: string[], groups: string[]) {
@@ -171,11 +172,11 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
 
   function reconcile(target: Target, state: State, request: string) {
     return atomic(() => {
-      const identity = key(target);
+      const identity = targetKey(target);
       const current = query.get(...identity) as Row | undefined;
       const groups = JSON.stringify(state.groups);
       if (current) {
-        if (!matches(current, target) || state.revision < current.revision) throw new Problem(409);
+        if (!matchesAccount(current, target) || state.revision < current.revision) throw new Problem(409);
         if (state.revision === current.revision) {
           if (Boolean(current.active) !== state.active || current.groups !== groups || (state.active && !current.epoch)) {
             throw new Problem(409);
