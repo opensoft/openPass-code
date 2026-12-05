@@ -54,3 +54,31 @@ jobs:
 
       - name: Run configured synthetic pilot
         run: node tests/qualification/run-pilot.ts
+
+  windows-desktop:
+    name: openPass Windows desktop
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Check Windows launcher
+        run: dotnet run --project tests/windows/desktop/OpenPass.Desktop.Tests.csproj -c Release
+
+      - name: Build Windows desktop app
+        run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release --no-restore -o dist/windows
+
+      - name: Test standalone vault in Edge app mode
+        run: node --test tests/windows/desktop/vault.test.mjs
