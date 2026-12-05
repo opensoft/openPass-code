@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { chromium, devices } from "playwright";
+import { createVaultServer } from "../../src/human-vault/server.ts";
+import { createIdentityFixture } from "../fixtures/identity.ts";
+import { reservePort } from "../fixtures/oidc.ts";
+import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+
+async function simulateBackground(page) {
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+async function unlock(page, passphrase) {
+  await page.locator("#passphrase").fill(passphrase);
+  await page.locator("#unlock").tap();
+  await page.locator("#unlocked").waitFor();
+}
+
+test("the standalone mobile web vault has install assets and protects the vault across backgrounding and recovery",
+  { timeout: 60_000 }, async testCase => {
+    const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+    const origin = "https://127.0.0.1:" + port;
+    const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
+    testCase.after(issuer.close);
+    const vault = createVaultServer({
+      origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
+      accounts: [{ subject: keys.ids.operatorSubject, tenant: "mobile" }],
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    });
+    vault.listen(port, "127.0.0.1");
+    testCase.after(() => closeHttpsServer(vault));
+    await once(vault, "listening");
+
+    const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
+    const fixturePin = createHash("sha256").update(spki).digest("base64");
+    const root = resolve(tmpdir());
+    const profiles = await mkdtemp(join(root, "openpass-mobile-"));
+    assert.equal(dirname(profiles), root);
+    const contexts = [];
+    testCase.after(async () => {
+      try {
+        await Promise.all(contexts.map(context => context.close()));
+      } finally {
+        await rm(profiles, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+      }
+    });
+
+    async function openMobile(profile) {
+      const context = await chromium.launchPersistentContext(join(profiles, profile), {
+        ...devices["Pixel 7"], channel: "chromium", headless: true,
+        args: ["--ignore-certificate-errors-spki-list=" + fixturePin],
+      });
+      contexts.push(context);
+      context.setDefaultTimeout(8000);
+      const page = context.pages()[0] ?? await context.newPage();
+      const response = await page.goto(origin);
+      assert.equal(response.status(), 200);
+      return { page, context };
+    }
+
+    const { page, context } = await openMobile("owner");
+    const session = await context.newCDPSession(page);
+    try {
+      const manifest = await session.send("Page.getAppManifest");
+      assert.equal(manifest.url, origin + "/vault.webmanifest");
+      assert.deepEqual(manifest.errors, []);
+      assert.deepEqual((await session.send("Page.getInstallabilityErrors")).installabilityErrors, []);
+      const { id, start_url: startUrl, scope, display, icons } = JSON.parse(manifest.data);
+      assert.deepEqual({ id, startUrl, scope, display }, { id: "/", startUrl: "/", scope: "/", display: "standalone" });
+      assert.deepEqual(icons.map(icon => icon.sizes), ["192x192", "512x512"]);
+
+      const assets = [...icons.map(({ src, sizes }) => [src, Number(sizes.split("x")[0])]),
+        [await page.locator('link[rel="apple-touch-icon"]').getAttribute("href"), 180]];
+      for (const [path, size] of assets) {
+        const asset = await page.evaluate(async path => {
+          const response = await fetch(path);
+          const header = new Uint8Array(await response.arrayBuffer()).slice(0, 24);
+          return { status: response.status, mime: response.headers.get("content-type"), header: [...header] };
+        }, path);
+        assert.equal(asset.status, 200);
+        assert.equal(asset.mime, "image/png");
+        const bytes = Buffer.from(asset.header);
+        assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+        assert.equal(bytes.readUInt32BE(16), size);
+        assert.equal(bytes.readUInt32BE(20), size);
+      }
+      assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length), 0);
+
+      await page.getByRole("link", { name: "Sign in", exact: true }).tap();
+      const passphrase = randomBytes(24).toString("base64url");
+      await page.locator("#confirmation").fill(passphrase);
+      await unlock(page, passphrase);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
+      await page.getByRole("button", { name: "New item", exact: true }).tap();
+      const title = "Mobile vault fixture";
+      const password = randomBytes(24).toString("base64url");
+      await page.locator("#title").fill(title);
+      await page.locator("#item-field-password").fill(password);
+      await page.getByRole("button", { name: "Save item", exact: true }).tap();
+      const saved = page.getByRole("button", { name: title, exact: true });
+      await saved.tap();
+      await page.getByRole("button", { name: "Show password", exact: true }).tap();
+      assert.equal(await page.locator("#protected-fields").getByText(password, { exact: true }).isVisible(), true);
+
+      await simulateBackground(page);
+      assert.equal(await saved.isVisible(), true, "ordinary browser tab should retain its existing idle lock policy");
+      // Headless Chromium supplies touch input but exposes no mobile OS installation UI.
+      await page.evaluate(() => {
+        const matchMedia = window.matchMedia.bind(window);
+        window.matchMedia = query => {
+          const queryResult = matchMedia(query);
+          if (query === "(display-mode: standalone)") Object.defineProperty(queryResult, "matches", { value: true });
+          return queryResult;
+        };
+      });
+      assert.equal(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), true);
+      await simulateBackground(page);
+      assert.equal(await saved.isVisible(), false);
+      assert.equal(await page.locator("#protected-fields dd").count(), 0);
+      await page.getByText("Vault locked in the background.", { exact: true }).waitFor();
+      await unlock(page, passphrase);
+      await saved.waitFor();
+
+      await page.getByText("Emergency kit", { exact: true }).tap();
+      await page.locator("#kit-passphrase").fill(passphrase);
+      await page.getByRole("button", { name: "Prepare emergency kit" }).tap();
+      const downloading = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download emergency kit" }).tap();
+      const kit = await downloading;
+      const text = await readFile(await kit.path(), "utf8");
+      const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
+      assert.ok(code);
+      await page.getByRole("button", { name: "Activate saved kit" }).tap();
+      await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
+
+      const { page: replacement } = await openMobile("replacement");
+      await replacement.getByRole("link", { name: "Sign in", exact: true }).tap();
+      await replacement.getByText("Forgot your vault passphrase?", { exact: true }).tap();
+      const next = randomBytes(24).toString("base64url");
+      await replacement.locator("#recovery-code").fill(code);
+      await replacement.locator("#recovery-next").fill(next);
+      await replacement.locator("#recovery-confirmation").fill(next);
+      await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
+      await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+      await unlock(replacement, next);
+      await replacement.getByRole("button", { name: title, exact: true }).waitFor();
+    } finally {
+      await session.detach();
+    }
+  });

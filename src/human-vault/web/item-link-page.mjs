@@ -12,7 +12,8 @@ let epoch = 0;
 let busy = false;
 let recheck;
 let expiration;
-const autoLock = createVaultAutoLock(() => hide("Shared login hidden after inactivity."));
+const autoLock = createVaultAutoLock(reason => hide(reason === "background"
+  ? "Shared login hidden in the background." : "Shared login hidden after inactivity."));
 
 function hide(message = "") {
   epoch++;

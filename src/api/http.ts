@@ -43,12 +43,13 @@ export async function readObject(
   return object;
 }
 
-export function baseHeaders(response: ServerResponse): void {
+export function baseHeaders(response: ServerResponse, appInstallAssets = false): void {
   response.setHeader("Cache-Control", "no-store");
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("Content-Security-Policy",
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    + (appInstallAssets ? "; manifest-src 'self'; img-src 'self'" : ""));
 }
 
 export function sendJson(response: ServerResponse, status: number, value: unknown): void {

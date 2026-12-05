@@ -18,7 +18,13 @@ let busy = false;
 let epoch = 0;
 let expiryTimer;
 let accessTimer;
-const autoLock = createVaultAutoLock(() => lockWithMessage("Shared vault locked after inactivity."));
+const autoLock = createVaultAutoLock(reason => {
+  if (reason === "background") {
+    if (session) lockWithMessage("Shared vault locked in the background.", false);
+  } else {
+    lockWithMessage("Shared vault locked after inactivity.");
+  }
+});
 
 class RequestError extends Error {
   constructor(code) {
@@ -72,11 +78,11 @@ function lock() {
   byId("lock").hidden = true;
 }
 
-function lockWithMessage(message) {
+function lockWithMessage(message, restoreFocus = true) {
   const previous = view?.id;
   lock();
   if (previous) byId("vault").value = previous;
-  if (session) byId("vault").focus();
+  if (session && restoreFocus) byId("vault").focus();
   status(message);
 }
 

@@ -40,7 +40,13 @@ let travel;
 let travelClosed = false;
 let travelPoll;
 let travelRead = 0;
-const autoLock = createVaultAutoLock(() => lockWithMessage("Vault locked after inactivity."));
+const autoLock = createVaultAutoLock(reason => {
+  if (reason === "background") {
+    if (csrf) lockWithMessage("Vault locked in the background.", false);
+  } else {
+    lockWithMessage("Vault locked after inactivity.");
+  }
+});
 const recoveryControls = createRecoveryControls({ api, run, status, currentVault: () => vault });
 const travelControls = createTravelControls({ api, run, status, apply: acceptTravelChange });
 const itemLinkControls = createItemLinkControls({ api, run, status, current: () => selected,
@@ -689,13 +695,13 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   return true;
 }
 
-function lockWithMessage(message) {
+function lockWithMessage(message, restoreFocus = true) {
   lock();
   checkout = undefined;
   clearCheckout();
   renderCheckout();
   status(message);
-  byId("passphrase").focus();
+  if (restoreFocus) byId("passphrase").focus();
 }
 
 byId("lock").onclick = () => lockWithMessage("Vault locked.");
