@@ -8,6 +8,8 @@ import { baseHeaders, readObject, sendJson, sendProblem, UUID_PATTERN } from "..
 import { Problem } from "../api/problems.ts";
 import { isPartnerOperation, partnerPolicy } from "./partner-integrations.ts";
 import type { PartnerIntegration } from "./partner-integrations.ts";
+import { referenceBinding, walletPreview, walletReference } from "./wallet-passkeys.ts";
+import type { WalletPreview } from "./wallet-passkeys.ts";
 import { browserHandoffs } from "./browser-handoff.ts";
 import type { BrowserHandoffGrant } from "./browser-handoff.ts";
 import { eventSubscribers } from "./reporting-config.ts";
@@ -44,6 +46,7 @@ export interface VaultServerOptions {
   accounts: VaultAccount[];
   clock?: () => number;
   oidcFetch?: typeof fetch;
+  walletPreview?: WalletPreview;
 }
 
 interface Session {
@@ -101,6 +104,8 @@ const assetTypes = {
   "/assets/family-page.mjs": ["family-page.mjs", "text/javascript"],
   "/share/": ["item-link.html", "text/html"],
   "/assets/item-link-page.mjs": ["item-link-page.mjs", "text/javascript"],
+  "/assets/wallet-reference.mjs": ["wallet-reference.mjs", "text/javascript"],
+  "/assets/wallet-passkey-controls.mjs": ["wallet-passkey-controls.mjs", "text/javascript"],
   "/assets/item-link-controls.mjs": ["item-link-controls.mjs", "text/javascript"],
   "/assets/shared-page.mjs": ["shared-page.mjs", "text/javascript"],
   "/offline-worker.js": ["offline-worker.js", "text/javascript"],
@@ -354,10 +359,14 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
 
+  function requireCurrentAccess(access: AuthorizedSession) {
+    if (sessions.get(access.id) !== access.session || !validSession(access.session)) throw new Problem(401);
+  }
+
   async function readAuthenticatedBody(request: IncomingMessage, access: AuthorizedSession,
     keys: readonly string[], limit: number, optionalKeys: readonly string[] = []) {
     const body = await readObject(request, keys, limit, optionalKeys);
-    if (sessions.get(access.id) !== access.session || !validSession(access.session)) throw new Problem(401);
+    requireCurrentAccess(access);
     return body;
   }
 
@@ -366,6 +375,44 @@ export function createVaultServer(options: VaultServerOptions) {
     const body = await readAuthenticatedBody(request, access, keys, limit, optionalKeys);
     requireTravelAccess(access.session.actor);
     return body;
+  }
+
+  async function serveWalletPasskey(request: IncomingMessage, response: ServerResponse, access: AuthorizedSession,
+    audit: RequestAudit, vault: string, item: string) {
+    const { actor } = access.session;
+    audit.item = item;
+    if (request.method === "GET") {
+      const { itemVersion, revision, sealed } = db.walletPasskeys.get(actor, vault, item);
+      return sendJson(response, 200, { itemVersion, revision, sealed, available: Boolean(options.walletPreview) });
+    }
+    const operation = request.method === "PUT" ? "link" : "use";
+    const unlink = request.method === "DELETE";
+    if (!unlink && request.method !== "PUT" && request.method !== "POST") throw new Problem(400);
+    audit.action = unlink ? "wallet_passkey_unlink" : "wallet_passkey_" + operation;
+    const keys = ["itemVersion", "revision", ...(unlink ? [] : ["reference"])];
+    if (operation === "link") keys.push("sealed");
+    const body = await readWrite(request, access, keys, 2500);
+    const itemVersion = keyGeneration(body.itemVersion);
+    const revision = body.revision === null ? null : uuid(body.revision);
+    const state = db.walletPasskeys.match(actor, vault, item, itemVersion, revision);
+    if (unlink) {
+      db.walletPasskeys.set(actor, vault, item, itemVersion, revision, null);
+      db.audit(actor, audit.requestId, audit.action, 200, item);
+      return sendJson(response, 200, {});
+    }
+    const reference = walletReference(body.reference);
+    const binding = referenceBinding(reference);
+    const sealed = operation === "link" ? envelope(body.sealed, 17, 1024) : null;
+    if (operation === "use" && state.binding !== binding) throw new Problem(403);
+
+    const status = await walletPreview(options.walletPreview, operation, actor, reference);
+    requireCurrentAccess(access);
+    requireTravelAccess(actor);
+    db.walletPasskeys.match(actor, vault, item, itemVersion, revision);
+    if (status === "denied") throw new Problem(403);
+    if (status === "approved" && sealed) db.walletPasskeys.set(actor, vault, item, itemVersion, revision, { binding, sealed });
+    db.audit(actor, audit.requestId, audit.action, status === "unavailable" ? 503 : 200, item);
+    return sendJson(response, 200, { status });
   }
 
   async function serveItems(request: IncomingMessage, response: ServerResponse, path: string,
@@ -788,6 +835,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (path === "/v1/recovery-requests" || path.startsWith("/v1/recovery-requests/")) {
       return serveRecoveryRequest(request, response, path, access, audit);
     }
+    const wallet = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/wallet-passkey$/.exec(path);
+    if (wallet) return serveWalletPasskey(request, response, access, audit, uuid(wallet[1]), uuid(wallet[2]));
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;

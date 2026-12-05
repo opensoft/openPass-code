@@ -15,6 +15,7 @@ import { initializeReporting, organizationReporting } from "./reporting.ts";
 import { directoryUsers, initializeDirectory } from "./directory.ts";
 import { organizations, initializeOrganizations } from "./organizations.ts";
 import type { OrganizationPolicy } from "./organizations.ts";
+import { initializeWalletPasskeys, walletPasskeys } from "./wallet-passkeys.ts";
 import { initializePartnerAccess, partnerAccess } from "./partner-integrations.ts";
 import { browserHandoffAudit, initializeBrowserHandoffAudit } from "./browser-handoff.ts";
 import { familyBenefits, initializeFamilyBenefits } from "./family-benefits.ts";
@@ -89,6 +90,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   let travel: ReturnType<typeof travelPolicies>;
   let shared: ReturnType<typeof sharedVaults>;
   let organization: ReturnType<typeof organizations>;
+  let walletLinks: ReturnType<typeof walletPasskeys>;
   let links: ReturnType<typeof itemLinks>;
   try {
     assertRestoreReleased(db);
@@ -147,6 +149,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     initializeFamilyBenefits(db);
     initializeBrowserHandoffAudit(db);
     initializePartnerAccess(db);
+    initializeWalletPasskeys(db);
+    walletLinks = walletPasskeys(db, requireVault, atomic);
     initializeItemLinks(db);
     links = itemLinks(db, clock, atomic, ownedVault, actor => mayShare(actor) && !travel.restricted(actor), audit);
   } catch (error) {
@@ -571,7 +575,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         .run(vault, item, version + 1, ciphertext);
       if (attachment) insertAttachment(vault, item, version + 1, attachment);
       updateTrashState(vault, item, envelope, current?.envelope, now);
-      if (envelope === null) links.retireItem(vault, item, now);
+      if (envelope === null) {
+        links.retireItem(vault, item, now);
+        walletLinks.retire(vault, item);
+      }
       audit(actor, request, "write_version", 201, item);
       return version + 1;
     });
@@ -583,7 +590,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,
-    shared, links, directory: directoryUsers(db, clock, atomic), reporting: organizationReporting(db, clock), organization,
+    shared, links, walletPasskeys: walletLinks, directory: directoryUsers(db, clock, atomic), reporting: organizationReporting(db, clock), organization,
     browserHandoffAudit: browserHandoffAudit(db), partners: partnerAccess(db, clock, atomic),
     family: families(db, clock, familyPolicy, atomic), familyBenefits: familyBenefits(db, clock, atomic), readMigration, importMigration, audit, close: () => db.close(),
   };
