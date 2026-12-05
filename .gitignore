@@ -26,3 +26,7 @@ coverage/
 *.sqlite3-shm
 *.sqlite3-wal
 *.opb
+/desktop/windows/bin/
+/desktop/windows/obj/
+/tests/windows/desktop/bin/
+/tests/windows/desktop/obj/

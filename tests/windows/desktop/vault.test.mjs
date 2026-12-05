@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { chromium } from "playwright";
+import { createVaultServer } from "../../../src/human-vault/server.ts";
+import { createIdentityFixture } from "../../fixtures/identity.ts";
+import { reservePort } from "../../fixtures/oidc.ts";
+import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
+
+test("Windows Edge app uses the standalone vault for save, lock, unlock and emergency recovery",
+  { skip: process.platform !== "win32", timeout: 55_000 }, async testCase => {
+    const tempRoot = resolve(tmpdir());
+    const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
+    assert.equal(dirname(temp), tempRoot);
+    const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+    const origin = "https://127.0.0.1:" + port;
+    const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
+    const vault = createVaultServer({
+      origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
+      accounts: [{ subject: keys.ids.operatorSubject, tenant: "windows-desktop" }],
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    });
+    const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
+    const fixturePin = createHash("sha256").update(spki).digest("base64");
+    const contexts = [];
+    async function openApp(profile) {
+      const context = await chromium.launchPersistentContext(join(temp, profile), {
+        channel: "msedge", headless: true, timeout: 12_000,
+        args: ["--no-first-run", "--app=" + origin + "/", "--ignore-certificate-errors-spki-list=" + fixturePin],
+      });
+      contexts.push(context);
+      context.setDefaultTimeout(8000);
+      const [window] = context.pages();
+      assert.ok(window, "Edge should open an app window");
+      await window.waitForURL(origin + "/");
+      await window.getByRole("link", { name: "Sign in", exact: true }).click();
+      return window;
+    }
+
+    async function unlock(page, passphrase) {
+      await page.locator("#passphrase").fill(passphrase);
+      await page.locator("#unlock").click();
+      await page.locator("#unlocked").waitFor();
+    }
+
+    try {
+      vault.listen(port, "127.0.0.1");
+      await once(vault, "listening");
+      testCase.diagnostic("Vault listener is ready");
+      const page = await openApp("owner");
+      testCase.diagnostic("Owner signed in through Edge app mode");
+      const passphrase = randomBytes(24).toString("base64url");
+      await page.locator("#confirmation").fill(passphrase);
+      await unlock(page, passphrase);
+      await page.getByRole("button", { name: "New item", exact: true }).click();
+      await page.locator("#title").fill("Windows desktop fixture");
+      await page.locator("#item-field-password").fill(randomBytes(24).toString("base64url"));
+      await page.getByRole("button", { name: "Save item", exact: true }).click();
+      const saved = page.getByRole("button", { name: "Windows desktop fixture", exact: true });
+      await saved.waitFor();
+
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await saved.isVisible(), false);
+      await unlock(page, passphrase);
+      await saved.waitFor();
+      await page.getByText("Emergency kit", { exact: true }).click();
+      await page.locator("#kit-passphrase").fill(passphrase);
+      await page.getByRole("button", { name: "Prepare emergency kit" }).click();
+      const downloading = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download emergency kit" }).click();
+      const kit = await downloading;
+      const text = await readFile(await kit.path(), "utf8");
+      const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
+      assert.ok(code);
+      await page.getByRole("button", { name: "Activate saved kit" }).click();
+      await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
+
+      testCase.diagnostic("Emergency kit activated");
+      const replacement = await openApp("replacement");
+      await replacement.getByText("Forgot your vault passphrase?", { exact: true }).click();
+      const next = randomBytes(24).toString("base64url");
+      await replacement.locator("#recovery-code").fill(code);
+      await replacement.locator("#recovery-next").fill(next);
+      await replacement.locator("#recovery-confirmation").fill(next);
+      await replacement.getByRole("button", { name: "Recover vault", exact: true }).click();
+      await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+      await unlock(replacement, next);
+      await replacement.getByRole("button", { name: "Windows desktop fixture", exact: true }).waitFor();
+    } finally {
+      await Promise.all(contexts.map(context => context.close()));
+      if (vault.listening) await closeHttpsServer(vault);
+      await issuer.close();
+      await rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+    }
+  });
