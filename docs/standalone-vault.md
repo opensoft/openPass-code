@@ -454,3 +454,32 @@ destination. It carries no bearer, password, or site session data.
 This attended flow works without openWallet. It gives the agent no browser
 control, autofill, credentials, or site session. Passkey storage remains in
 openWallet.
+
+## OpenWallet passkey reference preview
+
+Standalone openPass sign-in and vault features work without openWallet. The
+development preview adds an optional encrypted link beside an active personal
+login. A link carries the provider, preview version, opaque wallet reference,
+and exact HTTPS origin. Passkeys and their recovery material stay in openWallet.
+
+The preview is available to an embedding test host that supplies the trusted
+`walletPreview` adapter to `createVaultServer`. The standalone launcher does
+not configure an adapter. The adapter receives only the verified openPass actor,
+operation, and scoped reference. It must independently verify the openWallet
+account and relying-party context before approving a link or initiating handoff.
+The adapter returns a bounded status. Its handoff status means the holder can
+continue in the wallet.
+
+Open a personal login and expand **openWallet passkey**. In the preview, enter
+an opaque reference issued for the same wallet account and exact saved HTTPS
+origin. **Continue in openWallet** requests handoff for the current link. A
+changed origin, unavailable adapter, or incompatible reference disables use
+while leaving the ordinary login controls available. **Unlink passkey** removes
+only the openPass link and works during a wallet outage. Moving the login to
+trash or restoring the database also retires the link.
+
+References are encrypted in a separate item record. Personal vault history,
+exports, shared vaults, and the agent browser handoff do not provide this link.
+Original passkey custody and relying-party registration remain in openWallet.
+A released contract, a native provider bridge, and live sign-in qualification
+are still required before enabling the preview for end users.
