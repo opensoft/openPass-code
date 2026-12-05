@@ -221,6 +221,14 @@ async function unseal(key, sealed, bind) {
   }
 }
 
+export function sealWalletPasskey(key, vault, item, reference) {
+  return seal(key, reference, associatedData(vault, item, "wallet-passkey-preview"));
+}
+
+export function openWalletPasskey(key, vault, item, sealed) {
+  return unseal(key, sealed, associatedData(vault, item, "wallet-passkey-preview"));
+}
+
 export async function sealLogin(key, vault, item, version, { title, username, website, password }) {
   const summary = await seal(key, { title, username, website }, associatedData(vault, item, version, "login-summary"));
   const secret = await seal(key, { password }, associatedData(vault, item, version, "login-secret"));

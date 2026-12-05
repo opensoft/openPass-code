@@ -4,6 +4,7 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { walletPasskeyTables } from "./wallet-passkeys.ts";
 import { partnerTables } from "./partner-integrations.ts";
 import { browserHandoffTables } from "./browser-handoff.ts";
 import { familyBenefitTables } from "./family-benefits.ts";
@@ -24,7 +25,7 @@ function checkStandalone(db: DatabaseSync) {
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables, browserHandoffTables, partnerTables].map(feature => {
+  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables, browserHandoffTables, partnerTables, walletPasskeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);
@@ -139,6 +140,8 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
     const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    const walletPasskeyLinks = hasTable.get("vault_wallet_passkeys")
+      ? db.prepare("DELETE FROM vault_wallet_passkeys WHERE sealed IS NOT NULL").run().changes : 0;
     const partnerApprovals = hasTable.get("vault_partner_approvals")
       ? db.prepare("DELETE FROM vault_partner_approvals WHERE active = 1").run().changes : 0;
     const familyEntries = hasTable.get("vault_family_members") ? db.prepare("DELETE FROM vault_family_members").run().changes : 0;
@@ -174,7 +177,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     `).run(digest, now);
     db.exec("COMMIT");
     return { offlineEnrollments, sharedMemberships, familyEntries, familyBenefits, directoryUsers, organizationMemberships, recoveryRequests, emergencyKits,
-      rotationGenerations, links, travelHolds, partnerApprovals };
+      rotationGenerations, links, travelHolds, partnerApprovals, walletPasskeyLinks };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

@@ -129,6 +129,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const revision = await cryptoClient.sealLogin(key, vault, item, 1, contents);
   const attachment = await cryptoClient.sealAttachment(key, vault, item, 1, file);
   source.put(owner, vault, item, 0, revision, attachment, randomUUID());
+  source.walletPasskeys.set(owner, vault, item, 1, null, { sealed: revision.summary, binding: "fixture-binding" });
   source.writeCollections(owner, vault, 0, await cryptoClient.sealCollections(key, vault, 1, collections), randomUUID());
   const oldDevice = source.enrollOfflineDevice(owner, vault, randomUUID());
   const { code: recoveryCode, request } = await cryptoClient.prepareRecoveryKit(vault, source.getVault(owner)!.key, passphrase);
@@ -213,7 +214,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, partnerApprovals: 1, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, partnerApprovals: 1, walletPasskeyLinks: 1, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
     links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
@@ -223,6 +224,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
   assert.equal(JSON.parse((await run("release", restoredPath, digest)).stdout).hold, "released");
   const reconciled = new DatabaseSync(restoredPath, { readOnly: true });
   try {
+    assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_wallet_passkeys").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_partner_approvals").get()?.total, 0);
     assert.equal(reconciled.prepare("SELECT action FROM vault_partner_audit").get()?.action, "approve");
     assert.equal(reconciled.prepare("SELECT COUNT(*) AS total FROM vault_family_members").get()?.total, 0);
@@ -342,7 +344,7 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
     legacy.exec("DROP TABLE vault_directory_users; DROP TABLE vault_directory_audit;");
     legacy.exec("DROP TABLE vault_report_events;");
-    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit; DROP TABLE vault_browser_handoff_audit; DROP TABLE vault_partner_approvals; DROP TABLE vault_partner_audit;");
+    legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit; DROP TABLE vault_browser_handoff_audit; DROP TABLE vault_partner_approvals; DROP TABLE vault_partner_audit; DROP TABLE vault_wallet_passkeys;");
   } finally {
     legacy.close();
   }

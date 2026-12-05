@@ -2382,3 +2382,126 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
     await issuer.close();
   }
 });
+
+test("standalone Chromium links a wallet reference and keeps the login available during wallet outage", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const origin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+  const temp = await mkdtemp(join(tmpdir(), "openpass-wallet-passkey-"));
+  const dbPath = join(temp, "vault.sqlite");
+  const subject = "passkey-holder";
+  const tenant = "passkey-tenant";
+  const site = "https://login.example.test";
+  const reference = randomBytes(32).toString("base64url");
+  const rejectedReference = randomBytes(32).toString("base64url");
+  let available = true;
+  const calls = [];
+  let vault, browser;
+
+  try {
+    issuer.setClaims({ sub: subject });
+    vault = createVaultServer({
+      dbPath, origin, tls, oidc: issuer, jwks: identities.operatorJwks,
+      oidcFetch: trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]),
+      accounts: [{ tenant, subject }, { tenant: "another-tenant", subject: "other-holder" }],
+      async walletPreview(input) {
+        calls.push(input);
+        if (!available) throw new Error("wallet disconnected");
+        const { actor, operation, reference: request } = input;
+        if (actor.issuer !== issuer.issuer || actor.subject !== subject || actor.tenant !== tenant ||
+            request.origin !== site || request.credentialRef !== reference) return "denied";
+        return operation === "link" ? "approved" : "handed-off";
+      },
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(origin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(page, true);
+    await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+    await enterText(page, page.locator("#title"), "Wallet fixture login");
+    await enterText(page, page.locator("#item-field-website"), site + "/sign-in");
+    await enterText(page, page.locator("#item-field-password"), password);
+    await activate(page, page.getByRole("button", { name: "Save item" }));
+    await page.getByRole("heading", { name: "Wallet fixture login" }).waitFor();
+
+    await page.getByText("openWallet passkey", { exact: true }).click();
+    const section = page.locator("#wallet-passkey");
+    await section.getByText("Link an approved reference for " + site + ".").waitFor();
+    assert.equal(calls.length, 0);
+    await enterText(page, page.getByLabel("Opaque wallet reference"), rejectedReference);
+    await activate(page, section.getByRole("button", { name: "Link passkey" }));
+    await page.getByText("The wallet could not approve that link. Check the account and exact website origin.").waitFor();
+    await enterText(page, page.getByLabel("Opaque wallet reference"), reference);
+    await activate(page, section.getByRole("button", { name: "Link passkey" }));
+    await section.getByText("Passkey linked for " + site + ".").waitFor();
+    await assertReflow(page);
+    await scan(page, "linked passkey controls");
+
+    const route = await page.evaluate(async () => {
+      const { id } = await (await fetch("/v1/vault")).json();
+      const [{ id: item }] = await (await fetch("/v1/vault/" + id + "/items")).json();
+      return "/v1/vault/" + id + "/items/" + item + "/wallet-passkey";
+    });
+    const useWith = ref => page.evaluate(async ({ route, ref }) => {
+      const { csrf } = await (await fetch("/v1/session")).json();
+      const { revision, itemVersion } = await (await fetch(route)).json();
+      const response = await fetch(route, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: JSON.stringify({ itemVersion, revision, reference: ref }) });
+      return response.status;
+    }, { route, ref });
+    const approvedRef = { provider: "openWallet", version: "openpass-wallet-preview-1", origin: site, credentialRef: reference };
+    assert.equal(await useWith({ ...approvedRef, origin: "https://wrong.example.test" }), 403);
+    assert.equal(await useWith({ ...approvedRef, version: "unreleased" }), 400);
+    assert.equal(await useWith({ ...approvedRef, privateKey: "invalid-fixture-data" }), 400);
+    assert.deepEqual(calls.map(call => call.operation), ["link", "link"]);
+
+    const secondContext = await browser.newContext({ ignoreHTTPSErrors: true });
+    const second = await secondContext.newPage();
+    issuer.setClaims({ sub: "other-holder" });
+    await second.goto(origin);
+    await second.getByRole("link", { name: "Sign in", exact: true }).click();
+    await second.locator("#unlock-form").waitFor();
+    assert.equal(await second.evaluate(async path => (await fetch(path)).status, route), 403);
+    await secondContext.close();
+
+    await activate(page, section.getByRole("button", { name: "Continue in openWallet" }));
+    await section.getByText("Continue in openWallet to sign in.").waitFor();
+    assert.equal(calls.at(-1).reference.credentialRef, reference);
+    assert.deepEqual(calls.at(-1).actor, { issuer: issuer.issuer, tenant, subject });
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db.prepare("SELECT sealed, binding FROM vault_wallet_passkeys").get();
+      assert.equal(JSON.stringify(row).includes(reference), false);
+      assert.equal(JSON.stringify(row).includes(site), false);
+    } finally {
+      db.close();
+    }
+    available = false;
+    await activate(page, section.getByRole("button", { name: "Continue in openWallet" }));
+    await section.getByText("OpenWallet handoff is unavailable.").waitFor();
+    await activate(page, page.getByRole("button", { name: "Show password" }));
+    await page.getByText(password, { exact: true }).waitFor();
+await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
+    await enterText(page, page.locator("#item-field-website"), "https://different.example.test/");
+    await activate(page, page.getByRole("button", { name: "Save item" }));
+    await page.getByText("Vault updated.").waitFor();
+    await page.getByText("openWallet passkey", { exact: true }).click();
+    await section.getByText("This link is unavailable for the saved website. You can remove it.").waitFor();
+    assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).count(), 0);
+    const providerCallCount = calls.length;
+    await activate(page, section.getByRole("button", { name: "Unlink passkey" }));
+    await section.getByText("Link an approved reference for https://different.example.test.").waitFor();
+    assert.equal(await useWith(approvedRef), 403);
+    assert.equal(calls.length, providerCallCount);
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
