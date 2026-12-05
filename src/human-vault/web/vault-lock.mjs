@@ -17,7 +17,7 @@ export function createVaultAutoLock(onLock) {
     const elapsed = performance.now() - checkpoint.elapsed;
     if (wall >= 0 && Math.max(wall, elapsed) < idleMs) return true;
     stop();
-    onLock();
+    onLock("idle");
     return false;
   }
 
@@ -44,7 +44,16 @@ export function createVaultAutoLock(onLock) {
   }
 
   for (const type of activityEvents) document.addEventListener(type, interacted, { capture: true });
-  document.addEventListener("visibilitychange", check);
+  document.addEventListener("visibilitychange", () => {
+    const installedOnTouchDevice = navigator.standalone === true ||
+      (window.matchMedia("(display-mode: standalone)").matches && window.matchMedia("(pointer: coarse)").matches);
+    if (document.hidden && installedOnTouchDevice) {
+      stop();
+      onLock("background");
+    } else {
+      check();
+    }
+  });
   window.addEventListener("focus", check);
   return { start, stop, check };
 }

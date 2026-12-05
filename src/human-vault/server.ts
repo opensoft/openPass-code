@@ -88,6 +88,10 @@ const codePattern = /^[A-Za-z0-9_-]+$/;
 const assetTypes = {
 
   "/": ["index.html", "text/html"],
+  "/vault.webmanifest": ["vault.webmanifest", "application/manifest+json"],
+  "/assets/vault-icon-180.png": ["vault-icon-180.png", "image/png"],
+  "/assets/vault-icon-192.png": ["vault-icon-192.png", "image/png"],
+  "/assets/vault-icon-512.png": ["vault-icon-512.png", "image/png"],
   "/offline/": ["offline.html", "text/html"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
@@ -325,8 +329,9 @@ export function createVaultServer(options: VaultServerOptions) {
       default: {
         const asset = assets.get(path);
         if (!asset) return false;
-        baseHeaders(response);
-        response.writeHead(200, { "Content-Type": asset.type + "; charset=utf-8" });
+        baseHeaders(response, path === "/");
+        const contentType = asset.type.startsWith("image/") ? asset.type : asset.type + "; charset=utf-8";
+        response.writeHead(200, { "Content-Type": contentType });
         response.end(asset.body);
         return true;
       }

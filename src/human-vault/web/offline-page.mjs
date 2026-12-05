@@ -19,7 +19,10 @@ let busy = false;
 let deadline;
 let deviceCheck;
 const deviceCheckMs = 30_000;
-const autoLock = createVaultAutoLock(() => startLocked(true, "Offline vault locked after inactivity."));
+const autoLock = createVaultAutoLock(reason => {
+  if (reason === "background") startLocked(false, "Offline vault locked in the background.");
+  else startLocked(true, "Offline vault locked after inactivity.");
+});
 
 class AccessError extends Error {}
 class DeviceRemovedError extends Error {}
