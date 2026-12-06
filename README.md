@@ -101,3 +101,26 @@ the HTTPS operator login and managed Key Vault adapters. When omitted,
 startup remains a loopback service with agent and operator actions disabled.
 See [pilot operations](docs/pilot-operations.md) for the configuration fields,
 public OIDC client restrictions, grant source, and qualification boundary.
+
+## Optional openWallet passkey availability
+
+An enrolled adapter passed as `walletLookup` to `createVaultServer` can
+advertise `passkey-lookup.v1`. The adapter must authenticate the connected
+wallet and map the signed-in openPass actor to the enrolled connection. The
+server passes one exact HTTPS site and the selected item's opaque wallet
+metadata. It validates response fields and expiry. Lookup, account confirmation
+and linking are separate operations. Wallet confirmations can be saved only
+for the session, site, item and revisions that requested them.
+
+Open a login detail to see a wallet-confirmed match, a verified absence, or
+an unavailable wallet. When prompted, use **Check in openWallet** to confirm
+the site account before deciding whether to link. The item stores only
+encrypted wallet metadata. Ordinary vault sign-in, password access and
+recovery work without the adapter, and the existing manual-link preview
+continues to work with legacy providers.
+
+The browser regression runs with a synthetic enrolled adapter by default.
+Set `OPENWALLET_FIXTURE_PYTHON` and `OPENWALLET_FIXTURE_ROOT` to a Python
+environment and the openWallet lookup branch checkout to exercise the actual
+wallet implementation. This test configuration does not register a native
+provider or enroll a live wallet.
