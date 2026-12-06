@@ -2563,6 +2563,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
           assert.equal(query.origin, site);
           assert.ok(Object.keys(query).every(field => ["version", "correlationId", "operation", "origin", "binding", "reference"].includes(field)));
           calls.push(query.operation);
+          if (process && query.operation === "confirm") await new Promise(resolve => setTimeout(resolve, 16_000));
           const result = await fixture(query);
           return unsafeResponse ? { ...result, username: "must not surface" } : result;
         },
@@ -2590,7 +2591,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await page.getByText("openWallet passkey", { exact: true }).click();
     const section = page.locator("#wallet-passkey");
     await activate(page, section.getByRole("button", { name: "Check in openWallet" }));
-    await indicator.getByText("Passkey in openWallet").waitFor();
+    await indicator.getByText("Passkey in openWallet").waitFor({ timeout: 25_000 });
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
     assert.deepEqual(calls, ["lookup", "confirm", "lookup"]);
 
@@ -2617,6 +2618,14 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await page.getByText("openWallet passkey", { exact: true }).click();
     await activate(page, section.getByRole("button", { name: "Link passkey", exact: true }));
     await section.getByRole("button", { name: "Continue in openWallet" }).waitFor();
+    const auditDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const events = auditDb.prepare("SELECT action FROM vault_audit WHERE action IN (?, ?) ORDER BY rowid")
+        .all("wallet_passkey_confirm_account", "wallet_passkey_link");
+      assert.deepEqual(events.map(event => event.action), ["wallet_passkey_confirm_account", "wallet_passkey_link"]);
+    } finally {
+      auditDb.close();
+    }
     unsafeResponse = true;
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
     await indicator.getByText("Passkey linked · OpenWallet unavailable").waitFor();

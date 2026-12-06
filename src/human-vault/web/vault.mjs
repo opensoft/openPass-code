@@ -77,11 +77,11 @@ async function disableOfflineUnlock() {
   await suspendOfflineUnlock();
 }
 
-async function api(path, { method = "GET", payload } = {}) {
+async function api(path, { method = "GET", payload, timeoutMs = 15_000 } = {}) {
   const headers = {};
   if (method !== "GET") headers["x-csrf-token"] = csrf;
   if (payload !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, cache: "no-store", signal: AbortSignal.timeout(15000),
+  const response = await fetch(path, { method, headers, cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
     body: payload === undefined ? undefined : JSON.stringify(payload) });
 
   if (response.status === 401 || (response.status === 403 && ["/v1/session", "/v1/vault"].includes(path))) {

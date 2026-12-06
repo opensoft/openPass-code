@@ -107,9 +107,11 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
   }
 
   async function lookupRequest(link, operation, values = {}) {
-    return api(path(link.entry) + "/lookup", { method: "POST", payload: {
-      operation, origin: link.origin, ...payload(link), ...values,
-    } });
+    const interactive = operation === "confirm" || operation === "link";
+    return api(path(link.entry) + "/lookup", { method: "POST",
+      ...(interactive && { timeoutMs: 95_000 }),
+      payload: { operation, origin: link.origin, ...payload(link), ...values },
+    });
   }
 
   async function load(active, entry) {

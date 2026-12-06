@@ -82,10 +82,12 @@ export function walletPasskeys(db: DatabaseSync, requireVault: (actor: Actor, va
     return state;
   }
 
-  function set(actor: Actor, vault: string, item: string, itemVersion: number, revision: string | null, link: WalletLink | null) {
+  function set(actor: Actor, vault: string, item: string, itemVersion: number, revision: string | null, link: WalletLink | null,
+    record?: () => void) {
     atomic(() => {
       match(actor, vault, item, itemVersion, revision);
       save.run(vault, item, randomUUID(), link ? JSON.stringify(link.sealed) : null, link?.binding ?? null);
+      record?.();
     });
   }
 

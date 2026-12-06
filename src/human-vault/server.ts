@@ -429,7 +429,7 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   async function servePasskeyLookup(request: IncomingMessage, response: ServerResponse, access: AuthorizedSession,
-    vault: string, item: string) {
+    audit: RequestAudit, vault: string, item: string) {
     const { actor } = access.session;
     if (request.method !== "POST") throw new Problem(400);
     const body = await readWrite(request, access, ["operation", "itemVersion", "revision", "origin"], 3500,
@@ -450,7 +450,9 @@ export function createVaultServer(options: VaultServerOptions) {
       if ((binding && reference) || !digest || !passkeyLookup.enabled(actor) ||
           !passkeyLookup.permitted(context, digest, body.until, body.proof)) throw new Problem(403);
       const sealed = envelope(body.sealed, 17, 1024);
-      db.walletPasskeys.set(actor, vault, item, itemVersion, revision, { binding: digest, sealed });
+      const action = linked ? "wallet_passkey_link" : "wallet_passkey_confirm_account";
+      db.walletPasskeys.set(actor, vault, item, itemVersion, revision, { binding: digest, sealed },
+        () => db.audit(actor, audit.requestId, action, 200, item));
       return sendJson(response, 200, {});
     }
     if (operation !== "lookup" && operation !== "confirm" && operation !== "link") throw new Problem(400);
@@ -894,7 +896,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const wallet = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/wallet-passkey$/.exec(path);
     if (wallet) return serveWalletPasskey(request, response, access, audit, uuid(wallet[1]), uuid(wallet[2]));
     const lookup = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/wallet-passkey\/lookup$/.exec(path);
-    if (lookup) return servePasskeyLookup(request, response, access, uuid(lookup[1]), uuid(lookup[2]));
+    if (lookup) return servePasskeyLookup(request, response, access, audit, uuid(lookup[1]), uuid(lookup[2]));
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;
