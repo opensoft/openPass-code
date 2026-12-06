@@ -176,6 +176,7 @@
               <button id="checkout-update" type="button" hidden>Update login from page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
+            <p><output id="wallet-passkey-indicator" aria-atomic="true" hidden></output></p>
             <details id="wallet-passkey" hidden>
               <summary>openWallet passkey</summary>
               <p><output id="wallet-passkey-status" aria-atomic="true"></output></p>
@@ -183,6 +184,8 @@
                 <label>Opaque wallet reference<input id="wallet-passkey-reference" type="text" required maxlength="43" autocomplete="off"></label>
                 <button type="submit">Link passkey</button>
               </form>
+              <button id="wallet-passkey-confirm" type="button" hidden>Check in openWallet</button>
+              <button id="wallet-passkey-link" type="button" hidden>Link passkey</button>
               <button id="wallet-passkey-use" type="button" hidden>Continue in openWallet</button>
               <button id="wallet-passkey-unlink" type="button" hidden>Unlink passkey</button>
               <button id="wallet-passkey-refresh" type="button">Refresh passkey link</button>

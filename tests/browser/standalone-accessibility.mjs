@@ -2505,3 +2505,141 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+test("standalone Chromium shows wallet-confirmed availability before linking and keeps passwords independent", { timeout: 70_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const origin = "https://127.0.0.1:" + port;
+  const site = "https://login.example.test";
+  const subject = "lookup-holder";
+  const tenant = "lookup-tenant";
+  const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+  const temp = await mkdtemp(join(tmpdir(), "openpass-wallet-lookup-"));
+  const dbPath = join(temp, "vault.sqlite");
+  const binding = randomBytes(32).toString("base64url");
+  const reference = randomBytes(32).toString("base64url");
+  let enrolled = true;
+  let retired = false;
+  let unsafeResponse = false;
+  let vault, browser, process, lines;
+  const calls = [];
+  async function fixture(query) {
+    if (!process) {
+      if (query.fixture === "retire") {
+        retired = true;
+        return { status: "retired" };
+      }
+      const envelope = { version: query.version, correlationId: query.correlationId };
+      if (query.operation === "confirm") return { ...envelope, status: "confirmed", binding };
+      if (query.operation === "link") return { ...envelope, status: "approved", reference };
+      if (!(query.binding || query.reference)) return { ...envelope, status: "selection-required" };
+      return { ...envelope, status: retired ? "reference-unavailable" : "available", expiresAt: Date.now() + 50_000 };
+    }
+    process.stdin.write(JSON.stringify(query) + "\n");
+    const next = await lines.next();
+    assert.equal(next.done, false, "The openWallet conformance provider exited early");
+    return JSON.parse(next.value);
+  }
+  try {
+    const { OPENWALLET_FIXTURE_PYTHON, OPENWALLET_FIXTURE_ROOT } = globalThis.process.env;
+    if (OPENWALLET_FIXTURE_PYTHON && OPENWALLET_FIXTURE_ROOT) {
+      const { spawn } = await import("node:child_process");
+      const { createInterface } = await import("node:readline");
+      process = spawn(OPENWALLET_FIXTURE_PYTHON, [join(OPENWALLET_FIXTURE_ROOT, "tests/passkeys/lookup_fixture.py")], {
+        cwd: OPENWALLET_FIXTURE_ROOT, env: { ...globalThis.process.env, PYTHONPATH: OPENWALLET_FIXTURE_ROOT },
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      lines = createInterface({ input: process.stdout })[Symbol.asyncIterator]();
+    }
+    issuer.setClaims({ sub: subject });
+    vault = createVaultServer({
+      dbPath, origin, tls, oidc: issuer, jwks: identities.operatorJwks,
+      accounts: [{ tenant, subject }],
+      oidcFetch: trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]),
+      walletLookup: {
+        capabilities: ["passkey-lookup.v1"],
+        enrolled: actor => enrolled && actor.issuer === issuer.issuer && actor.tenant === tenant && actor.subject === subject,
+        async request(actor, query) {
+          assert.equal(actor.subject, subject);
+          assert.equal(query.origin, site);
+          assert.ok(Object.keys(query).every(field => ["version", "correlationId", "operation", "origin", "binding", "reference"].includes(field)));
+          calls.push(query.operation);
+          const result = await fixture(query);
+          return unsafeResponse ? { ...result, username: "must not surface" } : result;
+        },
+        async use() { return "handed-off"; },
+      },
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    context.setDefaultTimeout(8000);
+    const page = await context.newPage();
+    await page.goto(origin);
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(page, true);
+    await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+    await enterText(page, page.locator("#title"), "Lookup fixture");
+    await enterText(page, page.locator("#item-field-website"), site + "/login");
+    await enterText(page, page.locator("#item-field-password"), password);
+    await activate(page, page.getByRole("button", { name: "Save item" }));
+    const indicator = page.locator("#wallet-passkey-indicator");
+    await page.getByRole("heading", { name: "Lookup fixture" }).waitFor();
+    await indicator.getByText("Check in openWallet").waitFor();
+    assert.deepEqual(calls, ["lookup"]);
+    await page.getByText("openWallet passkey", { exact: true }).click();
+    const section = page.locator("#wallet-passkey");
+    await activate(page, section.getByRole("button", { name: "Check in openWallet" }));
+    await indicator.getByText("Passkey in openWallet").waitFor();
+    assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
+    assert.deepEqual(calls, ["lookup", "confirm", "lookup"]);
+
+    let notifyHeld, releaseHeld;
+    const held = new Promise(resolve => { notifyHeld = resolve; });
+    const released = new Promise(resolve => { releaseHeld = resolve; });
+    const lookupPath = "**/wallet-passkey/lookup";
+    async function holdLookup(route) {
+      const response = await route.fetch();
+      notifyHeld();
+      await released;
+      await route.fulfill({ response }).catch(() => {});
+    }
+    await page.route(lookupPath, holdLookup, { times: 1 });
+    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+    await held;
+    await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+    releaseHeld();
+    await page.locator("#locked").waitFor();
+    assert.equal(await indicator.isVisible(), false);
+    await unlock(page);
+    await page.getByRole("button", { name: "Lookup fixture", exact: true }).click();
+    await indicator.getByText("Passkey in openWallet").waitFor();
+    await page.getByText("openWallet passkey", { exact: true }).click();
+    await activate(page, section.getByRole("button", { name: "Link passkey", exact: true }));
+    await section.getByRole("button", { name: "Continue in openWallet" }).waitFor();
+    unsafeResponse = true;
+    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+    await indicator.getByText("Passkey linked · OpenWallet unavailable").waitFor();
+    unsafeResponse = false;
+    assert.equal((await fixture({ fixture: "retire" })).status, "retired");
+    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+    await indicator.getByText("Linked passkey unavailable").waitFor();
+    assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
+    enrolled = false;
+    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+    await indicator.getByText("Passkey linked · OpenWallet unavailable").waitFor();
+    const beforeUnlink = calls.length;
+    await activate(page, section.getByRole("button", { name: "Unlink passkey" }));
+    await section.getByRole("button", { name: "Unlink passkey" }).waitFor({ state: "hidden" });
+    await activate(page, page.getByRole("button", { name: "Show password" }));
+    await page.getByText(password, { exact: true }).waitFor();
+    assert.equal(calls.length, beforeUnlink);
+    await assertReflow(page);
+  } finally {
+    process?.stdin.end();
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});

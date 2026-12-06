@@ -10,6 +10,8 @@ import { isPartnerOperation, partnerPolicy } from "./partner-integrations.ts";
 import type { PartnerIntegration } from "./partner-integrations.ts";
 import { referenceBinding, walletPreview, walletReference } from "./wallet-passkeys.ts";
 import type { WalletPreview } from "./wallet-passkeys.ts";
+import { accountBinding, createWalletLookup, lookupOrigin, lookupReferenceBinding, opaque } from "./wallet-lookup.ts";
+import type { WalletLookup } from "./wallet-lookup.ts";
 import { browserHandoffs } from "./browser-handoff.ts";
 import type { BrowserHandoffGrant } from "./browser-handoff.ts";
 import { eventSubscribers } from "./reporting-config.ts";
@@ -47,6 +49,7 @@ export interface VaultServerOptions {
   clock?: () => number;
   oidcFetch?: typeof fetch;
   walletPreview?: WalletPreview;
+  walletLookup?: WalletLookup;
 }
 
 interface Session {
@@ -225,6 +228,7 @@ export function createVaultServer(options: VaultServerOptions) {
   const url = new URL(options.origin);
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
   const clock = options.clock ?? Date.now;
+  const passkeyLookup = createWalletLookup(options.walletLookup, clock);
   const sessions = new Map<string, Session>();
   const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
     [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel),
@@ -388,7 +392,8 @@ export function createVaultServer(options: VaultServerOptions) {
     audit.item = item;
     if (request.method === "GET") {
       const { itemVersion, revision, sealed } = db.walletPasskeys.get(actor, vault, item);
-      return sendJson(response, 200, { itemVersion, revision, sealed, available: Boolean(options.walletPreview) });
+      return sendJson(response, 200, { itemVersion, revision, sealed, available: Boolean(options.walletPreview),
+        lookup: passkeyLookup.enabled(actor) });
     }
     const operation = request.method === "PUT" ? "link" : "use";
     const unlink = request.method === "DELETE";
@@ -408,9 +413,12 @@ export function createVaultServer(options: VaultServerOptions) {
     const reference = walletReference(body.reference);
     const binding = referenceBinding(reference);
     const sealed = operation === "link" ? envelope(body.sealed, 17, 1024) : null;
-    if (operation === "use" && state.binding !== binding) throw new Problem(403);
-
-    const status = await walletPreview(options.walletPreview, operation, actor, reference);
+    const linkedThroughLookup = operation === "use" && state.binding === lookupReferenceBinding(binding, itemVersion);
+    if (operation === "use" && state.binding !== binding && !linkedThroughLookup) throw new Problem(403);
+    const provider = linkedThroughLookup
+      ? passkeyLookup.enabled(actor) ? options.walletLookup?.use : undefined
+      : options.walletPreview;
+    const status = await walletPreview(provider, operation, actor, reference);
     requireCurrentAccess(access);
     requireTravelAccess(actor);
     db.walletPasskeys.match(actor, vault, item, itemVersion, revision);
@@ -418,6 +426,49 @@ export function createVaultServer(options: VaultServerOptions) {
     if (status === "approved" && sealed) db.walletPasskeys.set(actor, vault, item, itemVersion, revision, { binding, sealed });
     db.audit(actor, audit.requestId, audit.action, status === "unavailable" ? 503 : 200, item);
     return sendJson(response, 200, { status });
+  }
+
+  async function servePasskeyLookup(request: IncomingMessage, response: ServerResponse, access: AuthorizedSession,
+    vault: string, item: string) {
+    const { actor } = access.session;
+    if (request.method !== "POST") throw new Problem(400);
+    const body = await readWrite(request, access, ["operation", "itemVersion", "revision", "origin"], 3500,
+      ["binding", "reference", "sealed", "until", "proof"]);
+    const { operation, origin } = body;
+    if (!lookupOrigin(origin)) throw new Problem(400);
+    const itemVersion = keyGeneration(body.itemVersion);
+    const revision = body.revision === null ? null : uuid(body.revision);
+    const current = db.walletPasskeys.match(actor, vault, item, itemVersion, revision);
+    const context = [access.id, vault, item, itemVersion, revision, origin];
+    const binding = body.binding === undefined ? undefined : body.binding;
+    const reference = body.reference === undefined ? undefined : walletReference(body.reference);
+    if ((binding !== undefined && !opaque(binding)) || (reference && reference.origin !== origin)) throw new Problem(400);
+    const account = typeof binding === "string" ? accountBinding(origin, binding, itemVersion) : null;
+    const linked = reference ? lookupReferenceBinding(referenceBinding(reference), itemVersion) : null;
+    if (operation === "save") {
+      const digest = linked ?? account;
+      if ((binding && reference) || !digest || !passkeyLookup.enabled(actor) ||
+          !passkeyLookup.permitted(context, digest, body.until, body.proof)) throw new Problem(403);
+      const sealed = envelope(body.sealed, 17, 1024);
+      db.walletPasskeys.set(actor, vault, item, itemVersion, revision, { binding: digest, sealed });
+      return sendJson(response, 200, {});
+    }
+    if (operation !== "lookup" && operation !== "confirm" && operation !== "link") throw new Problem(400);
+    if (body.sealed !== undefined || body.until !== undefined || body.proof !== undefined) throw new Problem(400);
+    if ((account && account !== current.binding) ||
+        (linked && linked !== current.binding && (!reference || referenceBinding(reference) !== current.binding)) ||
+        (operation === "confirm" && (account || linked || current.sealed)) ||
+        (operation === "link" && (!account || linked))) throw new Problem(403);
+    const result = await passkeyLookup.request(access.session, actor, { operation, origin,
+      ...(typeof binding === "string" && { binding }), ...(reference && { reference: reference.credentialRef }) });
+    requireCurrentAccess(access);
+    requireTravelAccess(actor);
+    db.walletPasskeys.match(actor, vault, item, itemVersion, revision);
+    if (!passkeyLookup.enabled(actor)) return sendJson(response, 200, { status: "unavailable" });
+    const digest = result.binding ? accountBinding(origin, result.binding, itemVersion) : result.reference
+      ? lookupReferenceBinding(referenceBinding(walletReference({ provider: "openWallet", version: "openpass-wallet-preview-1",
+        credentialRef: result.reference, origin })), itemVersion) : null;
+    return sendJson(response, 200, { ...result, ...(digest && passkeyLookup.permit(context, digest)) });
   }
 
   async function serveItems(request: IncomingMessage, response: ServerResponse, path: string,
@@ -842,6 +893,8 @@ export function createVaultServer(options: VaultServerOptions) {
     }
     const wallet = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/wallet-passkey$/.exec(path);
     if (wallet) return serveWalletPasskey(request, response, access, audit, uuid(wallet[1]), uuid(wallet[2]));
+    const lookup = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/wallet-passkey\/lookup$/.exec(path);
+    if (lookup) return servePasskeyLookup(request, response, access, uuid(lookup[1]), uuid(lookup[2]));
     const archive = /^\/v1\/vault\/([^/]+)\/items\/([^/]+)\/archive$/.exec(path);
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;
