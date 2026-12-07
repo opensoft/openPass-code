@@ -116,20 +116,48 @@
           <button type="submit">Save vault passphrase</button>
         </form>
       </details>
-      <details id="kit-settings" hidden>
-        <summary>Emergency kit</summary>
-        <p id="kit-status"></p>
-        <p id="kit-help">Keep the downloaded kit somewhere you can reach without this vault. You will still need to sign in to the same account to recover.</p>
-        <form id="kit-form" aria-describedby="kit-help">
-          <label>Current vault passphrase<input id="kit-passphrase" type="password" maxlength="256" autocomplete="off" required></label>
-          <button type="submit">Prepare emergency kit</button>
-        </form>
-        <div id="kit-pending" class="actions" hidden>
-          <button id="kit-download" type="button">Download emergency kit</button>
-          <button id="kit-activate" type="button" disabled>Activate saved kit</button>
-          <button id="kit-cancel" type="button">Cancel kit setup</button>
+      <details class="kit-panel" id="kit-settings" hidden>
+        <summary><span>Emergency kit</span> <span class="kit-badge" id="kit-badge" aria-hidden="true"></span></summary>
+        <div class="kit-panel-content">
+          <p id="kit-status" role="status"></p>
+          <ol class="kit-steps" id="kit-steps" role="list" aria-label="Emergency kit setup">
+            <li id="kit-step-generate" aria-current="step">
+              <h3><span aria-hidden="true">1</span> Generate</h3>
+              <form id="kit-form">
+                <label>Current vault passphrase<input id="kit-passphrase" type="password" maxlength="256" autocomplete="off" required></label>
+                <button class="primary" type="submit">Generate emergency kit</button>
+              </form>
+              <p class="kit-generated" id="kit-generated" hidden><span aria-hidden="true">✓</span> <span>Kit generated</span></p>
+            </li>
+            <li id="kit-step-save">
+              <h3><span aria-hidden="true">2</span> Save safely</h3>
+              <div id="kit-save-options" hidden>
+                <p>Save the recovery code somewhere private you can reach without openPass.</p>
+                <div class="actions">
+                  <button id="kit-view" type="button" aria-controls="kit-code-panel" aria-expanded="false">View recovery code</button>
+                  <button id="kit-download" type="button">Download emergency kit</button>
+                </div>
+                <div class="kit-code-panel" id="kit-code-panel" hidden>
+                  <label>Recovery code<textarea id="kit-code" rows="2" readonly spellcheck="false" autocomplete="off"></textarea></label>
+                  <button id="kit-copy" type="button">Copy recovery code</button>
+                </div>
+              </div>
+              <p id="kit-saved-copy" hidden>Use the copy you saved. Start over if you need a new kit.</p>
+            </li>
+            <li id="kit-step-activate">
+              <h3><span aria-hidden="true">3</span> Activate</h3>
+              <div id="kit-activation" hidden>
+                <label class="kit-confirm"><input id="kit-confirm-saved" type="checkbox" disabled> <span>I saved this kit where I can reach it without openPass.</span></label>
+                <button class="primary" id="kit-activate" type="button" disabled>Activate saved kit</button>
+              </div>
+            </li>
+          </ol>
+          <div class="actions kit-management">
+            <button id="kit-cancel" type="button" hidden>Start over</button>
+            <button id="kit-replace" type="button" hidden>Replace kit</button>
+            <button id="kit-retire" type="button" hidden>Retire active kit</button>
+          </div>
         </div>
-        <button id="kit-retire" type="button" hidden>Retire active kit</button>
       </details>
       <p id="checkout-context" tabindex="-1" hidden></p>
       <div class="actions" id="login-actions" hidden>

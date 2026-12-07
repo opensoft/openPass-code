@@ -69,13 +69,14 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
       await saved.waitFor();
       await page.getByText("Emergency kit", { exact: true }).click();
       await page.locator("#kit-passphrase").fill(passphrase);
-      await page.getByRole("button", { name: "Prepare emergency kit" }).click();
+      await page.getByRole("button", { name: "Generate emergency kit" }).click();
       const downloading = page.waitForEvent("download");
       await page.getByRole("button", { name: "Download emergency kit" }).click();
       const kit = await downloading;
       const text = await readFile(await kit.path(), "utf8");
       const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
       assert.ok(code);
+      await page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }).check();
       await page.getByRole("button", { name: "Activate saved kit" }).click();
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
 

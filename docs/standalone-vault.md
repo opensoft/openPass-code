@@ -149,11 +149,12 @@ Editing an item keeps its file unless you choose a replacement or remove the fil
 ## Set up and use an emergency kit
 
 1. Sign in, unlock your personal vault, and open **Emergency kit**.
-2. Enter the current vault passphrase, select **Prepare emergency kit**, then **Download emergency kit**.
-3. Save the kit somewhere you can reach without this vault and select **Activate saved kit**. Keep the file private. It contains the recovery code, the vault site, and instructions.
-4. To recover from another browser, go to the vault site and sign in to the same account. Open **Forgot your vault passphrase?**, enter the recovery code from the kit, and enter and confirm a new vault passphrase. Select **Recover vault**, then unlock with the new passphrase and prepare a fresh kit.
+2. Enter your current vault passphrase and select **Generate emergency kit**.
+3. Under **Save safely**, select **View recovery code** and copy it, or select **Download emergency kit**. Save the code or file somewhere private you can reach without openPass. If you switch apps to save it and the vault locks, unlock to resume activation.
+4. Check **I saved this kit where I can reach it without openPass**, then select **Activate saved kit**.
+5. To recover from another browser, go to the vault site and sign in to the same account. Open **Forgot your vault passphrase?**, enter the recovery code from the kit, and enter and confirm a new vault passphrase. Select **Recover vault**, then unlock with the new passphrase and generate a fresh kit.
 
-There is one active kit per vault. Activating a replacement or selecting **Retire active kit** makes the previous file unusable for future service recovery. The browser creates and uses the recovery code locally. The service stores an encrypted capsule and a public verifier. The downloaded code and the provider sign-in are both needed for recovery.
+There is one active kit per vault. Activating a replacement or selecting **Retire active kit** makes the previous file unusable for future service recovery. The browser creates and uses the recovery code locally. The service stores an encrypted capsule and a public verifier. The saved recovery code and the provider sign-in are both needed for recovery.
 
 Recovery keeps the original encrypted items and history. It consumes the kit, revokes existing trusted offline browser enrollments, and closes other openPass sessions for this account in the running standalone service. The configured identity provider still controls its own sessions and account recovery. Previously copied ciphertext and disconnected profiles can retain their older wraps and local access windows. Full data-key replacement is a separate feature.
 
