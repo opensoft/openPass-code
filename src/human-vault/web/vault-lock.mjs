@@ -1,43 +1,56 @@
-
 const idleMs = 5 * 60 * 1000;
+const backgroundGraceMs = 60_000;
 const activityEvents = ["pointerdown", "keydown", "input", "click"];
 
-export function createVaultAutoLock(onLock) {
+const now = () => ({ wall: Date.now(), elapsed: performance.now() });
+function elapsedSince(checkpoint) {
+  const wall = Date.now() - checkpoint.wall;
+  return wall < 0 ? Infinity : Math.max(wall, performance.now() - checkpoint.elapsed);
+}
+
+export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false) {
   let checkpoint;
+  let background;
   let timer;
 
   function stop() {
     checkpoint = undefined;
+    background = undefined;
     clearTimeout(timer);
   }
 
-  function check() {
-    if (!checkpoint) return true;
-    const wall = Date.now() - checkpoint.wall;
-    const elapsed = performance.now() - checkpoint.elapsed;
-    if (wall >= 0 && Math.max(wall, elapsed) < idleMs) return true;
+  function lock(reason) {
     stop();
-    onLock("idle");
+    onLock(reason);
     return false;
   }
 
-  function start() {
-    checkpoint = { wall: Date.now(), elapsed: performance.now() };
-    clearTimeout(timer);
-    timer = setTimeout(checkDeadline, idleMs);
+  function check() {
+    if (background && elapsedSince(background) >= backgroundGraceMs) return lock("background");
+    if (checkpoint && elapsedSince(checkpoint) >= idleMs) return lock("idle");
+    return true;
   }
 
-  function checkDeadline() {
-    if (!checkpoint || !check()) return;
-    const elapsed = Math.max(Date.now() - checkpoint.wall, performance.now() - checkpoint.elapsed);
-    timer = setTimeout(checkDeadline, Math.max(1, idleMs - elapsed));
+  function scheduleDeadline() {
+    clearTimeout(timer);
+    if (!checkpoint && !background) return;
+    const idleRemaining = checkpoint ? idleMs - elapsedSince(checkpoint) : Infinity;
+    const backgroundRemaining = background ? backgroundGraceMs - elapsedSince(background) : Infinity;
+    timer = setTimeout(() => {
+      if (check()) scheduleDeadline();
+    }, Math.max(1, Math.min(idleRemaining, backgroundRemaining)));
+  }
+
+  function start() {
+    checkpoint = now();
+    scheduleDeadline();
   }
 
   function interacted(event) {
-
-    if (!event.isTrusted || !checkpoint) return;
-    if (check()) start();
-    else {
+    if (!event.isTrusted || (!checkpoint && !background)) return;
+    if (check()) {
+      if (checkpoint) start();
+    } else {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -48,10 +61,15 @@ export function createVaultAutoLock(onLock) {
     const installedOnTouchDevice = navigator.standalone === true ||
       (window.matchMedia("(display-mode: standalone)").matches && window.matchMedia("(pointer: coarse)").matches);
     if (document.hidden && installedOnTouchDevice) {
-      stop();
-      onLock("background");
-    } else {
-      check();
+      if (mayDelayBackgroundLock()) {
+        if (!background) background = now();
+        if (check()) scheduleDeadline();
+      } else {
+        lock("background");
+      }
+    } else if (check() && background) {
+      background = undefined;
+      scheduleDeadline();
     }
   });
   window.addEventListener("focus", check);
