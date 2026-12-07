@@ -1110,6 +1110,7 @@ byId("kit-confirm-saved").onchange = renderKitWizard;
 byId("kit-cancel").onclick = () => {
   if (busy) return;
   replacingKit = false;
+  byId("kit-form").reset();
   discardPendingKit();
   byId(hasRecoveryKit(vault) ? "kit-replace" : "kit-passphrase").focus();
 };

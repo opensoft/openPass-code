@@ -178,6 +178,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
       const savedCopy = page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." });
       await page.getByText("Emergency kit", { exact: true }).tap();
       await generateKit();
+      await page.getByRole("list", { name: "Emergency kit setup" }).waitFor();
       assert.equal(await activateKit.isEnabled(), false);
       assert.equal(await savedCopy.isEnabled(), false);
 
@@ -217,6 +218,18 @@ test("the standalone mobile web vault has install assets and protects the vault 
       await activateKit.tap();
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
       assert.equal(await storedKit(), null);
+
+      const replaceKit = page.getByRole("button", { name: "Replace kit" });
+      const kitPassphrase = page.locator("#kit-passphrase");
+      const startOver = page.getByRole("button", { name: "Start over" });
+      await replaceKit.tap();
+      await kitPassphrase.fill(passphrase);
+      await startOver.tap();
+      assert.equal(await kitPassphrase.isVisible(), false);
+      assert.equal(await kitPassphrase.inputValue(), "");
+      await replaceKit.tap();
+      assert.equal(await kitPassphrase.inputValue(), "");
+      await startOver.tap();
 
       const { page: replacement } = await openMobile("replacement");
       await replacement.getByRole("link", { name: "Sign in", exact: true }).tap();
