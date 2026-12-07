@@ -1,7 +1,7 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
-  prepareVaultRecovery } from "./crypto.mjs";
+  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
@@ -37,6 +37,8 @@ let extensionUnlock;
 let stopTotp;
 let checkout;
 let pendingKit;
+const savedKitActivationKey = "openpass-saved-kit-activation";
+const savedKitActivationMs = 10 * 60_000;
 let travel;
 let travelClosed = false;
 let travelPoll;
@@ -47,6 +49,11 @@ const autoLock = createVaultAutoLock(reason => {
   } else {
     lockWithMessage("Vault locked after inactivity.");
   }
+}, () => {
+  if (busy) return false;
+  if (key) return !editing && !byId("item-form").hidden;
+  const recovery = byId("passphrase-help");
+  return Boolean(csrf && recovery.open && !recovery.hidden);
 });
 const recoveryControls = createRecoveryControls({ api, run, status, currentVault: () => vault });
 const travelControls = createTravelControls({ api, run, status, apply: acceptTravelChange });
@@ -169,6 +176,7 @@ function lock() {
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
+  discardPendingKit();
   clearTimeout(expirationTimer);
   clearInterval(travelPoll);
   travelRead++;
@@ -215,6 +223,7 @@ for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockErr
 
 function closeForTravel() {
   if (travelClosed && !vault && !key) return;
+  discardPendingKit();
   travelClosed = true;
   vault = undefined;
   recoveryControls.clear();
@@ -867,6 +876,7 @@ byId("unlock-form").onsubmit = run(async active => {
   extensionUnlock = crypto.randomUUID();
   announceExtensionState();
   byId(checkout ? "checkout-context" : "search").focus();
+  await resumeKitActivation(active);
 }, "Could not open the vault. Try again.");
 
 
@@ -945,7 +955,39 @@ async function publishVaultRotation(active, id, replacement) {
 function clearPendingKit() {
   pendingKit = undefined;
   byId("kit-pending").hidden = true;
+  byId("kit-download").hidden = false;
   byId("kit-activate").disabled = true;
+}
+
+function discardPendingKit() {
+  clearPendingKit();
+  try {
+    sessionStorage.removeItem(savedKitActivationKey);
+  } catch {
+    // A browser can disable session storage.
+  }
+}
+
+async function resumeKitActivation(active) {
+  try {
+    const saved = sessionStorage.getItem(savedKitActivationKey);
+    if (!saved) return;
+    const { request, expires } = await openSavedKitActivation(key, vault, JSON.parse(saved));
+    if (!active()) return;
+    if (!(Date.now() < expires)) {
+      discardPendingKit();
+      return;
+    }
+    pendingKit = { request, expires };
+    byId("kit-settings").open = true;
+    byId("kit-pending").hidden = false;
+    byId("kit-download").hidden = true;
+    byId("kit-activate").disabled = false;
+    byId("kit-activate").focus();
+    status("Activate the emergency kit you saved.");
+  } catch {
+    if (active()) discardPendingKit();
+  }
 }
 
 function renderKitSettings() {
@@ -957,7 +999,7 @@ function renderKitSettings() {
 
 byId("kit-form").onsubmit = run(async active => {
   if (!key || !vault?.key.rotation) return;
-  clearPendingKit();
+  discardPendingKit();
   const passphrase = byId("kit-passphrase").value;
   byId("kit-form").reset();
   const id = vault.id;
@@ -970,7 +1012,10 @@ byId("kit-form").onsubmit = run(async active => {
   try {
     const prepared = await prepareRecoveryKit(id, latest.key, passphrase);
     if (!active()) return;
-    pendingKit = prepared;
+    const expires = Date.now() + savedKitActivationMs;
+    const sealed = await sealSavedKitActivation(key, prepared.request, expires);
+    if (!active()) return;
+    pendingKit = { ...prepared, expires, sealed };
     byId("kit-pending").hidden = false;
     byId("kit-download").focus();
     status("Download and save the kit before you activate it.");
@@ -980,7 +1025,12 @@ byId("kit-form").onsubmit = run(async active => {
 }, "Could not prepare an emergency kit.");
 
 byId("kit-download").onclick = () => {
-  if (!pendingKit || busy) return;
+  if (!pendingKit?.code || busy) return;
+  try {
+    sessionStorage.setItem(savedKitActivationKey, JSON.stringify(pendingKit.sealed));
+  } catch {
+    // The downloaded kit can still be activated before leaving this page.
+  }
   const instructions = [
     "openPass Emergency Kit", "Vault site: " + location.origin, "Vault ID: " + vault.id,
     "Recovery code: " + pendingKit.code, "",
@@ -988,15 +1038,15 @@ byId("kit-download").onclick = () => {
     "Sign in to the same openPass account, choose Forgot your vault passphrase, and enter the recovery code.",
     "Recovery uses this kit once. Activate a new kit after you regain access.", "",
   ];
-  downloadFile(instructions.join("\n"), "text/plain;charset=utf-8", "openpass-emergency-kit.txt");
   byId("kit-activate").disabled = false;
   byId("kit-activate").focus();
   status("Save the kit somewhere safe. Activate it when the saved file is available to you.");
+  downloadFile(instructions.join("\n"), "text/plain;charset=utf-8", "openpass-emergency-kit.txt");
 };
 
 byId("kit-cancel").onclick = () => {
   if (busy) return;
-  clearPendingKit();
+  discardPendingKit();
   byId("kit-passphrase").focus();
   status("Kit setup canceled.");
 };
@@ -1012,15 +1062,20 @@ async function saveRecoveryKit(active, request, message) {
 }
 
 byId("kit-activate").onclick = run(async active => {
-  if (!pendingKit || byId("kit-activate").disabled) return;
-  const { request } = pendingKit;
-  clearPendingKit();
+  if (!key || !pendingKit || byId("kit-activate").disabled) return;
+  const { request, expires } = pendingKit;
+  if (!(Date.now() < expires)) {
+    discardPendingKit();
+    status("Kit setup expired. Prepare a new emergency kit.");
+    return;
+  }
   await saveRecoveryKit(active, request, "Emergency kit active. Keep the saved file somewhere safe.");
+  discardPendingKit();
 }, "Could not confirm kit activation. Lock and unlock to check which kit is active.");
 
 byId("kit-retire").onclick = run(async active => {
   if (!key || !hasRecoveryKit(vault) || !confirm("Retire this emergency kit? Its code will stop working.")) return;
-  clearPendingKit();
+  discardPendingKit();
   const request = await prepareRecoveryKitRetirement(vault.id, vault.key, key);
   if (active()) await saveRecoveryKit(active, request, "Emergency kit retired.");
 }, "Could not retire the kit. Lock and unlock to check its status.");

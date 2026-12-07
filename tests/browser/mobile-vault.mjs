@@ -11,13 +11,30 @@ import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
+async function setBackground(page, hidden) {
+  await page.evaluate(hidden => {
+    if (hidden) Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    else delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}
+
 async function simulateBackground(page) {
+  await setBackground(page, true);
+  await setBackground(page, false);
+}
+
+// Headless Chromium supplies touch input but cannot install the mobile app.
+async function useInstalledDisplayMode(page) {
   await page.evaluate(() => {
-    Object.defineProperty(document, "hidden", { configurable: true, value: true });
-    document.dispatchEvent(new Event("visibilitychange"));
-    delete document.hidden;
-    document.dispatchEvent(new Event("visibilitychange"));
+    const matchMedia = window.matchMedia.bind(window);
+    window.matchMedia = query => {
+      const queryResult = matchMedia(query);
+      if (query === "(display-mode: standalone)") Object.defineProperty(queryResult, "matches", { value: true });
+      return queryResult;
+    };
   });
+  assert.equal(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), true);
 }
 
 async function unlock(page, passphrase) {
@@ -32,6 +49,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
     const origin = "https://127.0.0.1:" + port;
     const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
     testCase.after(issuer.close);
+    issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900 });
     const vault = createVaultServer({
       origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
       accounts: [{ subject: keys.ids.operatorSubject, tenant: "mobile" }],
@@ -114,22 +132,42 @@ test("the standalone mobile web vault has install assets and protects the vault 
 
       await simulateBackground(page);
       assert.equal(await saved.isVisible(), true, "ordinary browser tab should retain its existing idle lock policy");
-      // Headless Chromium supplies touch input but exposes no mobile OS installation UI.
-      await page.evaluate(() => {
-        const matchMedia = window.matchMedia.bind(window);
-        window.matchMedia = query => {
-          const queryResult = matchMedia(query);
-          if (query === "(display-mode: standalone)") Object.defineProperty(queryResult, "matches", { value: true });
-          return queryResult;
-        };
-      });
-      assert.equal(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), true);
+      await useInstalledDisplayMode(page);
       await simulateBackground(page);
       assert.equal(await saved.isVisible(), false);
       assert.equal(await page.locator("#protected-fields dd").count(), 0);
       await page.getByText("Vault locked in the background.", { exact: true }).waitFor();
       await unlock(page, passphrase);
       await saved.waitFor();
+
+      await page.clock.install();
+      await page.getByRole("button", { name: "New item", exact: true }).tap();
+      await page.locator("#title").fill("Draft after app switch");
+      await setBackground(page, true);
+      await page.clock.fastForward(30_000);
+      await setBackground(page, false);
+      assert.equal(await page.locator("#title").inputValue(), "Draft after app switch");
+      await page.locator("#item-field-password").fill(randomBytes(24).toString("base64url"));
+      await page.getByRole("button", { name: "Save item", exact: true }).tap();
+      await page.getByRole("button", { name: "Draft after app switch", exact: true }).waitFor();
+
+      await page.getByRole("button", { name: "New item", exact: true }).tap();
+      await page.locator("#title").fill("Expired draft");
+      await setBackground(page, true);
+      await page.clock.setSystemTime(await page.evaluate(() => Date.now() + 60_000));
+      await setBackground(page, false);
+      await page.getByText("Vault locked in the background.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#title").inputValue(), "");
+      await unlock(page, passphrase);
+      await saved.waitFor();
+
+      await page.getByRole("button", { name: "New item", exact: true }).tap();
+      await page.clock.fastForward(280_000);
+      await setBackground(page, true);
+      await page.clock.fastForward(20_001);
+      await setBackground(page, false);
+      await page.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
+      await unlock(page, passphrase);
 
       await page.getByText("Emergency kit", { exact: true }).tap();
       await page.locator("#kit-passphrase").fill(passphrase);
@@ -140,16 +178,51 @@ test("the standalone mobile web vault has install assets and protects the vault 
       const text = await readFile(await kit.path(), "utf8");
       const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
       assert.ok(code);
+      const storedKit = () => page.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation"));
+      const savedActivation = await storedKit();
+      assert.deepEqual(Object.keys(JSON.parse(savedActivation)).sort(), ["data", "iv"]);
+      assert.equal(savedActivation.includes(code), false);
+
+      await simulateBackground(page);
+      await page.getByText("Vault locked in the background.", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Activate saved kit" }).isVisible(), false);
+      await page.reload();
+      assert.equal(await storedKit(), savedActivation);
+      await unlock(page, passphrase);
+      await page.getByText("Activate the emergency kit you saved.", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Download emergency kit" }).isVisible(), false);
       await page.getByRole("button", { name: "Activate saved kit" }).tap();
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
+      assert.equal(await storedKit(), null);
 
       const { page: replacement } = await openMobile("replacement");
       await replacement.getByRole("link", { name: "Sign in", exact: true }).tap();
-      await replacement.getByText("Forgot your vault passphrase?", { exact: true }).tap();
+      const forgot = replacement.getByText("Forgot your vault passphrase?", { exact: true });
+      await forgot.tap();
+      await useInstalledDisplayMode(replacement);
+      await replacement.clock.install();
       const next = randomBytes(24).toString("base64url");
-      await replacement.locator("#recovery-code").fill(code);
-      await replacement.locator("#recovery-next").fill(next);
-      await replacement.locator("#recovery-confirmation").fill(next);
+      const fields = ["#recovery-code", "#recovery-next", "#recovery-confirmation"];
+      const values = [code, next, next];
+      for (const [i, field] of fields.entries()) await replacement.locator(field).fill(values[i]);
+
+      await setBackground(replacement, true);
+      await replacement.clock.fastForward(59_000);
+      await setBackground(replacement, false);
+      assert.equal(await replacement.locator("#locked").isVisible(), true);
+      assert.equal(await replacement.locator("#unlocked").isVisible(), false);
+      for (const [i, field] of fields.entries()) {
+        assert.equal(await replacement.locator(field).inputValue(), values[i]);
+      }
+
+      await setBackground(replacement, true);
+      await replacement.clock.setSystemTime(await replacement.evaluate(() => Date.now() + 60_000));
+      await setBackground(replacement, false);
+      assert.equal(await replacement.locator("#passphrase-help").evaluate(details => details.open), false);
+      for (const field of fields) assert.equal(await replacement.locator(field).inputValue(), "");
+
+      await forgot.tap();
+      for (const [i, field] of fields.entries()) await replacement.locator(field).fill(values[i]);
       await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
       await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
       await unlock(replacement, next);

@@ -162,6 +162,15 @@ export async function prepareRecoveryKit(id, stored, passphrase) {
   }
 }
 
+export function sealSavedKitActivation(key, request, expires) {
+  return seal(key, { request, expires },
+    associatedData(request.vault, request.expectedGeneration, "saved-kit-activation"));
+}
+
+export function openSavedKitActivation(key, vault, sealed) {
+  return unseal(key, sealed, associatedData(vault.id, vault.key.rotation.generation, "saved-kit-activation"));
+}
+
 export async function prepareRecoveryKitRetirement(id, { rotation }, key) {
   const signer = await openRotationSigner(key, id, rotation);
   const signature = await signVaultPayload(signer, ["openpass-vault-recovery-retire-v1", id, rotation.generation]);
