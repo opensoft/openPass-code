@@ -200,7 +200,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
       assert.equal(await activateKit.isEnabled(), false);
       const storedKit = () => page.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation"));
       const savedActivation = await storedKit();
-      assert.deepEqual(Object.keys(JSON.parse(savedActivation)).sort(), ["data", "iv"]);
+      assert.deepEqual(new Set(Object.keys(JSON.parse(savedActivation))), new Set(["data", "iv"]));
       assert.equal(savedActivation.includes(code), false);
 
       await simulateBackground(page);
@@ -225,27 +225,31 @@ test("the standalone mobile web vault has install assets and protects the vault 
       await useInstalledDisplayMode(replacement);
       await replacement.clock.install();
       const next = randomBytes(24).toString("base64url");
-      const fields = ["#recovery-code", "#recovery-next", "#recovery-confirmation"];
+      const fields = ["#recovery-code", "#recovery-next", "#recovery-confirmation"].map(field => replacement.locator(field));
       const values = [code, next, next];
-      for (const [i, field] of fields.entries()) await replacement.locator(field).fill(values[i]);
+      const fillRecoveryFields = async () => {
+        await fields[0].fill(code);
+        await fields[1].fill(next);
+        await fields[2].fill(next);
+      };
+      const readRecoveryFields = () => Promise.all(fields.map(field => field.inputValue()));
+      await fillRecoveryFields();
 
       await setBackground(replacement, true);
       await replacement.clock.fastForward(59_000);
       await setBackground(replacement, false);
       assert.equal(await replacement.locator("#locked").isVisible(), true);
       assert.equal(await replacement.locator("#unlocked").isVisible(), false);
-      for (const [i, field] of fields.entries()) {
-        assert.equal(await replacement.locator(field).inputValue(), values[i]);
-      }
+      assert.deepEqual(await readRecoveryFields(), values);
 
       await setBackground(replacement, true);
       await replacement.clock.setSystemTime(await replacement.evaluate(() => Date.now() + 60_000));
       await setBackground(replacement, false);
       assert.equal(await replacement.locator("#passphrase-help").evaluate(details => details.open), false);
-      for (const field of fields) assert.equal(await replacement.locator(field).inputValue(), "");
+      assert.deepEqual(await readRecoveryFields(), ["", "", ""]);
 
       await forgot.tap();
-      for (const [i, field] of fields.entries()) await replacement.locator(field).fill(values[i]);
+      await fillRecoveryFields();
       await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
       await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
       await unlock(replacement, next);

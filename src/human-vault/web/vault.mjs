@@ -1015,7 +1015,7 @@ async function resumeKitActivation(active) {
     if (!saved) return;
     const { request, expires } = await openSavedKitActivation(key, vault, JSON.parse(saved));
     if (!active()) return;
-    if (!(Date.now() < expires)) {
+    if (!Number.isFinite(expires) || Date.now() >= expires) {
       discardPendingKit();
       return;
     }
@@ -1134,7 +1134,7 @@ async function saveRecoveryKit(active, request, message) {
 byId("kit-activate").onclick = run(async active => {
   if (!key || !pendingKit?.accessed || !byId("kit-confirm-saved").checked) return;
   const { request, expires } = pendingKit;
-  if (!(Date.now() < expires)) {
+  if (!Number.isFinite(expires) || Date.now() >= expires) {
     discardPendingKit();
     status("Kit setup expired. Generate a new emergency kit.");
     return;
