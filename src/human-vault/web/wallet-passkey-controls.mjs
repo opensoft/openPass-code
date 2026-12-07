@@ -145,13 +145,14 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       const eligible = saved.lookup && origin && (!saved.sealed || matchesItem) && !link.legacy;
       display(link, eligible ? undefined : "unavailable");
       if (!eligible) return;
+      const started = performance.now();
       const res = await lookupRequest(link, "lookup", {
         ...(link.binding && { binding: link.binding }), ...(link.reference && { reference: link.reference }),
       });
       if (!active() || !valid(entry, request)) return;
-      const duration = res.expiresAt - Date.now();
+      const duration = res.expiresInMs - (performance.now() - started);
       if (["available", "no-match", "reference-unavailable"].includes(res.status) &&
-          (!Number.isFinite(duration) || duration <= 0 || duration > 60_000)) return display(link, "unavailable");
+          (!Number.isSafeInteger(res.expiresInMs) || res.expiresInMs > 60_000 || duration <= 0)) return display(link, "unavailable");
       display(link, res.status);
       if (duration > 0) expiry = setTimeout(() => {
         if (valid(entry, request)) display(link, "unavailable");

@@ -2532,12 +2532,16 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       if (query.operation === "confirm") return { ...envelope, status: "confirmed", binding };
       if (query.operation === "link") return { ...envelope, status: "approved", reference };
       if (!(query.binding || query.reference)) return { ...envelope, status: "selection-required" };
-      return { ...envelope, status: retired ? "reference-unavailable" : "available", expiresAt: Date.now() + 50_000 };
+      return { ...envelope, status: retired ? "reference-unavailable" : "available", expiresAt: Date.now() + 55_000 };
     }
     process.stdin.write(JSON.stringify(query) + "\n");
     const next = await lines.next();
     assert.equal(next.done, false, "The openWallet conformance provider exited early");
-    return JSON.parse(next.value);
+    const result = JSON.parse(next.value);
+    // Leave margin between the fixture and server clocks while keeping
+    // the response more than 60 seconds ahead of the simulated browser.
+    if (typeof result.expiresAt === "number") result.expiresAt = Math.min(result.expiresAt, Date.now() + 55_000);
+    return result;
   }
   try {
     const { OPENWALLET_FIXTURE_PYTHON, OPENWALLET_FIXTURE_ROOT } = globalThis.process.env;
@@ -2575,6 +2579,11 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
+    await context.addInitScript(() => {
+      // Android and the lookup server can disagree about wall-clock time.
+      const wallClock = Date.now;
+      Date.now = () => wallClock() - 10_000;
+    });
     const page = await context.newPage();
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));

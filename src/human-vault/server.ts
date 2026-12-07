@@ -470,7 +470,14 @@ export function createVaultServer(options: VaultServerOptions) {
     const digest = result.binding ? accountBinding(origin, result.binding, itemVersion) : result.reference
       ? lookupReferenceBinding(referenceBinding(walletReference({ provider: "openWallet", version: "openpass-wallet-preview-1",
         credentialRef: result.reference, origin })), itemVersion) : null;
-    return sendJson(response, 200, { ...result, ...(digest && passkeyLookup.permit(context, digest)) });
+    const { expiresAt, ...answer } = result;
+    if (expiresAt !== undefined) {
+      // Validate absolute expiry on the server. The browser only needs the remaining interval.
+      const expiresInMs = expiresAt - clock();
+      return sendJson(response, 200, expiresInMs > 0 && Number.isSafeInteger(expiresInMs) && expiresInMs <= 60_000
+        ? { ...answer, expiresInMs } : { status: "unavailable" });
+    }
+    return sendJson(response, 200, { ...answer, ...(digest && passkeyLookup.permit(context, digest)) });
   }
 
   async function serveItems(request: IncomingMessage, response: ServerResponse, path: string,
