@@ -55,4 +55,28 @@ textarea { resize: vertical; }
 #load-edit-fields, #show { margin-bottom: .8rem; }
 @media (max-width: 38rem) { .workspace { grid-template-columns: 1fr; } }
 
+.kit-panel { max-width: 44rem; margin: 1rem 0; border: 1px solid #b9d2c6; border-radius: .85rem; background: #fff; }
+.kit-panel > summary { padding: .85rem 1rem; color: #183e3a; font-weight: 700; }
+.kit-panel[open] > summary { border-bottom: 1px solid #dceae2; background: #f2f8f4; border-radius: .8rem .8rem 0 0; }
+.kit-badge { float: right; padding: .16rem .55rem; border-radius: 1rem; background: #ecf2ef; color: #34514a; font-size: .8rem; font-weight: 600; }
+.kit-badge[data-active="true"] { background: #dcefe3; color: #205540; }
+.kit-panel-content { padding: 1rem; }
+.kit-panel-content > p { margin: 0 0 .65rem; }
+.kit-steps { display: grid; gap: .35rem; margin: 0; padding: 0; list-style: none; }
+.kit-steps > li { min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; }
+.kit-steps > [aria-current="step"] { background: #f2f8f4; border-color: #c4dcd0; }
+.kit-steps h3 { display: flex; align-items: center; gap: .6rem; margin: 0; color: #183e3a; font-size: 1rem; }
+.kit-steps h3 span { display: grid; place-items: center; width: 1.7rem; height: 1.7rem; border-radius: 50%; background: #e8f0ec; color: #34514a; }
+.kit-steps [aria-current="step"] h3 span { background: #18574d; color: #fff; }
+.kit-steps form, #kit-activation { margin-top: .8rem; }
+.kit-steps form label { max-width: 25rem; }
+.kit-generated { margin: .45rem 0 0; color: #205540; font-weight: 600; }
+.kit-code-panel { margin-top: .8rem; padding: .75rem; border: 1px solid #c4dcd0; border-radius: .5rem; background: #fff; }
+.kit-code-panel textarea { overflow-wrap: anywhere; resize: none; font-family: ui-monospace, monospace; }
+.kit-confirm { display: flex; align-items: flex-start; gap: .65rem; min-height: 44px; }
+.kit-confirm input { width: 1.2rem; height: 1.2rem; min-height: auto; margin: .18rem 0 0; flex: none; accent-color: #18574d; }
+.kit-confirm:has(:disabled) { color: #536b64; }
+.kit-panel button:disabled { background: #e9f0ed; border-color: #cadad3; color: #546b64; cursor: default; }
+.kit-management:has(button:not([hidden])) { margin-top: .75rem; }
+
 #handoffs { overflow-wrap: anywhere; }

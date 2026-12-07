@@ -37,6 +37,7 @@ let extensionUnlock;
 let stopTotp;
 let checkout;
 let pendingKit;
+let replacingKit = false;
 const savedKitActivationKey = "openpass-saved-kit-activation";
 const savedKitActivationMs = 10 * 60_000;
 let travel;
@@ -157,6 +158,7 @@ function lock() {
   byId("vault-key-settings").open = false;
   byId("rotation-form").reset();
   byId("kit-settings").open = false;
+  replacingKit = false;
   byId("kit-form").reset();
   byId("recovery-form").reset();
   clearPendingKit();
@@ -952,11 +954,40 @@ async function publishVaultRotation(active, id, replacement) {
   }
 }
 
+function renderKitWizard() {
+  const available = Boolean(pendingKit);
+  const haveCode = Boolean(pendingKit?.code);
+  const accessed = Boolean(pendingKit?.accessed);
+  const enrolled = hasRecoveryKit(vault);
+  const confirmation = byId("kit-confirm-saved");
+  const step = accessed ? "activate" : available ? "save" : "generate";
+
+  for (const name of ["generate", "save", "activate"]) {
+    const heading = byId("kit-step-" + name);
+    if (name === step) heading.setAttribute("aria-current", "step");
+    else heading.removeAttribute("aria-current");
+  }
+  byId("kit-steps").hidden = enrolled && !replacingKit && !available;
+  byId("kit-form").hidden = available;
+  byId("kit-generated").hidden = !available;
+  byId("kit-save-options").hidden = !haveCode;
+  byId("kit-saved-copy").hidden = !available || haveCode;
+  byId("kit-activation").hidden = !available;
+  confirmation.disabled = !accessed;
+  byId("kit-activate").disabled = !accessed || !confirmation.checked;
+  byId("kit-cancel").hidden = !available && !replacingKit;
+  byId("kit-replace").hidden = !enrolled || available || replacingKit;
+  byId("kit-retire").hidden = !enrolled || available || replacingKit;
+}
+
 function clearPendingKit() {
   pendingKit = undefined;
-  byId("kit-pending").hidden = true;
-  byId("kit-download").hidden = false;
-  byId("kit-activate").disabled = true;
+  byId("kit-confirm-saved").checked = false;
+  byId("kit-code").value = "";
+  byId("kit-code-panel").hidden = true;
+  byId("kit-view").setAttribute("aria-expanded", "false");
+  byId("kit-view").textContent = "View recovery code";
+  renderKitWizard();
 }
 
 function discardPendingKit() {
@@ -966,6 +997,16 @@ function discardPendingKit() {
   } catch {
     // A browser can disable session storage.
   }
+}
+
+function recordKitAccess() {
+  pendingKit.accessed = true;
+  try {
+    sessionStorage.setItem(savedKitActivationKey, JSON.stringify(pendingKit.sealed));
+  } catch {
+    // The kit can still be activated before leaving this page.
+  }
+  renderKitWizard();
 }
 
 async function resumeKitActivation(active) {
@@ -978,13 +1019,11 @@ async function resumeKitActivation(active) {
       discardPendingKit();
       return;
     }
-    pendingKit = { request, expires };
+    pendingKit = { request, expires, accessed: true };
     byId("kit-settings").open = true;
-    byId("kit-pending").hidden = false;
-    byId("kit-download").hidden = true;
-    byId("kit-activate").disabled = false;
-    byId("kit-activate").focus();
-    status("Activate the emergency kit you saved.");
+    renderKitWizard();
+    byId("kit-confirm-saved").focus();
+    status("Confirm you saved the emergency kit to activate it.");
   } catch {
     if (active()) discardPendingKit();
   }
@@ -993,8 +1032,10 @@ async function resumeKitActivation(active) {
 function renderKitSettings() {
   const enrolled = hasRecoveryKit(vault);
   byId("kit-settings").hidden = !vault?.key.rotation;
-  byId("kit-retire").hidden = !enrolled;
-  byId("kit-status").textContent = enrolled ? "An emergency kit is active." : "No emergency kit is active.";
+  byId("kit-badge").dataset.active = String(enrolled);
+  byId("kit-badge").textContent = enrolled ? "Active" : "Not set up";
+  byId("kit-status").textContent = enrolled ? "An emergency kit is active." : "Set up recovery in case you forget your vault passphrase.";
+  renderKitWizard();
 }
 
 byId("kit-form").onsubmit = run(async active => {
@@ -1016,21 +1057,42 @@ byId("kit-form").onsubmit = run(async active => {
     const sealed = await sealSavedKitActivation(key, prepared.request, expires);
     if (!active()) return;
     pendingKit = { ...prepared, expires, sealed };
-    byId("kit-pending").hidden = false;
-    byId("kit-download").focus();
-    status("Download and save the kit before you activate it.");
+    renderKitWizard();
+    byId("kit-view").focus();
   } catch {
-    if (active()) showUnlockError("kit-passphrase", "Could not verify the vault passphrase to prepare the emergency kit.");
+    if (active()) showUnlockError("kit-passphrase", "Could not verify the vault passphrase to generate the emergency kit.");
   }
-}, "Could not prepare an emergency kit.");
+}, "Could not generate an emergency kit.");
+
+byId("kit-view").onclick = () => {
+  if (!key || !pendingKit?.code || busy) return;
+  const panel = byId("kit-code-panel");
+  const reveal = panel.hidden;
+  panel.hidden = !reveal;
+  byId("kit-view").setAttribute("aria-expanded", String(reveal));
+  byId("kit-view").textContent = reveal ? "Hide recovery code" : "View recovery code";
+  byId("kit-code").value = reveal ? pendingKit.code : "";
+  if (reveal) {
+    recordKitAccess();
+    byId("kit-code").focus();
+  }
+};
+
+byId("kit-copy").onclick = async () => {
+  if (!key || !pendingKit?.code || byId("kit-code-panel").hidden) return;
+  const started = epoch;
+  try {
+    await navigator.clipboard.writeText(pendingKit.code);
+    if (epoch === started) status("Recovery code copied.");
+  } catch {
+    if (epoch !== started || byId("kit-code-panel").hidden) return;
+    byId("kit-code").select();
+    status("Copy the selected recovery code.");
+  }
+};
 
 byId("kit-download").onclick = () => {
-  if (!pendingKit?.code || busy) return;
-  try {
-    sessionStorage.setItem(savedKitActivationKey, JSON.stringify(pendingKit.sealed));
-  } catch {
-    // The downloaded kit can still be activated before leaving this page.
-  }
+  if (!key || !pendingKit?.code || busy) return;
   const instructions = [
     "openPass Emergency Kit", "Vault site: " + location.origin, "Vault ID: " + vault.id,
     "Recovery code: " + pendingKit.code, "",
@@ -1038,46 +1100,57 @@ byId("kit-download").onclick = () => {
     "Sign in to the same openPass account, choose Forgot your vault passphrase, and enter the recovery code.",
     "Recovery uses this kit once. Activate a new kit after you regain access.", "",
   ];
-  byId("kit-activate").disabled = false;
-  byId("kit-activate").focus();
-  status("Save the kit somewhere safe. Activate it when the saved file is available to you.");
+  recordKitAccess();
+  byId("kit-confirm-saved").focus();
   downloadFile(instructions.join("\n"), "text/plain;charset=utf-8", "openpass-emergency-kit.txt");
 };
 
+byId("kit-confirm-saved").onchange = renderKitWizard;
+
 byId("kit-cancel").onclick = () => {
   if (busy) return;
+  replacingKit = false;
   discardPendingKit();
+  byId(hasRecoveryKit(vault) ? "kit-replace" : "kit-passphrase").focus();
+};
+
+byId("kit-replace").onclick = () => {
+  if (!key || busy) return;
+  replacingKit = true;
+  renderKitWizard();
   byId("kit-passphrase").focus();
-  status("Kit setup canceled.");
 };
 
 async function saveRecoveryKit(active, request, message) {
   const updated = await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
-  if (!active()) return;
+  if (!active()) return false;
   vault = updated;
   configureUnlock();
   renderKitSettings();
   status(message);
-  byId("kit-passphrase").focus();
+  return true;
 }
 
 byId("kit-activate").onclick = run(async active => {
-  if (!key || !pendingKit || byId("kit-activate").disabled) return;
+  if (!key || !pendingKit?.accessed || !byId("kit-confirm-saved").checked) return;
   const { request, expires } = pendingKit;
   if (!(Date.now() < expires)) {
     discardPendingKit();
-    status("Kit setup expired. Prepare a new emergency kit.");
+    status("Kit setup expired. Generate a new emergency kit.");
     return;
   }
-  await saveRecoveryKit(active, request, "Emergency kit active. Keep the saved file somewhere safe.");
-  discardPendingKit();
+  if (await saveRecoveryKit(active, request, "Emergency kit active. Keep the saved copy somewhere safe.")) {
+    replacingKit = false;
+    discardPendingKit();
+    byId("kit-replace").focus();
+  }
 }, "Could not confirm kit activation. Lock and unlock to check which kit is active.");
 
 byId("kit-retire").onclick = run(async active => {
   if (!key || !hasRecoveryKit(vault) || !confirm("Retire this emergency kit? Its code will stop working.")) return;
   discardPendingKit();
   const request = await prepareRecoveryKitRetirement(vault.id, vault.key, key);
-  if (active()) await saveRecoveryKit(active, request, "Emergency kit retired.");
+  if (active() && await saveRecoveryKit(active, request, "Emergency kit retired.")) byId("kit-passphrase").focus();
 }, "Could not retire the kit. Lock and unlock to check its status.");
 
 async function publishVaultRecovery(active, replacement) {

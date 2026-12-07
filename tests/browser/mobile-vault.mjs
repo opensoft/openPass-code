@@ -169,15 +169,35 @@ test("the standalone mobile web vault has install assets and protects the vault 
       await page.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
       await unlock(page, passphrase);
 
+      const generateKit = async () => {
+        await page.locator("#kit-passphrase").fill(passphrase);
+        await page.getByRole("button", { name: "Generate emergency kit" }).tap();
+        await page.getByText("Kit generated", { exact: true }).waitFor();
+      };
+      const activateKit = page.getByRole("button", { name: "Activate saved kit" });
+      const savedCopy = page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." });
       await page.getByText("Emergency kit", { exact: true }).tap();
-      await page.locator("#kit-passphrase").fill(passphrase);
-      await page.getByRole("button", { name: "Prepare emergency kit" }).tap();
+      await generateKit();
+      assert.equal(await activateKit.isEnabled(), false);
+      assert.equal(await savedCopy.isEnabled(), false);
+
       const downloading = page.waitForEvent("download");
       await page.getByRole("button", { name: "Download emergency kit" }).tap();
       const kit = await downloading;
       const text = await readFile(await kit.path(), "utf8");
-      const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
-      assert.ok(code);
+      assert.match(text, /^Recovery code: OP1-[A-Za-z0-9_-]{43}$/m);
+      assert.equal(await savedCopy.isEnabled(), true);
+      assert.equal(await activateKit.isEnabled(), false);
+      await savedCopy.check();
+      assert.equal(await activateKit.isEnabled(), true);
+
+      await page.getByRole("button", { name: "Start over" }).tap();
+      await generateKit();
+      await page.getByRole("button", { name: "View recovery code", exact: true }).tap();
+      const code = await page.locator("#kit-code").inputValue();
+      assert.match(code, /^OP1-[A-Za-z0-9_-]{43}$/);
+      assert.equal(await savedCopy.isEnabled(), true);
+      assert.equal(await activateKit.isEnabled(), false);
       const storedKit = () => page.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation"));
       const savedActivation = await storedKit();
       assert.deepEqual(Object.keys(JSON.parse(savedActivation)).sort(), ["data", "iv"]);
@@ -185,13 +205,16 @@ test("the standalone mobile web vault has install assets and protects the vault 
 
       await simulateBackground(page);
       await page.getByText("Vault locked in the background.", { exact: true }).waitFor();
-      assert.equal(await page.getByRole("button", { name: "Activate saved kit" }).isVisible(), false);
+      assert.equal(await activateKit.isVisible(), false);
+      assert.equal(await page.locator("#kit-code").inputValue(), "");
       await page.reload();
       assert.equal(await storedKit(), savedActivation);
       await unlock(page, passphrase);
-      await page.getByText("Activate the emergency kit you saved.", { exact: true }).waitFor();
+      await page.getByText("Confirm you saved the emergency kit to activate it.", { exact: true }).waitFor();
       assert.equal(await page.getByRole("button", { name: "Download emergency kit" }).isVisible(), false);
-      await page.getByRole("button", { name: "Activate saved kit" }).tap();
+      assert.equal(await activateKit.isEnabled(), false);
+      await savedCopy.check();
+      await activateKit.tap();
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
       assert.equal(await storedKit(), null);
 

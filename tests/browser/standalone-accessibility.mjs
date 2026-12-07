@@ -664,12 +664,12 @@ async function activateEmergencyKit(page, passphrase) {
 }
 
 async function saveEmergencyKit(page, passphrase) {
-  await activate(page, page.getByText("Emergency kit", { exact: true }));
+  await activate(page, page.locator("#kit-settings > summary"));
   await enterText(page, page.locator("#kit-passphrase"), passphrase);
-  await activate(page, page.getByRole("button", { name: "Prepare emergency kit" }));
-  await assertFocus(page.getByRole("button", { name: "Download emergency kit" }));
+  await activate(page, page.getByRole("button", { name: "Generate emergency kit" }));
+  await assertFocus(page.getByRole("button", { name: "View recovery code" }));
   assert.equal(await page.getByRole("button", { name: "Activate saved kit" }).isEnabled(), false);
-  assert.equal(await page.getByText("No emergency kit is active.", { exact: true }).isVisible(), true);
+  assert.equal(await page.getByText("Kit generated", { exact: true }).isVisible(), true);
   await scan(page, "emergency kit setup");
   const file = page.waitForEvent("download");
   await activate(page, page.getByRole("button", { name: "Download emergency kit" }));
@@ -679,6 +679,10 @@ async function saveEmergencyKit(page, passphrase) {
   assert.ok(code, "download should contain a recovery code");
   assert.ok(!text.includes(passphrase) && !text.includes(password), "kit should contain neither vault passphrase nor item password");
   assert.ok(!await page.locator("body").innerText().then(content => content.includes(code)));
+  const savedCopy = page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." });
+  await tabTo(page, savedCopy);
+  await page.keyboard.press("Space");
+  assert.equal(await savedCopy.isChecked(), true);
   await activate(page, page.getByRole("button", { name: "Activate saved kit" }));
   await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
   return code;
@@ -722,8 +726,8 @@ async function verifyEmergencyRecovery(page, passphrase) {
     await fresh.locator('#passphrase[aria-invalid="true"]').waitFor();
     await unlock(fresh, false, next);
     await fresh.getByRole("button", { name: "Second profile draft", exact: true }).waitFor();
-    await activate(fresh, fresh.getByText("Emergency kit", { exact: true }));
-    await fresh.getByText("No emergency kit is active.", { exact: true }).waitFor();
+    await activate(fresh, fresh.locator("#kit-settings > summary"));
+    assert.equal(await fresh.locator("#kit-badge").getAttribute("data-active"), "false");
   } finally {
     await browser.close();
   }
