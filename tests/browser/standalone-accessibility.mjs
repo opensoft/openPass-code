@@ -464,6 +464,7 @@ async function verifyOfflineVault(context) {
   await context.setOffline(true);
   await page.reload();
   try {
+    await page.locator("#passphrase").waitFor();
     await page.clock.install();
     await unlock(page);
     await activate(page, page.getByRole("button", { name: title, exact: true }));
