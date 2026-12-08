@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { createDecipheriv, createHash, pbkdf2Sync, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -53,6 +53,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
     const vault = createVaultServer({
       origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
       accounts: [{ subject: keys.ids.operatorSubject, tenant: "mobile" }],
+      iphoneAutoFill: true,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     });
     vault.listen(port, "127.0.0.1");
@@ -123,10 +124,37 @@ test("the standalone mobile web vault has install assets and protects the vault 
       const title = "Mobile vault fixture";
       const password = randomBytes(24).toString("base64url");
       await page.locator("#title").fill(title);
+      await page.locator("#item-field-username").fill("iphone-qa@example.test");
+      await page.locator("#item-field-website").fill("https://login.example.test/session");
       await page.locator("#item-field-password").fill(password);
       await page.getByRole("button", { name: "Save item", exact: true }).tap();
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.tap();
+      const transferPassphrase = randomBytes(24).toString("base64url");
+      await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
+      await page.locator("#iphone-autofill-passphrase").fill(transferPassphrase);
+      const autofillDownload = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download encrypted login" }).tap();
+      const copy = await autofillDownload;
+      assert.equal(copy.suggestedFilename(), "openpass-iphone-autofill.json");
+      const contents = await readFile(await copy.path(), "utf8");
+      for (const secret of [password, transferPassphrase, "iphone-qa@example.test", "login.example.test"]) {
+        assert.equal(contents.includes(secret), false);
+      }
+      const { format, salt, iv, data } = JSON.parse(contents);
+      assert.equal(format, "openpass-ios-password-autofill-v1");
+      const key = pbkdf2Sync(transferPassphrase, Buffer.from(salt, "base64url"), 600_000, 32, "sha256");
+      const ciphertext = Buffer.from(data, "base64url");
+      const cipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64url"));
+      cipher.setAAD(Buffer.from(format));
+      cipher.setAuthTag(ciphertext.subarray(-16));
+      const decoded = JSON.parse(Buffer.concat([cipher.update(ciphertext.subarray(0, -16)), cipher.final()]));
+      assert.deepEqual(decoded, {
+        origin: "https://login.example.test", username: "iphone-qa@example.test", password,
+        issuedAt: decoded.issuedAt, expiresAt: decoded.issuedAt + 3_600_000,
+      });
+      assert.ok(Math.abs(decoded.issuedAt - Date.now()) < 10_000);
+      assert.equal(await page.locator("#iphone-autofill-passphrase").inputValue(), "");
       await page.getByRole("button", { name: "Show password", exact: true }).tap();
       assert.equal(await page.locator("#protected-fields").getByText(password, { exact: true }).isVisible(), true);
 

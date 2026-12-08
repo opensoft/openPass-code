@@ -43,6 +43,7 @@ export interface VaultServerOptions {
   directories?: readonly DirectoryConnector[];
   eventSubscribers?: readonly EventSubscriber[];
   browserHandoffGrants?: readonly BrowserHandoffGrant[];
+  iphoneAutoFill?: boolean;
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
@@ -910,6 +911,8 @@ export function createVaultServer(options: VaultServerOptions) {
     switch (request.method + " " + path) {
       case "GET /v1/session":
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
+          ...(options.iphoneAutoFill && regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
+            !configuredOrganization(actor) && { iphoneAutoFillAvailable: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),
           ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
           ...(handoffs.available(actor) && { browserHandoffAvailable: true }),

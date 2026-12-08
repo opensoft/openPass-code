@@ -221,6 +221,21 @@ async function seal(key, value, bind) {
   }
 }
 
+const iphoneAutoFillFormat = "openpass-ios-password-autofill-v1";
+
+export async function createIPhoneAutoFillCopy(passphrase, { origin, username, password }) {
+  if (passphrase.length < 16 || passphrase.length > 256) throw new Error("Invalid transfer passphrase");
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await derive(passphrase, salt, "encrypt");
+  const issuedAt = Date.now();
+  return {
+    format: iphoneAutoFillFormat,
+    salt: encoded(salt),
+    ...await seal(key, { origin, username, password, issuedAt, expiresAt: issuedAt + 3_600_000 },
+      text.encode(iphoneAutoFillFormat)),
+  };
+}
+
 async function unseal(key, sealed, bind) {
   const raw = new Uint8Array(await crypto.subtle.decrypt(cipher(bytes(sealed.iv), bind), key, bytes(sealed.data)));
   try {
