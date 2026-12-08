@@ -12,6 +12,7 @@ import axe from "axe-core";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
+import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../fixtures/browser-accessibility.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
@@ -25,33 +26,6 @@ const offlineTitle = "Accessible offline edit";
 const password = randomBytes(24).toString("base64url");
 const providerAcr = "urn:openpass:test:passkey";
 const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
-
-async function assertFocus(locator) {
-
-  await locator.waitFor();
-  const expected = await locator.evaluate(element => element === document.activeElement);
-  assert.equal(expected, true, "keyboard focus should be on " + locator.toString());
-}
-
-async function tabTo(page, locator) {
-  // Each key press changes focus for the next observation.
-  for (let step = 0; step < 40; step++) {
-    if (await locator.evaluate(element => element === document.activeElement)) return;
-    await page.keyboard.press("Tab");
-  }
-  assert.fail("Keyboard focus could not reach the expected control");
-}
-
-async function activate(page, locator) {
-  await tabTo(page, locator);
-  await page.keyboard.press("Enter");
-}
-
-async function enterText(page, locator, value) {
-  await tabTo(page, locator);
-  await page.keyboard.press("ControlOrMeta+A");
-  await page.keyboard.insertText(value);
-}
 
 async function unlock(page, create = false, value = passphrase) {
   await enterText(page, page.locator("#passphrase"), value);
@@ -72,16 +46,6 @@ async function scan(page, state) {
 async function assertReflow(page) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
     "the document should reflow within its 320 CSS pixel viewport");
-}
-
-async function accessibilityTree(context, page) {
-  const devtools = await context.newCDPSession(page);
-  try {
-    const { nodes } = await devtools.send("Accessibility.getFullAXTree");
-    return nodes.filter(node => !node.ignored);
-  } finally {
-    await devtools.detach();
-  }
 }
 
 async function startLoginSite(tls) {
@@ -123,7 +87,7 @@ globalThis.startCheckoutForTest = url => serialize(async () => {
   return extension;
 }
 
-async function verifyOnlineVault(context, page, loginOrigin) {
+async function verifyOnlineVault(page, loginOrigin) {
   await page.goto(origin);
   await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
   await page.keyboard.press("Tab");
@@ -172,7 +136,7 @@ async function verifyOnlineVault(context, page, loginOrigin) {
   assert.equal(await count.textContent(), "No matching items.");
   await enterText(page, search, "keyboard");
   assert.equal(await count.textContent(), "1 matching item.");
-  const tree = await accessibilityTree(context, page);
+  const tree = await accessibilityTree(page);
   assert.ok(tree.some(node => node.role?.value === "status" &&
     node.properties?.some(property => property.name === "live" && property.value?.value === "polite")),
     "Chromium must expose a polite status region");
@@ -243,7 +207,7 @@ async function verifyOnlineVault(context, page, loginOrigin) {
   await page.waitForFunction(() => document.querySelector("#passphrase").getAttribute("aria-invalid") === "true");
   await assertFocus(page.locator("#passphrase"));
   await scan(page, "unlock error");
-  assert.ok((await accessibilityTree(context, page)).some(node => node.name?.value === "Vault passphrase" &&
+  assert.ok((await accessibilityTree(page)).some(node => node.name?.value === "Vault passphrase" &&
     node.properties?.some(property => property.name === "invalid" && property.value?.value === "true")));
 }
 
@@ -2067,7 +2031,7 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     });
     context.setDefaultTimeout(8000);
     const page = context.pages()[0] ?? await context.newPage();
-    await verifyOnlineVault(context, page, loginOrigin);
+    await verifyOnlineVault(page, loginOrigin);
     await verifyFill(context, loginOrigin);
     await verifyLoginPopup(context, page, loginOrigin, otherOrigin);
     await verifyOfflineVault(context);
@@ -3081,7 +3045,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     const section = page.locator("#wallet-passkey");
     async function assertWalletAnnouncement(text) {
       await indicator.getByText(text, { exact: true }).waitFor();
-      const accessibility = await accessibilityTree(context, page);
+      const accessibility = await accessibilityTree(page);
       const spokenText = accessibility.find(node => node.role?.value === "StaticText" && node.name?.value === text &&
         accessibility.some(region => region.nodeId === node.parentId && region.role?.value === "status" &&
           region.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
