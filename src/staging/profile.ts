@@ -14,10 +14,12 @@ export interface MetadataTrustProfile {
   readonly signerAudience: string;
   readonly workflowRef: string;
   readonly workloadSubject?: string;
+  readonly repositoryPrivate: boolean;
 }
 
 export const QA_TRUST: MetadataTrustProfile = Object.freeze({
   environment: STAGING_ENVIRONMENT,
+  repositoryPrivate: true,
   grantIssuer: STAGING_GRANT_ISSUER,
   brokerAudience: BROKER_AUDIENCE,
   signerAudience: SIGNER_AUDIENCE,
@@ -26,6 +28,7 @@ export const QA_TRUST: MetadataTrustProfile = Object.freeze({
 
 export const PILOT_TRUST: MetadataTrustProfile = Object.freeze({
   environment: "openpass-phase3-pilot",
+  repositoryPrivate: false,
   grantIssuer: "urn:openwallet:opensoft:openpass:pilot:grant-issuer:v1",
   brokerAudience: "urn:openpass:opensoft:pilot:github-actions",
   signerAudience: "urn:openpass:opensoft:pilot:wallet-signer",

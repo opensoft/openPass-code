@@ -2,18 +2,21 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { once } from "node:events";
+import type { RequestListener } from "node:http";
 import { createServer as createHttpsServer, Server as HttpsServer } from "node:https";
 import { createServer } from "node:net";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { JWTPayload } from "jose";
 import { createGitHubWorkloadVerifier, GITHUB_WORKLOAD_ISSUER } from "../../src/auth/github-workload.ts";
+import { createIdentityVerifier } from "../../src/auth/index.ts";
 import { createGitHubRepositoryConnector } from "../../src/connector/github-repository.ts";
+import { createKeyVaultCustody } from "../../src/custody/key-vault.ts";
 import { loadRuntimeOptions } from "../../src/runtime.ts";
 import { createOpenPass } from "../../src/server.ts";
 import { openStagingIssuer, publishGrantSnapshot } from "../../src/staging/issuer.ts";
@@ -28,6 +31,7 @@ import { createStagingWalletSigner } from "../../src/staging/wallet-signer.ts";
 import { openStore } from "../../src/storage/store.ts";
 import { createCustodyFixture } from "../fixtures/custody.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
+import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 import { asJson, pilotVaultClients } from "../fixtures/pilot.ts";
 
@@ -299,6 +303,7 @@ test("Phase 2 metadata connector refuses redirects, oversized JSON and unexpecte
     new Response(null, { status: 302, headers: { Location: "https://elsewhere.invalid" } }),
     Response.json({ ...repository, id: 1 }),
     Response.json({ ...repository, archived: true }),
+    Response.json({ ...repository, private: false }),
     Response.json({ ...repository, padding: "x".repeat(32768) }),
     new Response(JSON.stringify(repository), { headers: { "Content-Type": "text/plain" } }),
   ];
@@ -466,8 +471,14 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
   };
   const dbPath = join(directory, "configured-broker.db");
   await writeFile(configPath, JSON.stringify(config));
-  const options = loadRuntimeOptions(configPath, dbPath);
+  let privateRepository = false;
+  const options = loadRuntimeOptions(configPath, dbPath, {
+    stagingUpstreamFetch: async () => Response.json({ ...repository, private: privateRepository }),
+  });
   assert.equal(options.connector?.destination, STAGING_DESTINATION);
+  assert.equal(await options.connector.read("fixture-token"), "ready");
+  privateRepository = true;
+  await assert.rejects(options.connector.read("fixture-token"), { status: 502 });
   assert.equal(typeof options.identityForStore, "function");
   assert.throws(() => loadRuntimeOptions(configPath, ":memory:"));
   for (const invalid of [
@@ -503,4 +514,233 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
 
   issuer.revoke();
   assert.equal(await resolver(grantId, AbortSignal.timeout(2000)), null);
+});
+
+test("Phase 3 Metadata recovery drains an in-flight read and replays the stop before resuming", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-pilot-recovery-"));
+  const servers: HttpsServer[] = [];
+  let issuer: ReturnType<typeof openStagingIssuer> | undefined;
+  t.after(async () => {
+    await Promise.all(servers.filter(server => server.listening).map(closeHttpsServer));
+    issuer?.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const clock = () => now;
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  const [operator, github, tls, port] = await Promise.all([
+    createIdentityFixture(clock), githubFixture(clock), createOidcTls(), reservePort(),
+  ]);
+  const origin = "https://127.0.0.1:" + port;
+  const issuerKey = fixtureSigningKey("pilot-recovery-issuer");
+  const walletKey = fixtureSigningKey("pilot-recovery-wallet");
+  const { tenantId, holderRef, compositionId, walletRef } = operator.ids;
+  const pins = { ...github.pins, subject: PILOT_TRUST.workloadSubject! };
+  const claims = { sub: pins.subject, environment: PILOT_TRUST.environment, workflow_ref: PILOT_TRUST.workflowRef };
+  const ids = { ...operator.ids, operatorJwks: operator.operatorJwks, workloadJwks: { keys: [] },
+    workloadIssuer: GITHUB_WORKLOAD_ISSUER, workloadSubject: pins.subject,
+    environment: PILOT_TRUST.environment, brokerAudience: PILOT_TRUST.brokerAudience,
+    grantIssuer: PILOT_TRUST.grantIssuer, grantJwks: issuerKey.jwks, walletJwks: walletKey.jwks };
+  const workloadVerifier = createGitHubWorkloadVerifier(pins, PILOT_TRUST.brokerAudience, clock, github.jwks, PILOT_TRUST);
+  const signerVerifier = createGitHubWorkloadVerifier(pins, PILOT_TRUST.signerAudience, clock, github.jwks, PILOT_TRUST);
+  const custody = createCustodyFixture();
+  const vaultUrl = "https://openpass-pilot-recovery.vault.azure.net";
+  const vaultClients = pilotVaultClients(vaultUrl, custody);
+  const providerVersions: string[] = [];
+  const vault = createKeyVaultCustody({ vaultUrl, readerClientId: randomUUID(), writerClientId: randomUUID() }, {
+    reader: {
+      getSecret(name, options) {
+        assert.ok(options?.version);
+        providerVersions.push(options.version);
+        return vaultClients.reader.getSecret(name, options);
+      },
+    },
+    writer: vaultClients.writer,
+  });
+  const initial = "initial-" + randomUUID(), replacement = "replacement-" + randomUUID();
+  const validTokens = new Set([initial, replacement]);
+  const upstreamCalls: string[] = [];
+  let pendingRead: { started: () => void; release: Promise<void> } | undefined;
+  const connector = createGitHubRepositoryConnector(async (target, options) => {
+    assert.equal(target, STAGING_DESTINATION);
+    assert.equal(options?.method, "GET");
+    assert.equal(options?.redirect, "manual");
+    const bearer = new Headers(options?.headers).get("Authorization")?.slice(7);
+    assert.ok(bearer);
+    upstreamCalls.push(bearer);
+    const held = pendingRead;
+    pendingRead = undefined;
+    if (held) {
+      held.started();
+      await held.release;
+    }
+    return validTokens.has(bearer) ? Response.json({ ...repository, private: false }) : new Response(null, { status: 401 });
+  }, PILOT_TRUST);
+
+  const client = trustedLoopbackFetch(tls.cert, [origin]);
+  async function start(dbPath: string, workloadOpen = true) {
+    const app = createOpenPass({
+      dbPath, operatorOrigin: origin, tls, clock, custody: vault, connector,
+      enrollmentSecretName: "pilot-recovery-fixture",
+      identityForStore: db => createIdentityVerifier(ids, signedSnapshotResolver(db, ids, async () => {
+        assert.ok(issuer);
+        return issuer.snapshot();
+      }, clock, PILOT_TRUST), clock, { operation: STAGING_OPERATION, stagingWorkload: workloadVerifier }),
+    });
+    assert.ok(app.server instanceof HttpsServer);
+    // Model the pilot's closed workload route at the fixture boundary during maintenance.
+    const broker = app.server.listeners("request")[0] as RequestListener | undefined;
+    assert.equal(app.server.listenerCount("request"), 1);
+    assert.ok(broker);
+    app.server.removeListener("request", broker);
+    app.server.on("request", (request, response) => {
+      if (!workloadOpen && request.url === "/v1/agent/uses") {
+        response.writeHead(503, { "Content-Type": "application/json" }).end('{"code":"fixture_route_closed"}');
+        return;
+      }
+      broker.call(app.server, request, response);
+    });
+    servers.push(app.server);
+    app.server.listen(port, "127.0.0.1");
+    await once(app.server, "listening");
+    const nonce = randomUUID();
+    const session = await app.openOperatorSession(await operator.signOperator({ nonce }), nonce);
+    return {
+      server: app.server, allowQualificationProbe: () => { workloadOpen = true; },
+      headers: { Cookie: session.cookie, Origin: origin, "X-CSRF-Token": session.csrfToken },
+    };
+  }
+
+  async function post(path: string, body: unknown, headers: Record<string, string>) {
+    const json = asJson(body);
+    const response = await client(origin + path, {
+      ...json, method: "POST", headers: { ...json.headers, ...headers }, signal: AbortSignal.timeout(8000),
+    });
+    return { status: response.status, data: await response.json() as Record<string, unknown> };
+  }
+
+  function versionAt(database: string, itemId: string) {
+    const db = new DatabaseSync(database, { readOnly: true });
+    try {
+      return db.prepare(`SELECT i.version,v.backend_version FROM items i
+        JOIN versions v ON v.tenant=i.tenant AND v.item_id=i.id AND v.id=i.version
+        WHERE i.tenant=? AND i.id=?`).get(tenantId, itemId);
+    } finally { db.close(); }
+  }
+
+  const dbPath = join(directory, "pilot.db");
+  const app = await start(dbPath);
+  const enrolled = await post("/v1/operator/items", { label: "Pilot fixture", secret: initial }, app.headers);
+  assert.equal(enrolled.status, 201);
+  const itemId = String(enrolled.data.item_id);
+  const itemPath = "/v1/operator/items/" + itemId;
+  const originalVersion = versionAt(dbPath, itemId);
+  assert.equal(originalVersion?.version, enrolled.data.active_version_id);
+  const binding = { tenantId, holderRef, walletRef, compositionId, itemId };
+  const grantId = "issuer-" + randomUUID();
+  issuer = openStagingIssuer(join(directory, "issuer.db"), { ...binding, grantId, issuedBy: "fixture-operator" },
+    issuerKey.key, clock, PILOT_TRUST);
+  issuer.issue(now + 300_000);
+  const assigned = await post(itemPath + "/grants", { issuer_grant_reference: grantId }, app.headers);
+  assert.equal(assigned.status, 201);
+  const assignmentId = String(assigned.data.grant_id);
+  const revokePath = itemPath + "/grants/" + assignmentId + "/revoke";
+  const signer = createStagingWalletSigner(pins, async () => ({ ...binding, assignmentId }),
+    walletKey.key, clock, signerVerifier, PILOT_TRUST);
+  const workloadToken = await github.sign(PILOT_TRUST.brokerAudience, claims);
+  const signerToken = await github.sign(PILOT_TRUST.signerAudience, claims);
+  const use = async (requestId = randomUUID()) => {
+    const body = { request_id: requestId, item_id: itemId, grant_id: assignmentId, operation: STAGING_OPERATION };
+    return post("/v1/agent/uses", body, { Authorization: "Bearer " + workloadToken,
+      "X-OpenPass-Wallet-Proof": await signer(signerToken, body) });
+  };
+  assert.equal((await use()).status, 200);
+  assert.equal(upstreamCalls.at(-1), initial);
+  assert.equal(providerVersions.at(-1), originalVersion?.backend_version);
+
+  const rotated = await post(itemPath + "/rotations",
+    { expected_version_id: enrolled.data.active_version_id, secret: replacement }, app.headers);
+  assert.equal(rotated.status, 200);
+  const currentVersion = versionAt(dbPath, itemId);
+  assert.equal(currentVersion?.version, rotated.data.active_version_id);
+  assert.notEqual(currentVersion?.backend_version, originalVersion?.backend_version);
+  assert.equal((await use()).status, 200);
+  assert.equal(upstreamCalls.at(-1), replacement);
+  assert.equal(providerVersions.at(-1), currentVersion?.backend_version);
+  validTokens.delete(initial);
+  await assert.rejects(connector.read(initial), { status: 502 });
+
+  const saved = join(directory, "backup.db");
+  const source = new DatabaseSync(dbPath, { readOnly: true });
+  try { await backup(source, saved); } finally { source.close(); }
+  const hashFile = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
+  const digest = await hashFile(saved);
+  const snapshot = new DatabaseSync(saved, { readOnly: true });
+  let lastBackupSequence;
+  try {
+    assert.deepEqual(snapshot.prepare("PRAGMA integrity_check").all().map(row => row.integrity_check), ["ok"]);
+    assert.deepEqual(snapshot.prepare("PRAGMA foreign_key_check").all(), []);
+    lastBackupSequence = Number(snapshot.prepare("SELECT max(seq) AS seq FROM audit").get()?.seq);
+    assert.ok(lastBackupSequence > 0);
+  } finally { snapshot.close(); }
+
+  const inFlightId = randomUUID();
+  const reachedUpstream = Promise.withResolvers<void>();
+  const releaseUpstream = Promise.withResolvers<void>();
+  pendingRead = { started: reachedUpstream.resolve, release: releaseUpstream.promise };
+  const inFlight = use(inFlightId);
+  try {
+    await Promise.race([reachedUpstream.promise, inFlight.then(() => assert.fail("Read finished before the stop drill"))]);
+    now += 1000;
+    assert.equal((await post(revokePath, {}, app.headers)).status, 200);
+    assert.equal((await post(itemPath + "/disable", {}, app.headers)).status, 200);
+    const counts = [custody.readAttempts.length, upstreamCalls.length];
+    assert.equal((await use()).status, 403);
+    assert.deepEqual([custody.readAttempts.length, upstreamCalls.length], counts);
+  } finally {
+    releaseUpstream.resolve();
+    await inFlight;
+  }
+  assert.deepEqual(await inFlight, { status: 200, data: { request_id: inFlightId, status: "ready" } });
+  const journal = new DatabaseSync(dbPath, { readOnly: true });
+  let replay;
+  try {
+    const outcomes = journal.prepare("SELECT outcome FROM audit WHERE request_id=? ORDER BY seq").all(inFlightId);
+    assert.deepEqual(outcomes.map(row => row.outcome), ["admitted", "succeeded"]);
+    replay = journal.prepare(`SELECT action,item_id,grant_id FROM audit
+      WHERE tenant=? AND seq>? AND action IN ('revoke','disable') AND outcome='succeeded'
+      ORDER BY seq`).all(tenantId, lastBackupSequence);
+  } finally { journal.close(); }
+  assert.deepEqual(replay.map(row => [row.action, row.item_id, row.grant_id]), [
+    ["revoke", itemId, assignmentId], ["disable", itemId, null],
+  ]);
+  await closeHttpsServer(app.server);
+
+  const restorePath = join(directory, "restored.db");
+  await copyFile(saved, restorePath);
+  assert.equal(await hashFile(restorePath), digest);
+  assert.deepEqual(versionAt(restorePath, itemId), currentVersion);
+  const restored = await start(restorePath, false);
+  const beforeReplay = [custody.readAttempts.length, upstreamCalls.length];
+  assert.deepEqual(await use(), { status: 503, data: { code: "fixture_route_closed" } });
+  assert.deepEqual([custody.readAttempts.length, upstreamCalls.length], beforeReplay);
+  for (const row of replay) {
+    const path = row.action === "revoke"
+      ? "/v1/operator/items/" + row.item_id + "/grants/" + row.grant_id + "/revoke"
+      : "/v1/operator/items/" + row.item_id + "/disable";
+    assert.equal((await post(path, {}, restored.headers)).status, 200);
+  }
+  assert.ok(decodeJwt(await issuer.snapshot()).active, "Upstream grant is still present during local replay verification");
+  restored.allowQualificationProbe();
+  const counts = [custody.readAttempts.length, upstreamCalls.length];
+  assert.equal((await use()).status, 403);
+  assert.deepEqual([custody.readAttempts.length, upstreamCalls.length], counts);
+  await closeHttpsServer(restored.server);
+  await assert.rejects(use());
+  assert.deepEqual([custody.readAttempts.length, upstreamCalls.length], counts);
+
+  issuer.revoke();
+  assert.equal(decodeJwt(await issuer.snapshot()).active, null);
+  validTokens.delete(replacement);
+  await assert.rejects(connector.read(replacement), { status: 502 });
 });
