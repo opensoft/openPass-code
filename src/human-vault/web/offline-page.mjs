@@ -194,7 +194,7 @@ async function configureLocked(active, lockMessage) {
     const enrollLabel = removed ? "Enroll this browser again" : "Enable offline access";
     button.textContent = enroll ? enrollLabel : "Unlock offline vault";
     byId("offline-unlock").hidden = !available;
-    const accessMessage = available ? lockMessage : "Connect and sign in to enable or renew offline access.";
+    const accessMessage = lockMessage || (available ? "" : "Connect and sign in to enable or renew offline access.");
     status(removed ? "This browser was removed from trusted offline access. Enroll it again to use its encrypted local edits."
       : accessMessage);
   } catch (error) {
@@ -351,8 +351,7 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   byId("expiry").textContent = "Offline access expires " + new Date(until).toLocaleString() + ".";
   clearTimeout(deadline);
   deadline = setTimeout(() => {
-    startLocked(true);
-    status("Offline access has expired. Connect and sign in to renew it.");
+    startLocked(true, "Offline access has expired. Connect and sign in to renew it.");
   }, Math.max(0, until - Date.now()));
   byId(focusId).focus();
 }
