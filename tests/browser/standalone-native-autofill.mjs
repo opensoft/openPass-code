@@ -201,8 +201,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
   async function chooseFromToolbar() {
+    // A navigation can finish before the extension registers the new document.
+    await inline.waitFor();
     const popup = await openToolbar();
-    await waitFor(() => popup.state(), state => state.choose, "Toolbar fallback action not available");
+    await waitFor(() => popup.state(), state => state.choose, "Toolbar fallback action not available").catch(async error => {
+      diagnostic.log(JSON.stringify({ popup: await popup.state(), page: new URL(site.url()).pathname }));
+      throw error;
+    });
     await popup.click("#choose");
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
@@ -301,6 +306,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(popup);
     }
     await assertUnfilled();
+    await inline.waitFor();
     popup = await openToolbar();
     const replacement = await waitFor(() => popup.state(), state => state.choose, "New document did not offer fresh review");
     assert.equal(replacement.picker, false);
