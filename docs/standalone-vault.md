@@ -332,7 +332,15 @@ To connect a SIEM collector, add a protected `eventSubscribers` entry with an `i
 
 The collector starts at `GET /v1/events/<id>?limit=50` using `Authorization: Bearer <token>`. It receives `events`, `nextCursor`, and `hasMore`. Each event carries an opaque ID, UTC timestamp, category, action, and outcome. Capture covers selected organization and directory changes and activity on policy-managed shared vaults from the time the reporting schema is installed. A vault open records delivery of the wrapped key, including a browser access recheck. The feed excludes personal-vault activity and event payloads, actor and item identifiers, raw credentials, and ciphertext.
 
-Persist and deduplicate events by their IDs. Save `nextCursor` only after successful ingestion, then pass it as `after` for the next page. On retry, reuse the last saved cursor. A tail page can include new events. If a cursor is unavailable after database restore, the feed returns HTTP 409. Reconcile the gap with the collector and replay the available history by ID.
+Run the standalone collector with the exact HTTPS URL and absolute paths to a dedicated SQLite database and the subscriber's local token file.
+
+```sh
+npm run vault:collect-events -- https://vault.example.test/v1/events/siem /path/to/events.sqlite /path/to/siem-token
+```
+
+The collector deduplicates by event ID and writes each page and its checkpoint in one transaction. It prints counts and whether it caught up. If the result reports `caughtUp: false`, run it again to continue from the saved checkpoint. Each run handles up to 20 pages. The `collected_events` table contains redacted fields in ingestion order by `sequence`. The token remains in its protected input file.
+
+After a failed request or write, retry using the same database. If the feed returns HTTP 409 after a server restore, the collector leaves the checkpoint and existing events intact. Reconcile against the available history and deduplicate by event ID before establishing a new checkpoint.
 
 This development workflow supports authenticated pull delivery. Live SIEM integrations, scheduled reports, and organization-wide password-health aggregation remain open. Reporting works without openWallet, which retains passkey storage.
 
