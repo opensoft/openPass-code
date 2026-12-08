@@ -125,7 +125,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
       const password = randomBytes(24).toString("base64url");
       await page.locator("#title").fill(title);
       await page.locator("#item-field-username").fill("iphone-qa@example.test");
-      await page.locator("#item-field-website").fill("https://login.example.test/session");
+      await page.locator("#item-field-website").fill("https://bücher.example/session");
       await page.locator("#item-field-password").fill(password);
       await page.getByRole("button", { name: "Save item", exact: true }).tap();
       const saved = page.getByRole("button", { name: title, exact: true });
@@ -138,7 +138,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
       const copy = await autofillDownload;
       assert.equal(copy.suggestedFilename(), "openpass-iphone-autofill.json");
       const contents = await readFile(await copy.path(), "utf8");
-      for (const secret of [password, transferPassphrase, "iphone-qa@example.test", "login.example.test"]) {
+      for (const secret of [password, transferPassphrase, "iphone-qa@example.test", "xn--bcher-kva.example"]) {
         assert.equal(contents.includes(secret), false);
       }
       const { format, salt, iv, data } = JSON.parse(contents);
@@ -150,7 +150,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
       cipher.setAuthTag(ciphertext.subarray(-16));
       const decoded = JSON.parse(Buffer.concat([cipher.update(ciphertext.subarray(0, -16)), cipher.final()]));
       assert.deepEqual(decoded, {
-        origin: "https://login.example.test", username: "iphone-qa@example.test", password,
+        origin: "https://xn--bcher-kva.example", username: "iphone-qa@example.test", password,
         issuedAt: decoded.issuedAt, expiresAt: decoded.issuedAt + 3_600_000,
       });
       assert.ok(Math.abs(decoded.issuedAt - Date.now()) < 10_000);

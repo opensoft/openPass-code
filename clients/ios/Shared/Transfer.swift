@@ -14,7 +14,7 @@ struct PasswordSite: Equatable {
 
     init(httpsURL value: String, originOnly: Bool = false) throws {
         guard let url = URLComponents(string: value), url.scheme?.lowercased() == "https",
-              url.user == nil, url.password == nil, let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, let host = url.encodedHost?.lowercased(),
               Self.validHost(host), (1...65535).contains(url.port ?? 443),
               !originOnly || (url.path.isEmpty && url.query == nil && url.fragment == nil)
         else { throw TransferError.invalid }
@@ -31,7 +31,10 @@ struct PasswordSite: Equatable {
     }
 
     func matches(domain: String) -> Bool {
-        port == 443 && host == domain.lowercased()
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = domain
+        return port == 443 && host == components.encodedHost?.lowercased()
     }
 
     var displayName: String { port == 443 ? host : "\(host):\(port)" }
