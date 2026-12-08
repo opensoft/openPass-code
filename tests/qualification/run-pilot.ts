@@ -107,19 +107,24 @@ async function runPilot(serve: boolean) {
     const https = trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]);
     const fixture = pilotVaultClients(vaultUrl);
     let vaultWrites = 0;
+    let enrolledBackendVersion: string | undefined;
+    const custodyReadVersions: (string | undefined)[] = [];
     const app = createOpenPass(loadRuntimeOptions(configFile, join(directory, "pilot.sqlite"), {
       vaultClients: {
         reader: {
           getSecret(name, options) {
             assert.equal(name, enrollmentSecretName, "Read must use the preallocated fixture object");
+            custodyReadVersions.push(options?.version);
             return fixture.reader.getSecret(name, options);
           },
         },
         writer: {
-          setSecret(name, value) {
+          async setSecret(name, value) {
             assert.equal(name, enrollmentSecretName, "Write must use the preallocated fixture object");
             vaultWrites++;
-            return fixture.writer.setSecret(name, value);
+            const saved = await fixture.writer.setSecret(name, value);
+            enrolledBackendVersion = saved.properties.version;
+            return saved;
           },
         },
       },
@@ -149,10 +154,13 @@ async function runPilot(serve: boolean) {
     assert(duplicate?.status === 409 && object(await duplicate.json()).code === "conflict",
       "Concurrent enrollment must refuse reuse of the fixture");
     assert.equal(vaultWrites, 1, "Duplicate enrollment must not write a second version");
-    const itemId = object(await enrolled.json()).item_id;
+    const enrolledItem = object(await enrolled.json());
+    const { item_id: itemId, active_version_id: versionId } = enrolledItem;
     assert(typeof itemId === "string", "Enrollment did not return an item ID");
+    assert(typeof versionId === "string" && enrolledBackendVersion, "Enrollment did not select an exact version");
     const issuerGrantId = "local-" + randomUUID();
-    grants[issuerGrantId] = await identities.signGrant({ itemId, issuerGrantId, destination: upstream.destination });
+    const originalGrant = await identities.signGrant({ itemId, issuerGrantId, destination: upstream.destination });
+    grants[issuerGrantId] = originalGrant;
     await publishGrants();
     const assigned = await operator("/v1/operator/items/" + itemId + "/grants", "POST", {
       issuer_grant_reference: issuerGrantId,
@@ -160,34 +168,74 @@ async function runPilot(serve: boolean) {
     assert(assigned.status === 201, "Synthetic openWallet grant assignment failed");
     const grantId = object(await assigned.json()).grant_id;
     assert(typeof grantId === "string", "Assignment did not return a grant ID");
-    const requestId = randomUUID();
-    const [workload, proof] = await Promise.all([
-      identities.signWorkload(),
-      identities.signExercise({ requestId, itemId, grantId, destination: upstream.destination }),
-    ]);
-    const use = await https(origin + "/v1/agent/uses", {
+    const workload = await identities.signWorkload();
+    const proofFor = (requestId: string) =>
+      identities.signExercise({ requestId, itemId, grantId, destination: upstream.destination });
+    const exercise = (requestId: string, proof?: string) => https(origin + "/v1/agent/uses", {
       method: "POST",
       signal: AbortSignal.timeout(preflightTimeout),
-      headers: { Authorization: "Bearer " + workload, "X-OpenPass-Wallet-Proof": proof, "Content-Type": "application/json" },
+      headers: {
+        Authorization: "Bearer " + workload, "Content-Type": "application/json",
+        ...(proof && { "X-OpenPass-Wallet-Proof": proof }),
+      },
       body: JSON.stringify({ request_id: requestId, item_id: itemId, grant_id: grantId, operation }),
     });
+    const requestId = randomUUID();
+    const proof = await proofFor(requestId);
+    const readStart = custodyReadVersions.length;
+    const upstreamStart = upstream.attempts.length;
+    const use = await exercise(requestId, proof);
     assert(use.status === 200, "The configured broker refused the synthetic agent read");
     const result = object(await use.json());
     assert(result.request_id === requestId && result.status === "ready", "Incorrect synthetic upstream response");
+    assert.deepEqual(custodyReadVersions.slice(readStart), [enrolledBackendVersion],
+      "A successful exercise must read the exact enrolled Key Vault version once");
+    assert.equal(upstream.attempts.length, upstreamStart + 1, "A successful exercise must call upstream once");
+
+    const deniedIds: string[] = [];
+    async function expectDenied(id: string, status: 403 | 409 | 503, description: string, candidate?: string) {
+      const denied = await exercise(id, candidate);
+      assert.equal(denied.status, status, description);
+      const denial = object(await denied.json());
+      assert.equal(denial.request_id, id, "Denial must return the request ID");
+      assert.equal(custodyReadVersions.length, readStart + 1, "Denial must perform zero custody reads");
+      assert.equal(upstream.attempts.length, upstreamStart + 1, "Denial must make zero upstream requests");
+      deniedIds.push(id);
+    }
+    await expectDenied(requestId, 409, "An admitted request cannot be replayed", proof);
+    await expectDenied(randomUUID(), 403, "A wallet proof cannot authorize another request", proof);
+    await expectDenied(randomUUID(), 403, "A workload must present wallet proof");
+    const unavailableId = randomUUID();
+    await rm(grantsFile);
+    await expectDenied(unavailableId, 503, "An unavailable grant source must deny admission", await proofFor(unavailableId));
+    const revokedId = randomUUID();
+    delete grants[issuerGrantId];
+    await publishGrants();
+    await expectDenied(revokedId, 403, "Removal from the authoritative grant file must deny admission", await proofFor(revokedId));
+
     const audit = await operator("/v1/operator/audit?item_id=" + itemId);
     assert(audit.status === 200, "The operator could not read the audit");
     const evidence = await audit.text();
     const rows = object(JSON.parse(evidence)).items as unknown;
     assert(Array.isArray(rows), "Expected an audit page");
-    assert(rows.some(value => {
-      const row = object(value);
-      return row.request_id === requestId && row.item_id === itemId && row.grant_id === grantId
-        && row.actor_id === ids.holderRef && row.action === "use" && row.outcome === "succeeded";
-    }), "The audit did not confirm the authorized use");
-    assert(!evidence.includes(canary), "The audit exposed the synthetic canary");
-    console.log("Synthetic workflow passed: OIDC sign-in, single fixture enrollment, openWallet grant, agent read and audit.");
+    const uses = rows.map(object).filter(row => row.action === "use");
+    const accepted = uses.filter(row => row.request_id === requestId
+      && (row.outcome === "admitted" || row.outcome === "succeeded")).reverse();
+    assert.deepEqual(accepted.map(row => row.outcome), ["admitted", "succeeded"]);
+    assert(accepted.every(row => row.item_id === itemId && row.grant_id === grantId
+      && row.version_id === versionId && row.actor_id === ids.holderRef),
+      "Admission and success must correlate the enrolled item, grant, version and holder");
+    for (const id of deniedIds) {
+      assert(uses.some(row => row.request_id === id && row.grant_id === grantId && row.outcome === "denied"),
+        "The audit must record a denial for each refused request");
+    }
+    assert([canary, workload, proof, originalGrant].every(value => !evidence.includes(value)),
+      "The audit must omit credential and authority material");
+    console.log("Synthetic workflow passed: exact-version custody, exact-request wallet proof, grant loss and revocation, zero-contact denials, and correlated redacted audit.");
 
     if (serve && !stop.signal.aborted) {
+      grants[issuerGrantId] = originalGrant;
+      await publishGrants();
       issuer.setInteractiveAuthorization(true);
       console.log("Operator vault: " + origin);
       console.log("Disposable issuer: " + issuer.issuer);
