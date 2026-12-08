@@ -18,7 +18,7 @@
     <h1 id="offline-heading" tabindex="-1">Offline vault</h1>
     <output id="status" aria-atomic="true">Checking vault access…</output>
     <section id="locked">
-      <p id="offline-help">Use your vault passphrase to unlock an encrypted copy of active personal items without attachments. Documents stay in the online vault. Enroll only browser profiles you control.</p>
+      <p id="offline-help">Use your vault passphrase to unlock an encrypted copy of active personal items and their attachments. Enroll only browser profiles you control.</p>
       <a id="sign-in-link" class="primary" href="/auth/login" hidden>Sign in</a>
       <form id="offline-unlock" hidden>
         <label>Vault passphrase<input id="passphrase" type="password" aria-describedby="offline-help" maxlength="256" autocomplete="off" required></label>
@@ -52,8 +52,13 @@
             <label>Title<input id="title" maxlength="120" autocomplete="off" required></label>
             <div id="offline-visible-fields"></div>
             <div id="offline-protected-fields"></div>
+            <label id="offline-attachment-label" hidden><span id="offline-attachment-caption">Attachment</span>
+              <input id="offline-attachment" type="file" aria-describedby="offline-attachment-help">
+              <small id="offline-attachment-help">Choose a file up to 1 MiB. Leave blank to keep any saved attachment.</small>
+            </label>
             <div class="actions">
               <button id="show-protected" type="button" aria-controls="offline-protected-fields">Show protected fields</button>
+              <button id="download-attachment" type="button" hidden>Download attachment</button>
               <button id="save-local" class="primary" type="submit">Save local edit</button>
               <button id="recover" type="button" hidden>Keep as separate item</button>
             </div>

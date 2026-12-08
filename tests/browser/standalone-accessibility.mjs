@@ -545,7 +545,7 @@ async function verifyOfflineVault(context) {
   }
 }
 
-test("standalone Chromium syncs typed offline items and preserves conflicting edits", { timeout: 60_000 }, async () => {
+test("standalone Chromium syncs offline items and recovers documents with conflicting attachments", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -555,11 +555,17 @@ test("standalone Chromium syncs typed offline items and preserves conflicting ed
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     accounts: [{ subject: identities.ids.operatorSubject, tenant: "typed-offline" }],
   });
-  const noteTitle = "Shared draft fixture";
-  const copyTitle = "Recovered offline note";
+  const documentTitle = "Document draft fixture";
+  const copyTitle = "Recovered offline document";
+  const attachedTitle = "Edited attached note";
   const localNote = randomBytes(24).toString("base64url");
   const remoteNote = randomBytes(24).toString("base64url");
   const syncedEmail = "changed-" + randomBytes(8).toString("hex") + "@example.test";
+  const fixture = name => ({ name, mimeType: "text/plain", buffer: Buffer.from(randomBytes(24).toString("base64url")) });
+  const originalFile = fixture("original-document.txt");
+  const localFile = fixture("offline-document.txt");
+  const remoteFile = fixture("online-document.txt");
+  const noteFile = fixture("retained-note.txt");
   let browser;
   try {
     vault.listen(port, "127.0.0.1");
@@ -575,21 +581,27 @@ test("standalone Chromium syncs typed offline items and preserves conflicting ed
       return page;
     }
     const owner = await signIn(true);
-    async function seed(type, title, field, value, attach = false) {
+    async function seed(type, title, field, value, attachment) {
       await activate(owner, owner.getByRole("button", { name: "New item", exact: true }));
       await owner.locator("#item-type").selectOption(type);
       await enterText(owner, owner.locator("#title"), title);
       await enterText(owner, owner.locator(field), value);
-      if (attach) {
-        await owner.locator("#attachment").setInputFiles({ name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("fixture") });
-      }
+      if (attachment) await owner.locator("#attachment").setInputFiles(attachment);
       await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
       await owner.getByRole("heading", { name: title, exact: true }).waitFor();
     }
-    await seed("secure-note", noteTitle, "#item-field-note", "Original fixture note");
+    async function assertDownload(page, expected) {
+      const result = page.waitForEvent("download");
+      await activate(page, page.getByRole("button", { name: "Download attachment", exact: true }));
+      const download = await result;
+      assert.equal(download.suggestedFilename(), expected.name);
+      assert.ok((await readFile(await download.path())).equals(expected.buffer));
+      await download.delete();
+    }
+    await seed("document", documentTitle, "#item-field-notes", "Original fixture notes", originalFile);
     await seed("identity", "Offline identity fixture", "#item-field-email", "original@example.test");
     await seed("one-time-code", "Offline one-time code fixture", "#item-field-setupKey", "JBSWY3DPEHPK3PXP");
-    await seed("secure-note", "Attached note fixture", "#item-field-note", "Attached record", true);
+    await seed("secure-note", "Attached note fixture", "#item-field-note", "Attached record", noteFile);
     const peer = await signIn();
 
     const offline = await owner.context().newPage();
@@ -600,18 +612,22 @@ test("standalone Chromium syncs typed offline items and preserves conflicting ed
     await owner.context().setOffline(true);
     await offline.reload();
     await unlock(offline);
-    assert.equal(await offline.getByRole("button", { name: "Attached note fixture", exact: true }).count(), 0);
-
     const saveLocal = offline.getByRole("button", { name: "Save local edit", exact: true });
     const showProtected = offline.getByRole("button", { name: "Show protected fields", exact: true });
-    await activate(offline, offline.getByRole("button", { name: noteTitle, exact: true }));
-    assert.equal(await offline.locator("#note").count(), 0);
+    await activate(offline, offline.getByRole("button", { name: documentTitle, exact: true }));
+    await assertDownload(offline, originalFile);
+    assert.equal(await offline.locator("#notes").count(), 0);
     await activate(offline, showProtected);
-    await enterText(offline, offline.locator("#note"), localNote);
+    await enterText(offline, offline.locator("#notes"), localNote);
     await enterText(offline, offline.locator("#title"), copyTitle);
+    await offline.locator("#offline-attachment").setInputFiles(localFile);
     await activate(offline, saveLocal);
-    const pendingNote = offline.getByRole("button", { name: copyTitle + " · Pending sync", exact: true });
-    await pendingNote.waitFor();
+    const pendingDocument = offline.getByRole("button", { name: copyTitle + " · Pending sync", exact: true });
+    await pendingDocument.waitFor();
+    await activate(offline, offline.getByRole("button", { name: "Attached note fixture", exact: true }));
+    await enterText(offline, offline.locator("#title"), attachedTitle);
+    await activate(offline, saveLocal);
+    await offline.getByRole("button", { name: attachedTitle + " · Pending sync", exact: true }).waitFor();
     await activate(offline, offline.getByRole("button", { name: "Offline identity fixture", exact: true }));
     await activate(offline, showProtected);
     await enterText(offline, offline.locator("#email"), syncedEmail);
@@ -623,24 +639,29 @@ test("standalone Chromium syncs typed offline items and preserves conflicting ed
     await activate(offline, saveLocal);
     await offline.getByRole("button", { name: "Offline one-time code fixture · Pending sync", exact: true }).waitFor();
     const pending = await readCachedVault(offline);
-    assert.equal(pending.rows.length, 3);
-    assert.equal(pending.drafts.length, 3);
-    assert.ok([noteTitle, copyTitle, localNote, syncedEmail].every(value => !JSON.stringify(pending).includes(value)));
-    await activate(offline, pendingNote);
+    assert.equal(pending.rows.length, 4);
+    assert.equal(pending.drafts.length, 4);
+    assert.equal(pending.rows.filter(row => row.attachment).length, 2);
+    assert.equal(pending.drafts.filter(draft => draft.attachment).length, 2);
+    const fileMarkers = [originalFile, localFile, noteFile].flatMap(file => [file.name, file.buffer.toString()]);
+    const stored = JSON.stringify(pending);
+    assert.ok([documentTitle, copyTitle, localNote, syncedEmail, ...fileMarkers].every(value => !stored.includes(value)));
+    await activate(offline, pendingDocument);
     await activate(offline, showProtected);
-    assert.ok(await offline.locator("#note").inputValue() === localNote);
+    assert.ok(await offline.locator("#notes").inputValue() === localNote);
     await activate(offline, offline.getByRole("button", { name: "Lock offline vault", exact: true }));
     await offline.locator("#locked").waitFor();
-    assert.equal(await offline.locator("#note").count(), 0);
+    assert.equal(await offline.locator("#notes").count(), 0);
     await unlock(offline);
-    await pendingNote.waitFor();
+    await pendingDocument.waitFor();
 
-    await activate(peer, peer.getByRole("button", { name: noteTitle, exact: true }));
+    await activate(peer, peer.getByRole("button", { name: documentTitle, exact: true }));
     await activate(peer, peer.getByRole("button", { name: "Edit", exact: true }));
     await activate(peer, peer.locator("#load-edit-fields"));
-    await enterText(peer, peer.locator("#item-field-note"), remoteNote);
+    await enterText(peer, peer.locator("#item-field-notes"), remoteNote);
+    await peer.locator("#attachment").setInputFiles(remoteFile);
     await activate(peer, peer.getByRole("button", { name: "Save item", exact: true }));
-    await peer.getByRole("heading", { name: noteTitle, exact: true }).waitFor();
+    await peer.getByRole("heading", { name: documentTitle, exact: true }).waitFor();
 
     await owner.context().setOffline(false);
     await offline.locator("#offline-unlock").waitFor();
@@ -651,23 +672,26 @@ test("standalone Chromium syncs typed offline items and preserves conflicting ed
     await conflict.waitFor();
     await activate(offline, conflict);
     await activate(offline, showProtected);
-    await offline.locator("#note").waitFor();
-    assert.ok(await offline.locator("#note").inputValue() === localNote);
+    await offline.locator("#notes").waitFor();
+    assert.ok(await offline.locator("#notes").inputValue() === localNote);
+    await assertDownload(offline, localFile);
     await activate(offline, offline.getByRole("button", { name: "Keep as separate item", exact: true }));
     await offline.getByRole("button", { name: copyTitle + " · Pending sync", exact: true }).waitFor();
     await activate(offline, sync);
     await offline.getByText("Synced with the online vault.", { exact: true }).waitFor();
     const synced = await readCachedVault(offline);
     assert.equal(synced.drafts.length, 0);
-    assert.deepEqual(synced.rows.map(row => row.version).sort(), [1, 2, 2, 2]);
+    assert.deepEqual(synced.rows.map(row => row.version).sort(), [1, 2, 2, 2, 2]);
 
     await peer.reload();
     await unlock(peer);
-    for (const [title, expected] of [[noteTitle, remoteNote], [copyTitle, localNote], ["Offline identity fixture", syncedEmail]]) {
+    for (const [title, expected, file] of [[documentTitle, remoteNote, remoteFile], [copyTitle, localNote, localFile],
+      [attachedTitle, "Attached record", noteFile], ["Offline identity fixture", syncedEmail]]) {
       await activate(peer, peer.getByRole("button", { name: title, exact: true }));
       await activate(peer, peer.getByRole("button", { name: "Reveal protected fields", exact: true }));
       await peer.locator("#protected-fields").waitFor();
       assert.ok((await peer.locator("#protected-fields dd").allTextContents()).includes(expected));
+      if (file) await assertDownload(peer, file);
     }
     await activate(peer, peer.getByRole("button", { name: "Offline one-time code fixture", exact: true }));
     await activate(peer, peer.getByRole("button", { name: "Edit", exact: true }));

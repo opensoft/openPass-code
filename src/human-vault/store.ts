@@ -498,12 +498,17 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     }));
   }
 
-  function readAttachment(actor: Actor, vault: string, item: string, version: number): Envelope {
-    prepareItems(actor, vault);
+  function storedAttachment(vault: string, item: string, version: number): Envelope | undefined {
     const row = db.prepare("SELECT iv, data FROM attachments WHERE vault = ? AND item = ? AND version = ?")
       .get(vault, item, version) as { iv: string; data: Uint8Array } | undefined;
-    if (!row) throw new Problem(403);
-    return { iv: row.iv, data: Buffer.from(row.data).toString("base64url") };
+    return row && { iv: row.iv, data: Buffer.from(row.data).toString("base64url") };
+  }
+
+  function readAttachment(actor: Actor, vault: string, item: string, version: number): Envelope {
+    prepareItems(actor, vault);
+    const attachment = storedAttachment(vault, item, version);
+    if (!attachment) throw new Problem(403);
+    return attachment;
   }
 
   function insertAttachment(vault: string, item: string, version: number, attachment: Envelope) {
@@ -516,17 +521,22 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   }
 
 
-  function offlineReplay(vault: string, item: string, expectedVersion: number, ciphertext: string, active: boolean) {
+  function offlineReplay(vault: string, item: string, expectedVersion: number, ciphertext: string,
+    attachment: Envelope | undefined, active: boolean) {
     const prior = db.prepare("SELECT envelope FROM revisions WHERE vault = ? AND item = ? AND version = ?")
       .get(vault, item, expectedVersion + 1);
-    if (prior?.envelope === ciphertext) return expectedVersion + 1;
+    if (prior?.envelope === ciphertext) {
+      const saved = storedAttachment(vault, item, expectedVersion + 1);
+      if (saved?.iv !== attachment?.iv || saved?.data !== attachment?.data) throw new Problem(409);
+      return expectedVersion + 1;
+    }
     if (expectedVersion === 0) return null;
     const unavailable = db.prepare(`
       SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND archived = 1
-      UNION ALL
-      SELECT 1 FROM attachments WHERE vault = ? AND item = ? AND version = ?
-    `).get(vault, item, vault, item, expectedVersion);
+    `).get(vault, item);
     if (unavailable || !active) throw new Problem(409);
+    if (!attachment && db.prepare("SELECT 1 FROM attachments WHERE vault = ? AND item = ? AND version = ?")
+      .get(vault, item, expectedVersion)) throw new Problem(409);
     return null;
   }
 
@@ -547,7 +557,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     const offline = deviceProof !== undefined;
     if (envelope === null && attachment) throw new Problem(400);
 
-    if (offline && (envelope === null || attachment)) throw new Problem(400);
+    if (offline && envelope === null) throw new Problem(400);
     const ciphertext = envelope === null ? null : JSON.stringify(envelope);
     const now = prepareItems(actor, vault);
     return atomic(() => {
@@ -557,7 +567,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         .get(vault, item);
       if (expired) throw new Problem(offline ? 409 : 403);
       const replay = offline && ciphertext !== null
-        ? offlineReplay(vault, item, expectedVersion, ciphertext, Boolean(current?.envelope))
+        ? offlineReplay(vault, item, expectedVersion, ciphertext, attachment, Boolean(current?.envelope))
         : null;
       if (replay !== null) {
         audit(actor, request, "replay_offline_version", 200, item);

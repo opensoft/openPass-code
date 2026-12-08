@@ -1,6 +1,6 @@
 
-import { openItemSecret, openItemSummary, unlockKey } from "./crypto.mjs";
-import { createItemControl } from "./item-controls.mjs";
+import { AttachmentError, openAttachment, openItemSecret, openItemSummary, unlockKey } from "./crypto.mjs";
+import { createItemControl, downloadFile } from "./item-controls.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowMs,
   purgeTravelCopy, readOffline, removeOffline, saveOffline, suspendOfflineUnlock, travelExcludes } from "./offline-cache.mjs";
@@ -244,7 +244,7 @@ function run(operation, failure) {
       } else if (error instanceof DeviceRemovedError || signInRequired(error)) {
         await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
       } else {
-        status(error instanceof AccessError ? error.message : failure);
+        status(error instanceof AccessError || error instanceof AttachmentError ? error.message : failure);
       }
     } finally {
       busy = false;
@@ -285,6 +285,9 @@ function selectItem(entry, summary, draft, canEdit) {
   if (login) byId("offline-protected-fields").append(itemField(definition.protected[0], "", canEdit, true));
   reveal.hidden = false;
   reveal.textContent = login ? "Show password" : "Show protected fields";
+  byId("download-attachment").hidden = !entry.attachment;
+  byId("offline-attachment-label").hidden = !canEdit;
+  byId("offline-attachment-caption").textContent = entry.attachment ? "Replace attachment (optional)" : "Add attachment (optional)";
   byId("save-local").hidden = !canEdit;
   byId("recover").hidden = !draft?.conflict;
   byId("editor-note").textContent = draft?.conflict
@@ -374,7 +377,7 @@ async function onlineSnapshot(cached, online, vaultKey, existingDevice, active) 
     throw new AccessError("Sign in to the same online vault to continue.");
   }
   const { id, key: { salt, wrapped } } = online.vault;
-  const rows = await readOfflineRows(id, vaultKey);
+  const rows = await readOfflineRows(id, vaultKey, active);
   if (!active()) return null;
 
   const device = await refreshDevice(online, existingDevice);
@@ -500,6 +503,20 @@ byId("show-protected").onclick = run(async active => {
   reveal.textContent = "Hide password";
 }, "Could not open the protected fields.");
 
+byId("download-attachment").onclick = run(async active => {
+  const entry = selected?.entry;
+  if (!key || !entry?.attachment) return;
+  requireAccess(profile);
+  const file = await openAttachment(key, profile.vault.id, entry.id, entry.version, entry.attachment);
+  try {
+    if (!active()) return;
+    requireAccess(profile);
+    downloadFile(file.data, "application/octet-stream", file.name);
+  } finally {
+    file.data.fill(0);
+  }
+}, "Could not download the attachment.");
+
 byId("editor").onsubmit = run(async active => {
   if (!key || !selected?.canEdit) return;
   const { entry, draft, summary: source } = selected;
@@ -515,6 +532,7 @@ byId("editor").onsubmit = run(async active => {
   const retainSecret = !first || (source.type === "login" && !first.value);
   const editedSecret = retainSecret ? undefined
     : Object.fromEntries(definition.protected.map(({ name }) => [name, byId(name).value]));
+  const attachmentSource = byId("offline-attachment").files[0] ?? (entry.attachment ? entry : undefined);
   const vaultKey = key;
   await offlineExclusive(async () => {
     const snapshot = await readOffline();
@@ -524,7 +542,7 @@ byId("editor").onsubmit = run(async active => {
     assertEditCurrent(snapshot, selected);
     const secret = editedSecret ?? await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, source.type);
     const next = await sealDraft(vaultKey, snapshot.vault.id, entry.id, draft?.expectedVersion ?? entry.version,
-      { summary, secret });
+      { summary, secret }, attachmentSource);
     if (!active()) return;
     requireAccess(snapshot);
     snapshot.drafts = [...snapshot.drafts.filter(item => item.id !== next.id), next];
@@ -577,7 +595,8 @@ byId("recover").onclick = run(async active => {
       throw new AccessError("The conflict changed in another tab. Lock and unlock to refresh it.");
     }
     const secret = await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, summary.type);
-    const copy = await sealDraft(vaultKey, snapshot.vault.id, crypto.randomUUID(), 0, { summary, secret });
+    const copy = await sealDraft(vaultKey, snapshot.vault.id, crypto.randomUUID(), 0, { summary, secret },
+      entry.attachment ? entry : undefined);
     if (!active()) return;
     requireAccess(snapshot);
     snapshot.drafts = [...snapshot.drafts.filter(item => item.id !== draft.id), copy];
