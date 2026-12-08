@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../../src/human-vault/server.ts";
+import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
 import { createIdentityFixture } from "../../fixtures/identity.ts";
 import { reservePort } from "../../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
@@ -46,7 +47,7 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
     }
   });
 
-test("Windows Edge app uses the standalone vault for save, lock, unlock and emergency recovery",
+test("Windows Edge app supports standalone vault workflows with the keyboard",
   { skip: process.platform !== "win32", timeout: 55_000 }, async testCase => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
@@ -80,14 +81,26 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
       const [window] = context.pages();
       assert.ok(window, "Edge should open an app window");
       await window.waitForURL(origin + "/");
-      await window.getByRole("link", { name: "Sign in", exact: true }).click();
+      await activate(window, window.getByRole("link", { name: "Sign in", exact: true }));
       return window;
     }
 
-    async function unlock(page, passphrase) {
-      await page.locator("#passphrase").fill(passphrase);
-      await page.locator("#unlock").click();
-      await page.locator("#unlocked").waitFor();
+    const passphraseField = page => page.getByLabel("Vault passphrase", { exact: true });
+    const searchField = page => page.getByRole("searchbox", { name: "Search items", exact: true });
+    async function unlock(page, passphrase, creating = false) {
+      await enterText(page, passphraseField(page), passphrase);
+      if (creating) await enterText(page, page.getByLabel("Repeat passphrase", { exact: true }), passphrase);
+      await activate(page, page.getByRole("button", { name: creating ? "Create vault" : "Unlock", exact: true }));
+      await assertFocus(searchField(page));
+    }
+
+    async function expectLiveStatus(page, message) {
+      await page.getByRole("status").getByText(message, { exact: true }).waitFor();
+      const tree = await accessibilityTree(page);
+      const region = tree.find(node => node.role?.value === "status" &&
+        node.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
+        tree.some(child => child.parentId === node.nodeId && child.name?.value === message));
+      assert.ok(region, "Edge must expose the status as a polite live announcement");
     }
 
     try {
@@ -97,50 +110,66 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
       const page = await openApp("owner");
       testCase.diagnostic("Owner signed in through Edge app mode");
       const passphrase = randomBytes(24).toString("base64url");
-      await page.locator("#confirmation").fill(passphrase);
-      await unlock(page, passphrase);
-      await page.getByRole("button", { name: "New item", exact: true }).click();
-      await page.locator("#title").fill("Windows desktop fixture");
+      await unlock(page, passphrase, true);
+      const title = "Windows desktop fixture";
+      const details = page.getByRole("heading", { name: title, exact: true });
+      await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+      await enterText(page, page.locator("#title"), title);
       const fixturePassword = randomBytes(24).toString("base64url");
-      await page.locator("#item-field-password").fill(fixturePassword);
-      await page.getByRole("button", { name: "Save item", exact: true }).click();
-      const saved = page.getByRole("button", { name: "Windows desktop fixture", exact: true });
+      await enterText(page, page.getByLabel("Password", { exact: true }), fixturePassword);
+      await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
+      await assertFocus(details);
+      await enterText(page, searchField(page), "item outside fixture");
+      await expectLiveStatus(page, "No matching items.");
+      await enterText(page, searchField(page), "windows desktop");
+      await expectLiveStatus(page, "1 matching item.");
+      const saved = page.getByRole("button", { name: title, exact: true });
       await saved.waitFor();
 
-      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
+      await assertFocus(passphraseField(page));
+      await expectLiveStatus(page, "Vault locked.");
       assert.equal(await saved.isVisible(), false);
       await unlock(page, passphrase);
       await saved.waitFor();
-      await page.getByText("Emergency kit", { exact: true }).click();
-      await page.locator("#kit-passphrase").fill(passphrase);
-      await page.getByRole("button", { name: "Generate emergency kit" }).click();
+      await activate(page, page.locator("#kit-settings > summary").filter({ hasText: "Emergency kit" }));
+      await enterText(page, page.locator("#kit-form").getByLabel("Current vault passphrase", { exact: true }), passphrase);
+      await activate(page, page.getByRole("button", { name: "Generate emergency kit" }));
       const downloading = page.waitForEvent("download");
-      await page.getByRole("button", { name: "Download emergency kit" }).click();
+      await activate(page, page.getByRole("button", { name: "Download emergency kit" }));
       const kit = await downloading;
       const text = await readFile(await kit.path(), "utf8");
       const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
       assert.ok(code);
-      await page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }).check();
-      await page.getByRole("button", { name: "Activate saved kit" }).click();
+      await tabTo(page, page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }));
+      await page.keyboard.press("Space");
+      await activate(page, page.getByRole("button", { name: "Activate saved kit" }));
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
 
       testCase.diagnostic("Emergency kit activated");
       const replacement = await openApp("replacement");
-      await replacement.getByText("Forgot your vault passphrase?", { exact: true }).click();
+      await activate(replacement, replacement.locator("#passphrase-help > summary").filter({ hasText: "Forgot your vault passphrase?" }));
+      const recoveryForm = replacement.locator("#recovery-form");
       const next = randomBytes(24).toString("base64url");
-      await replacement.locator("#recovery-code").fill(code);
-      await replacement.locator("#recovery-next").fill(next);
-      await replacement.locator("#recovery-confirmation").fill(next);
-      await replacement.getByRole("button", { name: "Recover vault", exact: true }).click();
-      await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
-      await replacement.locator("#passphrase").fill(passphrase);
-      await replacement.locator("#unlock").click();
-      await replacement.getByText("Could not unlock the vault. Check your vault passphrase and try again.",
-        { exact: true }).waitFor();
+      await enterText(replacement, recoveryForm.getByLabel("Emergency kit code", { exact: true }), code);
+      await enterText(replacement, recoveryForm.getByLabel("New vault passphrase", { exact: true }), next);
+      await enterText(replacement, recoveryForm.getByLabel("Repeat new vault passphrase", { exact: true }), next);
+      await activate(replacement, replacement.getByRole("button", { name: "Recover vault", exact: true }));
+      await expectLiveStatus(replacement, "Vault recovered. Unlock with your new passphrase.");
+      await assertFocus(passphraseField(replacement));
+
+      await enterText(replacement, passphraseField(replacement), passphrase);
+      await activate(replacement, replacement.getByRole("button", { name: "Unlock", exact: true }));
+      await expectLiveStatus(replacement, "Could not unlock the vault. Check your vault passphrase and try again.");
+      await assertFocus(passphraseField(replacement));
       await unlock(replacement, next);
-      await replacement.getByRole("button", { name: "Windows desktop fixture", exact: true }).click();
-      await replacement.getByRole("button", { name: "Show password", exact: true }).click();
-      await replacement.getByText(fixturePassword, { exact: true }).waitFor();
+      await activate(replacement, replacement.getByRole("button", { name: title, exact: true }));
+      await assertFocus(replacement.getByRole("heading", { name: title, exact: true }));
+      const passwordVisible = replacement.getByRole("button", { name: "Hide password", exact: true });
+      await activate(replacement, replacement.getByRole("button", { name: "Show password", exact: true }));
+      await passwordVisible.waitFor();
+      assert.ok(await replacement.locator("#protected-fields dd").textContent() === fixturePassword,
+        "Recovery must preserve the exact saved password");
       assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
     } finally {
       await Promise.all(contexts.map(context => context.close()));
