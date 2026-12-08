@@ -12,6 +12,7 @@
     "start": "node --env-file-if-exists=.env src/server.ts",
     "vault": "node src/human-vault/start.ts",
     "vault:backup": "node src/human-vault/backup-cli.ts",
+    "vault:collect-events": "node src/human-vault/event-collector-cli.ts",
     "typecheck": "tsc --noEmit",
     "test:a11y": "node --test tests/browser/standalone-accessibility.mjs",
     "test:chromium-native": "node --test tests/browser/standalone-native-autofill.mjs",

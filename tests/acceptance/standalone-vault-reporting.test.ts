@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { collectEvents, EventCollectorError } from "../../src/human-vault/event-collector.ts";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
@@ -176,6 +184,72 @@ test("organization reports and retryable event pages expose only scoped redacted
     itemId, group, wrap.wrapped.data, sealed.data, directoryToken, feedToken, issuer.issuer]) assert.ok(!exported.includes(item));
   for (const event of all.events) assert.deepEqual(Object.keys(event).sort((a, b) => a.localeCompare(b)),
     ["action", "at", "category", "id", "outcome"]);
+
+  await t.test("the collector resumes from a durable checkpoint after network and write failures", async child => {
+    const directory = await mkdtemp(join(tmpdir(), "openpass-event-collector-"));
+    let reader: DatabaseSync | undefined;
+    child.after(async () => {
+      try { reader?.close(); } finally { await rm(directory, { recursive: true, force: true }); }
+    });
+    const database = join(directory, "events.sqlite");
+    const args = { endpoint: origin + feed, token: feedToken, database, pageSize: 2, fetch: https };
+    let requests = 0;
+    await assert.rejects(collectEvents({
+      ...args, fetch: (target, options) => ++requests === 2 ? Promise.reject(new Error("Interrupted fixture")) : https(target, options),
+    }), /Retry from the saved checkpoint/);
+
+    const sink = new DatabaseSync(database);
+    reader = sink;
+    const saved = () => ({
+      ids: sink.prepare("SELECT id FROM collected_events ORDER BY sequence").all().map(row => row.id),
+      cursor: sink.prepare("SELECT cursor FROM event_checkpoint").get()!.cursor,
+    });
+    const firstCommit = { ids: first.events.map(event => event.id), cursor: first.nextCursor };
+    assert.deepEqual(saved(), firstCommit);
+
+    sink.exec(`
+      CREATE TRIGGER refuse_collector_write BEFORE INSERT ON collected_events
+      WHEN NEW.action = 'open_shared_vault' BEGIN SELECT RAISE(ABORT, 'fixture durable write refused'); END;
+    `);
+    await assert.rejects(collectEvents(args), /fixture durable write refused/);
+    assert.deepEqual(saved(), firstCommit);
+    sink.exec("DROP TRIGGER refuse_collector_write");
+
+    assert.deepEqual(await collectEvents(args), { inserted: all.events.length - first.events.length, pages: 4, caughtUp: true });
+    assert.deepEqual(saved(), { ids: all.events.map(event => event.id), cursor: all.nextCursor });
+    assert.deepEqual(await collectEvents(args), { inserted: 0, pages: 1, caughtUp: true });
+    const complete = saved();
+
+    await assert.rejects(collectEvents({ ...args, endpoint: origin + "/v1/events/sibling" }), /different event feed/);
+    await assert.rejects(collectEvents({
+      ...args, fetch: (target, options) => {
+        const url = new URL(String(target));
+        url.searchParams.set("after", "0".repeat(32));
+        return https(url, options);
+      },
+    }), /no longer recognizes the saved checkpoint/);
+    await assert.rejects(collectEvents({
+      ...args, fetch: async () => {
+        const id = "7".repeat(32);
+        return Response.json({ events: [{ ...all.events[0], id, action: feedToken }], nextCursor: id, hasMore: false });
+      },
+    }), EventCollectorError);
+    assert.deepEqual(saved(), complete);
+    const bytes = await readFile(database);
+    for (const value of [feedToken, directoryToken, adminSubject, sharedId, sealed.data]) assert.ok(!bytes.includes(value));
+
+    const tokenFile = join(directory, "subscriber-token");
+    const certificate = join(directory, "fixture-ca.pem");
+    await Promise.all([writeFile(tokenFile, feedToken, { mode: 0o600 }), writeFile(certificate, tls.cert)]);
+    const cli = fileURLToPath(new URL("../../src/human-vault/event-collector-cli.ts", import.meta.url));
+    const cliDatabase = join(directory, "cli.sqlite");
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [cli, args.endpoint, cliDatabase, tokenFile], {
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: certificate }, timeout: 10_000,
+    });
+    assert.deepEqual(JSON.parse(stdout), { inserted: all.events.length, pages: 1, caughtUp: true });
+    assert.ok(!stdout.includes(feedToken) && !stderr.includes(feedToken));
+  });
+
   now += 8 * 24 * 60 * 60 * 1000;
   const renewed = await login(adminSubject);
   const old = await renewed<{ sharedReads: number; directorySuspensions: number; managedVaults: number }>(reportPath, 200);
