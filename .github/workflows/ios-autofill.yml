@@ -43,5 +43,5 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/iphone-device-build" CODE_SIGNING_ALLOWED=NO build
           app="$RUNNER_TEMP/iphone-device-build/Build/Products/Release-iphoneos/openPassAutoFill.app"
           provider="$app/PlugIns/PasswordProvider.appex"
-          xcrun lipo -verify_arch arm64 "$app/openPassAutoFill"
-          xcrun lipo -verify_arch arm64 "$provider/PasswordProvider"
+          xcrun lipo "$app/openPassAutoFill" -verify_arch arm64
+          xcrun lipo "$provider/PasswordProvider" -verify_arch arm64
