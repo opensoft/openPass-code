@@ -64,7 +64,7 @@ jobs:
 
       - name: Test native toolbar fallback on Chrome 120
         run: |
-          sudo apt-get install --yes --no-install-recommends xdotool
+          sudo apt-get install --yes --no-install-recommends openbox x11-utils xdotool
           archive="$RUNNER_TEMP/openpass-chrome-120.zip"
           directory="$RUNNER_TEMP/openpass-chrome-120"
           curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
@@ -72,7 +72,24 @@ jobs:
             --output "$archive"
           unzip -q "$archive" -d "$directory"
           OPENPASS_TEST_CHROME_PATH="$directory/chrome-linux64/chrome" OPENPASS_TEST_CHROME_LEGACY=1 \
-            xvfb-run -a -s "-screen 0 1280x900x24" npm run test:chromium-native
+            xvfb-run -a -s "-screen 0 1280x900x24" bash -eu -o pipefail -c '
+              openbox --sm-disable > "$RUNNER_TEMP/openpass-openbox.log" 2>&1 &
+              window_manager=$!
+              trap "kill $window_manager 2>/dev/null || true" EXIT
+              ready=false
+              for attempt in {1..40}; do
+                if [[ $(xprop -root _NET_SUPPORTING_WM_CHECK) == *"window id #"* ]]; then
+                  ready=true
+                  break
+                fi
+                sleep 0.1
+              done
+              if [[ "$ready" != true ]]; then
+                cat "$RUNNER_TEMP/openpass-openbox.log"
+                exit 1
+              fi
+              npm run test:chromium-native
+            '
 
       - name: Test standalone vault accessibility in Chromium
         run: npm run test:a11y

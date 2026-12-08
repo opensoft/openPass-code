@@ -103,7 +103,7 @@ function metadataOptions(options: {
   return {
     identityForStore: db => createIdentityVerifier(ids,
       signedSnapshotResolver(db, ids, readSnapshot, clock, trust), clock, { operation: STAGING_OPERATION, stagingWorkload }),
-    connector: createGitHubRepositoryConnector(overrides?.stagingUpstreamFetch),
+    connector: createGitHubRepositoryConnector(overrides?.stagingUpstreamFetch, trust),
     observeAgentUse: evidence => console.info("openPass agent use", JSON.stringify(evidence)),
   };
 }

@@ -1,6 +1,6 @@
 # Phase 3 single-account pilot operations
 
-The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec` using a fresh GitHub App installation with Metadata read on that repository only. Brett Heap owns the pilot, runtime on-call, security review, repository scope approval, and stop decision. Follow the placement and prerequisites in the [Azure plan](../.azure/plan.md).
+The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec` using a fresh GitHub App installation with Metadata read on that repository only. Phase 3 expects the current public visibility of that repository. The isolated Phase 2 profile retains its private-repository expectation. Independently verify the pilot App installation and its exact permissions before opening admissions. Brett Heap owns the pilot, runtime on-call, security review, repository scope approval, and stop decision. Follow the placement and prerequisites in the [Azure plan](../.azure/plan.md).
 
 ## Commission closed
 
@@ -15,6 +15,38 @@ The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec
 - Verify the service boots only with the mounted data disk, reaches its private `/healthz` endpoint, and restarts with the same database and stored connector binding. Treat the health response as liveness. Sign in via the actual OIDC callback, check an unauthorized operator is denied, verify issuer mTLS and current signed state, check the signer audiences, and exercise separate exact-version reader and writer permissions with a disposable credential. Test that unauthenticated and wrong-profile uses make no custody read or connector call and verify egress rejects an unapproved destination.
 - Before each qualification run, capture an expected custody operation record with UTC interval, managed identity, operation, and object/version in protected evidence. Map the broker's request and opaque version ID to the exact Key Vault version in the protected store. A successful use needs one admitted and one terminal event and one exact-version read by the reader identity. Validation, rotation, and probes produce distinct events. Compare broker sequence, protected journal and cloud diagnostics. For a denial, check there is no admission, custody read or connector call for the request. Use the protected journal for an unattributed refusal.
 - Confirm the audit destination is ingesting and has capacity. Measure normal lag and agree on a maximum with the on-call owner before the run. From a separate monitoring path, alert if an expected custody event is missing at that deadline, query access fails, or the source-to-sink checkpoint stops moving. Rehearse by withholding an expected event from the comparison or using an approved isolated collector interruption. Restore normal delivery and reconcile every expected event by identity, operation, exact resource and version, and recorded UTC interval. Retain both the gap detection and recovery records. If any expected event is permanently missing, keep admissions closed and repeat qualification once the evidence path is healthy.
+
+### Reconcile a successful Metadata read
+
+Use the read-only checker with a consistent protected broker snapshot containing the request and its terminal record. Preserve the approved tenant, request, item, assignment, holder, Key Vault origin, reader managed identity client ID, and bounded UTC interval independently of the workload output. Use the historical version bound to the recorded use. A later credential rotation may move the active pointer.
+
+From the independent Key Vault audit query, project the `SecretGet` records in the agreed interval for the selected credential object or the expected reader in the target vault. Retain duplicates and unsuccessful reads. For each record, project its occurrence time in UTC with milliseconds, the caller's application client ID, the request URI with its query removed, and whether the provider recorded success. Preserve the version in the URI and do not infer it from the latest version or the result body. Keep the projection and raw diagnostics in the protected evidence location. [Key Vault audit fields](https://learn.microsoft.com/azure/key-vault/general/logging)
+
+```json
+{
+  "tenantId": "example-tenant",
+  "requestId": "8f9b5d6c-8ef6-477a-9c97-e3fa037f0d6e",
+  "itemId": "example-item",
+  "grantId": "example-assignment",
+  "holderRef": "example-holder",
+  "vaultOrigin": "https://openpass-fixture.vault.azure.net",
+  "readerClientId": "8483b268-9435-4ce4-b54a-af18adb0834f",
+  "windowStart": "2026-12-08T18:00:00.000Z",
+  "windowEnd": "2026-12-08T18:00:05.000Z",
+  "secretGets": [{
+    "at": "2026-12-08T18:00:02.000Z",
+    "callerClientId": "8483b268-9435-4ce4-b54a-af18adb0834f",
+    "secretId": "https://openpass-fixture.vault.azure.net/secrets/example-item/77777777777777777777777777777777",
+    "succeeded": true
+  }]
+}
+```
+
+```text
+node scripts/reconcile-phase3-audit.ts /absolute/protected/broker.sqlite /absolute/protected/custody-projection.json
+```
+
+The checker emits only a status and, on refusal, a reason. Exit code 0 means one matching broker admission, successful terminal outcome, and successful exact-version read matched. The provider event must fall between the broker admission and terminal times. Exit code 2 means a required record is missing, including when audit delivery is incomplete. Exit code 1 means conflicting or invalid evidence. Run the checker against the withheld projection at the agreed alert deadline and retain the exit code 2 result. After delivery recovers, repeat the same query and retain the matching result and independently verified source-to-sink checkpoint. A matching result is evidence for one request. Continue to use the separate target qualification and operator approvals before opening admissions.
 
 ## Back up, restore, and replay
 

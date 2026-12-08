@@ -11,21 +11,24 @@ function elapsedSince(checkpoint) {
 export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false) {
   let checkpoint;
   let background;
+  let accessDeadline;
   let timer;
 
-  function stop() {
+  function stop({ keepAccessDeadline = false } = {}) {
     checkpoint = undefined;
     background = undefined;
-    clearTimeout(timer);
+    if (!keepAccessDeadline) accessDeadline = undefined;
+    scheduleDeadline();
   }
 
   function lock(reason) {
-    stop();
+    stop({ keepAccessDeadline: reason !== "expired" });
     onLock(reason);
     return false;
   }
 
   function check() {
+    if (accessDeadline !== undefined && Date.now() >= accessDeadline) return lock("expired");
     if (background && elapsedSince(background) >= backgroundGraceMs) return lock("background");
     if (checkpoint && elapsedSince(checkpoint) >= idleMs) return lock("idle");
     return true;
@@ -33,12 +36,13 @@ export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false
 
   function scheduleDeadline() {
     clearTimeout(timer);
-    if (!checkpoint && !background) return;
+    if (!checkpoint && !background && accessDeadline === undefined) return;
     const idleRemaining = checkpoint ? idleMs - elapsedSince(checkpoint) : Infinity;
     const backgroundRemaining = background ? backgroundGraceMs - elapsedSince(background) : Infinity;
+    const accessRemaining = accessDeadline === undefined ? Infinity : accessDeadline - Date.now();
     timer = setTimeout(() => {
       if (check()) scheduleDeadline();
-    }, Math.max(1, Math.min(idleRemaining, backgroundRemaining)));
+    }, Math.max(1, Math.min(idleRemaining, backgroundRemaining, accessRemaining)));
   }
 
   function start() {
@@ -46,8 +50,15 @@ export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false
     scheduleDeadline();
   }
 
+  function setAccessDeadline(until) {
+    accessDeadline = until;
+    if (!check()) return false;
+    scheduleDeadline();
+    return true;
+  }
+
   function interacted(event) {
-    if (!event.isTrusted || (!checkpoint && !background)) return;
+    if (!event.isTrusted || (!checkpoint && !background && accessDeadline === undefined)) return;
     if (check()) {
       if (checkpoint) start();
     } else {
@@ -74,5 +85,5 @@ export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false
     }
   });
   window.addEventListener("focus", check);
-  return { start, stop, check };
+  return { start, stop, check, setAccessDeadline };
 }

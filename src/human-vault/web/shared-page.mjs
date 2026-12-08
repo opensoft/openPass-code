@@ -16,10 +16,12 @@ let selected;
 let editing;
 let busy = false;
 let epoch = 0;
-let expiryTimer;
 let accessTimer;
 const autoLock = createVaultAutoLock(reason => {
-  if (reason === "background") {
+  if (reason === "expired") {
+    signedOut("Your session ended. Sign in again.");
+    byId("sign-in-link").focus();
+  } else if (reason === "background") {
     if (session) lockWithMessage("Shared vault locked in the background.", false);
   } else {
     lockWithMessage("Shared vault locked after inactivity.");
@@ -57,7 +59,7 @@ function closeEditor() {
 
 function lock() {
   epoch++;
-  autoLock.stop();
+  autoLock.stop({ keepAccessDeadline: Boolean(session) });
   clearInterval(accessTimer);
   view = undefined;
   selected = undefined;
@@ -88,7 +90,6 @@ function lockWithMessage(message, restoreFocus = true) {
 
 function signedOut(message) {
   session = undefined;
-  clearTimeout(expiryTimer);
   lock();
   byId("vault").replaceChildren();
   byId("sign-out").hidden = true;
@@ -264,7 +265,7 @@ byId("create-form").onsubmit = run(async active => {
   byId("create-form").reset();
   byId("create").disabled = true;
   byId("creation").open = false;
-  autoLock.stop();
+  autoLock.stop({ keepAccessDeadline: Boolean(session) });
   byId("unlock-code").focus();
   status("Shared vault created. Enter its unlock code to open it.");
 }, "Could not create the shared vault.");
@@ -401,9 +402,8 @@ try {
   byId("personal").hidden = Boolean(session.sharedGuest);
   byId("creation").hidden = Boolean(session.sharedGuest);
   byId("sign-out").hidden = false;
-  expiryTimer = setTimeout(() => signedOut("Your session ended. Sign in again."), Math.max(0, session.expires - Date.now()));
   lock();
-  await refreshVaults(() => Boolean(session));
+  if (autoLock.setAccessDeadline(session.expires)) await refreshVaults(() => Boolean(session));
 } catch (error) {
   if (error instanceof RequestError && error.code === 401) signedOut("");
   else if (session) handleFailure(error, "Could not load shared vaults.");

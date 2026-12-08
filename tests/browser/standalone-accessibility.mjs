@@ -2091,6 +2091,80 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
   }
 });
 
+test("standalone Chromium clears personal and shared views on expired session resume", { timeout: 45_000 }, async t => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+  t.after(issuer.close);
+  const vault = createVaultServer({
+    origin: vaultOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks,
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    accounts: [{ subject: identities.ids.operatorSubject, tenant: "online-expiry-fixture" }],
+  });
+  vault.listen(port, "127.0.0.1");
+  t.after(() => closeHttpsServer(vault));
+  await once(vault, "listening");
+  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  context.setDefaultTimeout(8000);
+  const personal = await context.newPage();
+  await personal.clock.install();
+  await personal.goto(vaultOrigin);
+  await activate(personal, personal.getByRole("link", { name: "Sign in", exact: true }));
+  await personal.getByRole("button", { name: "Create vault", exact: true }).waitFor();
+  const expires = await personal.evaluate(async () => {
+    const response = await fetch("/v1/session");
+    return response.ok ? (await response.json()).expires : null;
+  });
+  assert.ok(Number.isSafeInteger(expires));
+  await personal.clock.setSystemTime(expires - 60_000);
+  await unlock(personal, true);
+  await activate(personal, personal.getByRole("button", { name: "New item", exact: true }));
+  await enterText(personal, personal.locator("#title"), "Personal expiry fixture");
+  await enterText(personal, personal.locator("#item-field-password"), password);
+  await activate(personal, personal.getByRole("button", { name: "Save item", exact: true }));
+  await personal.getByRole("heading", { name: "Personal expiry fixture", exact: true }).waitFor();
+
+  await activate(personal, personal.getByRole("button", { name: "Lock vault", exact: true }));
+  await personal.getByRole("button", { name: "Unlock", exact: true }).waitFor();
+  await unlock(personal);
+  await activate(personal, personal.getByRole("button", { name: "Personal expiry fixture", exact: true }));
+  await activate(personal, personal.getByRole("button", { name: "Show password", exact: true }));
+  await personal.locator("#protected-fields dd").getByText(password, { exact: true }).waitFor();
+
+  const shared = await context.newPage();
+  await shared.clock.install({ time: new Date(expires - 60_000) });
+  await shared.goto(vaultOrigin + "/shared/");
+  const sharedVault = await createSharedVault(shared);
+  await openSharedVault(shared, sharedVault);
+  await activate(shared, shared.getByRole("button", { name: "New shared login", exact: true }));
+  await enterText(shared, shared.getByLabel("Title", { exact: true }), "Shared expiry fixture");
+  await enterText(shared, shared.getByLabel("Password", { exact: true }), password);
+  await activate(shared, shared.getByRole("button", { name: "Save shared login", exact: true }));
+  await activate(shared, shared.getByRole("button", { name: "Shared expiry fixture", exact: true }));
+  await activate(shared, shared.getByRole("button", { name: "Reveal password", exact: true }));
+  await shared.locator("#secret").waitFor();
+  assert.ok(await shared.locator("#revealed").textContent() === password);
+
+  for (const [page, revealed] of [[personal, "#protected-fields"], [shared, "#revealed"]]) {
+    await page.clock.setSystemTime(expires);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await assertFocus(page.getByRole("link", { name: "Sign in", exact: true }));
+    assert.equal(await page.locator("#unlocked").isVisible(), false);
+    assert.equal(await page.locator("#locked").isVisible(), false);
+    assert.equal(await page.locator(revealed).textContent(), "");
+  }
+
+  const locked = await context.newPage();
+  await locked.clock.install({ time: new Date(expires - 60_000) });
+  await locked.goto(vaultOrigin);
+  await locked.getByRole("button", { name: "Unlock", exact: true }).waitFor();
+  await locked.clock.fastForward(60_000);
+  await assertFocus(locked.getByRole("link", { name: "Sign in", exact: true }));
+  assert.equal(await locked.locator("#locked").isVisible(), false);
+});
+
 test("standalone Chromium family invitations and organizer controls", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const familyOrigin = "https://127.0.0.1:" + port;
@@ -2409,6 +2483,7 @@ test("standalone Chromium enforces the offline window and locks on directory sus
     browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
     const reconnect = await enroll(true);
     const expiry = await enroll();
+    const resumed = await enroll();
 
     await reconcile(2, false);
     await reconnect.page.reload();
@@ -2424,19 +2499,30 @@ test("standalone Chromium enforces the offline window and locks on directory sus
 
     const offlineWindow = 24 * 60 * 60 * 1000;
     const remaining = 60_000;
-    await expiry.page.clock.install({ time: new Date(expiry.checkedAt + offlineWindow - remaining) });
-    await expiry.page.reload();
-    await unlock(expiry.page);
-    await activate(expiry.page, expiry.page.getByRole("button", { name: "Directory offline fixture", exact: true }));
-    await activate(expiry.page, expiry.page.getByRole("button", { name: "Show password", exact: true }));
-    assert.equal(await expiry.page.getByLabel("Password", { exact: true }).inputValue(), password);
-    await expiry.page.clock.fastForward(remaining);
-    await expiry.page.getByText("Offline access has expired. Connect and sign in to renew it.", { exact: true }).waitFor();
-    assert.equal(await expiry.page.locator("#unlocked").isVisible(), false);
-    assert.equal(await expiry.page.getByLabel("Password", { exact: true }).count(), 0);
-    await expiry.page.reload();
-    await expiry.page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
-    assert.equal(await expiry.page.locator("#offline-unlock").isVisible(), false);
+    async function expectExpired({ page, checkedAt }, advanceToExpiry) {
+      const deadline = checkedAt + offlineWindow;
+      await page.clock.install({ time: new Date(deadline - remaining) });
+      await page.reload();
+      await unlock(page);
+      await activate(page, page.getByRole("button", { name: "Directory offline fixture", exact: true }));
+      await activate(page, page.getByRole("button", { name: "Show password", exact: true }));
+      const revealed = page.getByLabel("Password", { exact: true });
+      assert.ok(await revealed.inputValue() === password, "The allowed window preserves ordinary password access");
+      await advanceToExpiry(page, deadline);
+      await page.getByText("Offline access has expired. Connect and sign in to renew it.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#unlocked").isVisible(), false);
+      assert.equal(await revealed.count(), 0);
+      await page.reload();
+      await page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#offline-unlock").isVisible(), false);
+    }
+
+    await expectExpired(expiry, page => page.clock.fastForward(remaining));
+    await expectExpired(resumed, async (page, deadline) => {
+      // A resumed page can observe the new wall time before delayed timers run.
+      await page.clock.setSystemTime(deadline);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    });
 
     await reconnect.context.setOffline(false);
     await reconnect.page.getByText("Sign in to the same vault to continue.", { exact: false }).waitFor();
