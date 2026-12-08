@@ -57,7 +57,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends xdotool
           archive="$RUNNER_TEMP/openpass-chrome-120.zip"
           directory="$RUNNER_TEMP/openpass-chrome-120"
-          curl --fail --silent --show-error --location --retry 2 \
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
             'https://storage.googleapis.com/chrome-for-testing-public/120.0.6099.109/linux64/chrome-linux64.zip?generation=1708104302059908' \
             --output "$archive"
           unzip -q "$archive" -d "$directory"

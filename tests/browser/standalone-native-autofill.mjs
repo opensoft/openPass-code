@@ -275,10 +275,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     await clickFieldControl();
     await waitFor(async () => {
-      const { nodes } = await devtools.send("Accessibility.getFullAXTree");
-      return nodes.some(node => node.name?.value === "Open the openPass toolbar popup and choose a saved login there.");
+      assert.equal(await popupTarget(), null, "Field fallback must leave the native popup closed");
+      const { strings } = await devtools.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
+      return strings.includes("Open the openPass toolbar popup and choose a saved login there.");
     }, Boolean, "The field control did not announce the toolbar fallback");
-    assert.equal(await popupTarget(), null);
     if (!legacyChrome) {
       await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
     }
