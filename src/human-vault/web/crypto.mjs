@@ -240,7 +240,7 @@ const androidAutoFillFormat = "openpass-android-password-autofill-v1";
 
 export function isAndroidAutoFillTarget(packageName, signerSha256) {
   return typeof packageName === "string" && packageName.length <= 255 && packageName.trim() === packageName &&
-    /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/u.test(packageName) &&
+    /^[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+$/u.test(packageName) &&
     typeof signerSha256 === "string" && signerSha256.length === 64 && /^[0-9a-f]+$/u.test(signerSha256);
 }
 

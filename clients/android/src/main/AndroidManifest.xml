@@ -5,7 +5,7 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
-    <application android:allowBackup="false" android:label="openPass Autofill"
+    <application android:allowBackup="false" android:usesCleartextTraffic="false" android:label="openPass Autofill"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".ImportActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize">
