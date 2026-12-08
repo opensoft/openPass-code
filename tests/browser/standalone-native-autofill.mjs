@@ -188,7 +188,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
-    await exec("xdotool", ["windowfocus", "--sync", windowId], options);
+    await exec("xdotool", ["windowactivate", "--sync", windowId], options);
     // Wait for Chrome to agree with the X11 focus change before sending the native shortcut.
     await waitFor(async () => worker.evaluate(async expected => {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
