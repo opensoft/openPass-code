@@ -8,6 +8,7 @@ import { createServer, request as httpsRequest } from "node:https";
 import type { Server, ServerOptions } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { decodeJwt, SignJWT } from "jose";
 import type { JWTPayload } from "jose";
@@ -28,12 +29,19 @@ export async function createOidcTls() {
   try {
     const keyPath = join(directory, "key.pem");
     const certPath = join(directory, "cert.pem");
-    await promisify(execFile)("openssl", [
-      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-      "-days", "1", "-subj", `/CN=${brokerHost}`,
-      "-addext", `subjectAltName=IP:${brokerHost},IP:${issuerHost},DNS:localhost`,
-      "-addext", "extendedKeyUsage=serverAuth", "-keyout", keyPath, "-out", certPath,
-    ], { timeout: 10_000 });
+    const run = promisify(execFile);
+    if (process.platform === "win32") {
+      const generator = fileURLToPath(new URL("./new-oidc-tls.ps1", import.meta.url));
+      await run("pwsh", ["-NoProfile", "-NonInteractive", "-File", generator,
+        "-KeyPath", keyPath, "-CertificatePath", certPath], { timeout: 15_000, windowsHide: true });
+    } else {
+      await run("openssl", [
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        "-days", "1", "-subj", `/CN=${brokerHost}`,
+        "-addext", `subjectAltName=IP:${brokerHost},IP:${issuerHost},DNS:localhost`,
+        "-addext", "extendedKeyUsage=serverAuth", "-keyout", keyPath, "-out", certPath,
+      ], { timeout: 10_000 });
+    }
     const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
     return { key, cert };
   } finally {
