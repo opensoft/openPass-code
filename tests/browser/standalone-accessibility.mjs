@@ -2522,11 +2522,15 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   const dbPath = join(temp, "vault.sqlite");
   const binding = randomBytes(32).toString("base64url");
   const reference = randomBytes(32).toString("base64url");
-  let enrolled = true;
+  const agentToken = randomBytes(32).toString("base64url");
+  const agentPath = "/v1/browser-handoff/agents/wallet-scope-fixture";
+  const recipient = "lookup-recipient";
+  let enrolled = false;
   let retired = false;
   let unsafeResponse = false;
   let vault, browser, process, lines;
   const calls = [];
+  const walletValues = new Set();
   async function fixture(query) {
     if (!process) {
       if (query.fixture === "retire") {
@@ -2560,10 +2564,13 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       lines = createInterface({ input: process.stdout })[Symbol.asyncIterator]();
     }
     issuer.setClaims({ sub: subject });
+    const https = trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]);
     vault = createVaultServer({
       dbPath, origin, tls, oidc: issuer, jwks: identities.operatorJwks,
-      accounts: [{ tenant, subject }],
-      oidcFetch: trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]),
+      accounts: [{ tenant, subject }, { tenant, subject: recipient }],
+      oidcFetch: https,
+      browserHandoffGrants: [{ agent: "wallet-scope-fixture", ownerSubject: subject, site: site + "/login",
+        expiresAt: new Date(Date.now() + 180_000).toISOString(), token: agentToken }],
       walletLookup: {
         capabilities: ["passkey-lookup.v1"],
         enrolled: actor => enrolled && actor.issuer === issuer.issuer && actor.tenant === tenant && actor.subject === subject,
@@ -2574,6 +2581,8 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
           calls.push(query.operation);
           if (process && query.operation === "confirm") await new Promise(resolve => setTimeout(resolve, 16_000));
           const result = await fixture(query);
+          if (result.status === "confirmed") walletValues.add(result.binding);
+          if (result.status === "approved") walletValues.add(result.reference);
           return unsafeResponse ? { ...result, username: "must not surface" } : result;
         },
         async use() { return "handed-off"; },
@@ -2590,20 +2599,44 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       Date.now = () => wallClock() - 10_000;
     });
     const page = await context.newPage();
+    const requestedItems = [];
+    page.on("request", request => {
+      const match = /\/items\/([^/]+)\/wallet-passkey\/lookup$/.exec(new URL(request.url()).pathname);
+      if (match) requestedItems.push(match[1]);
+    });
+    async function createStandaloneLogin(title, website) {
+      const state = page.waitForResponse(response => response.ok() && response.request().method() === "GET" &&
+        /\/items\/[^/]+\/wallet-passkey$/.test(new URL(response.url()).pathname));
+      await activate(page, page.getByRole("button", { name: "New item", exact: true }));
+      await enterText(page, page.locator("#title"), title);
+      await enterText(page, page.locator("#item-field-website"), website);
+      await enterText(page, page.locator("#item-field-password"), password);
+      await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
+      await page.getByRole("heading", { name: title, exact: true }).waitFor();
+      const saved = await state;
+      assert.equal((await saved.json()).lookup, false);
+      return new URL(saved.url()).pathname.split("/").at(-2);
+    }
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await unlock(page, true);
-    await activate(page, page.getByRole("button", { name: "New item", exact: true }));
-    await enterText(page, page.locator("#title"), "Lookup fixture");
-    await enterText(page, page.locator("#item-field-website"), site + "/login");
-    await enterText(page, page.locator("#item-field-password"), password);
-    await activate(page, page.getByRole("button", { name: "Save item" }));
+    const otherItem = await createStandaloneLogin("Unselected login", "https://other.example.test/login");
+    const selectedItem = await createStandaloneLogin("Lookup fixture", site + "/login");
+    assert.notEqual(selectedItem, otherItem);
     const indicator = page.locator("#wallet-passkey-indicator");
-    await page.getByRole("heading", { name: "Lookup fixture" }).waitFor();
-    await indicator.getByText("Check in openWallet").waitFor();
-    assert.deepEqual(calls, ["lookup"]);
-    await page.getByText("openWallet passkey", { exact: true }).click();
     const section = page.locator("#wallet-passkey");
+    await page.getByText("openWallet passkey", { exact: true }).click();
+    await section.getByText("OpenWallet handoff is unavailable.", { exact: true }).waitFor();
+    await activate(page, page.getByRole("button", { name: "Show password" }));
+    await page.getByText(password, { exact: true }).waitFor();
+    assert.deepEqual(requestedItems, []);
+    assert.deepEqual(calls, []);
+
+    enrolled = true;
+    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+    await indicator.getByText("Check in openWallet").waitFor();
+    assert.deepEqual(requestedItems, [selectedItem]);
+    assert.deepEqual(calls, ["lookup"]);
     await activate(page, section.getByRole("button", { name: "Check in openWallet" }));
     await indicator.getByText("Passkey in openWallet").waitFor({ timeout: 25_000 });
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
@@ -2640,6 +2673,75 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     } finally {
       auditDb.close();
     }
+    const beforeExport = requestedItems.length;
+    const migration = page.getByText("Vault migration", { exact: true });
+    await migration.click();
+    await enterText(page, page.getByLabel("Verify vault passphrase", { exact: true }), passphrase);
+    const download = page.waitForEvent("download");
+    await activate(page, page.getByRole("button", { name: "Download plaintext JSON", exact: true }));
+    const exported = await download;
+    try {
+      const text = await readFile(await exported.path(), "utf8");
+      const file = JSON.parse(text);
+      assert.equal(file.items.length, 2);
+      assert.deepEqual(new Set(file.items.map(item => item.summary.title)), new Set(["Lookup fixture", "Unselected login"]));
+      const login = file.items.find(item => item.summary.title === "Lookup fixture");
+      assertFields(login, ["secret", "summary"]);
+      assert.ok(login.secret.password === password, "Export preserves the synthetic password");
+      assert.equal(walletValues.size, 2, "The wallet issued a distinct binding and reference");
+      assert.ok([...walletValues].every(value => !text.includes(value)), "Export omits the holder's binding and reference");
+      assert.equal(requestedItems.length, beforeExport);
+    } finally {
+      await exported.delete();
+    }
+    await migration.click();
+
+    const links = page.locator("#item-links");
+    await links.getByText("Item links", { exact: true }).click();
+    await links.getByText("No links for this item.", { exact: true }).waitFor();
+    await links.getByLabel("Recipient account subject", { exact: true }).fill(recipient);
+    await links.getByRole("button", { name: "Create item link", exact: true }).click();
+    const shareField = links.getByLabel("New item link", { exact: true });
+    await shareField.waitFor();
+    const shareUrl = await shareField.inputValue();
+    const [linkId, linkKey] = new URL(shareUrl).hash.slice(1).split(".");
+    const recipientContext = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      issuer.setClaims({ sub: recipient });
+      const recipientPage = await recipientContext.newPage();
+      recipientPage.setDefaultTimeout(8000);
+      await recipientPage.goto(origin);
+      await recipientPage.getByRole("link", { name: "Sign in", exact: true }).click();
+      await recipientPage.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+      await recipientPage.goto(shareUrl);
+      const delivery = recipientPage.waitForResponse(response =>
+        new URL(response.url()).pathname === "/v1/item-links/" + linkId + "/open" && response.ok());
+      await recipientPage.getByRole("button", { name: "Reveal shared login", exact: true }).click();
+      await recipientPage.getByRole("heading", { name: "Lookup fixture", exact: true }).waitFor();
+      const { sealed } = await (await delivery).json();
+      const fields = await recipientPage.evaluate(async ({ linkId, linkKey, sealed, expectedPassword }) => {
+        const { openItemLink } = await import("../assets/crypto.mjs");
+        const shared = await openItemLink(linkId, linkKey, sealed);
+        return { keys: Object.keys(shared), passwordMatches: shared.password === expectedPassword };
+      }, { linkId, linkKey, sealed, expectedPassword: password });
+      assert.deepEqual(new Set(fields.keys), new Set(["password", "title", "username", "website"]));
+      assert.equal(fields.passwordMatches, true);
+      assert.equal(await recipientPage.locator("#wallet-passkey-indicator").count(), 0);
+    } finally {
+      await recipientContext.close();
+      issuer.setClaims({ sub: subject });
+    }
+    const agentHeaders = { Authorization: "Bearer " + agentToken, "Content-Type": "application/json" };
+    const queued = await https(origin + agentPath, {
+      method: "POST", headers: agentHeaders, body: JSON.stringify({ site: site + "/login", action: "open-sign-in" }),
+    });
+    assert.equal(queued.status, 201);
+    const handoff = await queued.json();
+    assertFields(handoff, ["expiresAt", "id", "status"]);
+    const agentStatus = await https(origin + agentPath + "/" + handoff.id, { headers: agentHeaders });
+    assert.deepEqual(await agentStatus.json(), { status: "pending" });
+    assert.deepEqual([...new Set(requestedItems)], [selectedItem]);
+
     unsafeResponse = true;
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
     await indicator.getByText("Passkey linked · OpenWallet unavailable").waitFor();
