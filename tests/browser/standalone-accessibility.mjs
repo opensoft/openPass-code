@@ -2683,9 +2683,10 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     try {
       const text = await readFile(await exported.path(), "utf8");
       const file = JSON.parse(text);
-      assert.deepEqual(file.items.map(item => item.summary.title).sort(), ["Lookup fixture", "Unselected login"]);
+      assert.equal(file.items.length, 2);
+      assert.deepEqual(new Set(file.items.map(item => item.summary.title)), new Set(["Lookup fixture", "Unselected login"]));
       const login = file.items.find(item => item.summary.title === "Lookup fixture");
-      assert.deepEqual(Object.keys(login).sort(), ["secret", "summary"]);
+      assertFields(login, ["secret", "summary"]);
       assert.ok(login.secret.password === password, "Export preserves the synthetic password");
       assert.equal(walletValues.size, 2, "The wallet issued a distinct binding and reference");
       assert.ok([...walletValues].every(value => !text.includes(value)), "Export omits the holder's binding and reference");
@@ -2719,11 +2720,12 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       await recipientPage.getByRole("heading", { name: "Lookup fixture", exact: true }).waitFor();
       const { sealed } = await (await delivery).json();
       const fields = await recipientPage.evaluate(async ({ linkId, linkKey, sealed, expectedPassword }) => {
-        const { openItemLink } = await import("/assets/crypto.mjs");
+        const { openItemLink } = await import("../assets/crypto.mjs");
         const shared = await openItemLink(linkId, linkKey, sealed);
-        return { keys: Object.keys(shared).sort(), passwordMatches: shared.password === expectedPassword };
+        return { keys: Object.keys(shared), passwordMatches: shared.password === expectedPassword };
       }, { linkId, linkKey, sealed, expectedPassword: password });
-      assert.deepEqual(fields, { keys: ["password", "title", "username", "website"], passwordMatches: true });
+      assert.deepEqual(new Set(fields.keys), new Set(["password", "title", "username", "website"]));
+      assert.equal(fields.passwordMatches, true);
       assert.equal(await recipientPage.locator("#wallet-passkey-indicator").count(), 0);
     } finally {
       await recipientContext.close();
@@ -2735,7 +2737,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     });
     assert.equal(queued.status, 201);
     const handoff = await queued.json();
-    assert.deepEqual(Object.keys(handoff).sort(), ["expiresAt", "id", "status"]);
+    assertFields(handoff, ["expiresAt", "id", "status"]);
     const agentStatus = await https(origin + agentPath + "/" + handoff.id, { headers: agentHeaders });
     assert.deepEqual(await agentStatus.json(), { status: "pending" });
     assert.deepEqual([...new Set(requestedItems)], [selectedItem]);
