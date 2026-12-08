@@ -154,15 +154,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return route.continue();
   });
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
-  const popupUrl = await worker.evaluate(() => chrome.action.getPopup({}));
-  // Keep the vault visible while the login page owns the toolbar under Xvfb.
-  const vaultDevtools = await context.newCDPSession(vaultPage);
-  const opening = context.waitForEvent("page");
-  await vaultDevtools.send("Target.createTarget", { url: "about:blank", newWindow: true });
-  const site = await opening;
-  await vaultDevtools.detach();
+  const popupUrl = (await worker.evaluate(() => chrome.action.getPopup({})));
+  const site = await context.newPage();
   const devtools = await context.newCDPSession(site);
   const siteUrl = loginOrigin + "/login";
+  const inline = site.locator("[data-openpass-fill]");
   const popupTarget = async () => {
     const { targetInfos } = await devtools.send("Target.getTargets");
     const matches = targetInfos.filter(target => target.url === popupUrl);
@@ -195,30 +191,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function clickFieldControl() {
     await site.bringToFront();
     await site.locator("#account").click();
-    const box = await waitFor(() => site.evaluate(() => {
-      const box = document.querySelector("[data-openpass-fill]")?.getBoundingClientRect();
-      return box?.width && box.height ? { x: box.x + box.width / 2, y: box.y + box.height / 2 } : null;
-    }), Boolean, "The field control must be laid out beside the password field").catch(async error => {
-      const snapshot = await worker.evaluate(async url => {
-        const [tab] = await chrome.tabs.query({ url });
-        const [probe] = tab ? await chrome.scripting.executeScript({
-          target: { tabId: tab.id }, func: () => {
-            const field = document.querySelector("#secret");
-            return { installed: Boolean(globalThis.openPassOfferInstalled), width: document.documentElement.clientWidth,
-              right: field?.getBoundingClientRect().right, active: document.visibilityState };
-          },
-        }) : [];
-        return { badge: await chrome.action.getBadgeText({}), active: tab?.active, probe: probe?.result,
-          registered: (await chrome.scripting.getRegisteredContentScripts()).length,
-          approved: (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins?.length };
-      }, site.url());
-      const vault = await vaultPage.evaluate(() => ({
-        visibility: document.visibilityState, unlocked: !document.querySelector("#unlocked")?.hidden,
-      }));
-      diagnostic.log("Field control state: " + JSON.stringify({ ...snapshot, vault }));
-      throw error;
-    });
-    await site.mouse.click(box.x, box.y);
+    await inline.waitFor();
+    const box = await inline.boundingBox();
+    assert.ok(box, "The field control must be laid out beside the password field");
+    await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
   async function assertUnfilled() {
     const state = await site.evaluate(() => ({
@@ -379,8 +355,6 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     assert.equal(manifest.host_permissions, undefined);
     // Scope the fixture's pre-granted Chrome permission to loopback; the popup still owns exact-origin approval.
     manifest.host_permissions = sitePermission.origins;
-    // Install the fixture control on each test document before the asynchronous approval registration completes.
-    manifest.content_scripts.push({ matches: sitePermission.origins, js: ["site-offer.js"], run_at: "document_idle" });
     await writeFile(manifestPath, JSON.stringify(manifest));
     const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
