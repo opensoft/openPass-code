@@ -83,7 +83,7 @@ class NativePopup {
         return Boolean(node?.getClientRects().length && !node.disabled);
       };
       return {
-        unlocked: document.querySelector("#state-label")?.textContent === "Vault unlocked",
+        vaultState: document.querySelector("#state-label")?.textContent,
         approved: document.querySelector("#approval")?.getAttribute("aria-checked") === "true",
         choose: visible("#choose"),
         fill: visible("#fill"),
@@ -174,7 +174,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function openToolbar() {
     await worker.evaluate(() => chrome.action.openPopup());
     const popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.unlocked, "Toolbar did not report the unlocked vault");
+    await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
+      "Toolbar did not report the unlocked vault");
     return popup;
   }
   async function closePopup(popup) {
@@ -209,7 +210,24 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   try {
     await site.goto(siteUrl);
     await site.bringToFront();
+    await vaultPage.evaluate(() => {
+      window.fixtureDropState = true;
+      window.fixtureDroppedStateReplies = 0;
+    });
+    await worker.evaluate(() => chrome.action.openPopup());
+    const interrupted = await attachPopup();
+    await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
+      "The popup must stop reporting Vault unlocked after a state timeout").catch(async error => {
+      diagnostic.log(JSON.stringify({ popup: await interrupted.state(),
+        dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
+      throw error;
+    });
+    assert.ok(await vaultPage.evaluate(() => window.fixtureDroppedStateReplies > 0));
+    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
+    await vaultPage.evaluate(() => { window.fixtureDropState = false; });
+    await closePopup(interrupted);
     let popup = await openToolbar();
+    diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
     await popup.click("#approval");
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
@@ -367,6 +385,19 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     });
     context.setDefaultTimeout(8000);
     const page = context.pages()[0] ?? await context.newPage();
+    await page.route(vaultOrigin + "/assets/vault.mjs", async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const dispatch = "const result = await extensionRequest(event.data);";
+      assert.ok(source.includes(dispatch), "The fixture must intercept the actual vault bridge handler");
+      const interception = [
+        'if (event.data.type === "state" && window.fixtureDropState) {',
+        "  window.fixtureDroppedStateReplies++;",
+        "  return;",
+        "}",
+      ].join("\n");
+      await route.fulfill({ response, body: source.replace(dispatch, interception + "\n" + dispatch) });
+    });
     const browser = await context.newCDPSession(page);
     const { product } = await browser.send("Browser.getVersion");
     await browser.detach();
