@@ -154,8 +154,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return route.continue();
   });
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
-  const popupUrl = (await worker.evaluate(() => chrome.action.getPopup({})));
-  const site = await context.newPage();
+  const popupUrl = await worker.evaluate(() => chrome.action.getPopup({}));
+  // Keep the vault visible while the login page owns the toolbar under Xvfb.
+  const vaultDevtools = await context.newCDPSession(vaultPage);
+  const opening = context.waitForEvent("page");
+  await vaultDevtools.send("Target.createTarget", { url: "about:blank", newWindow: true });
+  const site = await opening;
+  await vaultDevtools.detach();
   const devtools = await context.newCDPSession(site);
   const siteUrl = loginOrigin + "/login";
   const popupTarget = async () => {
@@ -207,7 +212,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
           registered: (await chrome.scripting.getRegisteredContentScripts()).length,
           approved: (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins?.length };
       }, site.url());
-      diagnostic.log("Field control state: " + JSON.stringify(snapshot));
+      const vault = await vaultPage.evaluate(() => ({
+        visibility: document.visibilityState, unlocked: !document.querySelector("#unlocked")?.hidden,
+      }));
+      diagnostic.log("Field control state: " + JSON.stringify({ ...snapshot, vault }));
       throw error;
     });
     await site.mouse.click(box.x, box.y);
