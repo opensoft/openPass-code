@@ -4,7 +4,7 @@ import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
-import { createItemControl } from "./item-controls.mjs";
+import { createItemControl, downloadFile } from "./item-controls.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
 
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
@@ -656,15 +656,6 @@ async function sealRevisionAttachment(active, id, version, source) {
   } finally {
     file.data.fill(0);
   }
-}
-
-function downloadFile(data, type, filename) {
-  const link = document.createElement("a");
-  const url = URL.createObjectURL(new Blob([data], { type }));
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  link.href = url;
-  link.download = filename;
-  link.click();
 }
 
 function iphoneAutoFillOrigin(entry) {

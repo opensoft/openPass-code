@@ -1,5 +1,5 @@
 
-import { openItemSummary, sealItem } from "./crypto.mjs";
+import { AttachmentError, attachmentFileLimit, openAttachment, openItemSummary, sealAttachment, sealItem } from "./crypto.mjs";
 import { travelExcludes, travelPolicyFromDenial } from "./offline-cache.mjs";
 
 export class OfflineRequestError extends Error {
@@ -86,19 +86,43 @@ export async function checkOfflineDevice(vault, device) {
 }
 
 const itemsPath = vault => "/v1/vault/" + encodeURIComponent(requireId(vault)) + "/items";
+const itemPath = (vault, item) => itemsPath(vault) + "/" + encodeURIComponent(requireId(item));
 
-export async function readOfflineRows(vault, key) {
+export async function readOfflineRows(vault, key, active) {
   const rows = await request(itemsPath(vault));
-  const active = rows.filter(row => row.envelope && !row.archived && !row.hasAttachment);
-  const summaries = await Promise.all(active.map(row => openItemSummary(key, vault, row.id, row)));
-  return active.filter((_, index) => summaries[index].type !== "document");
+  const current = rows.filter(row => row.envelope && !row.archived);
+  const summaries = await Promise.all(current.map(row => openItemSummary(key, vault, row.id, row)));
+  const eligible = current.filter((row, index) => row.hasAttachment || summaries[index].type !== "document");
+  const attachments = eligible.filter(row => row.hasAttachment);
+  // Start each request's timeout when it can use a browser connection.
+  const batchSize = 4;
+  for (let offset = 0; offset < attachments.length && active(); offset += batchSize) {
+    await Promise.all(attachments.slice(offset, offset + batchSize).map(async row => {
+      row.attachment = await request(itemPath(vault, row.id) + "/attachment/" + row.version);
+    }));
+  }
+  return eligible;
 }
 
-export async function sealDraft(key, vault, id, expectedVersion, record) {
-  return { id, expectedVersion, envelope: await sealItem(key, vault, id, expectedVersion + 1, record) };
+export async function sealDraft(key, vault, id, expectedVersion, record, source) {
+  const version = expectedVersion + 1;
+  const envelope = await sealItem(key, vault, id, version, record);
+  const draft = { id, expectedVersion, envelope };
+  if (!source) return draft;
+  const local = source instanceof File;
+  if (local && source.size > attachmentFileLimit) throw new AttachmentError("Choose a file up to 1 MiB.");
+  const file = local
+    ? { name: source.name, data: new Uint8Array(await source.arrayBuffer()) }
+    : await openAttachment(key, vault, source.id, source.version, source.attachment);
+  try {
+    return { ...draft, attachment: await sealAttachment(key, vault, id, version, file) };
+  } finally {
+    file.data.fill(0);
+  }
 }
 
-export const draftVersion = draft => ({ version: draft.expectedVersion + 1, envelope: draft.envelope });
+export const draftVersion = draft => ({ version: draft.expectedVersion + 1, envelope: draft.envelope,
+  ...(draft.attachment && { attachment: draft.attachment, hasAttachment: true }) });
 
 export async function synchronizeDrafts(snapshot, connection, save, active) {
   if (connection?.vault?.id !== snapshot.vault.id || !snapshot.device?.proof) throw new OfflineRequestError(403);
@@ -111,9 +135,10 @@ export async function synchronizeDrafts(snapshot, connection, save, active) {
     await save(snapshot);
     if (!active()) return;
     try {
-      const { version } = await request(itemsPath(vault) + "/" + encodeURIComponent(requireId(draft.id)), {
+      const envelope = draft.attachment ? { ...draft.envelope, attachment: draft.attachment } : draft.envelope;
+      const { version } = await request(itemPath(vault, draft.id), {
         method: "PUT", csrf, proof: snapshot.device.proof,
-        body: { expectedVersion: draft.expectedVersion, envelope: draft.envelope },
+        body: { expectedVersion: draft.expectedVersion, envelope },
       });
       if (version !== draft.expectedVersion + 1) throw new Error("Unexpected synchronized revision");
 

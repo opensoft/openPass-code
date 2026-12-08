@@ -17,3 +17,12 @@ export function createItemControl(field) {
   if (field.inputMode) input.inputMode = field.inputMode;
   return input;
 }
+
+export function downloadFile(data, type, filename) {
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  link.href = url;
+  link.download = filename;
+  link.click();
+}

@@ -28,7 +28,7 @@ test("offline sync retains remote changes and retries an exact committed ciphert
   assert.deepEqual(db.history(actor, vault, item).map(row => row.envelope), [online, offline, first]);
 });
 
-test("offline sync does not overwrite an archived, attached, trashed, or purged item", t => {
+test("offline sync rejects attachment omission and edits to archived, trashed, or purged items", t => {
   let now = Date.UTC(2026, 11, 2);
   const db = openHumanVault(":memory:", () => now);
   t.after(db.close);
@@ -51,6 +51,36 @@ test("offline sync does not overwrite an archived, attached, trashed, or purged 
   assert.throws(() => db.put(actor, vault, trashed, 1, offline, undefined, randomUUID(), proof), stale);
   assert.equal(db.history(actor, vault, archived).length, 1);
   assert.equal(db.history(actor, vault, attached).length, 1);
+});
+
+test("offline sync replays only the exact item and attachment revision", t => {
+  const db = openHumanVault(":memory:", Date.now);
+  t.after(db.close);
+  const vault = randomUUID();
+  const item = randomUUID();
+  const attachment = (value: string) => ({ iv: "opaque", data: Buffer.from(value).toString("base64url") });
+  const original = attachment("first file");
+  const local = attachment("offline file");
+  const remote = attachment("online file");
+  db.createVault(actor, vault, { salt: "salt", wrapped: first.secret }, randomUUID());
+  const device = db.enrollOfflineDevice(actor, vault, randomUUID());
+  assert.equal(db.put(actor, vault, item, 0, first, original, randomUUID()), 1);
+  assert.equal(db.put(actor, vault, item, 1, offline, local, randomUUID(), device.proof), 2);
+  assert.equal(db.put(actor, vault, item, 2, online, remote, randomUUID()), 3);
+  assert.equal(db.put(actor, vault, item, 1, offline, local, randomUUID(), device.proof), 2);
+  assert.throws(() => db.put(actor, vault, item, 1, offline, remote, randomUUID(), device.proof), stale);
+  assert.throws(() => db.put(actor, vault, item, 1, offline, undefined, randomUUID(), device.proof), stale);
+  assert.throws(() => db.put(actor, vault, item, 1, offline, { ...local, iv: "changed" }, randomUUID(), device.proof), stale);
+  assert.deepEqual(db.history(actor, vault, item).map(row => row.envelope), [online, offline, first]);
+  assert.deepEqual(db.readAttachment(actor, vault, item, 1), original);
+  assert.deepEqual(db.readAttachment(actor, vault, item, 2), local);
+  assert.deepEqual(db.readAttachment(actor, vault, item, 3), remote);
+  const copy = randomUUID();
+  assert.equal(db.put(actor, vault, copy, 0, offline, local, randomUUID(), device.proof), 1);
+  assert.deepEqual(db.readAttachment(actor, vault, copy, 1), local);
+  db.removeOfflineDevice(actor, vault, device.id, randomUUID());
+  assert.throws(() => db.put(actor, vault, item, 1, offline, local, randomUUID(), device.proof),
+    (error: unknown) => error instanceof Problem && error.status === 403);
 });
 
 test("offline unlock has an exact deadline and rejects an observed revocation or backwards clock", async () => {
