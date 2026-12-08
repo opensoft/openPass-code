@@ -12,8 +12,7 @@ export interface MetadataTrustProfile {
   readonly grantIssuer: string;
   readonly brokerAudience: string;
   readonly signerAudience: string;
-  readonly workflowRef: string;
-  readonly workloadSubject?: string;
+  readonly workflowPath: string;
   readonly repositoryPrivate: boolean;
 }
 
@@ -23,7 +22,7 @@ export const QA_TRUST: MetadataTrustProfile = Object.freeze({
   grantIssuer: STAGING_GRANT_ISSUER,
   brokerAudience: BROKER_AUDIENCE,
   signerAudience: SIGNER_AUDIENCE,
-  workflowRef: "opensoft/openPass-code/.github/workflows/phase2-staging.yml@refs/heads/main",
+  workflowPath: ".github/workflows/phase2-staging.yml",
 });
 
 export const PILOT_TRUST: MetadataTrustProfile = Object.freeze({
@@ -32,8 +31,7 @@ export const PILOT_TRUST: MetadataTrustProfile = Object.freeze({
   grantIssuer: "urn:openwallet:opensoft:openpass:pilot:grant-issuer:v1",
   brokerAudience: "urn:openpass:opensoft:pilot:github-actions",
   signerAudience: "urn:openpass:opensoft:pilot:wallet-signer",
-  workflowRef: "opensoft/openPass-code/.github/workflows/phase3-pilot.yml@refs/heads/main",
-  workloadSubject: "repo:opensoft@638385/openPass-code@1464967780:environment:openpass-phase3-pilot",
+  workflowPath: ".github/workflows/phase3-pilot.yml",
 });
 
 export interface StagingBinding {

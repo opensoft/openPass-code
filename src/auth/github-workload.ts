@@ -1,9 +1,20 @@
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import { readBoundedResponse } from "../staging/bounded-response.ts";
-import { QA_TRUST } from "../staging/profile.ts";
+import { PILOT_TRUST, QA_TRUST } from "../staging/profile.ts";
+import type { MetadataTrustProfile } from "../staging/profile.ts";
 
 export const GITHUB_WORKLOAD_ISSUER = "https://token.actions.githubusercontent.com";
+
+const codeRepository = "opensoft/openPass-code";
+const codeRepositoryId = "1464967780";
+const ownerId = "638385";
+const pilotDispatcherId = "1513478";
+const mainRef = "refs/heads/main";
+const pilotSubject = new RegExp(
+  "^repo:opensoft@" + ownerId + "/([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99})@([1-9][0-9]{0,19}):environment:" +
+    PILOT_TRUST.environment + "$",
+);
 
 export interface GitHubWorkloadPins {
   subject: string;
@@ -23,20 +34,34 @@ function remoteKeys() {
   });
 }
 
+function repositoryClaims(subject: string, trust: MetadataTrustProfile) {
+  if (trust !== PILOT_TRUST) return { repository: codeRepository, repository_id: codeRepositoryId };
+  const match = pilotSubject.exec(subject);
+  if (!match || match[0] !== subject || match[2] === codeRepositoryId
+    || ("opensoft/" + match[1]).toLowerCase() === codeRepository.toLowerCase()) {
+    throw new TypeError("Invalid pilot workload enrollment");
+  }
+  return {
+    repository: "opensoft/" + match[1],
+    repository_id: match[2],
+    repository_visibility: "private",
+    actor_id: pilotDispatcherId,
+    run_attempt: "1",
+  };
+}
+
 export function createGitHubWorkloadVerifier(
   pins: GitHubWorkloadPins, audience: string, clock = Date.now, key: JWTVerifyGetKey = remoteKeys(), trust = QA_TRUST,
 ) {
   if (!/^[0-9a-f]{40}$/.test(pins.workflowSha) || !/^[0-9a-f]{40}$/.test(pins.executionSha)
-    || typeof pins.subject !== "string" || !pins.subject || pins.subject.length > 512 || !audience
-    || (trust.workloadSubject !== undefined && pins.subject !== trust.workloadSubject)) {
+    || typeof pins.subject !== "string" || !pins.subject || pins.subject.length > 512 || !audience) {
     throw new TypeError("Invalid staging workload enrollment");
   }
+  const repository = repositoryClaims(pins.subject, trust);
   const expected = {
-    repository_owner_id: "638385",
-    repository_id: "1464967780",
-    repository: "opensoft/openPass-code",
-    ref: "refs/heads/main",
-    workflow_ref: trust.workflowRef,
+    ...repository, repository_owner_id: ownerId,
+    ref: mainRef,
+    workflow_ref: repository.repository + "/" + trust.workflowPath + "@" + mainRef,
     workflow_sha: pins.workflowSha,
     sha: pins.executionSha,
     environment: trust.environment,
