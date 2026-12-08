@@ -188,6 +188,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
   }
+  async function clickFieldControl() {
+    await site.bringToFront();
+    await site.locator("#account").click();
+    await inline.waitFor();
+    const box = await inline.boundingBox();
+    assert.ok(box, "The field control must be laid out beside the password field");
+    await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  }
   async function assertUnfilled() {
     const state = await site.evaluate(() => ({
       username: document.querySelector("#account").value,
@@ -207,7 +215,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
 
-    await inline.click();
+    await clickFieldControl();
     popup = await attachPopup();
     await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
     await assertUnfilled();
@@ -228,7 +236,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         throw new Error("Browser rejected programmatic popup");
       };
     });
-    await inline.click();
+    await clickFieldControl();
     await waitFor(() => worker.evaluate(() => globalThis.fixtureRejectedPopup === true), Boolean,
       "The field control did not exercise the popup rejection");
     assert.equal(await popupTarget(), null);
