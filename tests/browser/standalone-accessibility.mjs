@@ -2801,7 +2801,7 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
   }
 });
 
-test("standalone Chromium links a wallet reference and keeps the login available during wallet outage", { timeout: 60_000 }, async () => {
+test("standalone Chromium preserves legacy wallet handoff and password access with an unsupported lookup version", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
@@ -2814,6 +2814,7 @@ test("standalone Chromium links a wallet reference and keeps the login available
   const rejectedReference = randomBytes(32).toString("base64url");
   let available = true;
   const calls = [];
+  let unsupportedProviderCalls = 0;
   let vault, browser;
 
   try {
@@ -2822,6 +2823,18 @@ test("standalone Chromium links a wallet reference and keeps the login available
       dbPath, origin, tls, oidc: issuer, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]),
       accounts: [{ tenant, subject }, { tenant: "another-tenant", subject: "other-holder" }],
+      walletLookup: {
+        capabilities: ["passkey-lookup.future"],
+        enrolled: actor => actor.subject === subject,
+        async request() {
+          unsupportedProviderCalls++;
+          return null;
+        },
+        async use() {
+          unsupportedProviderCalls++;
+          return "unavailable";
+        },
+      },
       async walletPreview(input) {
         calls.push(input);
         if (!available) throw new Error("wallet disconnected");
@@ -2837,6 +2850,10 @@ test("standalone Chromium links a wallet reference and keeps the login available
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
+    let browserLookupRequests = 0;
+    page.on("request", request => {
+      if (new URL(request.url()).pathname.endsWith("/wallet-passkey/lookup")) browserLookupRequests++;
+    });
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await unlock(page, true);
@@ -2891,6 +2908,17 @@ test("standalone Chromium links a wallet reference and keeps the login available
     await section.getByText("Continue in openWallet to sign in.").waitFor();
     assert.equal(calls.at(-1).reference.credentialRef, reference);
     assert.deepEqual(calls.at(-1).actor, { issuer: issuer.issuer, tenant, subject });
+    assert.equal(browserLookupRequests, 0);
+    const unavailable = await page.evaluate(async ({ route, site }) => {
+      const { csrf } = await (await fetch("/v1/session")).json();
+      const { revision, itemVersion, lookup } = await (await fetch(route)).json();
+      const response = await fetch(route + "/lookup", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: JSON.stringify({ operation: "lookup", itemVersion, revision, origin: site }),
+      });
+      return { lookup, status: response.status, result: await response.json() };
+    }, { route, site });
+    assert.deepEqual(unavailable, { lookup: false, status: 200, result: { status: "unavailable" } });
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const row = db.prepare("SELECT sealed, binding FROM vault_wallet_passkeys").get();
@@ -2916,6 +2944,8 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
     await section.getByText("Link an approved reference for https://different.example.test.").waitFor();
     assert.equal(await useWith(approvedRef), 403);
     assert.equal(calls.length, providerCallCount);
+    assert.equal(browserLookupRequests, 1, "Only the explicit API check requested lookup");
+    assert.equal(unsupportedProviderCalls, 0);
   } finally {
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
