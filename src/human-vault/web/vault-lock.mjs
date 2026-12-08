@@ -69,8 +69,9 @@ export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false
 
   for (const type of activityEvents) document.addEventListener(type, interacted, { capture: true });
   document.addEventListener("visibilitychange", () => {
+    const touchscreen = navigator.maxTouchPoints > 0 || window.matchMedia("(pointer: coarse)").matches;
     const installedOnTouchDevice = navigator.standalone === true ||
-      (window.matchMedia("(display-mode: standalone)").matches && window.matchMedia("(pointer: coarse)").matches);
+      (window.matchMedia("(display-mode: standalone)").matches && touchscreen);
     if (document.hidden && installedOnTouchDevice) {
       if (mayDelayBackgroundLock()) {
         if (!background) background = now();

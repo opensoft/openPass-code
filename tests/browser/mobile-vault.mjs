@@ -24,17 +24,21 @@ async function simulateBackground(page) {
   await setBackground(page, false);
 }
 
-// Headless Chromium supplies touch input but cannot install the mobile app.
+// Model the installed Android app with touch support and a fine primary pointer.
 async function useInstalledDisplayMode(page) {
   await page.evaluate(() => {
     const matchMedia = window.matchMedia.bind(window);
     window.matchMedia = query => {
       const queryResult = matchMedia(query);
-      if (query === "(display-mode: standalone)") Object.defineProperty(queryResult, "matches", { value: true });
+      if (query === "(display-mode: standalone)" || query === "(pointer: fine)") {
+        Object.defineProperty(queryResult, "matches", { value: true });
+      }
+      if (query === "(pointer: coarse)") Object.defineProperty(queryResult, "matches", { value: false });
       return queryResult;
     };
   });
-  assert.equal(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), true);
+  assert.equal(await page.evaluate(() => navigator.maxTouchPoints > 0 && matchMedia("(pointer: fine)").matches &&
+    !matchMedia("(pointer: coarse)").matches), true);
 }
 
 async function unlock(page, passphrase) {
