@@ -129,6 +129,7 @@ const assetTypes = {
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
+  "/assets/item-controls.mjs": ["item-controls.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
   "/assets/totp.mjs": ["totp.mjs", "text/javascript"],
   "/assets/checkout-client.mjs": ["checkout-client.mjs", "text/javascript"],
