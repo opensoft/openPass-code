@@ -88,6 +88,7 @@ class NativePopup {
       };
       return {
         vaultState: document.querySelector("#state-label")?.textContent,
+        origin: document.querySelector("#origin")?.textContent,
         approved: document.querySelector("#approval")?.getAttribute("aria-checked") === "true",
         choose: visible("#choose"),
         fill: visible("#fill"),
@@ -187,7 +188,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
-    return exec("xdotool", ["windowfocus", "--sync", windowId, "key", "--clearmodifiers", "ctrl+shift+y"], options);
+    await exec("xdotool", ["windowfocus", "--sync", windowId], options);
+    // Wait for Chrome to agree with the X11 focus change before sending the native shortcut.
+    await waitFor(async () => worker.evaluate(async expected => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      return tab?.url === expected && !tab.pendingUrl;
+    }, site.url()), Boolean, "Chrome did not activate the current fixture document");
+    return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
   async function openToolbar() {
     await invokeToolbar();
@@ -205,7 +212,17 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await inline.waitFor();
     const popup = await openToolbar();
     await waitFor(() => popup.state(), state => state.choose, "Toolbar fallback action not available").catch(async error => {
-      diagnostic.log(JSON.stringify({ popup: await popup.state(), page: new URL(site.url()).pathname }));
+      const chromeContext = await worker.evaluate(async ({ expected, approvedOrigin, permission }) => {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const { loginPromptOrigins } = await chrome.storage.local.get("loginPromptOrigins");
+        return {
+          activePage: tab?.url === expected,
+          navigationPending: Boolean(tab?.pendingUrl),
+          storedApproval: loginPromptOrigins?.includes(approvedOrigin) === true,
+          hasPermission: await chrome.permissions.contains(permission),
+        };
+      }, { expected: site.url(), approvedOrigin: loginOrigin, permission: sitePermission });
+      diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
       throw error;
     });
     await popup.click("#choose");
