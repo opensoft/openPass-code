@@ -123,6 +123,14 @@ test("standalone directory reconciliation activates scoped users and revokes acc
   const enc = (bytes: number) => Buffer.alloc(bytes).toString("base64url");
   const key = { salt: enc(16), wrapped: { iv: enc(12), data: enc(48) } };
   await member.call("/v1/vault", 201, "PUT", { id, ...key });
+  const otherRoute = "/v1/directory/other/user";
+  const foreignActivation = update(1, true, [], "foreign-object");
+  assert.deepEqual(await reconcile(foreignActivation, 200, otherToken, otherRoute), foreignActivation);
+  const foreign = (await signIn("foreign", 303))!;
+  const foreignVault = randomUUID();
+  await foreign.call("/v1/vault", 201, "PUT", { id: foreignVault, ...key });
+  await foreign.call("/v1/vault/" + id + "/items", 403);
+  await member.call("/v1/vault/" + foreignVault + "/items", 403);
   const adminVault = randomUUID();
   await admin.call("/v1/vault", 201, "PUT", { id: adminVault, ...key });
   const sealed = { iv: enc(12), data: enc(32) };
@@ -160,7 +168,10 @@ test("standalone directory reconciliation activates scoped users and revokes acc
   await member.call("/v1/vault", 401);
   await member.call("/v1/offline-devices/current", 401, "GET", undefined, proofHeaders);
   await signIn(subject, 401);
-  await signIn("foreign", 401);
+  assert.equal((await foreign.call<{ id: string }>("/v1/vault", 200)).id, foreignVault);
+  const freshForeign = (await signIn("foreign", 303))!;
+  assert.equal((await freshForeign.call<{ id: string }>("/v1/vault", 200)).id, foreignVault);
+  await freshForeign.call(shared, 403);
   await sync(update(4, true, [group]));
   await member.call("/v1/session", 401);
   const reactivated = (await signIn(subject, 303))!;
@@ -175,8 +186,10 @@ test("standalone directory reconciliation activates scoped users and revokes acc
 
   const audit = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const events = audit.prepare("SELECT connector, revision, active FROM vault_directory_audit ORDER BY revision").all();
-    assert.deepEqual(events.map(Object.values), [["work", 1, 1], ["work", 2, 1], ["work", 3, 0], ["work", 4, 1]]);
+    const events = audit.prepare("SELECT connector, revision, active FROM vault_directory_audit ORDER BY connector, revision").all();
+    assert.deepEqual(events.map(Object.values), [
+      ["other", 1, 1], ["work", 1, 1], ["work", 2, 1], ["work", 3, 0], ["work", 4, 1],
+    ]);
   } finally {
     audit.close();
   }
