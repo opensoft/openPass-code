@@ -39,6 +39,13 @@ const repository = {
   id: 1464967714, private: true, archived: false, disabled: false, full_name: "opensoft/openPass-spec",
 };
 
+const pilotClaims = {
+  sub: "repo:opensoft@638385/pilot-dispatch-fixture@1234567890:environment:openpass-phase3-pilot",
+  repository: "opensoft/pilot-dispatch-fixture", repository_id: "1234567890", repository_visibility: "private",
+  workflow_ref: "opensoft/pilot-dispatch-fixture/.github/workflows/phase3-pilot.yml@refs/heads/main",
+  actor_id: "1513478", run_attempt: "1", environment: PILOT_TRUST.environment,
+};
+
 function fixtureSigningKey(kid: string) {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   let calls = 0;
@@ -420,9 +427,9 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
   const operator = await createIdentityFixture(clock);
   const issuerKey = fixtureSigningKey("pilot-issuer");
   const walletKey = fixtureSigningKey("pilot-wallet");
-  const subject = PILOT_TRUST.workloadSubject!;
+  const subject = pilotClaims.sub;
   const pins = { ...github.pins, subject };
-  const pilotClaims = { sub: subject, environment: PILOT_TRUST.environment, workflow_ref: PILOT_TRUST.workflowRef };
+  const legacyPilotSubject = github.pins.subject.replace(STAGING_ENVIRONMENT, PILOT_TRUST.environment);
   const useVerifier = createGitHubWorkloadVerifier(pins, PILOT_TRUST.brokerAudience, clock, github.jwks, PILOT_TRUST);
   const qaVerifier = createGitHubWorkloadVerifier(github.pins, BROKER_AUDIENCE, clock, github.jwks);
   const useToken = await github.sign(PILOT_TRUST.brokerAudience, pilotClaims);
@@ -432,6 +439,9 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
   for (const wrong of [
     { environment: STAGING_ENVIRONMENT }, { workflow_ref: "other" }, { workflow_sha: "c".repeat(40) },
     { sha: "c".repeat(40) }, { sub: github.pins.subject }, { runner_environment: "github-hosted" },
+    { repository_id: "1464967780" }, { repository: "opensoft/other" }, { repository_owner_id: "123" },
+    { repository_visibility: "public" }, { repository_visibility: "internal" }, { repository_visibility: undefined },
+    { actor_id: "123" }, { run_attempt: "2" },
   ]) {
     const token = await github.sign(PILOT_TRUST.brokerAudience, { ...pilotClaims, ...wrong });
     await assert.rejects(useVerifier(token));
@@ -488,6 +498,9 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
     { ...config, pilot: { ...config.pilot, snapshotFeed: undefined } },
     { ...config, pilot: { ...config.pilot, snapshotFeed: { ...config.pilot.snapshotFeed, origin: "https://public.example" } } },
     { ...config, identity: { ...config.identity, workloadSubject: github.pins.subject } },
+    { ...config, identity: { ...config.identity, workloadSubject: legacyPilotSubject } },
+    { ...config, identity: { ...config.identity, workloadSubject: subject.replace("@638385", "@123") } },
+    { ...config, identity: { ...config.identity, workloadSubject: subject.replace("@1234567890", "") } },
     { ...config, identity: { ...config.identity, environment: STAGING_ENVIRONMENT } },
   ]) {
     await writeFile(configPath, JSON.stringify(invalid));
@@ -511,6 +524,9 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
   assert.equal(proof.aud, PILOT_TRUST.brokerAudience);
   assert.equal(proof.request_id, request.request_id);
   await assert.rejects(signer(useToken, request));
+  const publicSignerToken = await github.sign(PILOT_TRUST.signerAudience, { ...pilotClaims, repository_visibility: "public" });
+  await assert.rejects(signer(publicSignerToken, request));
+  assert.equal(walletKey.calls(), 1, "A denied workflow must not call the wallet signing key");
 
   issuer.revoke();
   assert.equal(await resolver(grantId, AbortSignal.timeout(2000)), null);
@@ -535,8 +551,7 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
   const issuerKey = fixtureSigningKey("pilot-recovery-issuer");
   const walletKey = fixtureSigningKey("pilot-recovery-wallet");
   const { tenantId, holderRef, compositionId, walletRef } = operator.ids;
-  const pins = { ...github.pins, subject: PILOT_TRUST.workloadSubject! };
-  const claims = { sub: pins.subject, environment: PILOT_TRUST.environment, workflow_ref: PILOT_TRUST.workflowRef };
+  const pins = { ...github.pins, subject: pilotClaims.sub };
   const ids = { ...operator.ids, operatorJwks: operator.operatorJwks, workloadJwks: { keys: [] },
     workloadIssuer: GITHUB_WORKLOAD_ISSUER, workloadSubject: pins.subject,
     environment: PILOT_TRUST.environment, brokerAudience: PILOT_TRUST.brokerAudience,
@@ -647,13 +662,17 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
   const revokePath = itemPath + "/grants/" + assignmentId + "/revoke";
   const signer = createStagingWalletSigner(pins, async () => ({ ...binding, assignmentId }),
     walletKey.key, clock, signerVerifier, PILOT_TRUST);
-  const workloadToken = await github.sign(PILOT_TRUST.brokerAudience, claims);
-  const signerToken = await github.sign(PILOT_TRUST.signerAudience, claims);
-  const use = async (requestId = randomUUID()) => {
+  const workloadToken = await github.sign(PILOT_TRUST.brokerAudience, pilotClaims);
+  const signerToken = await github.sign(PILOT_TRUST.signerAudience, pilotClaims);
+  const use = async (requestId = randomUUID(), token = workloadToken) => {
     const body = { request_id: requestId, item_id: itemId, grant_id: assignmentId, operation: STAGING_OPERATION };
-    return post("/v1/agent/uses", body, { Authorization: "Bearer " + workloadToken,
+    return post("/v1/agent/uses", body, { Authorization: "Bearer " + token,
       "X-OpenPass-Wallet-Proof": await signer(signerToken, body) });
   };
+  const beforeDenied = [upstreamCalls.length, providerVersions.length];
+  const publicWorkload = await github.sign(PILOT_TRUST.brokerAudience, { ...pilotClaims, repository_visibility: "public" });
+  assert.equal((await use(randomUUID(), publicWorkload)).status, 401);
+  assert.deepEqual([upstreamCalls.length, providerVersions.length], beforeDenied);
   assert.equal((await use()).status, 200);
   assert.equal(upstreamCalls.at(-1), initial);
   assert.equal(providerVersions.at(-1), originalVersion?.backend_version);

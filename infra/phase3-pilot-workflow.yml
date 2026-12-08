@@ -1,3 +1,4 @@
+# Install as .github/workflows/phase3-pilot.yml in the approved private dispatch repository.
 name: Phase 3 internal pilot
 
 on:
@@ -9,11 +10,15 @@ jobs:
   metadata-read:
     name: Read the approved repository metadata
     if: >-
-      ${{ github.repository == 'opensoft/openPass-code' &&
+      ${{ github.repository == '__DISPATCH_REPOSITORY__' &&
+          github.repository_id == '__DISPATCH_REPOSITORY_ID__' &&
+          github.repository_owner_id == '638385' &&
+          github.event.repository.private == true &&
           github.ref == 'refs/heads/main' &&
+          github.actor_id == '1513478' &&
           github.actor == 'brettheap' &&
           github.triggering_actor == 'brettheap' &&
-          github.run_attempt == 1 }}
+          github.run_attempt == '1' }}
     environment: openpass-phase3-pilot
     permissions:
       contents: read
@@ -33,6 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: opensoft/openPass-code
+          ref: '__OPENPASS_CODE_SHA__'
           persist-credentials: false
 
       - name: Use the single approved assignment
