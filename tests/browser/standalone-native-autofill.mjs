@@ -251,37 +251,33 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
 
-    if (!legacyChrome) {
-      await clickFieldControl();
-      popup = await attachPopup();
-      await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
-      await assertUnfilled();
-      await popup.click("#fill");
-      await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
-      assert.equal(await site.locator("#account").inputValue(), testAccount);
-      assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-        diagnostic.currentSecret), true);
-      assert.equal(await site.evaluate(() => window.activity.submissions), 0);
-      await closePopup(popup);
-      diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
+    await clickFieldControl();
+    popup = await attachPopup();
+    await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
+    await assertUnfilled();
+    await popup.click("#fill");
+    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
+    assert.equal(await site.locator("#account").inputValue(), testAccount);
+    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
+      diagnostic.currentSecret), true);
+    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    await closePopup(popup);
+    diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
 
-      await site.reload();
-      await worker.evaluate(() => {
-        globalThis.fixtureOpenPopup = chrome.action.openPopup;
-        chrome.action.openPopup = async () => {
-          throw new Error("Browser rejected programmatic popup");
-        };
-      });
-    }
+    await site.reload();
+    await worker.evaluate(() => {
+      globalThis.fixtureOpenPopup = chrome.action.openPopup;
+      chrome.action.openPopup = async () => {
+        throw new Error("Browser rejected programmatic popup");
+      };
+    });
     await clickFieldControl();
     await waitFor(async () => {
       assert.equal(await popupTarget(), null, "Field fallback must leave the native popup closed");
       const { strings } = await devtools.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
       return strings.includes("Open the openPass toolbar popup and choose a saved login there.");
     }, Boolean, "The field control did not announce the toolbar fallback");
-    if (!legacyChrome) {
-      await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
-    }
+    await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
     popup = await chooseFromToolbar();
     await assertUnfilled();
     await popup.click("#fill");
@@ -291,7 +287,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await site.locator("#account").inputValue(), testAccount);
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
     await closePopup(popup);
-    diagnostic.log(legacyChrome ? "Chrome 120 could not open the popup from the field; the native toolbar shortcut opened it." :
+    diagnostic.log(legacyChrome ? "After a simulated popup rejection on Chrome 120, the native toolbar shortcut opened the picker." :
       "Simulated browser rejection left the native toolbar Choose action usable.");
 
     await site.reload();
