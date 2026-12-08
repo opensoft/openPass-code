@@ -2620,8 +2620,10 @@ test("standalone Chromium gets onboarding and routes support without submitting 
   }
 });
 
-test("standalone Chromium opens an agent sign-in page only after owner approval", { timeout: 60_000 }, async () => {
-  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+test("standalone Chromium opens an eligible agent sign-in page only after current owner approval", { timeout: 60_000 }, async () => {
+  let now = Date.now();
+  const clock = () => now;
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture(clock)]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
   const token = randomBytes(32).toString("base64url");
@@ -2635,20 +2637,27 @@ test("standalone Chromium opens an agent sign-in page only after owner approval"
     issuer.setClaims({ sub: subject });
     const https = trustedLoopbackFetch(tls.cert, [vaultOrigin, issuer.issuer]);
     vault = createVaultServer({
-      origin: vaultOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
+      origin: vaultOrigin, tls, clock, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
       accounts: [{ tenant: "browser-handoff", subject }],
       browserHandoffGrants: [{ agent: "fixture-agent", ownerSubject: subject, site: destination,
-        expiresAt: new Date(Date.now() + 180_000).toISOString(), token }],
+        expiresAt: new Date(now + 600_000).toISOString(), token }],
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
     const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
-    const queued = await https(vaultOrigin + agentPath, {
-      method: "POST", headers, body: JSON.stringify({ site: destination, action: "open-sign-in" }),
+    const ask = (site, action, requestHeaders = headers) => https(vaultOrigin + agentPath, {
+      method: "POST", headers: requestHeaders, body: JSON.stringify({ site, action }),
     });
-    assert.equal(queued.status, 201);
-    const { id } = await queued.json();
-    const agentStatus = async () => await (await https(vaultOrigin + agentPath + "/" + id, { headers })).json();
+    const enqueue = async () => {
+      const response = await ask(destination, "open-sign-in");
+      assert.equal(response.status, 201);
+      return response.json();
+    };
+    const agentStatus = async (id, expectedStatus = 200) => {
+      const response = await https(vaultOrigin + agentPath + "/" + id, { headers });
+      assert.equal(response.status, expectedStatus);
+      return response.json();
+    };
     browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
@@ -2656,11 +2665,8 @@ test("standalone Chromium opens an agent sign-in page only after owner approval"
     await context.route("**/*", route => {
       const request = route.request();
       if ([vaultOrigin, issuer.issuer].includes(new URL(request.url()).origin)) return route.continue();
-      if (request.url() === destination) {
-        destinationRequests.push({ method: request.method(), referrer: request.headers().referer, body: request.postData() });
-        return route.continue();
-      }
-      return route.abort();
+      destinationRequests.push({ url: request.url(), method: request.method(), referrer: request.headers().referer, body: request.postData() });
+      return request.url() === destination ? route.continue() : route.abort();
     });
 
     const page = await context.newPage();
@@ -2669,18 +2675,53 @@ test("standalone Chromium opens an agent sign-in page only after owner approval"
     const handoff = page.getByRole("link", { name: "Browser sign-in requests" });
     await handoff.waitFor();
     await activate(page, handoff);
+    const review = vaultOrigin + "/browser-handoff/";
+    await page.waitForURL(review);
+    const refresh = page.getByRole("button", { name: "Refresh" });
+    const approve = page.getByRole("button", { name: "Approve and open" });
+
+    assert.equal((await ask(destination, "open-sign-in", { "Content-Type": "application/json" })).status, 401);
+    assert.equal((await ask("https://other.example.test/sign-in", "open-sign-in")).status, 403);
+    assert.equal((await ask(destination + "/other", "open-sign-in")).status, 403);
+    assert.equal((await ask(destination, "fill-password")).status, 403);
+    await activate(page, refresh);
+    await page.getByText("No pending requests.", { exact: true }).waitFor();
+    assert.equal(await approve.count(), 0);
+    assert.deepEqual(destinationRequests, []);
+
+    const declined = await enqueue();
+    await activate(page, refresh);
+    await activate(page, page.getByRole("button", { name: "Decline" }));
+    await page.getByText("Request declined.", { exact: true }).waitFor();
+    await page.waitForURL(review);
+    assert.deepEqual(await agentStatus(declined.id), { status: "declined" });
+    assert.deepEqual(destinationRequests, []);
+
+    now = declined.expiresAt;
+    const expired = await enqueue();
+    await activate(page, refresh);
+    await approve.waitFor();
+    now = expired.expiresAt;
+    await activate(page, approve);
+    await page.getByText("The decision could not be confirmed. Refresh before trying again.", { exact: true }).waitFor();
+    await page.waitForURL(review);
+    await agentStatus(expired.id, 403);
+    assert.deepEqual(destinationRequests, []);
+
+    const current = await enqueue();
+    await activate(page, refresh);
     await page.getByText(destination, { exact: true }).waitFor();
     await page.getByText("fixture-agent requests to open this sign-in page", { exact: true }).waitFor();
     await assertReflow(page);
     await scan(page, "browser sign-in request");
     assert.deepEqual(destinationRequests, []);
-    assert.deepEqual(await agentStatus(), { status: "pending" });
-    await activate(page, page.getByRole("button", { name: "Approve and open" }));
+    assert.deepEqual(await agentStatus(current.id), { status: "pending" });
+    await activate(page, approve);
     await page.waitForURL(destination);
     await page.getByRole("heading", { name: "Login fixture" }).waitFor();
-    assert.deepEqual(destinationRequests, [{ method: "GET", referrer: undefined, body: null }]);
+    assert.deepEqual(destinationRequests, [{ url: destination, method: "GET", referrer: undefined, body: null }]);
     assert.equal(await page.getByLabel("Password").inputValue(), "");
-    assert.deepEqual(await agentStatus(), { status: "approved" });
+    assert.deepEqual(await agentStatus(current.id), { status: "approved" });
   } finally {
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
