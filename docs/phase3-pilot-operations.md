@@ -1,6 +1,6 @@
 # Phase 3 single-account pilot operations
 
-The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec` using a fresh GitHub App installation with Metadata read on that repository only. Brett Heap owns the pilot, runtime on-call, security review, repository scope approval, and stop decision. Follow the placement and prerequisites in the [Azure plan](../.azure/plan.md).
+The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec` using a fresh GitHub App installation with Metadata read on that repository only. Phase 3 expects the current public visibility of that repository. The isolated Phase 2 profile retains its private-repository expectation. Independently verify the pilot App installation and its exact permissions before opening admissions. Brett Heap owns the pilot, runtime on-call, security review, repository scope approval, and stop decision. Follow the placement and prerequisites in the [Azure plan](../.azure/plan.md).
 
 ## Commission closed
 
