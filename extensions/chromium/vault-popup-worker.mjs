@@ -55,9 +55,11 @@ async function setBadge() {
 }
 
 function getVault() {
-  const sessions = [...vaults.values()].filter(vault => vault.state);
-  return sessions.find(vault => vault.state.mode === "unlocked") ??
-    sessions.find(vault => vault.state.mode === "locked") ?? sessions[0];
+  const sessions = [...vaults.values()];
+  // A timed-out state read clears the last result but leaves its port available for revalidation.
+  return sessions.find(vault => vault.state?.mode === "unlocked") ??
+    sessions.find(vault => vault.state?.mode === "locked") ??
+    sessions.find(vault => vault.state) ?? sessions[0];
 }
 
 function discard(tabId) {
