@@ -7,13 +7,15 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import axe from "axe-core";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
+import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { openFixtureKey } from "../fixtures/vault-key.ts";
 
 const origin = "https://127.0.0.1:8443";
 const passphrase = randomBytes(24).toString("base64url");
@@ -1275,6 +1277,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal((await request(guest, sharedPath)).status, 403);
     assert.equal((await request(guest, sharedPath + "/items")).status, 403);
 
+    const snapshotPath = join(dirname(dbPath), "shared-storage-snapshot.sqlite");
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const count = db.prepare(`
@@ -1294,16 +1297,46 @@ async function verifySharedVaults(issuer, now, dbPath) {
       `).all().map(row => [row.target, row.role]), [
         ["shared-editor", "editor"], ["shared-guest", "guest"], ["shared-viewer", "viewer"],
       ]);
-      const persisted = JSON.stringify([
-        db.prepare("SELECT * FROM shared_vaults").all(),
-        db.prepare("SELECT * FROM shared_vault_items").all(),
-        db.prepare("SELECT * FROM shared_vault_audit").all(),
-      ]);
-      for (const value of [shared.code, unrelated.code, sharedPassword, firstTitle, editedTitle]) {
-        assert.equal(persisted.includes(value), false);
-      }
+      assert.ok(await backup(db, snapshotPath) > 0);
     } finally {
       db.close();
+    }
+
+    const snapshot = new DatabaseSync(snapshotPath, { readOnly: true });
+    try {
+      assert.equal(snapshot.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      const storedKey = JSON.parse(snapshot.prepare("SELECT key FROM shared_vaults WHERE id = ?").get(shared.id).key);
+      const row = snapshot.prepare("SELECT version, envelope FROM shared_vault_items WHERE vault = ? AND id = ?")
+        .get(shared.id, item.id);
+      assert.deepEqual(storedKey, wrappedKey);
+      assert.equal(row.version, 2);
+      const revision = { version: row.version, envelope: JSON.parse(row.envelope) };
+      assert.deepEqual(revision.envelope, item.envelope);
+      await assert.rejects(unlockKey(shared.id, storedKey, unrelated.code));
+      const key = await unlockKey(shared.id, storedKey, shared.code);
+      assert.equal(key.extractable, false);
+      assert.equal((await openItemSummary(key, shared.id, item.id, revision)).title, editedTitle);
+      assert.ok((await openItemSecret(key, shared.id, item.id, revision, "login")).password === sharedPassword);
+      await assert.rejects(openItemSummary(key, unrelated.id, item.id, revision));
+      await assert.rejects(openItemSummary(key, shared.id, crypto.randomUUID(), revision));
+      await assert.rejects(openItemSummary(key, shared.id, item.id, { ...revision, version: 1 }));
+      await assert.rejects(openItemSecret(key, shared.id, item.id, {
+        ...revision, envelope: { ...revision.envelope, secret: revision.envelope.summary },
+      }, "login"));
+
+      const raw = await openFixtureKey(shared.id, storedKey, shared.code);
+      try {
+        const protectedValues = [shared.code, unrelated.code, sharedPassword, firstTitle, editedTitle,
+          raw, raw.toString("hex"), raw.toString("base64"), raw.toString("base64url")];
+        for (const [label, path] of [["database", dbPath], ["write-ahead log", dbPath + "-wal"], ["backup", snapshotPath]]) {
+          const bytes = await readFile(path);
+          assert.ok(protectedValues.every(value => !bytes.includes(value)), "shared vault data leaked into " + label);
+        }
+      } finally {
+        raw.fill(0);
+      }
+    } finally {
+      snapshot.close();
     }
 
     const personal = await owner.context().newPage();
