@@ -1,4 +1,4 @@
-# Standalone Git signing with OpenSSH
+# Standalone Git signing and SSH with OpenSSH
 
 openPass can approve and sign one Git commit on Linux using an Ed25519 key from an operator-controlled OpenSSH agent. Git creates a commit object using the approved repository, tree, parent, author identity and message. The CLI prints the new object ID. Existing branches, the index, and the worktree stay untouched.
 
@@ -41,4 +41,30 @@ node src/developer/git-sign-cli.ts /absolute/private/signing-profile.json /absol
 
 To verify locally, create an allowed-signers file with the identity, the `namespaces="git"` restriction, and the approved public key. Run `git -c gpg.ssh.allowedSignersFile=/absolute/private/allowed-signers verify-commit <commit-id>` in the target repository. Use your normal reviewed Git workflow to place the verified commit on a branch. To retire access for subsequent launches, remove the key from the dedicated agent or stop the agent.
 
-The private JSON Lines audit records the scope, public key fingerprint, message digest, approval and outcome. This development slice covers attended Linux Git signing through a native agent. Remote SSH authentication through openPass, OS-specific application identity and additional platform qualification remain open. openPass works standalone and openWallet retains passkey custody.
+The private JSON Lines audit records the scope, public key fingerprint, message digest, approval and outcome.
+
+## Connect to an approved SSH server
+
+Use a dedicated Linux OpenSSH agent as above. Verify the server's Ed25519 host key through a trusted source before configuring it. The server must require public-key authentication for the approved account. Store this profile in a caller-owned file with mode 0600.
+
+```json
+{
+  "host": "shell.example.invalid",
+  "port": 22,
+  "user": "developer",
+  "agentSocket": "/absolute/operator-private/agent.sock",
+  "publicKey": "ssh-ed25519 REPLACE_WITH_IDENTITY_PUBLIC_KEY_BLOB",
+  "hostKey": "ssh-ed25519 REPLACE_WITH_HOST_PUBLIC_KEY_BLOB",
+  "auditFile": "/absolute/operator-private/ssh-session.jsonl"
+}
+```
+
+From an interactive Linux terminal, run:
+
+```text
+node src/developer/ssh-cli.ts /absolute/private/session.json
+```
+
+Review the host, port, account and both key fingerprints. Type **CONNECT** to approve or press Enter to decline. The connection uses the pinned host key and the selected identity from the private agent. Agent, X11 and port forwarding are disabled. The remote account's policy governs commands during the session.
+
+The private JSON Lines audit records the local UID, destination, fingerprints, approval and SSH exit status. The audit excludes terminal contents and key material. For upcoming connections, remove the selected key or stop the dedicated agent when access should end. Close an active connection from the terminal or the server. Per-application agent authorization and Windows, macOS and desktop integration qualification remain open. openPass works standalone and openWallet retains passkey custody.

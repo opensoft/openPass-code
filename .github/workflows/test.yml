@@ -45,6 +45,16 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Test attended SSH against a disposable loopback server
+        env:
+          OPENPASS_TEST_SSH_LOOPBACK: "1"
+        run: |
+          if ! test -x /usr/sbin/sshd; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
+          node --test tests/acceptance/standalone-ssh-session.test.ts
 
       - name: Install Chromium for browser accessibility tests
         run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium

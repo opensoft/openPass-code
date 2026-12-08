@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { configuredPath, exact, readBounded, record } from "../config/protected-file.ts";
+import { ed25519PublicKey, privateAgentSocket } from "./ssh-agent.ts";
 
 const gitObjectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-const sshEd25519Prefix = Buffer.from("0000000b7373682d6564323535313900000020", "hex");
 
 export class GitSigningError extends Error {}
 
@@ -13,18 +13,6 @@ function jsonFile(path: string) {
   const file = configuredPath(path);
   if (!lstatSync(file).isFile()) throw new GitSigningError("Choose a regular JSON file.");
   return record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readBounded(file))));
-}
-
-function signingKey(value: unknown) {
-  if (typeof value !== "string") throw new GitSigningError("Expected a public key.");
-  const key = /^ssh-ed25519 ([A-Za-z0-9+/]{68})$/.exec(value);
-  if (!key) throw new GitSigningError("Use an Ed25519 public key without a comment.");
-  const blob = Buffer.from(key[1]!, "base64");
-  if (blob.length !== sshEd25519Prefix.length + 32 || !blob.subarray(0, sshEd25519Prefix.length).equals(sshEd25519Prefix)) {
-    throw new GitSigningError("Invalid Ed25519 public key.");
-  }
-  const fingerprint = "SHA256:" + createHash("sha256").update(blob).digest("base64").replace(/=+$/, "");
-  return { key: value, fingerprint };
 }
 
 export function loadGitSigning(profileFile: string, requestFile: string) {
@@ -47,22 +35,24 @@ export function loadGitSigning(profileFile: string, requestFile: string) {
   if ([profileFile, requestFile].some(file => resolve(file) === resolve(auditFile))) {
     throw new GitSigningError("Keep the audit separate from the input files.");
   }
+  if (typeof profile.publicKey !== "string") throw new GitSigningError("Expected a public key.");
+  if (!/^ssh-ed25519 [A-Za-z0-9+/]{68}$/.test(profile.publicKey)) {
+    throw new GitSigningError("Use an Ed25519 public key without a comment.");
+  }
+  const signingKey = ed25519PublicKey(profile.publicKey);
+  if (!signingKey) throw new GitSigningError("Invalid Ed25519 public key.");
   return {
     repository: configuredPath(profile.repository), git: configuredPath(profile.git),
     sshKeygen: configuredPath(profile.sshKeygen), agentSocket: configuredPath(profile.agentSocket),
     auditFile, authorName, authorEmail,
-    ...signingKey(profile.publicKey), tree, parent, message: message.endsWith("\n") ? message : message + "\n",
+    ...signingKey, tree, parent, message: message.endsWith("\n") ? message : message + "\n",
   };
 }
 
 type CommitSigning = ReturnType<typeof loadGitSigning>;
 
 function validateAgent(path: string) {
-  const uid = process.getuid?.();
-  const directory = lstatSync(dirname(path));
-  const socket = lstatSync(path);
-  if (uid === undefined || !directory.isDirectory() || directory.uid !== uid || (directory.mode & 0o077) !== 0 ||
-      !socket.isSocket() || socket.uid !== uid) throw new GitSigningError("Use an operator-owned agent socket in a private directory.");
+  if (!privateAgentSocket(path)) throw new GitSigningError("Use an operator-owned agent socket in a private directory.");
 }
 
 function runGit(profile: CommitSigning, args: string[], message?: string) {
