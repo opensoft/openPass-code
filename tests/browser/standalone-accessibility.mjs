@@ -2515,6 +2515,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const site = "https://login.example.test";
+  const otherSite = "https://other.example.test";
   const subject = "lookup-holder";
   const tenant = "lookup-tenant";
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
@@ -2577,9 +2578,12 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
         enrolled: actor => enrolled && actor.issuer === issuer.issuer && actor.tenant === tenant && actor.subject === subject,
         async request(actor, query) {
           assert.equal(actor.subject, subject);
-          assert.equal(query.origin, site);
+          assert.ok([site, otherSite].includes(query.origin), "The wallet receives only the fixture login origins");
           assert.ok(Object.keys(query).every(field => ["version", "correlationId", "operation", "origin", "binding", "reference"].includes(field)));
           calls.push(query.operation);
+          if (query.origin === otherSite && query.operation === "lookup") {
+            return { version: query.version, correlationId: query.correlationId, status: "selection-required" };
+          }
           if (query.operation === "lookup" && lookupStatus) {
             return {
               version: query.version, correlationId: query.correlationId, status: lookupStatus,
@@ -2627,7 +2631,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await unlock(page, true);
-    const otherItem = await createStandaloneLogin("Unselected login", "https://other.example.test/login");
+    const otherItem = await createStandaloneLogin("Unselected login", otherSite + "/login");
     const selectedItem = await createStandaloneLogin("Lookup fixture", site + "/login");
     assert.notEqual(selectedItem, otherItem);
     const indicator = page.locator("#wallet-passkey-indicator");
@@ -2775,6 +2779,80 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     assert.deepEqual(await agentStatus.json(), { status: "pending" });
     assert.deepEqual([...new Set(requestedItems)], [selectedItem]);
 
+    const continueInWallet = section.getByRole("button", { name: "Continue in openWallet" });
+    const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
+    const expiringResponse = page.waitForResponse(response => response.url().endsWith("/wallet-passkey/lookup"));
+    await page.route(lookupPath, async route => {
+      const reply = await route.fetch();
+      const answer = await reply.json();
+      assert.equal(answer.status, "available");
+      await route.fulfill({ response: reply, json: { ...answer, expiresInMs: 4000 } });
+    }, { times: 1 });
+    await activate(page, refreshWallet);
+    await expiringResponse;
+    await assertWalletAnnouncement("Passkey in openWallet");
+    assert.equal(await continueInWallet.isVisible(), true);
+    const beforeExpiry = requestedItems.length;
+    await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
+    assert.equal(await continueInWallet.isVisible(), false);
+    assert.equal(requestedItems.length, beforeExpiry);
+
+    async function bufferAvailableLookup() {
+      let replyReady, deliver;
+      const buffered = new Promise(resolve => { replyReady = resolve; });
+      const gate = new Promise(resolve => { deliver = resolve; });
+      const path = "/items/" + selectedItem + "/wallet-passkey/lookup";
+      await page.route("**" + path, async route => {
+        const reply = await route.fetch();
+        assert.equal((await reply.json()).status, "available");
+        replyReady();
+        await gate;
+        await route.fulfill({ response: reply });
+      }, { times: 1 });
+      const lateReply = page.waitForResponse(response => response.url().endsWith(path));
+      return { buffered, deliver, async settled() {
+        await (await lateReply).finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      } };
+    }
+    const offlineReply = await bufferAvailableLookup();
+    await activate(page, refreshWallet);
+    await offlineReply.buffered;
+    try {
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+        window.dispatchEvent(new Event("offline"));
+      });
+      await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
+    } finally {
+      offlineReply.deliver();
+    }
+    await offlineReply.settled();
+    await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
+    assert.equal(await continueInWallet.isVisible(), false);
+    await page.evaluate(() => {
+      Reflect.deleteProperty(navigator, "onLine");
+      window.dispatchEvent(new Event("online"));
+    });
+    await assertWalletAnnouncement("Passkey in openWallet");
+    assert.equal(await continueInWallet.isVisible(), true);
+
+    const previousItemReply = await bufferAvailableLookup();
+    await activate(page, refreshWallet);
+    await previousItemReply.buffered;
+    try {
+      await activate(page, page.getByRole("button", { name: "Unselected login", exact: true }));
+      await assertWalletAnnouncement("Check in openWallet");
+    } finally {
+      previousItemReply.deliver();
+    }
+    await previousItemReply.settled();
+    await assertWalletAnnouncement("Check in openWallet");
+    assert.equal(await continueInWallet.isVisible(), false);
+    await activate(page, page.getByRole("button", { name: "Lookup fixture", exact: true }));
+    await assertWalletAnnouncement("Passkey in openWallet");
+    await page.getByText("openWallet passkey", { exact: true }).click();
+
     unsafeResponse = true;
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
     await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
@@ -2783,9 +2861,20 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
     await assertWalletAnnouncement("Linked passkey unavailable");
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
+    async function editLinkedLogin(field, value) {
+      const beforeEdit = requestedItems.length;
+      await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
+      await enterText(page, page.locator(field), value);
+      await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
+      await page.getByRole("heading", { name: "Lookup fixture", exact: true }).waitFor();
+      await page.getByText("openWallet passkey", { exact: true }).click();
+      await section.getByText("The login changed. Clear its wallet match and check again.", { exact: true }).waitFor();
+      assert.equal(await continueInWallet.isVisible(), false);
+      assert.equal(requestedItems.length, beforeEdit);
+    }
+    await editLinkedLogin("#item-field-username", "changed-account@example.test");
+    await editLinkedLogin("#item-field-website", "https://changed.example.test/login");
     enrolled = false;
-    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
-    await indicator.getByText("Passkey linked · OpenWallet unavailable").waitFor();
     const beforeUnlink = calls.length;
     await activate(page, section.getByRole("button", { name: "Unlink passkey" }));
     await section.getByRole("button", { name: "Unlink passkey" }).waitFor({ state: "hidden" });
