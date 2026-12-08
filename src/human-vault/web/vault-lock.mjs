@@ -14,15 +14,15 @@ export function createVaultAutoLock(onLock, mayDelayBackgroundLock = () => false
   let accessDeadline;
   let timer;
 
-  function stop() {
+  function stop({ keepAccessDeadline = false } = {}) {
     checkpoint = undefined;
     background = undefined;
-    accessDeadline = undefined;
-    clearTimeout(timer);
+    if (!keepAccessDeadline) accessDeadline = undefined;
+    scheduleDeadline();
   }
 
   function lock(reason) {
-    stop();
+    stop({ keepAccessDeadline: reason !== "expired" });
     onLock(reason);
     return false;
   }

@@ -32,7 +32,6 @@ let selected;
 let editing;
 let epoch = 0;
 let busy = false;
-let expirationTimer;
 let sessionExpires;
 let iphoneAutoFillAvailable = false;
 let extensionUnlock;
@@ -47,7 +46,9 @@ let travelClosed = false;
 let travelPoll;
 let travelRead = 0;
 const autoLock = createVaultAutoLock(reason => {
-  if (reason === "background") {
+  if (reason === "expired") {
+    sessionEnded();
+  } else if (reason === "background") {
     if (csrf) lockWithMessage("Vault locked in the background.", false);
   } else {
     lockWithMessage("Vault locked after inactivity.");
@@ -145,7 +146,7 @@ function clearEditor() {
 }
 
 function lock() {
-  autoLock.stop();
+  autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
   extensionUnlock = undefined;
@@ -184,7 +185,6 @@ function lock() {
 
 function signedOut({ preserveCheckout = false } = {}) {
   discardPendingKit();
-  clearTimeout(expirationTimer);
   clearInterval(travelPoll);
   travelRead++;
   travel = undefined;
@@ -198,6 +198,12 @@ function signedOut({ preserveCheckout = false } = {}) {
   if (!preserveCheckout) clearCheckout();
   lock();
   renderCheckout();
+}
+
+function sessionEnded(restoreFocus = true) {
+  signedOut();
+  if (restoreFocus) byId("sign-in-link").focus();
+  status("Your session ended. Sign in again to unlock your vault.");
 }
 
 function configureUnlock() {
@@ -314,17 +320,14 @@ function observeTravel() {
   void refreshTravel().catch(async error => {
     if (csrf !== session || !(error instanceof RequestError)) return;
     if (error.statusCode === 423) await handleTravelDenial(error);
-    if (error.statusCode === 401) {
-      signedOut();
-      status("Your session ended. Sign in again to unlock your vault.");
-    }
+    if (error.statusCode === 401) sessionEnded(false);
   });
 }
 
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
-    if (busy) return;
+    if (busy || !autoLock.check()) return;
     busy = true;
     const started = epoch;
     const active = () => epoch === started && autoLock.check();
@@ -334,9 +337,7 @@ function run(operation, failure) {
     } catch (error) {
       if (!active()) return;
       if (error instanceof RequestError && error.statusCode === 401) {
-        signedOut();
-        byId("sign-in-link").focus();
-        status("Your session ended. Sign in again to unlock your vault.");
+        sessionEnded();
       } else if (error instanceof RequestError && error.statusCode === 423) {
         await handleTravelDenial(error);
         observeTravel();
@@ -1645,12 +1646,7 @@ try {
       }
     }
     lock();
-    travelPoll = setInterval(observeTravel, 30_000);
-    expirationTimer = setTimeout(() => {
-      signedOut();
-      byId("sign-in-link").focus();
-      status("Your session ended. Sign in again to unlock your vault.");
-    }, Math.max(0, session.expires - Date.now()));
+    if (autoLock.setAccessDeadline(session.expires)) travelPoll = setInterval(observeTravel, 30_000);
   }
 } catch (error) {
   const needsSignIn = error instanceof RequestError && error.statusCode === 401;
