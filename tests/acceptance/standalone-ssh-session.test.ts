@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -24,7 +24,9 @@ test("standalone SSH requires approval, pins the server and uses only the select
   skip: process.platform !== "linux" || process.env.OPENPASS_TEST_SSH_LOOPBACK !== "1", timeout: 45_000,
 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "openpass-ssh-test-"));
-  const agentSocket = join(directory, "agent.sock");
+  const agentDirectory = join(directory, "private agent %d");
+  mkdirSync(agentDirectory, { mode: 0o700 });
+  const agentSocket = join(agentDirectory, "agent.sock");
   const agent = spawn("/usr/bin/ssh-agent", ["-D", "-a", agentSocket], { stdio: "ignore" });
   const agentDone = exited(agent);
   let server: ReturnType<typeof spawn> | undefined;

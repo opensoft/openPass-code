@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { appendFileSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync,
   rmSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { configuredPath, exact, readBounded, record } from "../config/protected-file.ts";
 import { ed25519PublicKey, privateAgentSocket } from "./ssh-agent.ts";
 
@@ -53,10 +53,10 @@ function checkAgent(socket: string) {
 }
 
 async function runSsh(profile: SshSession, directory: string) {
-  const knownHosts = join(directory, "known_hosts");
-  const publicKey = join(directory, "identity.pub");
-  writeFileSync(knownHosts, hostAlias + " " + profile.server.key + "\n", { mode: 0o600, flag: "wx" });
-  writeFileSync(publicKey, profile.identity.key + "\n", { mode: 0o600, flag: "wx" });
+  const knownHosts = "./known_hosts";
+  const publicKey = "./identity.pub";
+  writeFileSync(join(directory, knownHosts), hostAlias + " " + profile.server.key + "\n", { mode: 0o600, flag: "wx" });
+  writeFileSync(join(directory, publicKey), profile.identity.key + "\n", { mode: 0o600, flag: "wx" });
   const { agentSocket, user, port, host } = profile;
   const options = [
     "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=SSH_AUTH_SOCK", "PreferredAuthentications=publickey",
@@ -68,6 +68,7 @@ async function runSsh(profile: SshSession, directory: string) {
   const args = ["-F", "/dev/null", "-i", publicKey, "-l", user, "-p", String(port)];
   for (const option of options) args.push("-o", option);
   const child = spawn("/usr/bin/ssh", [...args, "--", host], {
+    cwd: directory,
     stdio: "inherit",
     env: { LC_ALL: "C", TERM: process.env.TERM ?? "dumb", SSH_AUTH_SOCK: agentSocket },
   });
@@ -108,8 +109,8 @@ export async function connectSshSession(profile: SshSession, approve: (scope: ob
     let exitCode: number;
     try {
       checkAgent(agentSocket);
-      // OpenSSH expands tokens in file paths. Use fixed, private, token-free temporary paths.
-      const directory = mkdtempSync("/tmp/openpass-ssh-");
+      // Relative names keep the caller's directory out of OpenSSH's token expansion.
+      const directory = mkdtempSync(join(dirname(agentSocket), ".openpass-ssh-"));
       try {
         exitCode = await runSsh(profile, directory);
       } finally {

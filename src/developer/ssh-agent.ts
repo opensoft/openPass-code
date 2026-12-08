@@ -10,7 +10,7 @@ export function ed25519PublicKey(value: unknown) {
   if (!match) return null;
   const blob = Buffer.from(match[1]!, "base64");
   if (!blob.subarray(0, ed25519Prefix.length).equals(ed25519Prefix)) return null;
-  const fingerprint = "SHA256:" + createHash("sha256").update(blob).digest("base64").replace(/=+$/, "");
+  const fingerprint = "SHA256:" + createHash("sha256").update(blob).digest("base64").slice(0, -1);
   return { key: value, fingerprint };
 }
 
