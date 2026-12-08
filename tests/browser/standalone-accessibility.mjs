@@ -2530,6 +2530,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   let unsafeResponse = false;
   let vault, browser, process, lines;
   const calls = [];
+  const walletValues = new Set();
   async function fixture(query) {
     if (!process) {
       if (query.fixture === "retire") {
@@ -2580,6 +2581,8 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
           calls.push(query.operation);
           if (process && query.operation === "confirm") await new Promise(resolve => setTimeout(resolve, 16_000));
           const result = await fixture(query);
+          if (result.status === "confirmed") walletValues.add(result.binding);
+          if (result.status === "approved") walletValues.add(result.reference);
           return unsafeResponse ? { ...result, username: "must not surface" } : result;
         },
         async use() { return "handed-off"; },
@@ -2684,7 +2687,8 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       const login = file.items.find(item => item.summary.title === "Lookup fixture");
       assert.deepEqual(Object.keys(login).sort(), ["secret", "summary"]);
       assert.ok(login.secret.password === password, "Export preserves the synthetic password");
-      assert.ok(!text.includes(binding) && !text.includes(reference), "Export omits the holder's binding and reference");
+      assert.equal(walletValues.size, 2, "The wallet issued a distinct binding and reference");
+      assert.ok([...walletValues].every(value => !text.includes(value)), "Export omits the holder's binding and reference");
       assert.equal(requestedItems.length, beforeExport);
     } finally {
       await exported.delete();
