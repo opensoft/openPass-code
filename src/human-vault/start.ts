@@ -18,10 +18,13 @@ import { RestoreHoldError } from "./restore-hold.ts";
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
   exact(config, ["origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
-    ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill"]
+    ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill"]
       .filter(key => Object.hasOwn(config, key))]);
   if (config.iphoneAutoFill !== undefined && typeof config.iphoneAutoFill !== "boolean") {
     throw new TypeError("Invalid iPhone AutoFill setting");
+  }
+  if (config.androidAutoFill !== undefined && typeof config.androidAutoFill !== "boolean") {
+    throw new TypeError("Invalid Android AutoFill setting");
   }
   const url = new URL(string(config.origin));
   if (url.hostname !== "127.0.0.1" || url.origin !== config.origin) throw new TypeError("Expected a canonical IPv4 loopback origin");
@@ -52,7 +55,7 @@ try {
       key: readFileSync(configuredPath(config.privateKeyPath)),
     },
     oidc, jwks, providers, directories, eventSubscribers, browserHandoffGrants, partnerIntegrations, accounts,
-    iphoneAutoFill: config.iphoneAutoFill === true,
+    iphoneAutoFill: config.iphoneAutoFill === true, androidAutoFill: config.androidAutoFill === true,
   });
   server.on("error", () => {
     console.error("Standalone vault listener failed");

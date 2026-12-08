@@ -236,6 +236,33 @@ export async function createIPhoneAutoFillCopy(passphrase, { origin, username, p
   };
 }
 
+const androidAutoFillFormat = "openpass-android-password-autofill-v1";
+
+export function isAndroidAutoFillTarget(packageName, signerSha256) {
+  return typeof packageName === "string" && packageName.length <= 255 && packageName.trim() === packageName &&
+    /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/u.test(packageName) &&
+    typeof signerSha256 === "string" && signerSha256.length === 64 && /^[0-9a-f]+$/u.test(signerSha256);
+}
+
+export async function createAndroidAutoFillCopy(passphrase, { packageName, signerSha256, revision, username, password }) {
+  if (passphrase.length < 16 || passphrase.length > 256 || !isAndroidAutoFillTarget(packageName, signerSha256) ||
+      !Number.isSafeInteger(revision) || revision < 1 ||
+      typeof username !== "string" || username.length > 240 ||
+      typeof password !== "string" || !password || password.length > 400) {
+    throw new Error("Invalid Android password transfer");
+  }
+
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await derive(passphrase, salt, "encrypt");
+  const issuedAt = Date.now();
+  return {
+    format: androidAutoFillFormat,
+    salt: encoded(salt),
+    ...await seal(key, { packageName, signerSha256, revision, username, password, issuedAt, expiresAt: issuedAt + 3_600_000 },
+      text.encode([androidAutoFillFormat, packageName, signerSha256].join("\n"))),
+  };
+}
+
 async function unseal(key, sealed, bind) {
   const raw = new Uint8Array(await crypto.subtle.decrypt(cipher(bytes(sealed.iv), bind), key, bytes(sealed.data)));
   try {
