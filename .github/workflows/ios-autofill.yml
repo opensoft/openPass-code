@@ -26,7 +26,7 @@ jobs:
           package-manager-cache: false
       - name: Verify Web Crypto export and Swift import
         run: |
-          node clients/ios/Tests/export-fixture.mjs "$RUNNER_TEMP/iphone-login.json"
+          node clients/ios/Tests/export-fixture.mjs > "$RUNNER_TEMP/iphone-login.json"
           xcrun swiftc clients/ios/Shared/Transfer.swift clients/ios/Tests/TransferTests.swift -o "$RUNNER_TEMP/ios-transfer-tests"
           "$RUNNER_TEMP/ios-transfer-tests" "$RUNNER_TEMP/iphone-login.json"
       - name: Build the iPhone app and embedded provider
