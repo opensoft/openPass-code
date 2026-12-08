@@ -98,5 +98,7 @@ jobs:
       - name: Build Windows desktop app
         run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release --no-restore -o dist/windows
 
-      - name: Test standalone vault in Edge app mode
+      - name: Test the Windows launcher and standalone vault
+        env:
+          OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
         run: node --test tests/windows/desktop/vault.test.mjs

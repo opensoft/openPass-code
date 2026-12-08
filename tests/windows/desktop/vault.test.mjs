@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -10,6 +12,39 @@ import { createVaultServer } from "../../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../../fixtures/identity.ts";
 import { reservePort } from "../../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
+
+const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
+
+test("the published Windows launcher opens Edge for the selected HTTPS loopback origin",
+  { skip: process.platform !== "win32" || !desktopLauncher, timeout: 20_000 }, async () => {
+    const sockets = new Set();
+    const server = createServer(socket => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      socket.on("error", () => socket.destroy());
+      socket.on("readable", () => {
+        const header = socket.read(5);
+        if (!header) return;
+        if (header[0] === 22 && header[1] === 3) server.emit("tls-client-hello");
+        socket.destroy();
+      });
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const origin = "https://127.0.0.1:" + server.address().port;
+      // Observe the browser starting TLS without changing Windows or Edge certificate trust.
+      const connection = once(server, "tls-client-hello", { signal: AbortSignal.timeout(15_000) });
+      const launcher = spawn(resolve(desktopLauncher), ["--origin", origin], {
+        stdio: "ignore", windowsHide: true, signal: AbortSignal.timeout(10_000),
+      });
+      const launch = once(launcher, "exit").then(([code]) => assert.equal(code, 0, "The launcher must exit successfully"));
+      await Promise.all([launch, connection]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    }
+  });
 
 test("Windows Edge app uses the standalone vault for save, lock, unlock and emergency recovery",
   { skip: process.platform !== "win32", timeout: 55_000 }, async testCase => {
@@ -27,6 +62,8 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
     const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
     const fixturePin = createHash("sha256").update(spki).digest("base64");
     const contexts = [];
+    const unexpected = new Set();
+    const fixtureOrigins = new Set([origin, issuer.issuer]);
     async function openApp(profile) {
       const context = await chromium.launchPersistentContext(join(temp, profile), {
         channel: "msedge", headless: true, timeout: 12_000,
@@ -34,6 +71,12 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
       });
       contexts.push(context);
       context.setDefaultTimeout(8000);
+      await context.route("**/*", route => {
+        const target = new URL(route.request().url());
+        if (fixtureOrigins.has(target.origin)) return route.continue();
+        unexpected.add(target.origin);
+        return route.abort();
+      });
       const [window] = context.pages();
       assert.ok(window, "Edge should open an app window");
       await window.waitForURL(origin + "/");
@@ -58,7 +101,8 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
       await unlock(page, passphrase);
       await page.getByRole("button", { name: "New item", exact: true }).click();
       await page.locator("#title").fill("Windows desktop fixture");
-      await page.locator("#item-field-password").fill(randomBytes(24).toString("base64url"));
+      const fixturePassword = randomBytes(24).toString("base64url");
+      await page.locator("#item-field-password").fill(fixturePassword);
       await page.getByRole("button", { name: "Save item", exact: true }).click();
       const saved = page.getByRole("button", { name: "Windows desktop fixture", exact: true });
       await saved.waitFor();
@@ -89,8 +133,15 @@ test("Windows Edge app uses the standalone vault for save, lock, unlock and emer
       await replacement.locator("#recovery-confirmation").fill(next);
       await replacement.getByRole("button", { name: "Recover vault", exact: true }).click();
       await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+      await replacement.locator("#passphrase").fill(passphrase);
+      await replacement.locator("#unlock").click();
+      await replacement.getByText("Could not unlock the vault. Check your vault passphrase and try again.",
+        { exact: true }).waitFor();
       await unlock(replacement, next);
-      await replacement.getByRole("button", { name: "Windows desktop fixture", exact: true }).waitFor();
+      await replacement.getByRole("button", { name: "Windows desktop fixture", exact: true }).click();
+      await replacement.getByRole("button", { name: "Show password", exact: true }).click();
+      await replacement.getByText(fixturePassword, { exact: true }).waitFor();
+      assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
     } finally {
       await Promise.all(contexts.map(context => context.close()));
       if (vault.listening) await closeHttpsServer(vault);
