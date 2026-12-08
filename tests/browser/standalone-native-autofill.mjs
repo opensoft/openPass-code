@@ -204,7 +204,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return popup;
   }
   async function closePopup(popup) {
-    if (await popupTarget()) await popup.close();
+    if (await popupTarget()) {
+      // Let Chrome restore native focus before the next real shortcut on the legacy path.
+      if (legacyChrome) await exec("xdotool", ["key", "--clearmodifiers", "Escape"], { timeout: 5000 });
+      else await popup.close();
+    }
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
   async function chooseFromToolbar() {
@@ -217,6 +221,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         const { loginPromptOrigins } = await chrome.storage.local.get("loginPromptOrigins");
         return {
           activePage: tab?.url === expected,
+          hasActiveTab: Boolean(tab),
+          activeTabHasUrl: Boolean(tab?.url),
+          fixtureTabActive: (await chrome.tabs.query({ active: true })).some(candidate => candidate.url === expected),
           navigationPending: Boolean(tab?.pendingUrl),
           storedApproval: loginPromptOrigins?.includes(approvedOrigin) === true,
           hasPermission: await chrome.permissions.contains(permission),
