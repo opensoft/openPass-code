@@ -1,7 +1,7 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
-  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation } from "./crypto.mjs";
+  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
@@ -33,6 +33,7 @@ let epoch = 0;
 let busy = false;
 let expirationTimer;
 let sessionExpires;
+let iphoneAutoFillAvailable = false;
 let extensionUnlock;
 let stopTotp;
 let checkout;
@@ -118,6 +119,9 @@ function hideProtected() {
 }
 
 function concealDetail() {
+  byId("iphone-autofill-form").reset();
+  byId("iphone-autofill").open = false;
+  byId("iphone-autofill").hidden = true;
   itemLinkControls.reset();
   walletPasskeyControls.reset();
   hideProtected();
@@ -562,6 +566,7 @@ function select(entry, { focus = false } = {}) {
   byId("restore-item").hidden = Boolean(summary && !entry.archived);
   itemLinkControls.show(entry);
   walletPasskeyControls.show(entry);
+  byId("iphone-autofill").hidden = !iphoneAutoFillAvailable || !iphoneAutoFillOrigin(entry);
   renderCheckout();
   renderList();
   if (focus) byId("item-title").focus();
@@ -680,6 +685,57 @@ function downloadFile(data, type, filename) {
   link.download = filename;
   link.click();
 }
+
+function iphoneAutoFillOrigin(entry) {
+  if (entry?.archived || entry?.summary?.type !== "login" || !entry.envelope) return;
+  try {
+    const url = new URL(entry.summary.website);
+    const labels = url.hostname.split(".");
+    if (url.protocol === "https:" && !url.username && !url.password && url.port !== "0" &&
+        url.hostname.length <= 253 && labels.length > 1 &&
+        labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) return url.origin;
+  } catch {
+    return;
+  }
+}
+
+byId("iphone-autofill-form").onsubmit = run(async active => {
+  const entry = selected;
+  const origin = iphoneAutoFillOrigin(entry);
+  const input = byId("iphone-autofill-passphrase");
+  const passphrase = input.value;
+  input.value = "";
+  if (!key || !origin || !iphoneAutoFillAvailable) return;
+  const session = await api("/v1/session");
+  if (!active() || selected !== entry) return;
+  if (session.csrf !== csrf) {
+    signedOut();
+    return;
+  }
+  iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
+  if (!iphoneAutoFillAvailable) {
+    byId("iphone-autofill").hidden = true;
+    status("This account cannot create iPhone AutoFill copies.");
+    return;
+  }
+  const rows = await api(itemPath());
+  if (!active() || selected !== entry) return;
+  const current = rows.find(row => row.id === entry.id);
+  if (!current?.envelope || current.archived || current.version !== entry.version) {
+    status("This login changed. Refresh the vault and select the active login again.");
+    return;
+  }
+  const { password } = await openItemSecret(key, vault.id, entry.id, current, "login");
+  if (!active() || selected !== entry) return;
+  if (!password) {
+    status("This login needs a saved password before you can use it with iPhone AutoFill.");
+    return;
+  }
+  const copy = await createIPhoneAutoFillCopy(passphrase, { origin, username: entry.summary.username, password });
+  if (!active() || selected !== entry || document.hidden) return;
+  downloadFile(JSON.stringify(copy), "application/json", "openpass-iphone-autofill.json");
+  status("Encrypted login downloaded. Import it in the openPass iPhone app.");
+}, "Could not download the encrypted login.");
 
 async function downloadRevisionAttachment(active, id, version) {
   const file = await readRevisionAttachment(active, id, version);
@@ -1599,6 +1655,7 @@ try {
   } else {
     csrf = session.csrf;
     sessionExpires = session.expires;
+    iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
     byId("family-link").hidden = !session.familyAvailable;
     byId("browser-handoff-link").hidden = !session.browserHandoffAvailable;
     byId("family-benefit-link").hidden = !session.familyBenefitAvailable;

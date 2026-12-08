@@ -218,6 +218,16 @@
               <button id="wallet-passkey-unlink" type="button" hidden>Unlink passkey</button>
               <button id="wallet-passkey-refresh" type="button">Refresh passkey link</button>
             </details>
+            <details id="iphone-autofill" hidden>
+              <summary>iPhone Password AutoFill</summary>
+              <form id="iphone-autofill-form">
+                <p>Download an encrypted copy of this login for the openPass iPhone app. The iPhone app accepts it for one hour. Delete the download after import. Changes in your vault do not update or revoke the copy.</p>
+                <label>New transfer passphrase
+                  <input id="iphone-autofill-passphrase" type="password" minlength="16" maxlength="256" autocomplete="new-password" required>
+                </label>
+                <button type="submit">Download encrypted login</button>
+              </form>
+            </details>
             <details id="item-links" hidden>
               <summary>Item links</summary>
               <form id="item-link-form">
