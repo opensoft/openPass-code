@@ -314,6 +314,34 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("Same-origin navigation invalidated the selected login and left the new form blank.");
 
     await site.goto(siteUrl);
+    await site.locator("form").evaluate(form => form.setAttribute("action", "/login"));
+    popup = await chooseFromToolbar();
+    let readStarted = false;
+    const releaseRead = Promise.withResolvers();
+    await vaultPage.route(diagnostic.itemList, async route => {
+      assert.equal(route.request().method(), "GET");
+      readStarted = true;
+      await releaseRead.promise;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await popup.click("#fill");
+      await waitFor(() => readStarted,
+        Boolean, "Autofill did not start the final vault read");
+      await site.evaluate(() => history.pushState({}, "", "/account/login"));
+      assert.equal(site.url(), loginOrigin + "/account/login");
+      assert.equal(await site.locator("form").getAttribute("action"), "/login");
+      await assertUnfilled();
+    } finally {
+      releaseRead.resolve();
+    }
+    await waitFor(() => popup.state(), state => !state.fill && state.feedback.includes("Could not fill this form"),
+      "Autofill did not refuse a same-document route change during its final vault read");
+    await assertUnfilled();
+    await closePopup(popup);
+    diagnostic.log("A same-document route change during the final vault read left both fields blank.");
+
+    await site.goto(siteUrl);
     popup = await chooseFromToolbar();
     await site.evaluate(() => {
       const original = document.querySelector("form");
