@@ -43,6 +43,29 @@ retain the transfer passphrase. The containing app and extension share the
 ciphertext in an iOS data-protected directory excluded from device backup.
 
 The hosted macOS job builds the unsigned iOS simulator app and verifies
-interoperability between the browser export and Swift importer. System picker
-registration, app group access with device signing, and Safari fill are
-physical acceptance checks.
+interoperability between the browser export and Swift importer. It also
+builds an unsigned Release app and embedded provider for arm64 iPhone
+hardware. System picker registration, signed app group access, and Safari fill
+require physical acceptance.
+
+## Prepare an Ad Hoc build for physical acceptance
+
+1. On the signing Mac, check out the code revision from the assembly being
+   tested. Confirm the intended QA iPhone is registered and enabled under the
+   signing team. Use an Ad Hoc profile for each target, one for
+   `one.opensoft.openpass.autofill` and one for
+   `one.opensoft.openpass.autofill.PasswordProvider`. Both profiles must cover
+   the QA device and authorize the same distribution identity, Password
+   AutoFill capability, and `group.one.opensoft.openpass.autofill` app group.
+   Verify the matching private key is available in the signing keychain.
+   [Apple Ad Hoc provisioning](https://developer.apple.com/help/account/provisioning-profiles/create-an-ad-hoc-provisioning-profile)
+2. In Xcode, select the `openPassAutoFill` scheme and an iOS device destination,
+   then choose **Product > Archive**. Export from Organizer for **Release
+   Testing** with the two profiles, then install the exported IPA on the
+   registered QA device through Device Hub or Apple Configurator.
+   [Apple device distribution](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
+3. Run the Safari fill and refusal cases above, then use VoiceOver to navigate
+   the import controls and the system picker. Record the assembly and code
+   revisions, the IPA SHA-256, iOS version, and individual results in the
+   acceptance receipt. Keep the device identifier, provisioning profiles,
+   signing material, and synthetic login values out of the receipt.

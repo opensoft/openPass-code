@@ -35,3 +35,13 @@ jobs:
             -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/iphone-build" \
             CODE_SIGNING_ALLOWED=NO build
           test -d "$RUNNER_TEMP/iphone-build/Build/Products/Debug-iphonesimulator/openPassAutoFill.app/PlugIns/PasswordProvider.appex"
+
+      - name: Build the unsigned iPhone device app
+        run: |
+          xcodebuild -project clients/ios/openPassAutoFill.xcodeproj -scheme openPassAutoFill \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/iphone-device-build" CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/iphone-device-build/Build/Products/Release-iphoneos/openPassAutoFill.app"
+          provider="$app/PlugIns/PasswordProvider.appex"
+          xcrun lipo -verify_arch arm64 "$app/openPassAutoFill"
+          xcrun lipo -verify_arch arm64 "$provider/PasswordProvider"
