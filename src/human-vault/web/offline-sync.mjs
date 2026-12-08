@@ -91,7 +91,7 @@ export async function readOfflineRows(vault, key) {
   const rows = await request(itemsPath(vault));
   const active = rows.filter(row => row.envelope && !row.archived && !row.hasAttachment);
   const summaries = await Promise.all(active.map(row => openItemSummary(key, vault, row.id, row)));
-  return active.filter((_, index) => summaries[index].type === "login");
+  return active.filter((_, index) => summaries[index].type !== "document");
 }
 
 export async function sealDraft(key, vault, id, expectedVersion, record) {

@@ -223,9 +223,9 @@ Run the Chromium qualification with `npm ci`, `npx playwright install --no-shell
 
 ## Enable offline access and sync edits
 
-In a Chromium browser profile you control, sign in to the online vault and open **Offline vault**. Enter your vault passphrase and choose **Enable offline access**. Bookmark the offline page so you can reopen it when the vault service is unreachable. The browser stores its offline page and an encrypted snapshot of active logins without attachments. The offline view can read passwords and edit those logins. The online vault has the full set of item types and actions.
+In a Chromium browser profile you control, sign in to the online vault and open **Offline vault**. Enter your vault passphrase and choose **Enable offline access**. Bookmark the offline page so you can reopen it when the vault service is unreachable. The browser stores its offline page and an encrypted snapshot of active personal items without attachments. Open a saved item to edit it. Use **Show password** or **Show protected fields** to load saved sensitive values. Documents, attached items, and shared vaults remain online.
 
-Choose **Save local edit** to queue the encrypted update. Reconnect, unlock the offline page, and choose **Sync with online vault**. Sync uses your normal authenticated session for the same vault. The server accepts the edit only for the expected revision and recognizes an exact retry if it already saved the edit. A rejected revision stays under **Local edits** as a conflict. Select it to inspect the preserved edit and choose **Keep as separate login** if you want to sync it as a new item. The online item retains its own history.
+Choose **Save local edit** to queue the encrypted update. Reconnect, unlock the offline page, and choose **Sync with online vault**. Sync uses your normal authenticated session for the same vault. The server accepts the edit only for the expected revision and recognizes an exact retry if it already saved the edit. A rejected revision stays under **Local edits** as a conflict. Select it to inspect the preserved edit and choose **Keep as separate item** if you want to sync it as a new item. The online item retains its own history.
 
 ### Trusted browsers
 

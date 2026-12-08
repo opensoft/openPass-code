@@ -511,7 +511,7 @@ async function verifyOfflineVault(context) {
   await page.getByRole("button", { name: "Enable offline access" }).waitFor();
   await scan(page, "offline opt-in");
   await unlock(page);
-  await assertFocus(page.getByRole("heading", { name: "Saved logins" }));
+  await assertFocus(page.getByRole("heading", { name: "Saved items" }));
   await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
   const { csrf } = await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).json());
   const session = (await context.cookies(origin)).find(cookie => cookie.name === "__Host-openpass-vault");
@@ -544,6 +544,142 @@ async function verifyOfflineVault(context) {
     await page.close();
   }
 }
+
+test("standalone Chromium syncs typed offline items and preserves conflicting edits", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+  const directory = await mkdtemp(join(tmpdir(), "openpass-typed-offline-"));
+  const vault = createVaultServer({
+    dbPath: join(directory, "vault.sqlite"), tls, origin: vaultOrigin, oidc: issuer, jwks: identities.operatorJwks,
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    accounts: [{ subject: identities.ids.operatorSubject, tenant: "typed-offline" }],
+  });
+  const noteTitle = "Shared draft fixture";
+  const copyTitle = "Recovered offline note";
+  const localNote = randomBytes(24).toString("base64url");
+  const remoteNote = randomBytes(24).toString("base64url");
+  const syncedEmail = "changed-" + randomBytes(8).toString("hex") + "@example.test";
+  let browser;
+  try {
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    async function signIn(create = false) {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      context.setDefaultTimeout(8000);
+      const page = await context.newPage();
+      await page.goto(vaultOrigin);
+      await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+      await unlock(page, create);
+      return page;
+    }
+    const owner = await signIn(true);
+    async function seed(type, title, field, value, attach = false) {
+      await activate(owner, owner.getByRole("button", { name: "New item", exact: true }));
+      await owner.locator("#item-type").selectOption(type);
+      await enterText(owner, owner.locator("#title"), title);
+      await enterText(owner, owner.locator(field), value);
+      if (attach) {
+        await owner.locator("#attachment").setInputFiles({ name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("fixture") });
+      }
+      await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
+      await owner.getByRole("heading", { name: title, exact: true }).waitFor();
+    }
+    await seed("secure-note", noteTitle, "#item-field-note", "Original fixture note");
+    await seed("identity", "Offline identity fixture", "#item-field-email", "original@example.test");
+    await seed("one-time-code", "Offline one-time code fixture", "#item-field-setupKey", "JBSWY3DPEHPK3PXP");
+    await seed("secure-note", "Attached note fixture", "#item-field-note", "Attached record", true);
+    const peer = await signIn();
+
+    const offline = await owner.context().newPage();
+    await offline.goto(vaultOrigin + "/offline/");
+    await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
+    await unlock(offline);
+    await offline.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await owner.context().setOffline(true);
+    await offline.reload();
+    await unlock(offline);
+    assert.equal(await offline.getByRole("button", { name: "Attached note fixture", exact: true }).count(), 0);
+
+    const saveLocal = offline.getByRole("button", { name: "Save local edit", exact: true });
+    const showProtected = offline.getByRole("button", { name: "Show protected fields", exact: true });
+    await activate(offline, offline.getByRole("button", { name: noteTitle, exact: true }));
+    assert.equal(await offline.locator("#note").count(), 0);
+    await activate(offline, showProtected);
+    await enterText(offline, offline.locator("#note"), localNote);
+    await enterText(offline, offline.locator("#title"), copyTitle);
+    await activate(offline, saveLocal);
+    const pendingNote = offline.getByRole("button", { name: copyTitle + " · Pending sync", exact: true });
+    await pendingNote.waitFor();
+    await activate(offline, offline.getByRole("button", { name: "Offline identity fixture", exact: true }));
+    await activate(offline, showProtected);
+    await enterText(offline, offline.locator("#email"), syncedEmail);
+    await activate(offline, saveLocal);
+    await offline.getByRole("button", { name: "Offline identity fixture · Pending sync", exact: true }).waitFor();
+    await activate(offline, offline.getByRole("button", { name: "Offline one-time code fixture", exact: true }));
+    await activate(offline, showProtected);
+    await offline.locator("#digits").selectOption("8");
+    await activate(offline, saveLocal);
+    await offline.getByRole("button", { name: "Offline one-time code fixture · Pending sync", exact: true }).waitFor();
+    const pending = await readCachedVault(offline);
+    assert.equal(pending.rows.length, 3);
+    assert.equal(pending.drafts.length, 3);
+    assert.ok([noteTitle, copyTitle, localNote, syncedEmail].every(value => !JSON.stringify(pending).includes(value)));
+    await activate(offline, pendingNote);
+    await activate(offline, showProtected);
+    assert.ok(await offline.locator("#note").inputValue() === localNote);
+    await activate(offline, offline.getByRole("button", { name: "Lock offline vault", exact: true }));
+    await offline.locator("#locked").waitFor();
+    assert.equal(await offline.locator("#note").count(), 0);
+    await unlock(offline);
+    await pendingNote.waitFor();
+
+    await activate(peer, peer.getByRole("button", { name: noteTitle, exact: true }));
+    await activate(peer, peer.getByRole("button", { name: "Edit", exact: true }));
+    await activate(peer, peer.locator("#load-edit-fields"));
+    await enterText(peer, peer.locator("#item-field-note"), remoteNote);
+    await activate(peer, peer.getByRole("button", { name: "Save item", exact: true }));
+    await peer.getByRole("heading", { name: noteTitle, exact: true }).waitFor();
+
+    await owner.context().setOffline(false);
+    await offline.locator("#offline-unlock").waitFor();
+    await unlock(offline);
+    const sync = offline.getByRole("button", { name: "Sync with online vault", exact: true });
+    await activate(offline, sync);
+    const conflict = offline.getByRole("button", { name: copyTitle + " · Conflict", exact: true });
+    await conflict.waitFor();
+    await activate(offline, conflict);
+    await activate(offline, showProtected);
+    await offline.locator("#note").waitFor();
+    assert.ok(await offline.locator("#note").inputValue() === localNote);
+    await activate(offline, offline.getByRole("button", { name: "Keep as separate item", exact: true }));
+    await offline.getByRole("button", { name: copyTitle + " · Pending sync", exact: true }).waitFor();
+    await activate(offline, sync);
+    await offline.getByText("Synced with the online vault.", { exact: true }).waitFor();
+    const synced = await readCachedVault(offline);
+    assert.equal(synced.drafts.length, 0);
+    assert.deepEqual(synced.rows.map(row => row.version).sort(), [1, 2, 2, 2]);
+
+    await peer.reload();
+    await unlock(peer);
+    for (const [title, expected] of [[noteTitle, remoteNote], [copyTitle, localNote], ["Offline identity fixture", syncedEmail]]) {
+      await activate(peer, peer.getByRole("button", { name: title, exact: true }));
+      await activate(peer, peer.getByRole("button", { name: "Reveal protected fields", exact: true }));
+      await peer.locator("#protected-fields").waitFor();
+      assert.ok((await peer.locator("#protected-fields dd").allTextContents()).includes(expected));
+    }
+    await activate(peer, peer.getByRole("button", { name: "Offline one-time code fixture", exact: true }));
+    await activate(peer, peer.getByRole("button", { name: "Edit", exact: true }));
+    await activate(peer, peer.locator("#load-edit-fields"));
+    assert.equal(await peer.locator("#item-field-digits").inputValue(), "8");
+  } finally {
+    await browser?.close();
+    if (vault.listening) await closeHttpsServer(vault);
+    await issuer.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 
 
@@ -958,7 +1094,7 @@ async function verifyTravel(issuer, now) {
     await activate(offline, offline.locator("#sync"));
     await offline.getByText(/The previous offline copy was removed/).waitFor();
     await peer.locator("#locked").waitFor();
-    assert.equal(await peer.locator("#password").inputValue(), "");
+    assert.equal(await peer.locator("#password").count(), 0);
     assert.equal(await readCachedVault(offline), undefined);
     await peer.close();
     await offline.unroute(vaultRoute);
@@ -978,7 +1114,7 @@ async function verifyTravel(issuer, now) {
     await onlinePeer.goto(origin);
     await onlinePeer.getByText("Travel settings", { exact: true }).waitFor();
     await offline.locator("#locked").waitFor();
-    assert.equal(await offline.locator("#password").inputValue(), "");
+    assert.equal(await offline.locator("#password").count(), 0);
     assert.equal(await readCachedVault(offline), undefined);
     await onlinePeer.close();
     await offline.unroute(statusRoute);

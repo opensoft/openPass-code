@@ -4,6 +4,7 @@ import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
+import { createItemControl } from "./item-controls.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
 
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
@@ -574,29 +575,9 @@ function select(entry, { focus = false } = {}) {
 
 const fieldId = name => "item-field-" + name;
 
-function editorControl(field) {
-  if (field.choices) {
-    const select = document.createElement("select");
-    for (const choice of field.choices) select.add(new Option(choice, choice));
-    return select;
-  }
-  if (field.control === "textarea") {
-    const textarea = document.createElement("textarea");
-    textarea.maxLength = field.limit;
-    textarea.rows = 7;
-    return textarea;
-  }
-  const input = document.createElement("input");
-  input.maxLength = field.limit;
-  input.type = field.control ?? "text";
-  if (field.pattern) input.pattern = field.pattern.source;
-  if (field.inputMode) input.inputMode = field.inputMode;
-  return input;
-}
-
 function editorField(field, value = "", keepCurrentPassword = false) {
   const label = document.createElement("label");
-  const input = editorControl(field);
+  const input = createItemControl(field);
   input.id = fieldId(field.name);
   input.required = Boolean(field.required && !keepCurrentPassword);
   input.autocomplete = field.name === "password" ? "new-password" : "off";

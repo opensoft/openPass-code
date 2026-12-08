@@ -1,5 +1,7 @@
 
 import { openItemSecret, openItemSummary, unlockKey } from "./crypto.mjs";
+import { createItemControl } from "./item-controls.mjs";
+import { itemTypes } from "./item-types.mjs";
 import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowMs,
   purgeTravelCopy, readOffline, removeOffline, saveOffline, suspendOfflineUnlock, travelExcludes } from "./offline-cache.mjs";
 import { checkConnection, checkOfflineDevice, draftVersion, enrollOfflineDevice, listOfflineDevices,
@@ -9,7 +11,6 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
-const fields = ["title", "username", "website", "password"];
 const changes = new BroadcastChannel("openpass-offline-vault");
 let key;
 let profile;
@@ -30,8 +31,8 @@ class DeviceRemovedError extends Error {}
 function clearEditor() {
   selected = undefined;
   byId("editor").reset();
-  byId("password").type = "password";
-  byId("show-password").textContent = "Show password";
+  byId("offline-visible-fields").replaceChildren();
+  byId("offline-protected-fields").replaceChildren();
   byId("editor").hidden = true;
   byId("empty-selection").hidden = false;
   byId("editor-note").textContent = "";
@@ -255,24 +256,44 @@ function requireAccess(snapshot) {
   if (!canUnlockOffline(snapshot)) throw new AccessError("Offline access has expired. Connect and sign in to continue.");
 }
 
-function selectLogin(entry, summary, draft, canEdit) {
+function itemField(field, value, canEdit, allowEmpty = false) {
+  const label = document.createElement("label");
+  const control = createItemControl(field);
+  control.id = field.name;
+  control.autocomplete = field.name === "password" ? "new-password" : "off";
+  control.value = value ?? "";
+  control.required = Boolean(canEdit && field.required && !allowEmpty);
+  if (control instanceof HTMLSelectElement) control.disabled = !canEdit;
+  else control.readOnly = !canEdit;
+  label.append(field.label, control);
+  return label;
+}
+
+function selectItem(entry, summary, draft, canEdit) {
   if (busy || !key) return;
   clearEditor();
   selected = { entry, summary, draft, canEdit };
+  const login = summary.type === "login";
+  const definition = itemTypes[summary.type];
+  const reveal = byId("show-protected");
   byId("editor").hidden = false;
   byId("empty-selection").hidden = true;
   byId("editor-title").textContent = summary.title;
-  for (const field of fields) byId(field).readOnly = !canEdit;
-  for (const field of ["title", "username", "website"]) byId(field).value = summary[field];
+  byId("title").value = summary.title;
+  byId("title").readOnly = !canEdit;
+  byId("offline-visible-fields").replaceChildren(...definition.visible.map(field => itemField(field, summary[field.name], canEdit)));
+  if (login) byId("offline-protected-fields").append(itemField(definition.protected[0], "", canEdit, true));
+  reveal.hidden = false;
+  reveal.textContent = login ? "Show password" : "Show protected fields";
   byId("save-local").hidden = !canEdit;
   byId("recover").hidden = !draft?.conflict;
   byId("editor-note").textContent = draft?.conflict
-    ? "The online vault could not apply this revision. Your edit is preserved here. Keep it as a separate login to try another sync."
-    : "Leave the password blank to keep its saved value.";
-  byId(canEdit ? "title" : "show-password").focus();
+    ? "The online vault could not apply this revision. Your edit is preserved here. Keep it as a separate item to try another sync."
+    : login ? "Leave the password blank to keep its saved value." : "Show protected fields to view or edit them.";
+  byId(canEdit ? "title" : "show-protected").focus();
 }
 
-async function loginButton(row, draft, snapshot, vaultKey) {
+async function itemButton(row, draft, snapshot, vaultKey) {
   const entry = draft ? draftVersion(draft) : row;
   const id = (draft ?? row).id;
   const summary = await openItemSummary(vaultKey, snapshot.vault.id, id, entry);
@@ -281,7 +302,7 @@ async function loginButton(row, draft, snapshot, vaultKey) {
   const label = draft?.conflict ? " · Conflict" : draft ? " · Pending sync" : "";
   const canEdit = draft ? !draft.submitted : !snapshot.drafts.some(item => item.id === id);
   button.textContent = summary.title + label;
-  button.onclick = () => selectLogin({ id, ...entry }, summary, draft, canEdit);
+  button.onclick = () => selectItem({ id, ...entry }, summary, draft, canEdit);
   const li = document.createElement("li");
   li.append(button);
   return li;
@@ -307,8 +328,8 @@ async function checkOpenDevice() {
 async function showUnlocked(active, snapshot, vaultKey, focusId) {
   requireAccess(snapshot);
   const [saved, local] = await Promise.all([
-    Promise.all(snapshot.rows.map(row => loginButton(row, null, snapshot, vaultKey))),
-    Promise.all(snapshot.drafts.map(draft => loginButton(null, draft, snapshot, vaultKey))),
+    Promise.all(snapshot.rows.map(row => itemButton(row, null, snapshot, vaultKey))),
+    Promise.all(snapshot.drafts.map(draft => itemButton(null, draft, snapshot, vaultKey))),
   ]);
   if (!active()) return;
   requireAccess(snapshot);
@@ -412,7 +433,7 @@ byId("offline-unlock").onsubmit = run(async active => {
     if (online) await installOfflineShell();
     if (!active()) return;
     const snapshot = online ? await onlineSnapshot(cached, online, unlocked, enrolled ? cached.device : null, active) : cached;
-    if (snapshot && active()) await showUnlocked(active, snapshot, unlocked, "saved-logins");
+    if (snapshot && active()) await showUnlocked(active, snapshot, unlocked, "saved-items");
   });
 }, "Could not unlock the offline vault. Check the passphrase and browser storage.");
 
@@ -444,13 +465,29 @@ function assertEditCurrent(snapshot, selection) {
   }
 }
 
-byId("show-password").onclick = run(async active => {
+byId("show-protected").onclick = run(async active => {
   if (!selected || !key) return;
   requireAccess(profile);
+  const { entry, summary, canEdit } = selected;
+  const reveal = byId("show-protected");
+  if (summary.type !== "login") {
+    const secret = await openItemSecret(key, profile.vault.id, entry.id, entry, summary.type);
+    if (!active()) return;
+    requireAccess(profile);
+    const controls = itemTypes[summary.type].protected.map(field => {
+      const shownField = field.control === "password" ? { ...field, control: "text" } : field;
+      return itemField(shownField, secret[field.name], canEdit);
+    });
+    byId("offline-protected-fields").replaceChildren(...controls);
+    reveal.hidden = true;
+    controls[0].lastElementChild.focus();
+    return;
+  }
+
   const input = byId("password");
   if (input.type === "text") {
     input.type = "password";
-    byId("show-password").textContent = "Show password";
+    reveal.textContent = "Show password";
     return;
   }
   if (!input.value) {
@@ -460,16 +497,24 @@ byId("show-password").onclick = run(async active => {
     input.value = password;
   }
   input.type = "text";
-  byId("show-password").textContent = "Hide password";
-}, "Could not open the saved password.");
+  reveal.textContent = "Hide password";
+}, "Could not open the protected fields.");
 
 byId("editor").onsubmit = run(async active => {
   if (!key || !selected?.canEdit) return;
   const { entry, draft, summary: source } = selected;
-  const values = Object.fromEntries(fields.map(field => [field, byId(field).value]));
-  const { password, ...visible } = values;
-  const summary = { ...source, ...visible, title: visible.title.trim() };
-  if (!summary.title) throw new AccessError("Enter a title for the login.");
+  const definition = itemTypes[source.type];
+  const summary = { ...source, title: byId("title").value.trim() };
+  if (!summary.title) throw new AccessError("Enter a title for the item.");
+  for (const { name, optional } of definition.visible) {
+    const value = byId(name).value.trim();
+    if (value || !optional) summary[name] = value;
+    else delete summary[name];
+  }
+  const first = byId(definition.protected[0].name);
+  const retainSecret = !first || (source.type === "login" && !first.value);
+  const editedSecret = retainSecret ? undefined
+    : Object.fromEntries(definition.protected.map(({ name }) => [name, byId(name).value]));
   const vaultKey = key;
   await offlineExclusive(async () => {
     const snapshot = await readOffline();
@@ -477,7 +522,7 @@ byId("editor").onsubmit = run(async active => {
     requireCurrent(snapshot);
     requireAccess(snapshot);
     assertEditCurrent(snapshot, selected);
-    const secret = password ? { password } : await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, "login");
+    const secret = editedSecret ?? await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, source.type);
     const next = await sealDraft(vaultKey, snapshot.vault.id, entry.id, draft?.expectedVersion ?? entry.version,
       { summary, secret });
     if (!active()) return;
@@ -531,7 +576,7 @@ byId("recover").onclick = run(async active => {
     if (!stored || !revisionMatches(draftVersion(stored), entry)) {
       throw new AccessError("The conflict changed in another tab. Lock and unlock to refresh it.");
     }
-    const secret = await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, "login");
+    const secret = await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, summary.type);
     const copy = await sealDraft(vaultKey, snapshot.vault.id, crypto.randomUUID(), 0, { summary, secret });
     if (!active()) return;
     requireAccess(snapshot);
@@ -539,10 +584,10 @@ byId("recover").onclick = run(async active => {
     await saveOffline(snapshot);
     if (active()) {
       await showUnlocked(active, snapshot, vaultKey, "local-edits");
-      if (active()) status("Separate login saved locally. Sync to add it to the online vault.");
+      if (active()) status("Separate item saved locally. Sync to add it to the online vault.");
     }
   });
-}, "Could not keep the local edit as a separate login.");
+}, "Could not keep the local edit as a separate item.");
 
 
 changes.onmessage = event => {
