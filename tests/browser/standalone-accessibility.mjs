@@ -2409,6 +2409,7 @@ test("standalone Chromium enforces the offline window and locks on directory sus
     browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
     const reconnect = await enroll(true);
     const expiry = await enroll();
+    const resumed = await enroll();
 
     await reconcile(2, false);
     await reconnect.page.reload();
@@ -2424,19 +2425,30 @@ test("standalone Chromium enforces the offline window and locks on directory sus
 
     const offlineWindow = 24 * 60 * 60 * 1000;
     const remaining = 60_000;
-    await expiry.page.clock.install({ time: new Date(expiry.checkedAt + offlineWindow - remaining) });
-    await expiry.page.reload();
-    await unlock(expiry.page);
-    await activate(expiry.page, expiry.page.getByRole("button", { name: "Directory offline fixture", exact: true }));
-    await activate(expiry.page, expiry.page.getByRole("button", { name: "Show password", exact: true }));
-    assert.equal(await expiry.page.getByLabel("Password", { exact: true }).inputValue(), password);
-    await expiry.page.clock.fastForward(remaining);
-    await expiry.page.getByText("Offline access has expired. Connect and sign in to renew it.", { exact: true }).waitFor();
-    assert.equal(await expiry.page.locator("#unlocked").isVisible(), false);
-    assert.equal(await expiry.page.getByLabel("Password", { exact: true }).count(), 0);
-    await expiry.page.reload();
-    await expiry.page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
-    assert.equal(await expiry.page.locator("#offline-unlock").isVisible(), false);
+    async function expectExpired({ page, checkedAt }, advanceToExpiry) {
+      const deadline = checkedAt + offlineWindow;
+      await page.clock.install({ time: new Date(deadline - remaining) });
+      await page.reload();
+      await unlock(page);
+      await activate(page, page.getByRole("button", { name: "Directory offline fixture", exact: true }));
+      await activate(page, page.getByRole("button", { name: "Show password", exact: true }));
+      const revealed = page.getByLabel("Password", { exact: true });
+      assert.ok(await revealed.inputValue() === password, "The allowed window preserves ordinary password access");
+      await advanceToExpiry(page, deadline);
+      await page.getByText("Offline access has expired. Connect and sign in to renew it.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#unlocked").isVisible(), false);
+      assert.equal(await revealed.count(), 0);
+      await page.reload();
+      await page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#offline-unlock").isVisible(), false);
+    }
+
+    await expectExpired(expiry, page => page.clock.fastForward(remaining));
+    await expectExpired(resumed, async (page, deadline) => {
+      // A resumed page can observe the new wall time before delayed timers run.
+      await page.clock.setSystemTime(deadline);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    });
 
     await reconnect.context.setOffline(false);
     await reconnect.page.getByText("Sign in to the same vault to continue.", { exact: false }).waitFor();

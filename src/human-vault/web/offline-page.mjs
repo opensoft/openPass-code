@@ -17,12 +17,12 @@ let profile;
 let selected;
 let epoch = 0;
 let busy = false;
-let deadline;
 let deviceCheck;
 const deviceCheckMs = 30_000;
+const expiredMessage = "Offline access has expired. Connect and sign in to renew it.";
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "background") startLocked(false, "Offline vault locked in the background.");
-  else startLocked(true, "Offline vault locked after inactivity.");
+  else startLocked(true, reason === "expired" ? expiredMessage : "Offline vault locked after inactivity.");
 });
 
 class AccessError extends Error {}
@@ -43,7 +43,6 @@ function lock() {
   epoch++;
   key = undefined;
   profile = undefined;
-  clearTimeout(deadline);
   clearInterval(deviceCheck);
   clearEditor();
   byId("offline-unlock").reset();
@@ -230,7 +229,7 @@ function startLocked(restoreFocus = false, lockMessage = "") {
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
-    if (busy) return;
+    if (busy || !autoLock.check()) return;
     busy = true;
     const started = epoch;
     const active = () => started === epoch && autoLock.check();
@@ -270,7 +269,7 @@ function itemField(field, value, canEdit, allowEmpty = false) {
 }
 
 function selectItem(entry, summary, draft, canEdit) {
-  if (busy || !key) return;
+  if (busy || !key || !autoLock.check()) return;
   clearEditor();
   selected = { entry, summary, draft, canEdit };
   const login = summary.type === "login";
@@ -312,7 +311,7 @@ async function itemButton(row, draft, snapshot, vaultKey) {
 }
 
 async function checkOpenDevice() {
-  if (!navigator.onLine || !profile) return;
+  if (!profile || !autoLock.check() || !navigator.onLine) return;
   const snapshot = profile;
   const opened = epoch;
   try {
@@ -342,17 +341,14 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   }
   key = vaultKey;
   profile = snapshot;
+  const until = snapshot.checkedAt + offlineWindowMs;
+  if (!autoLock.setAccessDeadline(until)) return;
   clearEditor();
   byId("items").replaceChildren(...saved);
   byId("drafts").replaceChildren(...local);
   byId("locked").hidden = true;
   byId("unlocked").hidden = false;
-  const until = snapshot.checkedAt + offlineWindowMs;
   byId("expiry").textContent = "Offline access expires " + new Date(until).toLocaleString() + ".";
-  clearTimeout(deadline);
-  deadline = setTimeout(() => {
-    startLocked(true, "Offline access has expired. Connect and sign in to renew it.");
-  }, Math.max(0, until - Date.now()));
   byId(focusId).focus();
 }
 
