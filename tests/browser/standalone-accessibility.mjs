@@ -5,9 +5,10 @@ import { once } from "node:events";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { backup, DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import axe from "axe-core";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
@@ -3026,11 +3027,15 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   let vault, browser, process, lines;
   const calls = [];
   const walletValues = new Set();
+  const handoffOutcomes = [];
   async function fixture(query) {
     if (!process) {
       if (query.fixture === "retire") {
         retired = true;
         return { status: "retired" };
+      }
+      if (query.fixture === "use") {
+        return { status: !retired && query.origin === site && query.reference === reference ? "handed-off" : "denied" };
       }
       const envelope = { version: query.version, correlationId: query.correlationId };
       if (query.operation === "confirm") return { ...envelope, status: "confirmed", binding };
@@ -3049,11 +3054,17 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   }
   try {
     const { OPENWALLET_FIXTURE_PYTHON, OPENWALLET_FIXTURE_ROOT } = globalThis.process.env;
+    assert.equal(Boolean(OPENWALLET_FIXTURE_PYTHON), Boolean(OPENWALLET_FIXTURE_ROOT),
+      "Set both provider fixture environment variables when using openWallet");
     if (OPENWALLET_FIXTURE_PYTHON && OPENWALLET_FIXTURE_ROOT) {
       const { spawn } = await import("node:child_process");
       const { createInterface } = await import("node:readline");
-      process = spawn(OPENWALLET_FIXTURE_PYTHON, [join(OPENWALLET_FIXTURE_ROOT, "tests/passkeys/lookup_fixture.py")], {
-        cwd: OPENWALLET_FIXTURE_ROOT, env: { ...globalThis.process.env, PYTHONPATH: OPENWALLET_FIXTURE_ROOT },
+      const providerRoot = resolve(OPENWALLET_FIXTURE_ROOT);
+      const fixtureScript = fileURLToPath(new URL("../fixtures/openwallet-passkey-handoff.py", import.meta.url));
+      process = spawn(OPENWALLET_FIXTURE_PYTHON, ["-B", fixtureScript], {
+        cwd: providerRoot,
+        env: { ...globalThis.process.env, PYTHONOPTIMIZE: "",
+          PYTHONPATH: [providerRoot, join(providerRoot, "tests", "passkeys")].join(delimiter) },
         stdio: ["pipe", "pipe", "inherit"],
       });
       lines = createInterface({ input: process.stdout })[Symbol.asyncIterator]();
@@ -3089,7 +3100,17 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
           if (result.status === "approved") walletValues.add(result.reference);
           return unsafeResponse ? { ...result, username: "must not surface" } : result;
         },
-        async use() { return "handed-off"; },
+        async use({ actor, operation, reference }) {
+          assert.deepEqual(actor, { issuer: issuer.issuer, tenant, subject });
+          assert.equal(operation, "use");
+          assert.equal(reference.origin, site);
+          assert.ok(walletValues.has(reference.credentialRef), "Handoff uses the issued wallet reference");
+          const result = await fixture({ fixture: "use", origin: reference.origin, reference: reference.credentialRef });
+          assertFields(result, ["status"]);
+          assert.ok(["handed-off", "denied"].includes(result.status), "Unexpected wallet handoff status");
+          handoffOutcomes.push(result.status);
+          return result.status;
+        },
       },
     });
     vault.listen(port, "127.0.0.1");
@@ -3273,6 +3294,9 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     assert.deepEqual([...new Set(requestedItems)], [selectedItem]);
 
     const continueInWallet = section.getByRole("button", { name: "Continue in openWallet" });
+    await activate(page, continueInWallet);
+    await section.getByText("Continue in openWallet to sign in.", { exact: true }).waitFor();
+    assert.deepEqual(handoffOutcomes, ["handed-off"]);
     const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
     const expiringResponse = page.waitForResponse(response => response.url().endsWith("/wallet-passkey/lookup"));
     await page.route(lookupPath, async route => {
@@ -3350,8 +3374,15 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
     await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
     unsafeResponse = false;
+    await activate(page, refreshWallet);
+    await assertWalletAnnouncement("Passkey in openWallet");
+    await continueInWallet.waitFor();
     assert.equal((await fixture({ fixture: "retire" })).status, "retired");
-    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+    // The prior lookup is still current in the browser. Handoff must recheck the provider.
+    await activate(page, continueInWallet);
+    await page.getByText("The wallet could not authorize this handoff.", { exact: true }).waitFor();
+    assert.deepEqual(handoffOutcomes, ["handed-off", "denied"]);
+    await activate(page, refreshWallet);
     await assertWalletAnnouncement("Linked passkey unavailable");
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
     async function editLinkedLogin(field, value) {

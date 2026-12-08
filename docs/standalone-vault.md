@@ -494,3 +494,12 @@ exports, shared vaults, and the agent browser handoff do not provide this link.
 Original passkey custody and relying-party registration remain in openWallet.
 A released contract, a native provider bridge, and live sign-in qualification
 are still required before enabling the preview for end users.
+
+For a local provider-backed acceptance run, set `OPENWALLET_FIXTURE_ROOT` to the
+pinned openWallet development code checkout and `OPENWALLET_FIXTURE_PYTHON` to its
+Python executable with provider test dependencies installed. Run
+`node --test --test-name-pattern "wallet-confirmed availability" tests/browser/standalone-accessibility.mjs`.
+The disposable provider registers a passkey and exercises the browser handoff.
+A test relying party verifies the assertion inside the fixture. openPass sees
+only the opaque reference and outcome, and the provider refuses use after
+retirement even if the prior lookup is still shown in the browser.
