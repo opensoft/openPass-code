@@ -15,6 +15,7 @@ import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vaul
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { providerCredential, providerPasskeyAcr, providerPasskeyInteraction } from "../fixtures/provider-passkey.ts";
 import { openFixtureKey } from "../fixtures/vault-key.ts";
 
 const origin = "https://127.0.0.1:8443";
@@ -910,6 +911,111 @@ async function submitRecovery(page, code, next) {
   await enterText(page, page.locator("#recovery-confirmation"), next);
   await activate(page, page.getByRole("button", { name: "Recover vault", exact: true }));
 }
+
+test("standalone Chromium signs in with a provider-verified passkey and recovers the owner's vault", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const ownerCredential = providerCredential(identities.ids.operatorSubject);
+  const foreignCredential = providerCredential("foreign-recovery-holder");
+  const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities, undefined,
+    providerPasskeyInteraction([ownerCredential.publicRecord, foreignCredential.publicRecord]));
+  const directory = await mkdtemp(join(tmpdir(), "openpass-provider-passkey-"));
+  const vault = createVaultServer({
+    dbPath: join(directory, "vault.sqlite"), tls, origin: vaultOrigin, jwks: identities.operatorJwks,
+    oidc: { ...issuer, requiredAcrValues: [providerPasskeyAcr] }, oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    accounts: [
+      { subject: ownerCredential.publicRecord.subject, tenant: "provider-passkey-owner" },
+      { subject: foreignCredential.publicRecord.subject, tenant: "provider-passkey-foreign" },
+    ],
+  });
+  let browser;
+  const recoveryPath = "/v1/vault/recover";
+  try {
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    async function signIn(credential, privateKey = credential.privateKey) {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      context.setDefaultTimeout(8000);
+      const page = await context.newPage();
+      const devtools = await context.newCDPSession(page);
+      await devtools.send("WebAuthn.enable");
+      const { authenticatorId } = await devtools.send("WebAuthn.addVirtualAuthenticator", {
+        options: { protocol: "ctap2", transport: "internal", hasResidentKey: true,
+          hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+      });
+      const { credentialId, userHandle, signCount } = credential.publicRecord;
+      const binary = value => Buffer.from(value, "base64url").toString("base64");
+      await devtools.send("WebAuthn.addCredential", {
+        authenticatorId,
+        credential: { credentialId: binary(credentialId), userHandle: binary(userHandle),
+          rpId: "localhost", isResidentCredential: true, signCount, privateKey },
+      });
+      await page.goto(vaultOrigin);
+      await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+      await page.waitForURL(issuer.issuer + "/authorize?**");
+      await activate(page, page.getByRole("button", { name: "Sign in with provider passkey", exact: true }));
+      return page;
+    }
+    const denied = await signIn(ownerCredential, foreignCredential.privateKey);
+    await denied.getByText("access_denied").waitFor();
+    assert.equal(issuer.tokenAttempts.length, 0);
+    assert.equal(ownerCredential.publicRecord.signCount, 0);
+    await denied.context().close();
+
+    const owner = await signIn(ownerCredential);
+    await unlock(owner, true);
+    await activate(owner, owner.getByRole("button", { name: "New item", exact: true }));
+    await enterText(owner, owner.locator("#title"), title);
+    await enterText(owner, owner.locator("#item-field-password"), password);
+    await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
+    await owner.getByRole("heading", { name: title, exact: true }).waitFor();
+    const code = await saveEmergencyKit(owner, passphrase);
+
+    const outsider = await signIn(foreignCredential);
+    await outsider.locator("#passphrase").waitFor();
+    assert.equal(await outsider.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 200);
+    const fresh = await signIn(ownerCredential);
+    await fresh.locator("#passphrase").waitFor();
+    assert.equal(issuer.tokenAttempts.length, 3);
+    assert.ok(issuer.tokenAttempts.every(attempt => attempt.validPkce));
+    assert.equal(ownerCredential.publicRecord.signCount, 2);
+    assert.equal(foreignCredential.publicRecord.signCount, 1);
+    await activate(fresh, fresh.getByText("Forgot your vault passphrase?", { exact: true }));
+    const next = randomBytes(24).toString("base64url");
+    let capture;
+    const captured = new Promise(resolve => { capture = resolve; });
+    await fresh.route(vaultOrigin + recoveryPath, route => capture(route), { times: 1 });
+    await submitRecovery(fresh, code, next);
+    const recovery = await captured;
+    try {
+      const status = await outsider.evaluate(async ({ path, payload }) => {
+        const { csrf } = await (await fetch("/v1/session", { cache: "no-store" })).json();
+        return (await fetch(path, { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrf },
+          body: JSON.stringify(payload) })).status;
+      }, { path: recoveryPath, payload: recovery.request().postDataJSON() });
+      assert.equal(status, 403);
+    } finally {
+      await recovery.continue();
+    }
+    await fresh.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+    assert.equal(await owner.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 401);
+    await expectOldPassphraseRefused(fresh);
+    await unlock(fresh, false, next);
+    await activate(fresh, fresh.getByRole("button", { name: title, exact: true }));
+    await activate(fresh, fresh.getByRole("button", { name: "Show password", exact: true }));
+    const protectedFields = fresh.locator("#protected-fields");
+    await protectedFields.waitFor();
+    assert.ok((await protectedFields.locator("dd").allTextContents()).includes(password));
+    await activate(fresh, fresh.locator("#kit-settings > summary"));
+    assert.equal(await fresh.getByText("An emergency kit is active.", { exact: true }).count(), 0);
+  } finally {
+    await browser?.close();
+    if (vault.listening) await closeHttpsServer(vault);
+    await issuer.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 async function verifyEmergencyRecovery(page, passphrase) {
   const code = await activateEmergencyKit(page, passphrase);

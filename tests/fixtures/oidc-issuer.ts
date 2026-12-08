@@ -18,6 +18,10 @@ const issuerHost = "127.0.0.2";
 const authorizePath = "/authorize";
 const tokenPath = "/token";
 type TokenMode = "valid" | "refuse" | "failure" | "timeout" | "redirect";
+export type AuthorizationInteraction = {
+  show(url: URL, response: ServerResponse): void;
+  complete(form: URLSearchParams | null): { url: URL; claims: JWTPayload } | null;
+};
 
 export async function createOidcTls() {
   const directory = await mkdtemp(join(tmpdir(), "openpass-oidc-tls-"));
@@ -27,7 +31,7 @@ export async function createOidcTls() {
     await promisify(execFile)("openssl", [
       "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
       "-days", "1", "-subj", `/CN=${brokerHost}`,
-      "-addext", `subjectAltName=IP:${brokerHost},IP:${issuerHost}`,
+      "-addext", `subjectAltName=IP:${brokerHost},IP:${issuerHost},DNS:localhost`,
       "-addext", "extendedKeyUsage=serverAuth", "-keyout", keyPath, "-out", certPath,
     ], { timeout: 10_000 });
     const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
@@ -121,9 +125,10 @@ export async function startOidcIssuer(
   redirectUri: string,
   identities: Awaited<ReturnType<typeof createIdentityFixture>>,
   clientSecret?: string,
+  interaction?: AuthorizationInteraction,
 ) {
   const clientId = identities.ids.operatorAudience;
-  const pendingCodes = new Map<string, { nonce: string; challenge: string }>();
+  const pendingCodes = new Map<string, { nonce: string; challenge: string; claims?: JWTPayload }>();
   const tokenAttempts: { validPkce: boolean }[] = [];
   const artifacts = new Set<string>();
   const providerDetail = `synthetic-provider-detail-${randomUUID()}`;
@@ -136,7 +141,7 @@ export async function startOidcIssuer(
   let breakPkce = false;
   let interactiveAuthorization = false;
 
-  function handleAuthorize(url: URL, response: ServerResponse) {
+  function handleAuthorize(url: URL, response: ServerResponse, authenticatedClaims?: JWTPayload) {
     const params = url.searchParams;
     const state = queryParam(params, "state");
     const nonce = queryParam(params, "nonce");
@@ -158,8 +163,12 @@ export async function startOidcIssuer(
       redirect(response, callback);
       return;
     }
+    if (interaction && !authenticatedClaims) {
+      interaction.show(url, response);
+      return;
+    }
     const code = randomBytes(32).toString("base64url");
-    pendingCodes.set(code, { nonce, challenge: breakPkce ? "A".repeat(43) : challenge });
+    pendingCodes.set(code, { nonce, challenge: breakPkce ? "A".repeat(43) : challenge, claims: authenticatedClaims });
     artifacts.add(code);
     callback.searchParams.set("code", code);
     if (!interactiveAuthorization) {
@@ -209,7 +218,7 @@ export async function startOidcIssuer(
         json(response, 503, { error: "temporarily_unavailable", error_description: providerDetail });
         return;
     }
-    const signed = await identities.signOperator({ iss: issuer, nonce: authorization.nonce, ...claims });
+    const signed = await identities.signOperator({ iss: issuer, nonce: authorization.nonce, ...claims, ...authorization.claims });
     const idToken = await (transformToken ? transformToken(signed) : signed);
     const accessToken = "synthetic-access-" + randomUUID();
     const refreshToken = "synthetic-refresh-" + randomUUID();
@@ -221,6 +230,13 @@ export async function startOidcIssuer(
   const server = createServer(tls, (request, response) => {
     const url = new URL(request.url ?? "/", issuer);
     if (request.method === "GET" && url.pathname === authorizePath) handleAuthorize(url, response);
+    else if (request.method === "POST" && url.pathname === authorizePath && interaction) {
+      void readTokenForm(request).then(form => {
+        const result = interaction.complete(form);
+        if (result) handleAuthorize(result.url, response, result.claims);
+        else json(response, 403, { error: "access_denied" });
+      }).catch(() => json(response, 500, { error: "server_error" }));
+    }
     else if (request.method === "POST" && url.pathname === tokenPath) {
       void handleToken(request, response).catch(() => json(response, 500, { error: "server_error" }));
     } else {
@@ -228,11 +244,12 @@ export async function startOidcIssuer(
       response.writeHead(404).end();
     }
   });
-  server.listen(0, issuerHost);
+  const hostname = interaction ? "localhost" : issuerHost;
+  server.listen(0, hostname);
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  issuer = `https://${issuerHost}:${address.port}`;
+  issuer = `https://${hostname}:${address.port}`;
   artifacts.add(providerDetail);
 
   return {
