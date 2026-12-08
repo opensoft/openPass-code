@@ -142,8 +142,26 @@ async function verifyOnlineVault(context, page, loginOrigin) {
   await enterText(page, page.getByRole("textbox", { name: "Website", exact: true }), loginOrigin);
   await enterText(page, page.locator("#item-field-password"), password);
   await scan(page, "item editor");
-  await activate(page, page.getByRole("button", { name: "Save item" }));
-  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+  const heading = page.getByRole("heading", { name: title, exact: true });
+  const saveItem = page.getByRole("button", { name: "Save item" });
+  const revisedPassword = randomBytes(24).toString("base64url");
+  async function writeVersion(control, previousVersion) {
+    const response = page.waitForResponse(reply => {
+      const request = reply.request();
+      return request.method() === "PUT" && /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(reply.url()).pathname);
+    });
+    await activate(page, control);
+    const reply = await response;
+    assert.ok(reply.ok(), "the vault must accept the version write");
+    const payload = reply.request().postDataJSON();
+    assert.equal(payload.expectedVersion, previousVersion);
+    const requestBody = JSON.stringify(payload);
+    assert.ok(!requestBody.includes(password) && !requestBody.includes(revisedPassword),
+      "the vault must receive encrypted values");
+    return new URL(reply.url()).pathname;
+  }
+  const itemPath = await writeVersion(saveItem, 0);
+  await assertFocus(heading);
 
   const search = page.getByRole("searchbox", { name: "Search items" });
   await enterText(page, search, "no such fixture");
@@ -157,23 +175,58 @@ async function verifyOnlineVault(context, page, loginOrigin) {
     "Chromium must expose a polite status region");
   assert.ok(tree.some(node => node.role?.value === "searchbox" && node.name?.value === "Search items"));
   await activate(page, page.getByRole("button", { name: title, exact: true }));
-  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+  await assertFocus(heading);
 
-  await activate(page, page.getByRole("button", { name: "Edit" }));
+  const protectedFields = page.locator("#protected-fields");
+  const showPassword = page.getByRole("button", { name: "Show password", exact: true });
+  async function assertProtectedValue(expected) {
+    assert.equal(await protectedFields.textContent(), "");
+    await activate(page, showPassword);
+    const hidePassword = page.getByRole("button", { name: "Hide password", exact: true });
+    await hidePassword.waitFor();
+    assert.ok(await protectedFields.locator("dd").last().textContent() === expected,
+      "the reveal must show the expected password");
+    await activate(page, hidePassword);
+    assert.equal(await protectedFields.textContent(), "");
+  }
+  await assertProtectedValue(password);
+
+  const edit = page.getByRole("button", { name: "Edit", exact: true });
+  await activate(page, edit);
   await activate(page, page.getByRole("button", { name: "Cancel" }));
-  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+  await assertFocus(heading);
+  await activate(page, edit);
+  await enterText(page, page.locator("#item-field-password"), revisedPassword);
+  assert.equal(await writeVersion(saveItem, 1), itemPath);
+  await assertFocus(heading);
+  await assertProtectedValue(revisedPassword);
+
   const history = page.getByRole("button", { name: "Version history" });
   await activate(page, history);
-  await page.getByRole("list", { name: "Versions" }).waitFor();
+  const versions = page.getByRole("list", { name: "Versions" });
+  await versions.getByText("Version 2 · current", { exact: true }).waitFor();
+  await versions.getByRole("button", { name: "Restore version 1", exact: true }).waitFor();
   assert.equal(await history.getAttribute("aria-expanded"), "true");
   await activate(page, history);
   assert.equal(await history.getAttribute("aria-expanded"), "false");
 
   page.once("dialog", dialog => dialog.accept());
-  await activate(page, page.getByRole("button", { name: "Move to trash" }));
+  assert.equal(await writeVersion(page.getByRole("button", { name: "Move to trash" }), 2), itemPath);
   await assertFocus(page.getByRole("heading", { name: "Deleted item" }));
-  await activate(page, page.locator("#restore-item"));
-  await assertFocus(page.getByRole("heading", { name: title, exact: true }));
+  assert.equal(await showPassword.isVisible(), false);
+  assert.equal(await protectedFields.textContent(), "");
+  assert.equal(await writeVersion(page.locator("#restore-item"), 3), itemPath);
+  await assertFocus(heading);
+  await assertProtectedValue(revisedPassword);
+  await activate(page, history);
+  await versions.getByText("Version 4 · current", { exact: true }).waitFor();
+  await versions.getByText("Version 3 · deleted", { exact: true }).waitFor();
+  assert.equal(await writeVersion(versions.getByRole("button", { name: "Restore version 1", exact: true }), 4), itemPath);
+  await heading.and(page.locator(":focus")).waitFor();
+  await assertProtectedValue(password);
+  await activate(page, history);
+  await versions.getByText("Version 5 · current", { exact: true }).waitFor();
+  await activate(page, history);
 
   await page.setViewportSize({ width: 320, height: 750 });
   await scan(page, "narrow vault");
