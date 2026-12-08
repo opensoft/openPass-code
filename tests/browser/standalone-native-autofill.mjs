@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -7,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
@@ -15,6 +17,8 @@ import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch 
 const vaultOrigin = "https://127.0.0.1:8443";
 const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
+const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
+const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
 const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture</title>'
   + '<main><form method="post"><label>Username <input id="account" autocomplete="username"></label>'
@@ -155,6 +159,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   });
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
   const popupUrl = (await worker.evaluate(() => chrome.action.getPopup({})));
+  if (legacyChrome) {
+    const command = await worker.evaluate(async () =>
+      (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action"));
+    assert.equal(command?.shortcut, "Ctrl+Shift+Y", "The disposable profile must register its toolbar shortcut");
+  }
   const site = await context.newPage();
   const devtools = await context.newCDPSession(site);
   const siteUrl = loginOrigin + "/login";
@@ -171,8 +180,17 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
     return new NativePopup(devtools, target.targetId, sessionId);
   }
+  async function invokeToolbar() {
+    if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
+    await site.bringToFront();
+    const options = { timeout: 5000 };
+    const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
+    const windowId = stdout.trim();
+    assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
+    return exec("xdotool", ["windowfocus", "--sync", windowId, "key", "--clearmodifiers", "ctrl+shift+y"], options);
+  }
   async function openToolbar() {
-    await worker.evaluate(() => chrome.action.openPopup());
+    await invokeToolbar();
     const popup = await attachPopup();
     await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
       "Toolbar did not report the unlocked vault");
@@ -214,7 +232,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       window.fixtureDropState = true;
       window.fixtureDroppedStateReplies = 0;
     });
-    await worker.evaluate(() => chrome.action.openPopup());
+    await invokeToolbar();
     const interrupted = await attachPopup();
     await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
       "The popup must stop reporting Vault unlocked after a state timeout").catch(async error => {
@@ -233,32 +251,37 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
 
-    await clickFieldControl();
-    popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
-    await assertUnfilled();
-    await popup.click("#fill");
-    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
-    assert.equal(await site.locator("#account").inputValue(), testAccount);
-    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-      diagnostic.currentSecret), true);
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
-    await closePopup(popup);
-    diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
+    if (!legacyChrome) {
+      await clickFieldControl();
+      popup = await attachPopup();
+      await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
+      await assertUnfilled();
+      await popup.click("#fill");
+      await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
+      assert.equal(await site.locator("#account").inputValue(), testAccount);
+      assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
+        diagnostic.currentSecret), true);
+      assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+      await closePopup(popup);
+      diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
 
-    await site.reload();
-    await worker.evaluate(() => {
-      globalThis.fixtureOpenPopup = chrome.action.openPopup;
-      chrome.action.openPopup = async () => {
-        globalThis.fixtureRejectedPopup = true;
-        throw new Error("Browser rejected programmatic popup");
-      };
-    });
+      await site.reload();
+      await worker.evaluate(() => {
+        globalThis.fixtureOpenPopup = chrome.action.openPopup;
+        chrome.action.openPopup = async () => {
+          throw new Error("Browser rejected programmatic popup");
+        };
+      });
+    }
     await clickFieldControl();
-    await waitFor(() => worker.evaluate(() => globalThis.fixtureRejectedPopup === true), Boolean,
-      "The field control did not exercise the popup rejection");
+    await waitFor(async () => {
+      const { nodes } = await devtools.send("Accessibility.getFullAXTree");
+      return nodes.some(node => node.name?.value === "Open the openPass toolbar popup and choose a saved login there.");
+    }, Boolean, "The field control did not announce the toolbar fallback");
     assert.equal(await popupTarget(), null);
-    await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
+    if (!legacyChrome) {
+      await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
+    }
     popup = await chooseFromToolbar();
     await assertUnfilled();
     await popup.click("#fill");
@@ -268,7 +291,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await site.locator("#account").inputValue(), testAccount);
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
     await closePopup(popup);
-    diagnostic.log("Simulated browser rejection left the native toolbar Choose action usable.");
+    diagnostic.log(legacyChrome ? "Chrome 120 could not open the popup from the field; the native toolbar shortcut opened it." :
+      "Simulated browser rejection left the native toolbar Choose action usable.");
 
     await site.reload();
     popup = await chooseFromToolbar();
@@ -373,6 +397,7 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     assert.equal(manifest.host_permissions, undefined);
     // Scope the fixture's pre-granted Chrome permission to loopback; the popup still owns exact-origin approval.
     manifest.host_permissions = sitePermission.origins;
+    if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
     const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
@@ -401,6 +426,10 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     const browser = await context.newCDPSession(page);
     const { product } = await browser.send("Browser.getVersion");
     await browser.detach();
+    if (legacyChrome) {
+      assert.equal(process.platform, "linux");
+      assert.match(product, /^Chrome\/120\./);
+    }
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = randomBytes(24).toString("base64url");
     const seeded = await seedLogin(page, loginOrigin, currentSecret);

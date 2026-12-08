@@ -52,6 +52,18 @@ jobs:
       - name: Test native Chromium popup and vault bridge recovery
         run: xvfb-run -a npm run test:chromium-native
 
+      - name: Test native toolbar fallback on Chrome 120
+        run: |
+          sudo apt-get install --yes --no-install-recommends xdotool
+          archive="$RUNNER_TEMP/openpass-chrome-120.zip"
+          directory="$RUNNER_TEMP/openpass-chrome-120"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://storage.googleapis.com/chrome-for-testing-public/120.0.6099.109/linux64/chrome-linux64.zip?generation=1708104302059908' \
+            --output "$archive"
+          unzip -q "$archive" -d "$directory"
+          OPENPASS_TEST_CHROME_PATH="$directory/chrome-linux64/chrome" OPENPASS_TEST_CHROME_LEGACY=1 \
+            xvfb-run -a -s "-screen 0 1280x900x24" npm run test:chromium-native
+
       - name: Test standalone vault accessibility in Chromium
         run: npm run test:a11y
 
