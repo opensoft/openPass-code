@@ -2528,6 +2528,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   let enrolled = false;
   let retired = false;
   let unsafeResponse = false;
+  let lookupStatus;
   let vault, browser, process, lines;
   const calls = [];
   const walletValues = new Set();
@@ -2579,6 +2580,12 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
           assert.equal(query.origin, site);
           assert.ok(Object.keys(query).every(field => ["version", "correlationId", "operation", "origin", "binding", "reference"].includes(field)));
           calls.push(query.operation);
+          if (query.operation === "lookup" && lookupStatus) {
+            return {
+              version: query.version, correlationId: query.correlationId, status: lookupStatus,
+              ...(lookupStatus === "no-match" && { expiresAt: Date.now() + 55_000 }),
+            };
+          }
           if (process && query.operation === "confirm") await new Promise(resolve => setTimeout(resolve, 16_000));
           const result = await fixture(query);
           if (result.status === "confirmed") walletValues.add(result.binding);
@@ -2625,6 +2632,18 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     assert.notEqual(selectedItem, otherItem);
     const indicator = page.locator("#wallet-passkey-indicator");
     const section = page.locator("#wallet-passkey");
+    async function assertWalletAnnouncement(text) {
+      await indicator.getByText(text, { exact: true }).waitFor();
+      const accessibility = await accessibilityTree(context, page);
+      const spokenText = accessibility.find(node => node.role?.value === "StaticText" && node.name?.value === text &&
+        accessibility.some(region => region.nodeId === node.parentId && region.role?.value === "status" &&
+          region.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
+          region.properties?.some(property => property.name === "atomic" && property.value?.value === true)));
+      assert.ok(spokenText, "The wallet message must be in a polite atomic accessibility status region");
+      const labels = JSON.stringify(accessibility.map(({ name, value }) => [name?.value, value?.value]));
+      assert.ok(!labels.includes("must not surface") && [...walletValues].every(value => !labels.includes(value)),
+        "Accessibility labels must omit wallet account metadata");
+    }
     await page.getByText("openWallet passkey", { exact: true }).click();
     await section.getByText("OpenWallet handoff is unavailable.", { exact: true }).waitFor();
     await activate(page, page.getByRole("button", { name: "Show password" }));
@@ -2634,13 +2653,27 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
 
     enrolled = true;
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
-    await indicator.getByText("Check in openWallet").waitFor();
+    await assertWalletAnnouncement("Check in openWallet");
     assert.deepEqual(requestedItems, [selectedItem]);
     assert.deepEqual(calls, ["lookup"]);
     await activate(page, section.getByRole("button", { name: "Check in openWallet" }));
     await indicator.getByText("Passkey in openWallet").waitFor({ timeout: 25_000 });
+    await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
     assert.deepEqual(calls, ["lookup", "confirm", "lookup"]);
+
+    for (const [status, text] of [
+      ["no-match", "No matching passkey in openWallet"],
+      ["locked", "Unlock openWallet to check"],
+      ["unavailable", "OpenWallet unavailable"],
+    ]) {
+      lookupStatus = status;
+      await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
+      await assertWalletAnnouncement(text);
+      assert.equal(await section.getByRole("button", { name: "Link passkey", exact: true }).isVisible(), false);
+      assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
+    }
+    lookupStatus = undefined;
 
     let notifyHeld, releaseHeld;
     const held = new Promise(resolve => { notifyHeld = resolve; });
@@ -2744,11 +2777,11 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
 
     unsafeResponse = true;
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
-    await indicator.getByText("Passkey linked · OpenWallet unavailable").waitFor();
+    await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
     unsafeResponse = false;
     assert.equal((await fixture({ fixture: "retire" })).status, "retired");
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
-    await indicator.getByText("Linked passkey unavailable").waitFor();
+    await assertWalletAnnouncement("Linked passkey unavailable");
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
     enrolled = false;
     await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
