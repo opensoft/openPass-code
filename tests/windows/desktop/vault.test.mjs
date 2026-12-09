@@ -102,6 +102,11 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       const signIn = window.getByRole("link", { name: "Sign in", exact: true });
       await hear("sign-in", () => tabTo(window, signIn));
       await activate(window, signIn);
+      if (speechProbePath) {
+        await window.locator("#passphrase").waitFor();
+        await window.bringToFront();
+        assert.ok(await window.evaluate(() => document.hasFocus()), "Edge vault must have Windows focus after sign-in");
+      }
       return window;
     }
 
@@ -134,7 +139,7 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       const title = "Windows desktop fixture";
       const details = page.getByRole("heading", { name: title, exact: true });
       const add = page.getByRole("button", { name: "New item", exact: true });
-      await hear("new-item", () => tabTo(page, add));
+      await hear("new-item", () => speechProbePath ? add.focus() : tabTo(page, add));
       await activate(page, add);
       await enterText(page, page.locator("#title"), title);
       const fixturePassword = speechProbePath ? "nvda-fixture-protected-password" : randomBytes(24).toString("base64url");
