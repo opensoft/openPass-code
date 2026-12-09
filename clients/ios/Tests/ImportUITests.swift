@@ -40,9 +40,9 @@ final class ImportUITests: XCTestCase {
 
     private func chooseFixture(in app: XCUIApplication) {
         let file = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label BEGINSWITH %@", fixtureName)).firstMatch
-        if file.waitForExistence(timeout: 3), file.isHittable {
-            file.tap()
+            NSPredicate(format: "label BEGINSWITH %@", fixtureName))
+        if let recent = visible(file, timeout: 3) {
+            recent.tap()
             return
         }
 
@@ -50,16 +50,39 @@ final class ImportUITests: XCTestCase {
         if browse.exists && browse.isHittable {
             browse.tap()
         }
-        let local = app.staticTexts["On My iPhone"].firstMatch
-        if !local.exists, browse.exists && browse.isHittable {
+        let locations = app.staticTexts.matching(identifier: "On My iPhone")
+        if visible(locations, timeout: 2) == nil, browse.exists && browse.isHittable {
             browse.tap()
         }
-        XCTAssertTrue(local.waitForExistence(timeout: 8), app.debugDescription)
+        guard let local = visible(locations) else {
+            XCTFail("Files did not show On My iPhone. " + app.debugDescription)
+            return
+        }
         local.tap()
-        let folder = app.staticTexts["openPass AutoFill"].firstMatch
-        XCTAssertTrue(folder.waitForExistence(timeout: 8), app.debugDescription)
+
+        // The hidden app title and the Files folder share the same label.
+        let folders = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label BEGINSWITH %@", "openPass AutoFill"))
+        guard let folder = visible(folders) else {
+            XCTFail("Files did not show the test folder. " + app.debugDescription)
+            return
+        }
         folder.tap()
-        XCTAssertTrue(file.waitForExistence(timeout: 8), app.debugDescription)
-        file.tap()
+        guard let selected = visible(file) else {
+            XCTFail("Files did not show the encrypted fixture. " + app.debugDescription)
+            return
+        }
+        selected.tap()
+    }
+
+    private func visible(_ query: XCUIElementQuery, timeout: TimeInterval = 8) -> XCUIElement? {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let element = query.allElementsBoundByIndex.first(where: { $0.isHittable }) {
+                return element
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < deadline
+        return nil
     }
 }
