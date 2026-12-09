@@ -20,6 +20,7 @@ const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
 const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
 const installedEdge = process.env.OPENPASS_TEST_EDGE === "1";
+const nvdaReceipt = process.env.OPENPASS_EDGE_NVDA_RECEIPT;
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
 const edgePromptScript = fileURLToPath(new URL("../windows/edge-permission-prompt.ps1", import.meta.url));
@@ -114,15 +115,31 @@ class NativePopup {
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
   }
 
+  async press(key, windowsVirtualKeyCode) {
+    const text = key === "Enter" ? "\r" : "";
+    const event = { key, code: key, windowsVirtualKeyCode };
+    await this.send("Input.dispatchKeyEvent", {
+      ...event, type: text ? "keyDown" : "rawKeyDown", text, unmodifiedText: text,
+    });
+    await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+
+  async tabTo(selector) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      await this.press("Tab", 9);
+      if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return;
+    }
+    assert.fail("Keyboard focus did not reach " + selector);
+  }
+
   close() {
     return this.devtools.send("Target.closeTarget", { targetId: this.targetId });
   }
 }
 
-async function unlockVault(page) {
+async function unlockVault(page, passphrase = randomBytes(24).toString("base64url")) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
-  const passphrase = randomBytes(24).toString("base64url");
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
@@ -336,6 +353,48 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
   }
 
+  async function verifyEdgeSpeech() {
+    const markers = async () => (await readFile(nvdaReceipt, "utf8")).split(/\r?\n/);
+    const count = async marker => (await markers()).filter(line => line === marker).length;
+    async function hear(marker, action) {
+      const previous = await count(marker);
+      await action();
+      await waitFor(() => count(marker), total => total > previous, "NVDA did not announce " + marker);
+      diagnostic.log("NVDA announced " + marker + ".");
+    }
+    async function fill(popup) {
+      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
+      await hear("popup-filled", () => popup.press("Enter", 13));
+      await expectFilled(popup);
+      await closePopup(popup);
+    }
+
+    assert.ok((await markers()).includes("ready"), "NVDA marker probe did not initialize");
+    const approval = await openToolbar();
+    await hear("popup-origin-approval", () => approval.tabTo("#approval"));
+    await approval.press("Enter", 13);
+    await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+      "Keyboard approval did not select the exact origin");
+    await closePopup(approval);
+
+    await site.reload();
+    await fill(await openNativeFieldPicker());
+    diagnostic.log("Keyboard confirmation in the native field popup filled revision 2 without submitting.");
+
+    await site.reload();
+    await assertUnfilled();
+    await inline.waitFor();
+    const toolbar = await openToolbar();
+    await waitFor(() => toolbar.state(), state => state.choose, "Toolbar picker action was unavailable");
+    await hear("popup-choose", () => toolbar.tabTo("#choose"));
+    await toolbar.press("Enter", 13);
+    await waitFor(() => toolbar.state(), state => state.fill, "Keyboard action did not open the toolbar picker");
+    await fill(toolbar);
+    diagnostic.log("Keyboard confirmation in the native toolbar popup filled revision 2 without submitting.");
+    assert.equal(writes, 0, "Autofill must not attempt a write");
+    assert.equal(await count("protected-value"), 0, "NVDA queued a complete protected fixture value");
+  }
+
   async function prepareCapture(password) {
     await site.locator("#account").fill(testAccount);
     await site.locator("#secret").fill("");
@@ -517,6 +576,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       return;
     }
 
+    if (diagnostic.speech) {
+      await verifyEdgeSpeech();
+      return;
+    }
+
     await vaultPage.evaluate(() => {
       window.fixtureDropState = true;
       window.fixtureDroppedStateReplies = 0;
@@ -683,7 +747,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 }
 
-async function runNativePopup(t, { capture = false, nativePermission = false } = {}) {
+async function runNativePopup(t, { capture = false, nativePermission = false, speech = false } = {}) {
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
   let vault;
@@ -776,11 +840,11 @@ async function runNativePopup(t, { capture = false, nativePermission = false } =
     }
     if (installedEdge) assert.match(product, /^Edg\/\d+\./);
     t.diagnostic(product + ", unpacked extension " + manifest.version);
-    const currentSecret = randomBytes(24).toString("base64url");
-    await unlockVault(page);
+    const currentSecret = speech ? "nvda-fixture-protected-password" : randomBytes(24).toString("base64url");
+    await unlockVault(page, speech ? "nvda-fixture-vault-passphrase" : undefined);
     const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, capture, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
+      ...seeded, capture, speech, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
     });
   } finally {
     await context?.close();
@@ -799,4 +863,8 @@ if (installedEdge) {
     t => runNativePopup(t, { capture: true }));
   test("Edge native permission grants are explicit, scoped to one origin, and removable", { timeout: 120_000 },
     t => runNativePopup(t, { nativePermission: true }));
+  if (nvdaReceipt) {
+    test("Edge native popup announces keyboard approval and autofill with NVDA", { timeout: 120_000 },
+      t => runNativePopup(t, { speech: true }));
+  }
 }

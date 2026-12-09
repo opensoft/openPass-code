@@ -103,7 +103,7 @@ jobs:
   edge-extension:
     name: openPass Microsoft Edge extension
     runs-on: windows-2025
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,6 +121,12 @@ jobs:
         env:
           OPENPASS_TEST_EDGE: "1"
         run: npm run test:chromium-native
+
+      - name: Verify keyboard interaction and NVDA announcements in Microsoft Edge
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          OPENPASS_TEST_EDGE: "1"
+        run: ./tests/windows/edge-nvda-qualification.ps1
 
   windows-desktop:
     name: openPass Windows desktop
