@@ -335,25 +335,37 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return response.url();
   }
 
+  async function openCaptureReview(password, action) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await prepareCapture(password);
+      const popup = await openToolbar();
+      try {
+        await reviewCapture(popup, password, action);
+        return popup;
+      } catch (error) {
+        // Reopen only after a native window disappears before any confirmation.
+        if (attempt === 3 || !error.message.includes("No session with given id") || await popupTarget()) throw error;
+        assert.equal(writes, 0, "An interrupted review must not attempt a write");
+        diagnostic.log("Edge dismissed an unconfirmed review without a vault write; opening a fresh review.");
+      }
+    }
+    assert.fail("Edge did not keep a native popup open for confirmation");
+  }
+
   async function captureEdgeLogin(password) {
-    let popup = await openToolbar();
-    await reviewCapture(popup, password, "Save login");
-    await popup.click("#cancel");
-    await waitFor(() => popup.state(), state => state.feedback === "Login dismissed.", "Cancelling did not dismiss the review");
+    const cancelled = await openCaptureReview(password, "Save login");
+    await cancelled.click("#cancel");
+    await waitFor(() => cancelled.state(), state => state.feedback === "Login dismissed.", "Cancelling did not dismiss the review");
     assert.equal(writes, 0, "Cancelling a review must not attempt a vault write");
-    await closePopup(popup);
+    await closePopup(cancelled);
 
     await site.reload();
-    await prepareCapture(password);
-    popup = await openToolbar();
-    await reviewCapture(popup, password, "Save login");
-    const first = await confirmCapture(popup, 0);
+    const save = await openCaptureReview(password, "Save login");
+    const first = await confirmCapture(save, 0);
 
     await site.reload();
-    await prepareCapture(diagnostic.currentSecret);
-    popup = await openToolbar();
-    await reviewCapture(popup, diagnostic.currentSecret, "Update login");
-    const second = await confirmCapture(popup, 1);
+    const update = await openCaptureReview(diagnostic.currentSecret, "Update login");
+    const second = await confirmCapture(update, 1);
     assert.equal(second, first, "Update must preserve the original vault item");
     const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
     await saved.waitFor();
@@ -407,7 +419,6 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     let revisions = diagnostic;
     if (installedEdge) {
-      await prepareCapture(firstPassword);
       revisions = await captureEdgeLogin(firstPassword);
       await site.reload();
     }
