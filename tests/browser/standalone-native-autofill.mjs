@@ -226,11 +226,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.fail("Toolbar did not identify the current site");
   }
   async function closePopup(popup) {
-    if (await popupTarget()) {
-      // Let Chrome restore native focus before the next real shortcut on the legacy path.
-      if (legacyChrome) await exec("xdotool", ["key", "--clearmodifiers", "Escape"], { timeout: 5000 });
-      else await popup.close();
-    }
+    // A popup can stay open after the window loses focus, so close its attached
+    // target directly. The legacy toolbar still opens with the native shortcut.
+    if (await popupTarget()) await popup.close();
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
   async function chooseFromToolbar() {
