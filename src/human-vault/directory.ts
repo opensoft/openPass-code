@@ -153,6 +153,11 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
         SELECT id FROM shared_vaults WHERE issuer = ? AND tenant = ?
       )
     `).run(subject, issuer, tenant);
+    db.prepare(`
+      INSERT INTO shared_vault_key_state (vault, generation, rotation_required)
+      SELECT id, 1, 1 FROM shared_vaults WHERE issuer = ? AND tenant = ? AND owner = ?
+      ON CONFLICT (vault) DO UPDATE SET rotation_required = 1
+    `).run(issuer, tenant, subject);
     db.prepare("DELETE FROM vault_family_members WHERE issuer = ? AND tenant = ? AND subject = ?")
       .run(issuer, tenant, subject);
     db.prepare(`
