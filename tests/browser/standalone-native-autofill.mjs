@@ -89,6 +89,7 @@ class NativePopup {
       return {
         vaultState: document.querySelector("#state-label")?.textContent,
         origin: document.querySelector("#origin")?.textContent,
+        approvalAvailable: visible("#approval"),
         approved: document.querySelector("#approval")?.getAttribute("aria-checked") === "true",
         choose: visible("#choose"),
         fill: visible("#fill"),
@@ -256,6 +257,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
   }
+  async function changeSiteApproval(popup, approved) {
+    await waitForPopup(popup, state => state.origin === loginOrigin &&
+      state.approvalAvailable && state.approved === approved,
+      "The approval control did not become available for the fixture origin");
+    await popup.click("#approval");
+  }
   async function clickFieldControl() {
     await site.bringToFront();
     await site.locator("#account").click();
@@ -295,7 +302,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(interrupted);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
-    await popup.click("#approval");
+    await changeSiteApproval(popup, false);
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
     await site.reload();
@@ -422,7 +429,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
     await site.reload();
     popup = await chooseFromToolbar();
-    await popup.click("#approval");
+    await changeSiteApproval(popup, true);
     await waitFor(() => popup.state(), state => !state.approved && !state.picker && !state.fill,
       "Withdrawing approval did not clear the existing picker");
     const persisted = await worker.evaluate(async () => (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins);
