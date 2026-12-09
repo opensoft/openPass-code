@@ -27,6 +27,8 @@ const offlineTitle = "Accessible offline edit";
 const password = randomBytes(24).toString("base64url");
 const providerAcr = "urn:openpass:test:passkey";
 const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
+const browserSource = braveExecutable ? { executablePath: braveExecutable } : { channel: "chromium" };
 
 async function unlock(page, create = false, value = passphrase) {
   await enterText(page, page.locator("#passphrase"), value);
@@ -570,7 +572,7 @@ test("standalone Chromium syncs offline items and recovers documents with confli
   try {
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     async function signIn(create = false) {
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
       context.setDefaultTimeout(8000);
@@ -746,7 +748,7 @@ async function changeVaultPassphrase(page, next) {
 
 async function verifyRotation(page) {
   const browser = await chromium.launch({
-    channel: "chromium", headless: true, args: ["--ignore-certificate-errors"],
+    ...browserSource, headless: true, args: ["--ignore-certificate-errors"],
   });
   try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -785,7 +787,7 @@ async function readCachedVault(page) {
 }
 
 async function verifyTrustedBrowsers(ownerContext, value) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const manager = await ownerContext.newPage();
   try {
     const isolated = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -932,7 +934,7 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
   try {
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     async function signIn(credential, privateKey = credential.privateKey) {
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
       context.setDefaultTimeout(8000);
@@ -1019,7 +1021,7 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
 async function verifyEmergencyRecovery(page, passphrase) {
   const code = await activateEmergencyKit(page, passphrase);
   const next = randomBytes(24).toString("base64url");
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   try {
     const replacement = await browser.newContext({ ignoreHTTPSErrors: true });
     replacement.setDefaultTimeout(8000);
@@ -1055,7 +1057,7 @@ async function verifyEmergencyRecovery(page, passphrase) {
 }
 
 async function verifyScopedRecovery(issuer, now) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const original = randomBytes(24).toString("base64url");
   const next = randomBytes(24).toString("base64url");
   const item = "Household vault item";
@@ -1107,7 +1109,7 @@ async function verifyScopedRecovery(issuer, now) {
 }
 
 async function verifyTravel(issuer, now) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const passwordForVault = randomBytes(24).toString("base64url");
   const title = "Travel fixture login";
   async function signIn(subject) {
@@ -1286,7 +1288,7 @@ async function verifyTravel(issuer, now) {
 }
 
 async function verifyCredentialHealth(issuer, now) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const fixturePassword = "password123!";
   const firstTitle = "Health fixture expired";
   const secondTitle = "Health fixture expiring";
@@ -1431,7 +1433,7 @@ async function grantSharedVault(page, subject, role) {
 
 
 async function verifySharedVaults(issuer, now, dbPath) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const firstTitle = "Shared login fixture";
   const editedTitle = "Shared login edited";
   const sharedPassword = randomBytes(24).toString("base64url");
@@ -1637,7 +1639,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
 }
 
 async function verifyItemLinks(issuer, now, dbPath, setClock) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const originalTitle = "Item link fixture login";
   const laterTitle = "Updated item link fixture";
   const originalPassword = randomBytes(24).toString("base64url");
@@ -1838,7 +1840,7 @@ async function assertMigrationReport(page, expected, count) {
 
 
 async function verifyMigration(issuer, now, dbPath) {
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const password = randomBytes(24).toString("base64url");
   const x = randomBytes(20).toString("base64url");
   const csvSecret = 'fixture,"name"\r\n' + x;
@@ -2061,12 +2063,15 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     const otherOrigin = "https://127.0.0.2:" + siblingSite.address().port;
     const extension = await isolatedExtension(directory);
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
-      channel: "chromium", headless: true, ignoreHTTPSErrors: true,
+      ...browserSource, headless: true, ignoreHTTPSErrors: true,
       args: ["--ignore-certificate-errors", "--disable-extensions-except=" + extension, "--load-extension=" + extension],
     });
     context.setDefaultTimeout(8000);
     const page = context.pages()[0] ?? await context.newPage();
     await verifyOnlineVault(page, loginOrigin);
+    if (braveExecutable) {
+      assert.equal(await page.evaluate(() => navigator.brave?.isBrave()), true, "Use the pinned Brave build");
+    }
     await verifyFill(context, loginOrigin);
     await verifyLoginPopup(context, page, loginOrigin, otherOrigin);
     await verifyOfflineVault(context);
@@ -2103,7 +2108,7 @@ test("standalone Chromium clears personal and shared views on expired session re
   vault.listen(port, "127.0.0.1");
   t.after(() => closeHttpsServer(vault));
   await once(vault, "listening");
-  const browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   t.after(() => browser.close());
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   context.setDefaultTimeout(8000);
@@ -2201,7 +2206,7 @@ test("standalone Chromium family invitations and organizer controls", { timeout:
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
 
     const admin = await openFamily(organizer);
     await admin.page.getByRole("heading", { name: "Manage members" }).waitFor();
@@ -2273,7 +2278,7 @@ test("standalone Chromium applies organization policy changes to an open shared 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const admin = await signIn("test-admin");
     await activate(admin, admin.getByRole("link", { name: "Shared vaults", exact: true }));
     const sharedVault = await createSharedVault(admin);
@@ -2387,7 +2392,7 @@ test("standalone Chromium opens the same vault through approved SSO and primary 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     primary.setClaims({ sub: "primary-owner" });
     work.setClaims({ sub: "work-owner" });
     const setup = await openBrowser();
@@ -2479,7 +2484,7 @@ test("standalone Chromium enforces the offline window and locks on directory sus
     await once(vault, "listening");
     await reconcile(1, true);
     issuer.setClaims({ sub: subject });
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const reconnect = await enroll(true);
     const expiry = await enroll();
     const resumed = await enroll();
@@ -2597,7 +2602,7 @@ test("standalone Chromium links a family benefit and keeps the personal vault af
     await reconcile(1, true);
     primary.setClaims({ sub: personalSubject });
     work.setClaims({ sub: "work-user" });
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
 
     const personal = await signIn("Primary sign-in");
     await unlock(personal, true);
@@ -2663,7 +2668,7 @@ test("standalone Chromium gets onboarding and routes support without submitting 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     await context.route("**/*", async route => {
@@ -2763,7 +2768,7 @@ test("standalone Chromium opens an eligible agent sign-in page only after curren
       assert.equal(response.status, expectedStatus);
       return response.json();
     };
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     const destinationRequests = [];
@@ -2855,7 +2860,7 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
       headers: { Authorization: "Bearer " + token },
     })).status;
 
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
@@ -2931,7 +2936,7 @@ test("standalone Chromium preserves legacy wallet handoff and password access wi
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
@@ -3149,7 +3154,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     await context.addInitScript(() => {

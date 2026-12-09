@@ -20,6 +20,7 @@ const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
 const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
 const installedEdge = process.env.OPENPASS_TEST_EDGE === "1";
+const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const nvdaReceipt = process.env.OPENPASS_EDGE_NVDA_RECEIPT;
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
@@ -253,7 +254,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
-    await exec("xdotool", ["windowactivate", "--sync", windowId], options);
+    const { stdout: activeWindow } = await exec("xdotool", ["getactivewindow"], options);
+    if (activeWindow.trim() !== windowId) await exec("xdotool", ["windowactivate", "--sync", windowId], options);
     // Wait for Chrome to agree with the X11 focus change before sending the native shortcut.
     await waitFor(async () => worker.evaluate(async expected => {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -262,18 +264,30 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
   async function openToolbar() {
-    await invokeToolbar();
-    const popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
-      "Toolbar did not report the unlocked vault");
-    return popup;
+    const attempts = legacyChrome ? 3 : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await invokeToolbar();
+      const popup = await attachPopup();
+      const state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
+        "Toolbar did not report the unlocked vault");
+      if (!legacyChrome || state.origin === loginOrigin) return popup;
+      assert.equal(state.origin, "", "Toolbar identified a different site");
+      assert.equal(state.choose || state.picker || state.fill, false);
+      // Reopen only when X11 reports the known loss of focus before any popup action.
+      const focusLost = await worker.evaluate(async expected => {
+        const [focusedTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const [window, ...others] = await chrome.windows.getAll({ populate: true });
+        return !focusedTab && window?.type === "normal" && !window.focused && !others.length &&
+          window.tabs?.some(tab => tab.active && tab.url === expected) === true;
+      }, site.url());
+      assert.equal(focusLost, true, "No site in the toolbar without the known Chrome 120 focus loss");
+      diagnostic.log("Chrome 120 lost browser focus in the native popup; no fill was available.");
+      await closePopup(popup);
+    }
+    assert.fail("Toolbar did not identify the current site");
   }
   async function closePopup(popup) {
-    if (await popupTarget()) {
-      // Let Chrome restore native focus before the next real shortcut on the legacy path.
-      if (legacyChrome) await exec("xdotool", ["key", "--clearmodifiers", "Escape"], { timeout: 5000 });
-      else await popup.close();
-    }
+    if (await popupTarget()) await popup.close();
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
   async function approveExactOrigin(popup) {
@@ -447,13 +461,16 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     if (diagnostic.speech) {
       const action = previousVersion === 0 ? "popup-confirm-save" : "popup-confirm-update";
       await hear(action, () => popup.tabTo("#save"));
+    } else if (diagnostic.keyboard) {
+      await popup.tabTo("#save");
     }
     const responsePromise = vaultPage.waitForResponse(response => isItemWrite(response.request()));
     allowConfirmedWrite = true;
     const outcome = previousVersion === 0 ? "popup-login-saved" : "popup-login-updated";
-    const confirmation = diagnostic.speech ? hear(outcome, () => popup.press("Enter", 13)) : popup.click("#save");
+    const confirm = () => diagnostic.speech || diagnostic.keyboard ? popup.press("Enter", 13) : popup.click("#save");
+    const confirmation = diagnostic.speech ? hear(outcome, confirm) : confirm();
     const [response] = await Promise.all([responsePromise, confirmation]);
-    assert.equal(response.status(), 201, "The confirmed Edge write must succeed");
+    assert.equal(response.status(), 201, "The confirmed write must succeed");
     assert.equal(response.request().postDataJSON().expectedVersion, previousVersion);
     assert.equal((await response.json()).version, previousVersion + 1);
     assert.equal(writes, 0, "One confirmation must authorize only one vault write");
@@ -478,7 +495,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.fail("Edge did not keep a native popup open for confirmation");
   }
 
-  async function captureEdgeLogin(password) {
+  async function captureLogin(password) {
+    const dismissed = await openCaptureReview(password, "Save login");
+    await closePopup(dismissed);
+    assert.equal(writes, 0, "Closing a review must not attempt a vault write");
+
+    await site.reload();
     const cancelled = await openCaptureReview(password, "Save login");
     await cancelled.click("#cancel");
     await waitFor(() => cancelled.state(), state => state.feedback === "Login dismissed.", "Cancelling did not dismiss the review");
@@ -498,7 +520,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await saved.count(), 1, "The update must not create a duplicate item");
     await saved.click();
     await readLoginRevisions(vaultPage);
-    diagnostic.log("Edge reviewed and cancelled with zero writes, then saved revision 1 and updated the same item to revision 2.");
+    diagnostic.log("Closing and cancelling attempted zero writes; Save created revision 1 and Update wrote revision 2 to the same item.");
   }
 
   async function answerEdgePermission(decision) {
@@ -599,11 +621,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       assert.equal(writes, 0, "An unapproved site must not attempt a write");
       await activatePopup(unapproved, "#approval", "popup-origin-approval");
       await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
-        "Edge did not record exact-origin approval");
+        "The native popup did not record exact-origin approval");
       await closePopup(unapproved);
 
       await site.reload();
-      await captureEdgeLogin(firstPassword);
+      await captureLogin(firstPassword);
       await site.reload();
       await assertUnfilled();
       const saved = await chooseFromToolbar();
@@ -611,7 +633,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await expectFilled(saved);
       await closePopup(saved);
       assert.equal(writes, 0, "Autofill must not attempt a write");
-      diagnostic.log("Edge autofilled the exact captured revision 2 login without submitting the form.");
+      diagnostic.log("The native popup autofilled the exact captured revision 2 login without submitting the form.");
       return;
     }
 
@@ -784,7 +806,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 }
 
-async function runNativePopup(t, { capture = false, nativePermission = false, speech = false } = {}) {
+async function runNativePopup(t, { capture = false, keyboard = false, nativePermission = false, speech = false } = {}) {
   if (speech) assert.ok(await countSpeechMarker("ready"), "NVDA marker probe did not initialize");
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
@@ -828,7 +850,9 @@ async function runNativePopup(t, { capture = false, nativePermission = false, sp
     if (!nativePermission) manifest.host_permissions = sitePermission.origins;
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
-    const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
+    const chromeExecutable = process.env.OPENPASS_TEST_CHROME_PATH;
+    if (braveExecutable) assert.ok(!chromeExecutable && !installedEdge && !legacyChrome, "Select only one browser profile");
+    const executablePath = braveExecutable || chromeExecutable;
     if (installedEdge) {
       assert.ok(!executablePath && !legacyChrome, "Use the installed Edge channel on its own");
     }
@@ -880,9 +904,13 @@ async function runNativePopup(t, { capture = false, nativePermission = false, sp
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = speech ? "nvda-fixture-protected-password" : randomBytes(24).toString("base64url");
     await unlockVault(page, speech ? "nvda-fixture-vault-passphrase" : undefined);
+    if (braveExecutable) {
+      assert.equal(await page.evaluate(() => navigator.brave?.isBrave()), true, "Use the pinned Brave build");
+      t.diagnostic("Verified Brave on the standalone vault origin.");
+    }
     const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, capture, speech, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
+      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
     });
     if (speech) {
       assert.equal(await countSpeechMarker("protected-value"), 0, "NVDA queued a complete protected fixture value");
@@ -899,6 +927,12 @@ async function runNativePopup(t, { capture = false, nativePermission = false, sp
 
 test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 },
   t => runNativePopup(t));
+if (braveExecutable) {
+  test("Brave native save and update each accept one keyboard confirmation", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true, keyboard: true }));
+  test("Brave native save and update each accept one pointer confirmation", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true }));
+}
 if (installedEdge) {
   test("Edge native save and update require confirmation and autofill the updated login", { timeout: 120_000 },
     t => runNativePopup(t, { capture: true }));
