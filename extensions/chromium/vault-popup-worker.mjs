@@ -111,18 +111,26 @@ function vaultCall(vault, type, data = {}) {
 
 async function freshVault(vault = getVault()) {
   if (!vault) return null;
-  const state = await vaultCall(vault, "state");
-  if (!vaults.has(vault.port)) return null;
-  vault.state = state;
-  refreshBadges();
-  return state ? vault : null;
+  if (vault.stateRead) return vault.stateRead;
+  const revision = vault.stateRevision;
+  vault.stateRead = vaultCall(vault, "state").then(state => {
+    if (!vaults.has(vault.port)) return null;
+    // A newer notification owns the state even if this older read times out.
+    if (vault.stateRevision === revision) {
+      vault.state = state;
+      refreshBadges();
+    }
+    return vault.state ? vault : null;
+  }).finally(() => { vault.stateRead = null; });
+  return vault.stateRead;
 }
 
 function connectVault(port) {
-  const vault = { port, state: null, pending: new Map() };
+  const vault = { port, state: null, stateRead: null, stateRevision: 0, pending: new Map() };
   vaults.set(port, vault);
   port.onMessage.addListener(message => {
     if (Object.hasOwn(message, "state")) {
+      vault.stateRevision++;
       vault.state = message.state;
       refreshBadges();
     } else {
@@ -146,6 +154,9 @@ async function activeTab(windowId) {
 }
 
 async function currentOffer(tab, origin) {
+  // Some native popup transitions temporarily lack a tab URL. Withhold the
+  // offer until that context is known again without treating this as navigation.
+  if (!origin) return null;
   const offer = offers.get(tab?.id);
   if (!offer) return null;
   if (offer.origin === origin && offer.expires > Date.now() && await allowed(origin)) return offer;
@@ -375,12 +386,13 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const offer = state === "unlocked" ? await currentOffer(tab, origin) : null;
     if (message.type === "view") {
       if (review && (!offer || review.token !== vault?.state?.token)) review = undefined;
-      if (picker && (!target || picker.token !== vault?.state?.token || picker.target.document !== target.document)) {
+      if (picker && (!target || picker.token !== vault?.state?.token || picker.target.document !== target.document ||
+          picker.expires <= Date.now())) {
         picker = undefined;
       }
       const inline = inlineRequests.get(tab?.id);
       return { state, origin, pattern: site && pattern(site), approved, offer: Boolean(offer), canFill: Boolean(target),
-        inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
+        pickerOpen: Boolean(picker), inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
     }
     if (message.type === "cancel-fill") {
       picker = undefined;

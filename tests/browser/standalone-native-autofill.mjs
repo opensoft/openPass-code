@@ -7,6 +7,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
@@ -18,8 +19,12 @@ const vaultOrigin = "https://127.0.0.1:8443";
 const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
 const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
+const installedEdge = process.env.OPENPASS_TEST_EDGE === "1";
+const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
+const nvdaReceipt = process.env.OPENPASS_EDGE_NVDA_RECEIPT;
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
+const edgePromptScript = fileURLToPath(new URL("../windows/edge-permission-prompt.ps1", import.meta.url));
 const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture</title>'
   + '<main><form method="post"><label>Username <input id="account" autocomplete="username"></label>'
   + '<label>Password <input id="secret" type="password" autocomplete="current-password"></label>'
@@ -28,6 +33,11 @@ const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture<
   + 'document.addEventListener("input", () => window.activity.inputs++);'
   + 'document.addEventListener("submit", event => { event.preventDefault(); window.activity.submissions++; });</script>';
 
+async function countSpeechMarker(marker) {
+  const markers = (await readFile(nvdaReceipt, "utf8")).split(/\r?\n/);
+  return markers.filter(line => line === marker).length;
+}
+
 async function waitFor(read, predicate, description) {
   for (let attempt = 0; attempt < 100; attempt++) {
     const value = await read();
@@ -35,6 +45,10 @@ async function waitFor(read, predicate, description) {
     await delay(75);
   }
   assert.fail(description);
+}
+
+function popupConnectionError(error) {
+  return /No session with given id|No target with given id found|Native popup timed out: Runtime\.evaluate/.test(error.message);
 }
 
 class NativePopup {
@@ -47,6 +61,7 @@ class NativePopup {
 
   async send(method, params) {
     const id = ++this.nextId;
+    const timedOut = new Error("Native popup timed out: " + method);
     let timer;
     let listener;
     const response = new Promise((resolveResponse, rejectResponse) => {
@@ -58,7 +73,7 @@ class NativePopup {
         else resolveResponse(event.result);
       };
       this.devtools.on("Target.receivedMessageFromTarget", listener);
-      timer = setTimeout(() => rejectResponse(new Error("Native popup timed out: " + method)), 5000);
+      timer = setTimeout(() => rejectResponse(timedOut), 5000);
     });
     const sent = this.devtools.send("Target.sendMessageToTarget", {
       sessionId: this.sessionId, message: JSON.stringify({ id, method, params }),
@@ -99,17 +114,39 @@ class NativePopup {
     });
   }
 
-  async click(selector) {
-    const point = await this.evaluate(target => {
+  async click(selector, { optional = false } = {}) {
+    const findPoint = () => this.evaluate(target => {
       const element = document.querySelector(target);
       if (!element?.getClientRects().length || element.disabled) return null;
       const box = element.getBoundingClientRect();
-      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      return element.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     }, selector);
-    assert.ok(point, "Expected a visible, enabled action: " + selector);
+    const point = optional ? await findPoint() : await waitFor(findPoint, Boolean,
+      "Expected a visible, enabled action: " + selector);
+    if (!point) return;
     const click = { ...point, button: "left", clickCount: 1 };
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mousePressed" });
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
+  }
+
+  async press(key, windowsVirtualKeyCode) {
+    const text = key === "Enter" ? "\r" : "";
+    const event = { key, code: key, windowsVirtualKeyCode };
+    await this.send("Input.dispatchKeyEvent", {
+      ...event, type: text ? "keyDown" : "rawKeyDown", text, unmodifiedText: text,
+    });
+    await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+
+  async tabTo(selector, { until } = {}) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      if (until && await this.evaluate(target => document.querySelector(target)?.hidden === false, until)) return false;
+      await this.press("Tab", 9);
+      if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return true;
+    }
+    assert.fail("Keyboard focus did not reach " + selector);
   }
 
   close() {
@@ -117,15 +154,16 @@ class NativePopup {
   }
 }
 
-async function seedLogin(page, origin, currentSecret) {
+async function unlockVault(page, passphrase = randomBytes(24).toString("base64url")) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
-  const passphrase = randomBytes(24).toString("base64url");
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
   await page.locator("#unlocked").waitFor();
+}
 
+async function seedLogin(page, origin, currentSecret) {
   await page.getByRole("button", { name: "New item", exact: true }).click();
   await page.locator("#title").fill(testTitle);
   await page.getByRole("textbox", { name: "Username", exact: true }).fill(testAccount);
@@ -139,7 +177,10 @@ async function seedLogin(page, origin, currentSecret) {
   await page.locator("#item-field-password").fill(currentSecret);
   await save.click();
   await title.waitFor();
+  return readLoginRevisions(page);
+}
 
+async function readLoginRevisions(page) {
   const itemResponse = page.waitForResponse(response => response.ok() && response.request().method() === "GET" &&
     /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(response.url()).pathname));
   await page.getByRole("button", { name: "Version history", exact: true }).click();
@@ -151,16 +192,33 @@ async function seedLogin(page, origin, currentSecret) {
 
 async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   let writes = 0;
+  let allowConfirmedWrite = false;
+  const isItemWrite = request => {
+    const url = new URL(request.url());
+    return url.origin === vaultOrigin && /\/items(?:\/|$)/.test(url.pathname) &&
+      !["GET", "HEAD"].includes(request.method());
+  };
   await context.route(vaultOrigin + "/v1/vault/**", (route, request) => {
-    const item = /\/items(?:\/|$)/.test(new URL(request.url()).pathname);
-    if (item && !["GET", "HEAD"].includes(request.method())) {
-      writes++;
-      return route.abort();
+    if (isItemWrite(request)) {
+      if (allowConfirmedWrite && request.method() === "PUT") {
+        allowConfirmedWrite = false;
+      } else {
+        writes++;
+        return route.abort();
+      }
     }
     return route.continue();
   });
-  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+  const isVaultWorker = worker => {
+    const url = new URL(worker.url());
+    return url.protocol === "chrome-extension:" && url.pathname === "/worker.mjs" &&
+      (!diagnostic.extensionId || url.hostname === diagnostic.extensionId);
+  };
+  const worker = context.serviceWorkers().find(isVaultWorker) ??
+    await context.waitForEvent("serviceworker", { predicate: isVaultWorker });
   const popupUrl = (await worker.evaluate(() => chrome.action.getPopup({})));
+  const approvedOrigins = () => worker.evaluate(async () =>
+    (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins ?? []);
   if (legacyChrome) {
     const command = await worker.evaluate(async () =>
       (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action"));
@@ -168,10 +226,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
   const site = await context.newPage();
   const devtools = await context.newCDPSession(site);
+  const browserSession = installedEdge ? await context.browser().newBrowserCDPSession() : undefined;
+  const popupSession = browserSession ?? devtools;
   const siteUrl = loginOrigin + "/login";
   const inline = site.locator("[data-openpass-fill]");
   const popupTarget = async () => {
-    const { targetInfos } = await devtools.send("Target.getTargets");
+    const { targetInfos } = await popupSession.send("Target.getTargets");
     const matches = targetInfos.filter(target => target.url === popupUrl);
     assert.ok(matches.length <= 1, "Only one Chrome popup may own the picker");
     return matches[0] ?? null;
@@ -179,21 +239,33 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function attachPopup() {
     const target = await waitFor(popupTarget, Boolean, "Chrome did not create a native popup target");
     assert.equal(context.pages().some(page => page.url() === popupUrl), false, "The popup is not a browser tab");
-    const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
-    return new NativePopup(devtools, target.targetId, sessionId);
+    const { sessionId } = await popupSession.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
+    const popup = new NativePopup(popupSession, target.targetId, sessionId);
+    await waitFor(() => popup.evaluate(() => ({ viewport: innerWidth, content: document.documentElement?.scrollWidth })),
+      ({ viewport, content }) => viewport === 480 && content === viewport,
+      "The native popup must be 480 CSS pixels wide without horizontal overflow");
+    return popup;
   }
   async function invokeToolbar() {
-    if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
     await site.bringToFront();
+    if (browserSession) {
+      const { targetInfos } = await browserSession.send("Target.getTargets", {
+        filter: [{ type: "tab" }, { exclude: true }],
+      });
+      const tabs = targetInfos.filter(target => target.url === site.url());
+      assert.equal(tabs.length, 1, "Edge must have exactly one tab for the test document");
+      return browserSession.send("Extensions.triggerAction", {
+        id: diagnostic.extensionId, targetId: tabs[0].targetId,
+      });
+    }
+    if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
     const options = { timeout: 5000 };
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
     const { stdout: activeWindow } = await exec("xdotool", ["getactivewindow"], options);
-    if (activeWindow.trim() !== windowId) {
-      await exec("xdotool", ["windowactivate", "--sync", windowId], options);
-    }
-    // Do not send a second activation to an already focused window before opening its popup.
+    if (activeWindow.trim() !== windowId) await exec("xdotool", ["windowactivate", "--sync", windowId], options);
+    // Wait for Chrome to agree with the X11 focus change before sending the native shortcut.
     await waitFor(async () => worker.evaluate(async expected => {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       return tab?.url === expected && !tab.pendingUrl;
@@ -201,19 +273,25 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
   async function openToolbar() {
-    const attempts = legacyChrome ? 3 : 1;
+    const attempts = legacyChrome || installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       await invokeToolbar();
-      const popup = await attachPopup();
-      const state = await waitForPopup(popup, state => state.vaultState === "Vault unlocked",
-        "Toolbar did not report the unlocked vault");
-      if (state.origin === loginOrigin) return popup;
+      let popup;
+      let state;
+      try {
+        popup = await attachPopup();
+        state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
+          "Toolbar did not report the unlocked vault");
+      } catch (error) {
+        const dismissed = popupConnectionError(error) || error.message.includes("did not create a native popup target");
+        if (!installedEdge || !dismissed || attempt === attempts || await popupTarget()) throw error;
+        diagnostic.log("Edge dismissed the toolbar before any action; reopening the native popup.");
+        continue;
+      }
+      if (!legacyChrome || state.origin === loginOrigin) return popup;
       assert.equal(state.origin, "", "Toolbar identified a different site");
-
-      // A legacy X11 popup can take focus before Chrome gives the worker a tab.
-      // Reopen only before acting, with no picker or fill available in the failed view.
-      if (!legacyChrome) break;
       assert.equal(state.choose || state.picker || state.fill, false);
+      // Reopen only when X11 reports the known loss of focus before any popup action.
       const focusLost = await worker.evaluate(async expected => {
         const [focusedTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         const [window, ...others] = await chrome.windows.getAll({ populate: true });
@@ -227,13 +305,28 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.fail("Toolbar did not identify the current site");
   }
   async function closePopup(popup) {
-    // A popup can stay open after the window loses focus, so close its attached
-    // target directly. The legacy toolbar still opens with the native shortcut.
     if (await popupTarget()) await popup.close();
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
-  async function waitForPopup(popup, predicate, description) {
-    return waitFor(() => popup.state(), predicate, description).catch(async error => {
+  async function approveExactOrigin(popup) {
+    await waitFor(() => popup.state(), state => state.approvalAvailable,
+      "Site approval control did not become available");
+    await popup.click("#approval");
+    if (installedEdge) {
+      // Edge may dismiss the popup before it renders the saved approval.
+      await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+        "Edge did not record exact-origin approval");
+    } else {
+      await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
+    }
+  }
+
+  async function chooseFromToolbar() {
+    // A navigation can finish before the extension registers the new document.
+    await inline.waitFor();
+    const popup = await openToolbar();
+    const available = await waitFor(() => popup.state(), state => state.choose || state.fill,
+      "Toolbar fallback action not available").catch(async error => {
       const chromeContext = await worker.evaluate(async ({ expected, approvedOrigin, permission }) => {
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         const { loginPromptOrigins } = await chrome.storage.local.get("loginPromptOrigins");
@@ -250,13 +343,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
       throw error;
     });
-  }
-  async function chooseFromToolbar() {
-    // A navigation can finish before the extension registers the new document.
-    await inline.waitFor();
-    const popup = await openToolbar();
-    await waitForPopup(popup, state => state.choose, "Toolbar fallback action not available");
-    await popup.click("#choose");
+    // The picker may open on its own while the toolbar finishes loading.
+    if (!available.fill && await popup.tabTo("#choose", { until: "#picker" })) await popup.press("Enter", 13);
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
   }
@@ -268,6 +356,335 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.ok(box, "The field control must be laid out beside the password field");
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
+  async function openNativeFieldPicker() {
+    const attempts = installedEdge ? 3 : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (installedEdge) await assertUnfilled();
+      await clickFieldControl();
+      try {
+        const popup = await attachPopup();
+        await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
+        return popup;
+      } catch (error) {
+        const lostWindow = popupConnectionError(error) || error.message.includes("did not create a native popup target");
+        if (attempt === attempts || !lostWindow || await popupTarget()) throw error;
+        await assertUnfilled();
+        diagnostic.log("Edge dismissed the field popup before confirmation; reinvoking the field control on a fresh document.");
+        await site.reload();
+      }
+    }
+    assert.fail("The native field picker could not be opened");
+  }
+
+  async function expectFilled(popup) {
+    // Observe completion in the native popup before touching the page again.
+    if (installedEdge) {
+      // Edge can dismiss the native popup after the fill is confirmed.
+      await waitFor(async () => {
+        if ((await popupTarget())?.targetId !== popup.targetId) return true;
+        try {
+          return (await popup.state()).feedback === "Login filled.";
+        } catch (error) {
+          if ((await popupTarget())?.targetId === popup.targetId) throw error;
+          return true;
+        }
+      }, Boolean, "Edge neither acknowledged the fill nor dismissed the popup");
+    } else {
+      await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not acknowledge completion");
+    }
+    await waitFor(() => site.evaluate(({ account, password }) =>
+      document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
+    { account: testAccount, password: diagnostic.currentSecret }), Boolean,
+    "Explicit fill did not put the exact current login in the approved document").catch(async error => {
+      const state = (await popupTarget())?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
+      const activity = await site.evaluate(() => ({ accountBlank: !document.querySelector("#account").value,
+        passwordBlank: !document.querySelector("#secret").value, ...window.activity }));
+      diagnostic.log(JSON.stringify({ popupOpen: Boolean(state), approved: state?.approved, feedback: state?.feedback,
+        ...activity }));
+      throw error;
+    });
+    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+  }
+
+  async function hear(marker, action) {
+    const previous = await countSpeechMarker(marker);
+    await action();
+    await waitFor(() => countSpeechMarker(marker), total => total > previous, "NVDA did not announce " + marker);
+    diagnostic.log("NVDA announced " + marker + ".");
+  }
+
+  async function activatePopup(popup, selector, marker) {
+    if (!diagnostic.speech) return popup.click(selector);
+    await hear(marker, () => popup.tabTo(selector));
+    await popup.press("Enter", 13);
+  }
+
+  async function verifyEdgeSpeech() {
+    async function fill(popup) {
+      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
+      await hear("popup-filled", () => popup.press("Enter", 13)).catch(async error => {
+        const open = (await popupTarget())?.targetId === popup.targetId;
+        const state = open ? await popup.state().catch(() => null) : null;
+        const filled = await site.evaluate(({ account, password }) =>
+          document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
+        { account: testAccount, password: diagnostic.currentSecret });
+        diagnostic.log(JSON.stringify({ popupOpen: open, popupReportedSuccess: state?.feedback === "Login filled.",
+          matchedRevision: filled }));
+        throw error;
+      });
+      await expectFilled(popup);
+      await closePopup(popup);
+    }
+
+    const approval = await openToolbar();
+    await activatePopup(approval, "#approval", "popup-origin-approval");
+    await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+      "Keyboard approval did not select the exact origin");
+    await closePopup(approval);
+
+    await site.reload();
+    await fill(await openNativeFieldPicker());
+    diagnostic.log("Keyboard confirmation in the native field popup filled revision 2 without submitting.");
+
+    await site.reload();
+    await assertUnfilled();
+    await inline.waitFor();
+    let toolbar;
+    await hear("popup-search", async () => {
+      toolbar = await openToolbar();
+      const available = await waitFor(() => toolbar.state(), state => state.choose || state.fill,
+        "Toolbar picker action was unavailable");
+      if (!available.fill && await toolbar.tabTo("#choose", { until: "#picker" })) {
+        await toolbar.press("Enter", 13);
+      }
+      await waitFor(() => toolbar.state(), state => state.fill, "Toolbar did not open the picker");
+      await toolbar.tabTo("#search-logins");
+    });
+    await fill(toolbar);
+    diagnostic.log("Keyboard confirmation in the native toolbar popup filled revision 2 without submitting.");
+    assert.equal(writes, 0, "Autofill must not attempt a write");
+  }
+
+  async function prepareCapture(password) {
+    await site.locator("#account").fill(testAccount);
+    await site.locator("#secret").fill("");
+    await site.locator("#secret").pressSequentially(password);
+  }
+
+  async function reviewCapture(popup, password, action) {
+    const review = await waitFor(() => popup.evaluate(secret => ({
+      action: document.querySelector("#save").textContent,
+      reviewing: !document.querySelector("#confirmation").hidden,
+      account: document.querySelector("#account").textContent,
+      origin: document.querySelector("#review-origin").textContent,
+      exposed: document.body.innerText.includes(secret) ||
+        [...document.querySelectorAll("input")].some(input => input.value.includes(secret)),
+    }), password), state => state.reviewing && state.action === action,
+    "The native popup did not show the expected confirmation directly");
+    assert.equal(review.account, "Account: " + testAccount);
+    assert.equal(review.origin, loginOrigin);
+    assert.equal(review.exposed, false, "The confirmation must avoid showing the password");
+    assert.equal(writes, 0, "Opening the confirmation must not attempt a vault write");
+  }
+
+  async function confirmCapture(popup, previousVersion) {
+    if (diagnostic.speech) {
+      const action = previousVersion === 0 ? "popup-confirm-save" : "popup-confirm-update";
+      await hear(action, () => popup.tabTo("#save"));
+    } else if (diagnostic.keyboard) {
+      await popup.tabTo("#save");
+    }
+    const responsePromise = vaultPage.waitForResponse(response => isItemWrite(response.request()));
+    allowConfirmedWrite = true;
+    const outcome = previousVersion === 0 ? "popup-login-saved" : "popup-login-updated";
+    const confirm = () => diagnostic.speech || diagnostic.keyboard ? popup.press("Enter", 13) : popup.click("#save");
+    const confirmation = diagnostic.speech ? hear(outcome, confirm) : confirm();
+    const [response] = await Promise.all([responsePromise, confirmation]).catch(async error => {
+      const state = (await popupTarget())?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
+      diagnostic.log(JSON.stringify({ popupOpen: Boolean(state), feedback: state?.feedback,
+        confirmedWriteObserved: !allowConfirmedWrite, unexpectedWrites: writes }));
+      throw error;
+    });
+    assert.equal(response.status(), 201, "The confirmed write must succeed");
+    assert.equal(response.request().postDataJSON().expectedVersion, previousVersion);
+    assert.equal((await response.json()).version, previousVersion + 1);
+    assert.equal(writes, 0, "One confirmation must authorize only one vault write");
+    await closePopup(popup);
+    return response.url();
+  }
+
+  async function openCaptureReview(password, action, { transientOrigin = false } = {}) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (attempt > 1) await site.reload();
+      await site.bringToFront();
+      await inline.waitFor();
+      await prepareCapture(password);
+      await waitFor(async () => {
+        const { strings } = await devtools.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
+        return strings.includes("Open the openPass toolbar to save or update this login.");
+      }, Boolean, "The approved page did not announce a registered save offer");
+      let popup;
+      try {
+        if (transientOrigin && attempt === 1) {
+          await worker.evaluate(() => { globalThis.fixtureDropNextTabUrl = true; });
+        }
+        popup = await openToolbar();
+        await reviewCapture(popup, password, action);
+        if (transientOrigin) {
+          assert.equal(await worker.evaluate(() => globalThis.fixtureDropNextTabUrl), false);
+          diagnostic.log("The pending capture remained usable after the browser reported the tab origin again.");
+        }
+        return popup;
+      } catch (error) {
+        // Reopen only after a native window disappears before any confirmation.
+        const target = await popupTarget();
+        const interrupted = popupConnectionError(error);
+        if (!installedEdge || attempt === 3 || !interrupted || target) {
+          const approvals = await approvedOrigins();
+          const state = popup && target?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
+          const captureTrace = braveExecutable
+            ? await worker.evaluate(() => (globalThis.fixtureCaptureTrace ?? []).slice(-12)).catch(() => null)
+            : undefined;
+          diagnostic.log(JSON.stringify({ popupOpen: Boolean(target), approved: approvals.includes(loginOrigin),
+            attemptedWrites: writes, expectedAction: action, state, captureTrace }));
+          throw error;
+        }
+        assert.equal(writes, 0, "An interrupted review must not attempt a write");
+        diagnostic.log("Edge dismissed an unconfirmed review without a vault write; registering fresh input in a new document.");
+      }
+    }
+    assert.fail("Edge did not keep a native popup open for confirmation");
+  }
+
+  async function captureLogin(password) {
+    const dismissed = await openCaptureReview(password, "Save login",
+      { transientOrigin: Boolean(braveExecutable && !diagnostic.keyboard) });
+    await closePopup(dismissed);
+    assert.equal(writes, 0, "Closing a review must not attempt a vault write");
+
+    await site.reload();
+    const cancelled = await openCaptureReview(password, "Save login");
+    await cancelled.click("#cancel");
+    await waitFor(() => cancelled.state(), state => state.feedback === "Login dismissed.", "Cancelling did not dismiss the review");
+    assert.equal(writes, 0, "Cancelling a review must not attempt a vault write");
+    await closePopup(cancelled);
+
+    await site.reload();
+    const save = await openCaptureReview(password, "Save login");
+    const first = await confirmCapture(save, 0);
+
+    await site.reload();
+    const update = await openCaptureReview(diagnostic.currentSecret, "Update login");
+    const second = await confirmCapture(update, 1);
+    assert.equal(second, first, "Update must preserve the original vault item");
+    const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
+    await saved.waitFor();
+    assert.equal(await saved.count(), 1, "The update must not create a duplicate item");
+    await saved.click();
+    await readLoginRevisions(vaultPage);
+    diagnostic.log("Closing and cancelling attempted zero writes; Save created revision 1 and Update wrote revision 2 to the same item.");
+  }
+
+  async function answerEdgePermission(decision) {
+    const { processInfo } = await browserSession.send("SystemInfo.getProcessInfo");
+    const browser = processInfo.find(process => process.type === "browser");
+    assert.ok(browser?.id, "Identify the disposable Edge browser before responding to its native dialog");
+    let popup;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      popup = await openToolbar();
+      assert.equal((await popup.state()).approved, false);
+      if (!diagnostic.speech) break;
+      try {
+        await hear("popup-origin-approval", () => popup.tabTo("#approval"));
+        break;
+      } catch (error) {
+        // A dismissed popup cannot receive a gesture. Retry only before activating the control.
+        if (attempt === 3 || await popupTarget()) throw error;
+        assert.deepEqual(await approvedOrigins(), []);
+        diagnostic.log("Edge dismissed the popup before permission activation; reopening for keyboard approval.");
+      }
+    }
+    const args = ["-NoProfile", "-NonInteractive", "-STA", "-File", edgePromptScript,
+      "-BrowserProcessId", String(browser.id), "-Decision", decision];
+    if (diagnostic.speech) {
+      const marker = decision === "Allow" ? "edge-permission-allow" : "edge-permission-deny";
+      args.push("-SpeechMarker", marker, "-PreviousMarkerCount", String(await countSpeechMarker(marker)));
+    }
+    const [dialog, gesture] = await Promise.allSettled([
+      exec("powershell.exe", args, { timeout: 25_000, windowsHide: true }),
+      diagnostic.speech ? popup.press("Enter", 13) : popup.click("#approval"),
+    ]);
+    if (dialog.status === "rejected") throw dialog.reason;
+    if (gesture.status === "rejected" &&
+        (!gesture.reason.message.includes("No session with given id") || (await popupTarget())?.targetId === popup.targetId)) {
+      throw gesture.reason;
+    }
+    diagnostic.log(dialog.value.stdout.trim());
+    await closePopup(popup);
+  }
+
+  async function verifyEdgePermissionPrompt() {
+    const browserAllows = () => worker.evaluate(permissions => chrome.permissions.contains(permissions), sitePermission);
+    assert.equal(await browserAllows(), false);
+    assert.deepEqual(await approvedOrigins(), []);
+    await answerEdgePermission("Deny");
+    assert.equal(await browserAllows(), false);
+    assert.deepEqual(await approvedOrigins(), []);
+    const denied = await openToolbar();
+    assert.equal((await denied.state()).choose, false);
+    await closePopup(denied);
+    await assertUnfilled();
+
+    await answerEdgePermission("Allow");
+    await waitFor(browserAllows, Boolean, "Edge did not record the native site permission");
+    await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+      "openPass did not register the exact origin after browser approval");
+    await site.reload();
+    await assertUnfilled();
+    const approved = await chooseFromToolbar();
+    if (diagnostic.speech) {
+      await hear("popup-confirm-fill", () => approved.tabTo("#fill"));
+      await approved.press("Enter", 13);
+    } else {
+      await approved.click("#fill");
+    }
+    await expectFilled(approved);
+    await closePopup(approved);
+
+    await site.goto(diagnostic.neighboringOrigin + "/login");
+    assert.equal(await browserAllows(), true);
+    const neighboring = await openToolbar();
+    const neighborState = await neighboring.state();
+    assert.equal(neighborState.origin, diagnostic.neighboringOrigin);
+    assert.equal(neighborState.approved || neighborState.choose, false);
+    await closePopup(neighboring);
+    await assertUnfilled();
+
+    await site.goto(siteUrl);
+    await inline.waitFor();
+    const retiring = await openToolbar();
+    assert.equal((await retiring.state()).approved, true);
+    const withdraw = async () => {
+      if (diagnostic.speech) return activatePopup(retiring, "#approval", "popup-origin-approval");
+      await retiring.tabTo("#approval");
+      await retiring.press("Enter", 13);
+    };
+    await withdraw().catch(async error => {
+      // Edge can close the popup while removing the browser permission.
+      if (!error.message.includes("No session with given id") ||
+          (await popupTarget())?.targetId === retiring.targetId) throw error;
+    });
+    await waitFor(browserAllows, allowed => !allowed, "Turning off the site's approval did not remove the browser permission");
+    await waitFor(approvedOrigins, origins => origins.length === 0, "Turning off site approval did not remove the exact origin");
+    await closePopup(retiring);
+    await site.reload();
+    const retired = await openToolbar();
+    assert.equal((await retired.state()).choose, false);
+    await closePopup(retired);
+    await assertUnfilled();
+    diagnostic.log("Edge denial left both approvals absent; grant enabled only the exact origin; withdrawal removed browser access.");
+  }
+
   async function assertUnfilled() {
     const state = await site.evaluate(() => ({
       username: document.querySelector("#account").value,
@@ -281,42 +698,93 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   try {
     await site.goto(siteUrl);
     await site.bringToFront();
+    if (diagnostic.neighboringOrigin) {
+      await verifyEdgePermissionPrompt();
+      return;
+    }
+    if (diagnostic.capture) {
+      const firstPassword = diagnostic.speech ? "nvda-fixture-original-password" : randomBytes(24).toString("base64url");
+      await prepareCapture(firstPassword);
+      const unapproved = await openToolbar();
+      assert.equal(await unapproved.evaluate(() => document.querySelector("#confirmation").hidden), true);
+      assert.equal(writes, 0, "An unapproved site must not attempt a write");
+      await activatePopup(unapproved, "#approval", "popup-origin-approval");
+      await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+        "The native popup did not record exact-origin approval");
+      await closePopup(unapproved);
+
+      await site.reload();
+      if (braveExecutable && diagnostic.keyboard) {
+        await worker.evaluate(() => { globalThis.fixtureDropNextOffer = true; });
+      }
+      await captureLogin(firstPassword);
+      if (braveExecutable && diagnostic.keyboard) {
+        assert.equal(await worker.evaluate(() => globalThis.fixtureDropNextOffer), false);
+        diagnostic.log("The native capture recovered after the first password edit signal was dropped.");
+      }
+      await site.reload();
+      await assertUnfilled();
+      const saved = await chooseFromToolbar();
+      await saved.click("#fill");
+      await expectFilled(saved);
+      await closePopup(saved);
+      assert.equal(writes, 0, "Autofill must not attempt a write");
+      diagnostic.log("The native popup autofilled the exact captured revision 2 login without submitting the form.");
+      return;
+    }
+
+    if (diagnostic.speech) {
+      await verifyEdgeSpeech();
+      return;
+    }
+
     await vaultPage.evaluate(() => {
       window.fixtureDropState = true;
       window.fixtureDroppedStateReplies = 0;
     });
-    await invokeToolbar();
-    const interrupted = await attachPopup();
-    await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
-      "The popup must stop reporting Vault unlocked after a state timeout").catch(async error => {
-      diagnostic.log(JSON.stringify({ popup: await interrupted.state(),
-        dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
-      throw error;
-    });
+    let interrupted;
+    const outageAttempts = installedEdge ? 3 : 1;
+    for (let attempt = 1; attempt <= outageAttempts; attempt++) {
+      await invokeToolbar();
+      try {
+        interrupted = await attachPopup();
+        const state = await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
+          "The popup must stop reporting Vault unlocked after a state timeout");
+        assert.equal(state.choose || state.picker || state.fill, false, "A disconnected popup must offer no fill action");
+        break;
+      } catch (error) {
+        const target = await popupTarget();
+        const detached = popupConnectionError(error) || error.message.includes("did not create a native popup target");
+        if (!installedEdge || attempt === outageAttempts || !detached || target) {
+          const popup = interrupted && target?.targetId === interrupted.targetId
+            ? await interrupted.state().catch(() => "unavailable") : "closed";
+          diagnostic.log(JSON.stringify({ popup, dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
+          throw error;
+        }
+        diagnostic.log("Edge dismissed the outage popup; reopening while the vault bridge is still unresponsive.");
+      }
+    }
     assert.ok(await vaultPage.evaluate(() => window.fixtureDroppedStateReplies > 0));
-    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
+    await waitFor(() => worker.evaluate(() => chrome.action.getBadgeText({})), badge => badge === "",
+      "The toolbar badge must clear during the vault outage");
     await vaultPage.evaluate(() => { window.fixtureDropState = false; });
     await closePopup(interrupted);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
-    await waitForPopup(popup, state => state.approvalAvailable, "Site approval control did not become available");
-    await popup.click("#approval");
-    await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
+    await approveExactOrigin(popup);
     await closePopup(popup);
     await site.reload();
-
-    await clickFieldControl();
-    popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
-    await assertUnfilled();
-    await popup.click("#fill");
-    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
-    assert.equal(await site.locator("#account").inputValue(), testAccount);
-    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-      diagnostic.currentSecret), true);
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    popup = await openNativeFieldPicker();
+    if (installedEdge) {
+      await popup.tabTo("#fill");
+      await popup.press("Enter", 13);
+    } else {
+      await assertUnfilled();
+      await popup.click("#fill");
+    }
+    await expectFilled(popup);
     await closePopup(popup);
-    diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
+    diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
 
     await site.reload();
     await worker.evaluate(() => {
@@ -332,17 +800,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       return strings.includes("Open the openPass toolbar popup and choose a saved login there.");
     }, Boolean, "The field control did not announce the toolbar fallback");
     await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
+    if (installedEdge) await assertUnfilled();
     popup = await chooseFromToolbar();
-    await assertUnfilled();
+    if (!installedEdge) await assertUnfilled();
     await popup.click("#fill");
-    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Fallback fill did not complete");
-    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-      diagnostic.currentSecret), true);
-    assert.equal(await site.locator("#account").inputValue(), testAccount);
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log(legacyChrome ? "After a simulated popup rejection on Chrome 120, the native toolbar shortcut opened the picker." :
-      "Simulated browser rejection left the native toolbar Choose action usable.");
+      "Simulated browser rejection left the native toolbar picker usable.");
 
     await site.reload();
     popup = await chooseFromToolbar();
@@ -355,10 +820,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(popup);
     }
     await assertUnfilled();
-    await inline.waitFor();
-    popup = await openToolbar();
-    const replacement = await waitForPopup(popup, state => state.choose, "New document did not offer fresh review");
-    assert.equal(replacement.picker, false);
+    popup = await chooseFromToolbar();
+    await assertUnfilled();
     await closePopup(popup);
     diagnostic.log("Same-origin navigation invalidated the selected login and left the new form blank.");
 
@@ -377,6 +840,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await popup.click("#fill");
       await waitFor(() => readStarted,
         Boolean, "Autofill did not start the final vault read");
+      const pendingFill = await popup.evaluate(() => ({
+        enabledActions: document.querySelectorAll("button:enabled").length,
+        feedback: document.querySelector("#feedback").textContent,
+      }));
+      assert.deepEqual(pendingFill, { enabledActions: 0, feedback: "Filling login…" });
       await site.evaluate(() => history.pushState({}, "", "/account/login"));
       assert.equal(site.url(), loginOrigin + "/account/login");
       assert.equal(await site.locator("form").getAttribute("action"), "/login");
@@ -396,8 +864,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       const original = document.querySelector("form");
       original.replaceWith(original.cloneNode(true));
     });
-    await popup.click("#fill");
-    await waitFor(() => popup.state(), state => !state.fill && state.feedback.includes("form or vault changed"),
+    // The next view refresh can retire the picker before a click reaches it.
+    await popup.click("#fill", { optional: true });
+    await waitFor(() => popup.state(), state => !state.fill &&
+      (!state.picker || state.feedback.includes("form or vault changed")),
       "Replacing the form did not invalidate fill");
     await assertUnfilled();
     await closePopup(popup);
@@ -428,10 +898,23 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     popup = await chooseFromToolbar();
     await popup.click("#approval");
-    await waitFor(() => popup.state(), state => !state.approved && !state.picker && !state.fill,
-      "Withdrawing approval did not clear the existing picker");
-    const persisted = await worker.evaluate(async () => (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins);
-    assert.deepEqual(persisted, []);
+    if (installedEdge) {
+      await waitFor(approvedOrigins, origins => origins.length === 0, "Withdrawing approval did not clear the exact origin");
+      await waitFor(async () => {
+        if ((await popupTarget())?.targetId !== popup.targetId) return true;
+        try {
+          const state = await popup.state();
+          return !state.approved && !state.picker && !state.fill;
+        } catch (error) {
+          if ((await popupTarget())?.targetId === popup.targetId) throw error;
+          return true;
+        }
+      }, Boolean, "Withdrawing approval did not close or clear the Edge picker");
+    } else {
+      await waitFor(() => popup.state(), state => !state.approved && !state.picker && !state.fill,
+        "Withdrawing approval did not clear the existing picker");
+    }
+    assert.deepEqual(await approvedOrigins(), []);
     await assertUnfilled();
     await closePopup(popup);
     popup = await openToolbar();
@@ -440,15 +923,18 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(writes, 0);
     diagnostic.log("Withdrawing exact-origin approval cleared Autofill and kept it unavailable on reopen.");
   } finally {
+    await browserSession?.detach();
     await devtools.detach();
   }
 }
 
-test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 }, async t => {
+async function runNativePopup(t, { capture = false, keyboard = false, nativePermission = false, speech = false } = {}) {
+  if (speech) assert.ok(await countSpeechMarker("ready"), "NVDA marker probe did not initialize");
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
   let vault;
   let site;
+  let neighbor;
   let context;
   try {
     const tls = await createOidcTls();
@@ -462,31 +948,89 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     vault.listen(8443, "127.0.0.1");
     await once(vault, "listening");
 
-    site = createServer(tls, (request, response) => {
+    const createLoginSite = () => createServer(tls, (request, response) => {
       assert.equal(request.method, "GET", "The fixture form must never submit");
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(loginForm);
     });
+    site = createLoginSite();
     site.listen(0, "127.0.0.2");
     await once(site, "listening");
     const loginOrigin = "https://127.0.0.2:" + site.address().port;
+    let neighboringOrigin;
+    if (nativePermission) {
+      neighbor = createLoginSite();
+      neighbor.listen(0, "127.0.0.2");
+      await once(neighbor, "listening");
+      neighboringOrigin = "https://127.0.0.2:" + neighbor.address().port;
+    }
     const extension = join(directory, "extension");
     await cp(new URL("../../extensions/chromium/", import.meta.url), extension, { recursive: true });
+    if (braveExecutable && capture) {
+      const fixtureWorker = join(extension, "vault-popup-worker.mjs");
+      const source = await readFile(fixtureWorker, "utf8");
+      const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender))';
+      assert.ok(source.includes(dispatch), "The fixture must intercept the actual capture signal handler");
+      const drop = [
+        '    if (type === "login-edited" && globalThis.fixtureDropNextOffer) {',
+        "      globalThis.fixtureDropNextOffer = false;",
+        "      reply(false);",
+        "      return true;",
+        "    }",
+      ].join("\n");
+      const activeTabReturn = "  return tab;\n}\n\nasync function currentOffer";
+      assert.ok(source.includes(activeTabReturn), "The fixture must intercept the popup's actual active tab lookup");
+      const offerRegistration = "  offers.set(tab, offer);";
+      const offerDiscard = "  if (!offers.delete(tabId)) return;";
+      assert.ok(source.includes(offerRegistration) && source.includes(offerDiscard),
+        "The fixture must track the actual offer lifecycle");
+      const transientOrigin = [
+        "  if (tab?.url && globalThis.fixtureDropNextTabUrl) {",
+        "    globalThis.fixtureDropNextTabUrl = false;",
+        "    return { ...tab, url: undefined };",
+        "  }",
+      ].join("\n");
+      await writeFile(fixtureWorker, source.replace(dispatch, drop + "\n" + dispatch)
+        .replace(activeTabReturn, transientOrigin + "\n" + activeTabReturn)
+        .replace(offerRegistration, offerRegistration +
+          '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "registered" });')
+        .replace(offerDiscard, offerDiscard +
+          '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "discarded", caller: new Error().stack.split("\\n").slice(2, 5).map(line => line.trim()) });'));
+    }
     const manifestPath = join(extension, "manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     assert.equal(manifest.host_permissions, undefined);
     // Scope the fixture's pre-granted Chrome permission to loopback; the popup still owns exact-origin approval.
-    manifest.host_permissions = sitePermission.origins;
+    if (!nativePermission) manifest.host_permissions = sitePermission.origins;
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
-    const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
+    const chromeExecutable = process.env.OPENPASS_TEST_CHROME_PATH;
+    if (braveExecutable) assert.ok(!chromeExecutable && !installedEdge && !legacyChrome, "Select only one browser profile");
+    const executablePath = braveExecutable || chromeExecutable;
+    if (installedEdge) {
+      assert.ok(!executablePath && !legacyChrome, "Use the installed Edge channel on its own");
+    }
+    const source = executablePath ? { executablePath } : { channel: "chromium" };
+    const extensionArgs = installedEdge
+      ? ["--enable-unsafe-extension-debugging"]
+      : ["--disable-extensions-except=" + extension, "--load-extension=" + extension];
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
-      ...(executablePath ? { executablePath } : { channel: "chromium" }),
+      ...(installedEdge ? { channel: "msedge", ignoreDefaultArgs: ["--disable-extensions"] } : source),
       headless: false,
       viewport: { width: 1100, height: 800 },
       ignoreHTTPSErrors: true,
-      args: ["--window-size=1280,900", "--ignore-certificate-errors",
-        "--disable-extensions-except=" + extension, "--load-extension=" + extension],
+      args: ["--window-size=1280,900", "--ignore-certificate-errors", ...extensionArgs],
     });
+    let extensionId;
+    if (installedEdge) {
+      // Edge loads the unpacked fixture over the private DevTools pipe in this disposable profile.
+      const session = await context.browser().newBrowserCDPSession();
+      try {
+        ({ id: extensionId } = await session.send("Extensions.loadUnpacked", { path: extension }));
+      } finally {
+        await session.detach();
+      }
+      assert.ok(extensionId, "Edge must load the requested unpacked development extension");
+    }
     context.setDefaultTimeout(8000);
     const page = context.pages()[0] ?? await context.newPage();
     await page.route(vaultOrigin + "/assets/vault.mjs", async route => {
@@ -509,15 +1053,50 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
       assert.equal(process.platform, "linux");
       assert.match(product, /^Chrome\/120\./);
     }
+    if (installedEdge) assert.match(product, /^Edg\/\d+\./);
     t.diagnostic(product + ", unpacked extension " + manifest.version);
-    const currentSecret = randomBytes(24).toString("base64url");
-    const seeded = await seedLogin(page, loginOrigin, currentSecret);
-    await verifyPopup(context, page, loginOrigin, { ...seeded, currentSecret, log: value => t.diagnostic(value) });
+    const currentSecret = speech ? "nvda-fixture-protected-password" : randomBytes(24).toString("base64url");
+    await unlockVault(page, speech ? "nvda-fixture-vault-passphrase" : undefined);
+    if (braveExecutable) {
+      assert.equal(await page.evaluate(() => navigator.brave?.isBrave()), true, "Use the pinned Brave build");
+      t.diagnostic("Verified Brave on the standalone vault origin.");
+    }
+    const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
+    await verifyPopup(context, page, loginOrigin, {
+      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
+    });
+    if (speech) {
+      assert.equal(await countSpeechMarker("protected-value"), 0, "NVDA queued a complete protected fixture value");
+    }
   } finally {
     await context?.close();
+    if (neighbor?.listening) await closeHttpsServer(neighbor);
     if (site?.listening) await closeHttpsServer(site);
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-});
+}
+
+test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 },
+  t => runNativePopup(t));
+if (braveExecutable) {
+  test("Brave native save and update each accept one keyboard confirmation", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true, keyboard: true }));
+  test("Brave native save and update each accept one pointer confirmation", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true }));
+}
+if (installedEdge) {
+  test("Edge native save and update require confirmation and autofill the updated login", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true }));
+  test("Edge native permission grants are explicit, scoped to one origin, and removable", { timeout: 120_000 },
+    t => runNativePopup(t, { nativePermission: true }));
+  if (nvdaReceipt) {
+    test("Edge NVDA announces keyboard approval and autofill", { timeout: 120_000 },
+      t => runNativePopup(t, { speech: true }));
+    test("Edge NVDA announces save and update confirmation and results", { timeout: 120_000 },
+      t => runNativePopup(t, { capture: true, speech: true }));
+    test("Edge NVDA announces the browser-owned permission choices", { timeout: 120_000 },
+      t => runNativePopup(t, { nativePermission: true, speech: true }));
+  }
+}

@@ -10,6 +10,45 @@ permissions:
   contents: read
 
 jobs:
+  brave-extension:
+    name: openPass Brave extension and vault
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Verify and unpack the pinned Brave release
+        id: brave
+        run: |
+          archive="$RUNNER_TEMP/openpass-brave.deb"
+          directory="$RUNNER_TEMP/openpass-brave"
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
+            'https://github.com/brave/brave-browser/releases/download/v1.100.62/brave-browser_1.100.62_amd64.deb' \
+            --output "$archive"
+          printf '%s  %s\n' 'e27933119cbdea1effe55b03177bb83909a414a9776144bd2dd4a2e8ca137155' "$archive" | sha256sum --check
+          dpkg-deb -x "$archive" "$directory"
+          brave="$directory/opt/brave.com/brave/brave"
+          "$brave" --version
+          printf 'OPENPASS_TEST_BRAVE_PATH=%s\n' "$brave" >> "$GITHUB_ENV"
+
+      - name: Verify Brave native popup and autofill invalidation
+        run: xvfb-run -a npm run test:chromium-native
+
+      - name: Verify standalone vault and extension workflows in Brave
+        if: ${{ !cancelled() && steps.brave.outcome == 'success' }}
+        run: node --test --test-name-pattern 'Chromium standalone vault supports accessible sign-in' tests/browser/standalone-accessibility.mjs
+
   code-tests:
     name: openPass code tests
     runs-on: ubuntu-24.04
@@ -116,6 +155,34 @@ jobs:
 
       - name: Run configured synthetic pilot
         run: node tests/qualification/run-pilot.ts
+
+  edge-extension:
+    name: openPass Microsoft Edge extension
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Verify the native extension popup in installed Microsoft Edge
+        env:
+          OPENPASS_TEST_EDGE: "1"
+        run: npm run test:chromium-native
+
+      - name: Verify keyboard interaction and NVDA announcements in Microsoft Edge
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          OPENPASS_TEST_EDGE: "1"
+        run: ./tests/windows/edge-nvda-qualification.ps1
 
   windows-desktop:
     name: openPass Windows desktop
