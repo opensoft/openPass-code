@@ -120,7 +120,6 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     state = undefined;
     indicator.textContent = "";
     status.textContent = "";
-    if ([use, confirm, linkButton].includes(document.activeElement)) refresh.focus();
     use.hidden = true;
     confirm.hidden = true;
     linkButton.hidden = true;
@@ -194,6 +193,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       if (!link?.lookup || !valid(link.entry) || button.disabled) return;
       const request = generation;
       const active = () => valid(link.entry, request);
+      if (document.activeElement === button) refresh.focus();
       button.disabled = true;
       status.textContent = "";
       try {
