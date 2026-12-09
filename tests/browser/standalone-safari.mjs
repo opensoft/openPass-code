@@ -34,10 +34,14 @@ async function startVoiceOver() {
   } catch (error) {
     if (error.code !== 1) throw error;
     startedVoiceOver = true;
-    await runSystem("/usr/bin/open", ["-g", "/System/Library/CoreServices/VoiceOver.app"], { timeout: 4000 });
+    await runSystem("/usr/bin/defaults",
+      ["write", "com.apple.VoiceOverTraining", "doNotShowSplashScreen", "-bool", "true"], { timeout: 4000 });
+    await runSystem("/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter",
+      [], { timeout: 5000 });
   }
   async function verifyScripting() {
     try {
+      await runSystem("/usr/bin/osascript", ["-e", 'tell application "VoiceOver" to activate'], { timeout: 5000 });
       await lastVoiceOverPhrase();
       return true;
     } catch (error) {
@@ -45,7 +49,7 @@ async function startVoiceOver() {
       if (code === "-1743" || code === "-1708") {
         throw new Error("VoiceOver AppleScript permission is unavailable on this hosted runner (" + code + ").");
       }
-      if (error.killed) throw new Error("VoiceOver AppleScript did not respond on this hosted runner.");
+      if (error.killed) return false;
       return false;
     }
   }
@@ -535,7 +539,11 @@ try {
   try {
     await closeSafari();
   } finally {
-    if (startedVoiceOver) await runSystem("/usr/bin/pkill", ["-TERM", "-x", "VoiceOver"], { timeout: 2000 }).catch(() => {});
+    if (startedVoiceOver) {
+      await runSystem("/usr/bin/pkill", ["-TERM", "-x", "VoiceOver"], { timeout: 2000 }).catch(() => {});
+      await runSystem("/usr/bin/defaults",
+        ["delete", "com.apple.VoiceOverTraining", "doNotShowSplashScreen"], { timeout: 2000 }).catch(() => {});
+    }
     if (driver && driver.exitCode === null && !driver.killed) driver.kill();
     walletProvider?.stdin.end();
     await vaultLink?.close();
