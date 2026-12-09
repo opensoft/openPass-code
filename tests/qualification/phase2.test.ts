@@ -715,7 +715,7 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
     await exec("sqlite3", ["-readonly", dbPath, ".backup '" + saved + "'"]);
     const integrity = await exec("sqlite3", ["-readonly", saved, "PRAGMA integrity_check; PRAGMA foreign_key_check;"]);
     assert.equal(integrity.stdout.trim(), "ok");
-    const receipt = await exec("sha256sum", ["--", saved]);
+    const receipt = await exec("sha256sum", ["--", "broker.sqlite"], { cwd: backupDir });
     assert.equal(receipt.stdout.slice(0, 64), await hashFile(saved));
     t.diagnostic("SQLite runbook commands validated the online WAL-backed backup and its SHA-256");
   } else {
