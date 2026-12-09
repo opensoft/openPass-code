@@ -81,6 +81,7 @@ function showReview(result) {
 
 function updateAction() {
   $("save").textContent = $("item").value ? "Update login" : "Save login";
+  $("save").disabled = busy || !review;
 }
 
 function clearPicker() {
@@ -100,7 +101,7 @@ function renderDetails() {
   const item = picker?.items.find(candidate => candidate.id === selectedId);
   $("login-details").hidden = !item;
   $("choose-hint").hidden = Boolean(item);
-  $("fill").disabled = !item;
+  $("fill").disabled = busy || !item;
   $("detail-mark").textContent = item ? initial(item.title) : "";
   $("detail-title").textContent = item?.title ?? "";
   $("detail-username").textContent = item ? item.username || "No username saved" : "";
@@ -193,21 +194,26 @@ async function refresh() {
   }
 }
 
+function setBusy(next) {
+  busy = next;
+  for (const button of document.querySelectorAll("button:not(#fill, #save)")) button.disabled = busy;
+  $("fill").disabled = busy || !selectedId;
+  $("save").disabled = busy || !review;
+}
+
 function act(id, operation, pendingStatus = "") {
   $(id).onclick = async event => {
     if (!event.isTrusted || busy) return;
-    busy = true;
     const feedback = $("feedback");
     feedback.textContent = pendingStatus;
     // Keep keyboard focus in the popup while the selected action is hidden.
     if (pendingStatus) feedback.focus();
-    $(id).disabled = true;
+    setBusy(true);
     try { await operation(); }
     catch (error) { $("feedback").textContent = error.message; }
     finally {
-      $(id).disabled = false;
       try { await refresh(); } catch { render({ state: "unknown" }); }
-      busy = false;
+      setBusy(false);
     }
   };
 }
@@ -257,11 +263,14 @@ act("fill", async () => {
 act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
 act("save", async () => {
   const id = $("item").value;
-  clearReview();
-  await call("save", { item: id });
-  $("feedback").textContent = id ? "Login updated." : "Login saved.";
-  $("feedback").focus();
-});
+  // Keep the popup layout steady until the confirmed write returns.
+  try {
+    await call("save", { item: id });
+    $("feedback").textContent = id ? "Login updated." : "Login saved.";
+  } finally {
+    clearReview();
+  }
+}, "Saving login…");
 
 void refresh().catch(() => render({ state: "unknown" }));
 setInterval(() => {
