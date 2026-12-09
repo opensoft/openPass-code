@@ -102,7 +102,10 @@ class NativePopup {
 
   async press(key, windowsVirtualKeyCode) {
     const event = { key, code: key, windowsVirtualKeyCode };
-    await this.send("Input.dispatchKeyEvent", { ...event, type: "rawKeyDown" });
+    const text = key === "Enter" ? "\r" : "";
+    await this.send("Input.dispatchKeyEvent", {
+      ...event, type: text ? "keyDown" : "rawKeyDown", text, unmodifiedText: text,
+    });
     await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   }
 
