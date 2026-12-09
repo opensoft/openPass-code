@@ -39,36 +39,49 @@ async function startVoiceOver() {
     await runSystem("/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter",
       [], { timeout: 5000 });
   }
-  async function verifyScripting() {
+  await waitFor("VoiceOver AppleScript read access", async () => {
     try {
       await runSystem("/usr/bin/osascript", ["-e", 'tell application "VoiceOver" to activate'], { timeout: 5000 });
-      await lastVoiceOverPhrase();
-      return true;
     } catch (error) {
-      const code = String(error.stderr ?? "").match(/\((-\d+)\)\s*$/)?.[1];
-      if (code === "-1743" || code === "-1708") {
-        throw new Error("VoiceOver AppleScript permission is unavailable on this hosted runner (" + code + ").");
-      }
       if (error.killed) return false;
-      return false;
+      throw new Error("VoiceOver could not be activated through AppleScript.");
     }
-  }
-  await waitFor("VoiceOver AppleScript read access", verifyScripting, 12_000);
+    return (await lastVoiceOverPhrase()) !== undefined;
+  }, 20_000);
   console.log("PASS VoiceOver is running and can report its last phrase");
 }
 
 async function lastVoiceOverPhrase() {
   const command = 'tell application "VoiceOver" to return content of last phrase';
-  const { stdout } = await runSystem("/usr/bin/osascript", ["-e", command], { timeout: 2000, maxBuffer: 8192 });
-  return stdout.toLowerCase().replace(/\s+/g, " ").trim();
+  try {
+    const { stdout } = await runSystem("/usr/bin/osascript", ["-e", command], { timeout: 7000, maxBuffer: 8192 });
+    return stdout.toLowerCase().replace(/\s+/g, " ").trim();
+  } catch (error) {
+    const code = String(error.stderr ?? "").match(/\((-\d+)\)\s*$/)?.[1];
+    if (code === "-1743" || code === "-1708") {
+      throw new Error("VoiceOver AppleScript permission is unavailable on this hosted runner (" + code + ").");
+    }
+    if (error.killed) return undefined;
+    throw new Error("VoiceOver could not return a phrase through AppleScript.");
+  }
 }
 
 async function hearStatus(marker) {
   if (!voiceOverEnabled) return;
-  await waitFor("VoiceOver to announce " + marker, async () => (await lastVoiceOverPhrase()).includes(marker));
+  let phraseRead = false;
+  try {
+    await waitFor("VoiceOver to announce " + marker, async () => {
+      const phrase = await lastVoiceOverPhrase();
+      if (phrase === undefined) return false;
+      phraseRead = true;
+      return phrase.includes(marker);
+    }, 24_000);
+  } catch (error) {
+    if (phraseRead || !error.message.startsWith("Timed out")) throw error;
+    throw new Error("All VoiceOver phrase reads timed out with Safari open while checking " + marker + ".");
+  }
   console.log("PASS VoiceOver announced " + marker);
 }
-
 
 function startVaultLink(upstreamPort) {
   let connected = true;
