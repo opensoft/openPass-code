@@ -39,50 +39,29 @@ final class ImportUITests: XCTestCase {
     }
 
     private func chooseFixture(in app: XCUIApplication) {
-        let file = app.descendants(matching: .any).matching(
+        let file = app.cells.matching(
             NSPredicate(format: "label BEGINSWITH %@", fixtureName))
-        if let recent = visible(file, timeout: 3) {
-            recent.tap()
-            return
-        }
-
-        let browse = app.buttons["Browse"]
-        if browse.exists && browse.isHittable {
-            browse.tap()
-        }
-        let locations = app.staticTexts.matching(identifier: "On My iPhone")
-        if visible(locations, timeout: 2) == nil, browse.exists && browse.isHittable {
-            browse.tap()
-        }
-        guard let local = visible(locations) else {
-            XCTFail("Files did not show On My iPhone. " + app.debugDescription)
-            return
-        }
-        local.tap()
-
-        // The hidden app title and the Files folder share the same label.
-        let folders = app.descendants(matching: .any).matching(
+        // Files may resume in the fixture folder, at the local root, or in Recents.
+        let folders = app.cells.matching(
             NSPredicate(format: "label BEGINSWITH %@", "openPass AutoFill"))
-        guard let folder = visible(folders) else {
-            XCTFail("Files did not show the test folder. " + app.debugDescription)
-            return
-        }
-        folder.tap()
-        guard let selected = visible(file) else {
-            XCTFail("Files did not show the encrypted fixture. " + app.debugDescription)
-            return
-        }
-        selected.tap()
-    }
-
-    private func visible(_ query: XCUIElementQuery, timeout: TimeInterval = 8) -> XCUIElement? {
-        let deadline = Date().addingTimeInterval(timeout)
+        let locations = app.staticTexts.matching(identifier: "On My iPhone")
+        let browse = app.buttons.matching(identifier: "Browse")
+        var navigation = [folders, locations, browse]
+        let deadline = Date().addingTimeInterval(20)
         repeat {
-            if let element = query.allElementsBoundByIndex.first(where: { $0.isHittable }) {
-                return element
+            if let selected = file.allElementsBoundByIndex.first(where: { $0.isHittable }) {
+                selected.tap()
+                return
+            }
+            for index in navigation.indices {
+                if let next = navigation[index].allElementsBoundByIndex.first(where: { $0.isHittable && !$0.isSelected }) {
+                    next.tap()
+                    navigation.remove(at: index)
+                    break
+                }
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         } while Date() < deadline
-        return nil
+        XCTFail("Files did not show the encrypted fixture. " + app.debugDescription)
     }
 }
