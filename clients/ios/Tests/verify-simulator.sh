@@ -88,7 +88,7 @@ for bundle_path in "$app" "$provider"; do
 import plistlib
 import sys
 
-entitlements = plistlib.load(sys.stdin.buffer)
+entitlements = plistlib.loads(sys.stdin.buffer.read())
 assert entitlements.get("com.apple.developer.authentication-services.autofill-credential-provider") is True
 assert entitlements.get("com.apple.security.application-groups") == [sys.argv[1]]
 ' "$group"
