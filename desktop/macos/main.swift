@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -59,8 +60,27 @@ func vaultProfile(for origin: URL) throws -> URL {
     return profile
 }
 
+@MainActor
+func showLaunchError(_ message: String) {
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    application.finishLaunching()
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "Could not open openPass"
+    alert.informativeText = message
+    alert.addButton(withTitle: "OK")
+    alert.window.center()
+    alert.window.orderFrontRegardless()
+    alert.runModal()
+}
+
+var arguments = Array(CommandLine.arguments.dropFirst())
+let commandLine = arguments.first == "--cli"
+if commandLine { arguments.removeFirst() }
+
 do {
-    let origin = try vaultOrigin(Array(CommandLine.arguments.dropFirst()))
+    let origin = try vaultOrigin(arguments)
     let browsers = [
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -78,6 +98,10 @@ do {
     process.standardError = FileHandle.nullDevice
     try process.run()
 } catch {
-    FileHandle.standardError.write(Data(("openPass Desktop: " + error.localizedDescription + "\n").utf8))
+    let message = error.localizedDescription
+    FileHandle.standardError.write(Data(("openPass Desktop: " + message + "\n").utf8))
+    if !commandLine && isatty(STDERR_FILENO) == 0 {
+        showLaunchError(message)
+    }
     exit(EXIT_FAILURE)
 }

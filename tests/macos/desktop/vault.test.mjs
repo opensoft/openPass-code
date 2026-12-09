@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { createDesktopVaultFixture } from "../../fixtures/desktop-vault.mjs";
 
 const launcher = fileURLToPath(new URL("../../../dist/macos/openPass.app/Contents/MacOS/openPass", import.meta.url));
 const exec = promisify(execFile);
+const visibleWindowProbe = fileURLToPath(new URL("./visible-window.swift", import.meta.url));
 
 async function devToolsPort(profile) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -44,7 +45,7 @@ test("macOS desktop launches the standalone vault with an isolated profile",
     };
     const expectedDigest = createHash("sha256").update(origin + "/").digest("hex");
     const profileFor = state => join(state, "Library", "Application Support", "openPass", "Desktop", "Profiles", expectedDigest);
-    const runLauncher = state => exec(launcher, ["--origin", origin], {
+    const runLauncher = state => exec(launcher, ["--cli", "--origin", origin], {
       env: { ...env, HOME: state }, timeout: 8000,
     });
     async function launch(state) {
@@ -69,18 +70,32 @@ test("macOS desktop launches the standalone vault with an isolated profile",
         "https://127.0.0.1:0", "https://user@127.0.0.1:8443",
         "https://127.0.0.1:8443/admin", "https://127.0.0.1:8443?query", "https://127.0.0.1:8443/#fragment",
       ]) {
-        await assert.rejects(exec(launcher, ["--origin", invalid], { env, timeout: 4000 }),
+        await assert.rejects(exec(launcher, ["--cli", "--origin", invalid], { env, timeout: 4000 }),
           { code: 1, stderr: /canonical HTTPS loopback/ });
       }
       const publicState = join(temp, "public-profile");
       await mkdir(profileFor(publicState), { recursive: true, mode: 0o755 });
       await assert.rejects(runLauncher(publicState), { code: 1, stderr: /private directory/ });
+      const target = join(temp, "private-profile");
+      await mkdir(profileFor(target), { recursive: true, mode: 0o700 });
       const linkedState = join(temp, "linked-profile");
       await mkdir(dirname(profileFor(linkedState)), { recursive: true, mode: 0o700 });
-      await symlink(profileFor(publicState), profileFor(linkedState), "dir");
+      await symlink(profileFor(target), profileFor(linkedState), "dir");
       await assert.rejects(runLauncher(linkedState), { code: 1, stderr: /private directory/ });
       await assert.rejects(readFile(argsPath, "utf8"), { code: "ENOENT" });
       t.diagnostic("Unsafe launch addresses and profiles were refused before starting Chromium");
+
+      const alertProcess = spawn(launcher, ["--origin", "https://example.test"], { env, stdio: "ignore" });
+      const alertExited = once(alertProcess, "exit");
+      try {
+        assert.ok(alertProcess.pid, "The graphical launcher must start");
+        await exec("/usr/bin/xcrun", ["swift", visibleWindowProbe, String(alertProcess.pid)], { timeout: 20_000 });
+      } finally {
+        alertProcess.kill();
+        await alertExited;
+      }
+      await assert.rejects(readFile(argsPath, "utf8"), { code: "ENOENT" });
+      t.diagnostic("The graphical launch failure displayed a window without starting Chromium");
 
       vault.listen(port, "127.0.0.1");
       await once(vault, "listening");

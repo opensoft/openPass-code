@@ -20,6 +20,10 @@ present.
    open -n ./dist/macos/openPass.app --args --origin https://127.0.0.1:9443
    ```
 
+The app shows an alert if the launcher cannot open the browser. For Terminal
+automation, run `./dist/macos/openPass.app/Contents/MacOS/openPass --cli` to
+receive errors on standard error.
+
 The launcher accepts only a canonical HTTPS origin on `127.0.0.1`. The
 browser applies its normal certificate validation. Each vault origin gets a
 separate private browser profile in
