@@ -30,7 +30,8 @@ jobs:
         with:
           python-version: 3.14.0
       - name: Install the pinned development provider dependencies
-        run: python -m pip install --only-binary=:all: cryptography==50.0.1 rfc8785==0.1.4 cffi==2.1.1 pycparser==3.12
+        run: |
+          python -m pip install --only-binary=:all: cryptography==50.0.1 rfc8785==0.1.4 cffi==2.1.1 pycparser==3.12
       - name: Verify candidate and install locked dependencies
         shell: pwsh
         run: |
