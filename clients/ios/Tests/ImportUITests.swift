@@ -127,40 +127,26 @@ final class ImportUITests: XCTestCase {
     }
 
     private func chooseFixture(in app: XCUIApplication, named name: String? = nil) {
-        let file = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label BEGINSWITH %@", name ?? fixtureName))
-        if let recent = visible(file, timeout: 3) {
-            recent.tap()
-            return
-        }
-
-        let browse = app.buttons["Browse"]
-        if browse.exists && browse.isHittable {
-            browse.tap()
-        }
+        let file = app.cells.matching(NSPredicate(format: "label BEGINSWITH %@", name ?? fixtureName))
+        let folders = app.cells.matching(NSPredicate(format: "label BEGINSWITH %@", "openPass AutoFill"))
         let locations = app.staticTexts.matching(identifier: "On My iPhone")
-        if visible(locations, timeout: 2) == nil, browse.exists && browse.isHittable {
-            browse.tap()
-        }
-        guard let local = visible(locations) else {
-            XCTFail("Files did not show On My iPhone. " + app.debugDescription)
-            return
-        }
-        local.tap()
+        let browse = app.buttons["Browse"]
 
-        // The hidden app title and the Files folder share the same label.
-        let folders = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label BEGINSWITH %@", "openPass AutoFill"))
-        guard let folder = visible(folders) else {
-            XCTFail("Files did not show the test folder. " + app.debugDescription)
-            return
+        // Files can reopen directly in the last folder, Recents, or Browse.
+        for _ in 0..<5 {
+            if let selected = visible(file, timeout: 3) {
+                selected.tap()
+                return
+            }
+            if let folder = visible(folders, timeout: 2) {
+                folder.tap()
+            } else if let location = visible(locations, timeout: 2) {
+                location.tap()
+            } else if browse.exists && browse.isHittable {
+                browse.tap()
+            }
         }
-        folder.tap()
-        guard let selected = visible(file) else {
-            XCTFail("Files did not show the encrypted fixture. " + app.debugDescription)
-            return
-        }
-        selected.tap()
+        XCTFail("Files did not show the encrypted fixture. " + app.debugDescription)
     }
 
     private func visible(_ query: XCUIElementQuery, timeout: TimeInterval = 8) -> XCUIElement? {
