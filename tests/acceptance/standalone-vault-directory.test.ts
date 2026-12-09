@@ -156,8 +156,11 @@ test("standalone directory reconciliation activates scoped users and revokes acc
   await admin.call(shared + "/members", 200, "PUT", { subject, role: "editor" });
   await admin.call(org + "/policy", 200, "PUT", { vault: shared.split("/").at(-1), group, limit: "viewer" });
   await member.call(shared + "/items", 200);
+  const rotationRequired = async () => (await admin.call<{ rotationRequired: boolean }>(shared, 200)).rotationRequired;
+  assert.equal(await rotationRequired(), false);
   await sync(update(2, true, [groupTwo]));
   await member.call(shared, 403);
+  assert.equal(await rotationRequired(), true);
   await member.call("/v1/session", 200);
   await sync(update(3, false, [groupTwo]), 400);
   const suspended = update(3, false, []);

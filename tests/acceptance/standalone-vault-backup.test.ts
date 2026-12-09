@@ -309,8 +309,12 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const { id: newDevice } = await fresh.json() as { id: string };
   assert.notEqual(newDevice, oldDevice.id);
 
-  const shared = await (await client.get("/v1/shared-vaults/" + sharedId)).json() as { key: VaultKey; role: string };
+  const shared = await (await client.get("/v1/shared-vaults/" + sharedId)).json() as {
+    key: VaultKey; role: string; keyGeneration: number; rotationRequired: boolean;
+  };
   assert.equal(shared.role, "owner");
+  assert.ok(shared.keyGeneration > 1);
+  assert.equal(shared.rotationRequired, true);
   const reopenedShare = await cryptoClient.unlockKey(sharedId, shared.key, sharedCode);
   const sharedRows = await (await client.get("/v1/shared-vaults/" + sharedId + "/items")).json() as Revision[];
   assert.equal(await cryptoClient.openPassword(reopenedShare, sharedId, sharedItem, sharedRows[0]!), contents.password);
@@ -344,6 +348,7 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
     legacy.exec("DROP TABLE vault_family_members; DROP TABLE vault_family_audit;");
     legacy.exec("DROP TABLE vault_directory_users; DROP TABLE vault_directory_audit;");
     legacy.exec("DROP TABLE vault_report_events;");
+    legacy.exec("DROP TRIGGER shared_vault_member_removed; DROP TABLE shared_vault_key_state;");
     legacy.exec("DROP TABLE vault_family_benefits; DROP TABLE vault_family_benefit_audit; DROP TABLE vault_browser_handoff_audit; DROP TABLE vault_partner_approvals; DROP TABLE vault_partner_audit; DROP TABLE vault_wallet_passkeys;");
   } finally {
     legacy.close();

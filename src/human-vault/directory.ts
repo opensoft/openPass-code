@@ -134,8 +134,9 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
     db.prepare(`
       DELETE FROM vault_organization_members WHERE issuer = ? AND tenant = ? AND organization = ? AND subject = ?
       AND group_id IN (SELECT value FROM json_each(?))
-    `).run(issuer, tenant, scope.organization, subject, managed);
-    const insert = db.prepare("INSERT INTO vault_organization_members VALUES (?, ?, ?, ?, ?)");
+      AND group_id NOT IN (SELECT value FROM json_each(?))
+    `).run(issuer, tenant, scope.organization, subject, managed, JSON.stringify(groups));
+    const insert = db.prepare("INSERT OR IGNORE INTO vault_organization_members VALUES (?, ?, ?, ?, ?)");
     for (const group of groups) insert.run(issuer, tenant, scope.organization, group, subject);
   }
 

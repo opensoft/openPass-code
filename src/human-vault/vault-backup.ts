@@ -12,6 +12,7 @@ import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
 import { organizationTables } from "./organizations.ts";
 import { familyTables } from "./families.ts";
+import { initializeSharedVaultKeyState, sharedVaultKeyTables } from "./shared-vaults.ts";
 
 const dbSidecars = ["-wal", "-shm", "-journal"];
 const standaloneTables = [
@@ -25,7 +26,8 @@ function checkStandalone(db: DatabaseSync) {
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables, browserHandoffTables, partnerTables, walletPasskeyTables].map(feature => {
+  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
+    browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);
@@ -138,7 +140,14 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ) STRICT;
     `);
     const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
+    initializeSharedVaultKeyState(db);
     const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
+    // A snapshot may contain a key that was distributed or retired after it was taken.
+    db.prepare(`
+      INSERT INTO shared_vault_key_state (vault, generation, rotation_required)
+      SELECT id, ?, 1 FROM shared_vaults WHERE true
+      ON CONFLICT (vault) DO UPDATE SET generation = excluded.generation, rotation_required = 1
+    `).run(randomInt(2 ** 47, 2 ** 48));
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
     const walletPasskeyLinks = hasTable.get("vault_wallet_passkeys")
       ? db.prepare("DELETE FROM vault_wallet_passkeys WHERE sealed IS NOT NULL").run().changes : 0;

@@ -30,7 +30,7 @@ import { recoveryScope } from "./recovery-scope.ts";
 import type { VaultAccount } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
-import { isMemberRole } from "./shared-vaults.ts";
+import { isMemberRole, maxSharedItems } from "./shared-vaults.ts";
 import type { MemberRole } from "./shared-vaults.ts";
 import { itemLinkDurations, maxItemLinkCiphertext } from "./item-links.ts";
 
@@ -961,7 +961,7 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method === "GET" && path === "/v1/shared-vaults") {
       return sendJson(response, 200, db.shared.list(actor));
     }
-    const match = /^\/v1\/shared-vaults\/([^/]+)(?:\/(members|items)(?:\/([^/]+))?)?$/.exec(path);
+    const match = /^\/v1\/shared-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
     audit.sharedVault = vault;
@@ -1002,13 +1002,35 @@ export function createVaultServer(options: VaultServerOptions) {
         audit.action = "write_shared_item";
         const item = uuid(match[3]);
         audit.item = item;
-        const { expectedVersion, envelope: ciphertext } = await readWrite(request, access, ["expectedVersion", "envelope"], 49_152);
+        const { expectedVersion, envelope: ciphertext, keyGeneration: generation } =
+          await readWrite(request, access, ["expectedVersion", "envelope"], 49_152, ["keyGeneration"]);
         if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) ||
             expectedVersion < 0 || expectedVersion >= maxItemVersion) throw new Problem(400);
         const { sealed, attachment } = itemContent(ciphertext);
         if (!sealed || attachment) throw new Problem(400);
-        const version = db.shared.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit));
+        const version = db.shared.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit),
+          generation === undefined ? 1 : keyGeneration(generation));
         return sendJson(response, 201, { version });
+      }
+      case "PUT rotation": {
+        audit.action = "rotate_shared_vault_key";
+        if (db.shared.open(actor, vault).role !== "owner") throw new Problem(403);
+        const { expectedKeyGeneration, salt, wrapped, items } = await readWrite(request, access,
+          ["expectedKeyGeneration", "salt", "wrapped", "items"], maxSharedItems * 49_152 + 1024);
+        if (!Array.isArray(items) || items.length > maxSharedItems) throw new Problem(400);
+        const replacements = items.map(value => {
+          if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
+          const { id, version, envelope: ciphertext } = value as Record<string, unknown>;
+          if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > maxItemVersion) {
+            throw new Problem(400);
+          }
+          const { sealed, attachment } = itemContent(ciphertext);
+          if (!sealed || attachment) throw new Problem(400);
+          return { id: uuid(id), version, envelope: sealed };
+        });
+        const generation = db.shared.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
+          { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, replacements, sharedEvent(audit));
+        return sendJson(response, 200, { keyGeneration: generation });
       }
       default:
         throw new Problem(400);
