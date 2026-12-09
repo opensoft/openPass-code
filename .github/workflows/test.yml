@@ -192,3 +192,9 @@ jobs:
           uname -m
           sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
           node --test tests/macos/desktop/vault.test.mjs
+
+  android-password-provider:
+    uses: ./.github/workflows/android-autofill.yml
+
+  iphone-password-provider:
+    uses: ./.github/workflows/ios-autofill.yml

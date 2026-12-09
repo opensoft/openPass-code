@@ -1,12 +1,7 @@
 name: iPhone Password AutoFill
 
 on:
-  pull_request:
-  push:
-    paths:
-      - clients/ios/**
-      - src/human-vault/web/crypto.mjs
-      - .github/workflows/ios-autofill.yml
+  workflow_call:
 
 permissions:
   contents: read
