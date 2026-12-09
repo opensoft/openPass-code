@@ -219,6 +219,83 @@ async function qualifyOffline(passphrase, originalTitle, password) {
   return { title: newTitle, password: nextPassword };
 }
 
+async function selectOnlineLogin(title) {
+  const selector = await waitFor("online login " + title, () => evaluate(
+    "return [...document.querySelectorAll('#items button')].findIndex(button => button.textContent.trim() === arguments[0]) + 1;",
+    title,
+  ));
+  await click("#items li:nth-child(" + selector + ") button");
+  await uiText("#item-title", title);
+}
+
+async function verifyOnlinePassword(title, password) {
+  await selectOnlineLogin(title);
+  await click("#show");
+  await waitFor("exact online password", () => evaluate(
+    "return [...document.querySelectorAll('#protected-fields dd')].some(field => field.textContent === arguments[0]);",
+    password,
+  ));
+}
+
+async function qualifyOfflineConflict(passphrase, saved) {
+  const separateTitle = "Recovered Safari offline draft";
+  const remoteTitle = "Safari login edited in another tab";
+  const draftPassword = randomBytes(24).toString("base64url");
+  const offlineTab = await wd("GET", "/window");
+  await click('a[href="/offline/"]');
+  await uiText("#unlock", "Unlock offline vault");
+  await offlineUnlock(passphrase);
+  vaultLink.setConnected(false);
+  try {
+    assert.equal(await browserCanReachVault(), false);
+    await click("#items button");
+    await click("#show-protected");
+    await waitFor("saved password for conflict fixture", () => evaluate(
+      "return document.querySelector('#password')?.value === arguments[0];", saved.password,
+    ));
+    await type("#title", separateTitle);
+    await type("#password", draftPassword);
+    await click("#save-local");
+    await uiText("#drafts button", separateTitle + " · Pending sync");
+  } finally {
+    vaultLink.setConnected(true);
+  }
+
+  const { handle } = await wd("POST", "/window/new", { type: "tab" });
+  await wd("POST", "/window", { handle });
+  await wd("POST", "/url", { url: origin });
+  await unlock(passphrase);
+  await selectOnlineLogin(saved.title);
+  await click("#edit");
+  await type("#title", remoteTitle);
+  await click("#item-form button[type=submit]");
+  await uiText("#item-title", remoteTitle);
+  await wd("POST", "/window", { handle: offlineTab });
+
+  if (await visible("#offline-unlock")) await offlineUnlock(passphrase);
+  await click("#sync");
+  await uiText("#status", "Sync finished. Review the preserved conflicts under Local edits.");
+  await uiText("#drafts button", separateTitle + " · Conflict");
+  await click("#drafts button");
+  await click("#show-protected");
+  await waitFor("preserved offline password", () => evaluate(
+    "return document.querySelector('#password')?.value === arguments[0];", draftPassword,
+  ));
+  await click("#recover");
+  await uiText("#drafts button", separateTitle + " · Pending sync");
+  await click("#sync");
+  await uiText("#status", "Synced with the online vault.");
+  await click('a[href="/"]');
+  await unlock(passphrase);
+  await verifyOnlinePassword(remoteTitle, saved.password);
+  await verifyOnlinePassword(separateTitle, draftPassword);
+  await wd("POST", "/window", { handle });
+  await wd("DELETE", "/window");
+  await wd("POST", "/window", { handle: offlineTab });
+  console.log("PASS stale offline edit preserved as a conflict and both exact passwords survived separate-item recovery");
+  return { title: separateTitle, password: draftPassword };
+}
+
 try {
   assert.ok(tls.cert.length > 0);
   issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -270,7 +347,8 @@ try {
   await waitFor("saved login after unlock", () => visible("#items button"));
   console.log("PASS lock hid the login and unlock restored access");
 
-  const updated = await qualifyOffline(passphrase, title, password);
+  const synced = await qualifyOffline(passphrase, title, password);
+  const updated = await qualifyOfflineConflict(passphrase, synced);
 
   await click("#kit-settings > summary");
   await type("#kit-passphrase", passphrase);
@@ -297,8 +375,7 @@ try {
   await click("#unlock");
   await uiText("#status", "Could not unlock the vault. Check your vault passphrase and try again.");
   await unlock(replacement);
-  await click("#items button");
-  await uiText("#item-title", updated.title);
+  await selectOnlineLogin(updated.title);
   await click("#show");
   await waitFor("exact recovered password", () => evaluate(
     "return [...document.querySelectorAll('#protected-fields dd')].some(field => field.textContent === arguments[0]);",
