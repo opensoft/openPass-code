@@ -52,6 +52,18 @@ jobs:
       - name: Check the standalone vault and wallet preview in installed Safari
         timeout-minutes: 3
         run: node tests/browser/standalone-safari.mjs
+      - name: Check pinned standalone Safari network-resume and revocation
+        timeout-minutes: 3
+        env:
+          OPENPASS_TEST_SAFARI_STANDALONE_ONLY: "1"
+        run: |
+          baseline="$RUNNER_TEMP/openpass-standalone-safari"
+          mkdir "$baseline"
+          git archive 97eccd68fc7bf282ec02c35db8afe734e3bef6db src tests/fixtures package.json | tar -x -C "$baseline"
+          mkdir "$baseline/tests/browser"
+          cp tests/browser/standalone-safari.mjs "$baseline/tests/browser/"
+          ln -s "$GITHUB_WORKSPACE/node_modules" "$baseline/node_modules"
+          node "$baseline/tests/browser/standalone-safari.mjs"
       - name: Check VoiceOver access and standalone Safari announcements
         if: ${{ !cancelled() && steps.safari-driver.outcome == 'success' }}
         timeout-minutes: 4

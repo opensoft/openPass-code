@@ -23,8 +23,10 @@ const origin = "https://127.0.0.1:" + vaultPort;
 const driverUrl = "http://127.0.0.1:" + driverPort;
 const elementKey = "element-6066-11e4-a52e-4f735466cecf";
 let session, issuer, vault, driver, vaultLink;
+let offlineWrites = 0;
 
 const runSystem = promisify(execFile);
+const standaloneOnly = process.env.OPENPASS_TEST_SAFARI_STANDALONE_ONLY === "1";
 const voiceOverEnabled = process.env.OPENPASS_TEST_SAFARI_VOICEOVER === "1";
 let startedVoiceOver = false, signInObserved = false;
 
@@ -288,6 +290,29 @@ function browserCanReachVault() {
   ].join("\n") });
 }
 
+async function storedDraftIsSealed(title, password, suspended = false) {
+  return wd("POST", "/execute/async", { args: [title, password, suspended], script: [
+    "const [title, password, suspended, done] = arguments;",
+    "import('/assets/offline-cache.mjs').then(async ({readOffline}) => {",
+    "  const cached = await readOffline(), serialized = JSON.stringify(cached);",
+    "  done(cached?.drafts.length === 1 && !serialized.includes(title) && !serialized.includes(password) &&",
+    "    (!suspended || cached.checkedAt === null));",
+    "}).catch(() => done(false));",
+  ].join("\n") });
+}
+
+async function dispatchReconnect() {
+  assert.equal(await browserCanReachVault(), true);
+  // The loopback transport can recover while macOS itself stays online.
+  await evaluate('window.dispatchEvent(new Event("online"));');
+  assert.equal(await visible("#unlocked"), false);
+  assert.equal(await visible("#password"), false);
+  await waitFor("offline access rechecked", () => visible("#passphrase"));
+  await waitFor("focus restored to the passphrase", () => evaluate(
+    'return document.activeElement?.id === "passphrase";',
+  ));
+}
+
 async function qualifyOffline(passphrase, originalTitle, password) {
   await click('a[href="/offline/"]');
   await uiText("#unlock", "Enable offline access");
@@ -313,14 +338,8 @@ async function qualifyOffline(passphrase, originalTitle, password) {
     await type("#password", nextPassword);
     await click("#save-local");
     await uiText("#drafts button", newTitle + " · Pending sync");
-    const sealed = await wd("POST", "/execute/async", { args: [newTitle, nextPassword], script: [
-      "const done = arguments[arguments.length - 1], markers = [...arguments].slice(0, -1);",
-      "import('/assets/offline-cache.mjs').then(async ({readOffline}) => {",
-      "  const state = await readOffline(), serialized = JSON.stringify(state);",
-      "  done(state?.drafts.length === 1 && markers.every(marker => !serialized.includes(marker)));",
-      "}).catch(() => done(false));",
-    ].join("\n") });
-    assert.ok(sealed, "Safari must hold the pending edit without plaintext title or password");
+    assert.ok(await storedDraftIsSealed(newTitle, nextPassword),
+      "Safari must hold the pending edit without plaintext title or password");
     await click("#lock");
     assert.equal(await visible("#password"), false);
     await offlineUnlock(passphrase);
@@ -333,14 +352,22 @@ async function qualifyOffline(passphrase, originalTitle, password) {
     vaultLink.setConnected(true);
   }
 
-  assert.equal(await browserCanReachVault(), true);
+  const beforeResume = offlineWrites;
+  await dispatchReconnect();
+  await uiText("#unlock", "Unlock offline vault");
+  assert.ok(await storedDraftIsSealed(newTitle, nextPassword));
+  assert.equal(offlineWrites, beforeResume, "Reconnecting must not submit a queued write");
+  await offlineUnlock(passphrase);
+  await uiText("#drafts button", newTitle + " · Pending sync");
+  assert.equal(offlineWrites, beforeResume, "Unlocking must not submit a queued write");
   await click("#sync");
   await uiText("#status", "Synced with the online vault.");
+  assert.equal(offlineWrites, beforeResume + 1);
   assert.equal(await visible("#drafts button"), false);
   await click('a[href="/"]');
   await unlock(passphrase);
   await verifyOnlinePassword(newTitle, nextPassword);
-  console.log("PASS reconnect synced the queued edit and restored the updated password online");
+  console.log("PASS Safari online event locked, preserved the queued edit, and required unlock and explicit sync");
   return { title: newTitle, password: nextPassword };
 }
 
@@ -452,6 +479,82 @@ async function qualifyWallet(password) {
 }
 
 
+async function revokeOfflineEnrollment(cookie) {
+  const target = "https://127.0.0.1:" + vault.address().port;
+  const loopback = trustedLoopbackFetch(tls.cert, [target]);
+  const headers = { host: new URL(origin).host, cookie };
+  async function request(path, options = {}) {
+    const response = await loopback(target + path, {
+      ...options, headers: { ...headers, ...options.headers }, signal: AbortSignal.timeout(5000),
+    });
+    assert.ok(response.ok, "The disposable owner could not call " + path);
+    return response.json();
+  }
+  const { csrf } = await request("/v1/session");
+  const { id } = await request("/v1/vault");
+  const scope = { "x-openpass-vault": id };
+  const devices = await request("/v1/offline-devices", { headers: scope });
+  assert.equal(devices.length, 1, "The fixture must identify exactly one disposable enrollment");
+  await request("/v1/offline-devices/remove", {
+    method: "POST",
+    headers: { ...scope, origin, "x-csrf-token": csrf, "content-type": "application/json" },
+    body: JSON.stringify({ device: devices[0].id }),
+  });
+}
+
+async function qualifyRevokedResume(passphrase, saved) {
+  const draft = "Revoked Safari offline draft";
+  const password = randomBytes(24).toString("base64url");
+  await click('a[href="/offline/"]');
+  await uiText("#unlock", "Unlock offline vault");
+  await offlineUnlock(passphrase);
+  const cookies = await wd("GET", "/cookie");
+  const sessionCookie = cookies.find(cookie => cookie.name === "__Host-openpass-vault");
+  assert.ok(sessionCookie?.value, "The authenticated fixture browser needs its session cookie");
+  const index = await waitFor("offline item for the revocation exercise", () => evaluate(
+    "return [...document.querySelectorAll('#items button')].findIndex(button => button.textContent.trim() === arguments[0]) + 1;",
+    saved.title,
+  ));
+  vaultLink.setConnected(false);
+  try {
+    assert.equal(await browserCanReachVault(), false);
+    await click("#items li:nth-child(" + index + ") button");
+    await click("#show-protected");
+    await waitFor("offline read before revocation", () => evaluate(
+      "return document.querySelector('#password')?.value === arguments[0];", saved.password,
+    ));
+    await type("#title", draft);
+    await type("#password", password);
+    await click("#save-local");
+    await uiText("#drafts button", draft + " · Pending sync");
+    await revokeOfflineEnrollment(sessionCookie.name + "=" + sessionCookie.value);
+  } finally {
+    vaultLink.setConnected(true);
+  }
+  const beforeReconnect = offlineWrites;
+  await dispatchReconnect();
+  await uiText("#status", "This browser was removed from trusted offline access. Enroll it again to use its encrypted local edits.");
+  await uiText("#unlock", "Enroll this browser again");
+  assert.ok(await storedDraftIsSealed(draft, password, true), "Revocation suspends access and preserves the encrypted draft");
+  assert.equal(offlineWrites, beforeReconnect, "The revoked profile must not submit the edit");
+
+  vaultLink.setConnected(false);
+  try {
+    await wd("POST", "/refresh", {});
+    await uiText("#status", "Connect and sign in to enable or renew offline access.");
+    assert.equal(await visible("#offline-unlock"), false);
+    assert.equal(await visible("#password"), false);
+    assert.ok(await storedDraftIsSealed(draft, password, true));
+  } finally {
+    vaultLink.setConnected(true);
+  }
+  await click('a[href="/"]');
+  await unlock(passphrase);
+  await verifyOnlinePassword(saved.title, saved.password);
+  assert.equal(offlineWrites, beforeReconnect);
+  console.log("PASS Safari online event observed revocation, suspended offline unlock, and preserved the pending edit without a write");
+}
+
 async function qualifyOfflineConflict(passphrase, saved) {
   const separateTitle = "Recovered Safari offline draft";
   const remoteTitle = "Safari login edited in another tab";
@@ -519,13 +622,16 @@ async function qualifyOfflineConflict(passphrase, saved) {
 
 try {
   assert.ok(tls.cert.length > 0);
-  startWalletFixture();
+  if (!standaloneOnly) startWalletFixture();
   issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
   vault = createVaultServer({
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
     accounts: [{ subject: keys.ids.operatorSubject, tenant: "macos-safari" }],
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-    ...(voiceOverEnabled ? {} : { walletLookup: walletLookup() }),
+    ...(!voiceOverEnabled && !standaloneOnly && { walletLookup: walletLookup() }),
+  });
+  vault.prependListener("request", request => {
+    if (request.method === "PUT" && request.headers["x-openpass-write"] === "offline") offlineWrites++;
   });
   vault.listen(0, "127.0.0.1");
   await once(vault, "listening");
@@ -563,7 +669,7 @@ try {
   await type("#search", "safari fixture");
   await uiText("#empty-results", "1 matching item.");
   console.log("PASS signed in, created the standalone vault, and saved and searched a login");
-  if (!voiceOverEnabled) await qualifyWallet(password);
+  if (!voiceOverEnabled && !standaloneOnly) await qualifyWallet(password);
 
   await hearStatus("vault locked", () => click("#lock"));
   await uiText("#status", "Vault locked.");
@@ -575,6 +681,7 @@ try {
   if (!voiceOverEnabled) {
     const synced = await qualifyOffline(passphrase, title, password);
     updated = await qualifyOfflineConflict(passphrase, synced);
+    if (standaloneOnly) await qualifyRevokedResume(passphrase, updated);
   }
 
   await click("#kit-settings > summary");
