@@ -678,7 +678,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(unapproved);
 
       await site.reload();
+      if (braveExecutable && diagnostic.keyboard) {
+        await worker.evaluate(() => { globalThis.fixtureDropNextOffer = true; });
+      }
       await captureLogin(firstPassword);
+      if (braveExecutable && diagnostic.keyboard) {
+        assert.equal(await worker.evaluate(() => globalThis.fixtureDropNextOffer), false);
+        diagnostic.log("The native capture recovered after the first password edit signal was dropped.");
+      }
       await site.reload();
       await assertUnfilled();
       const saved = await chooseFromToolbar();
@@ -922,6 +929,20 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     }
     const extension = join(directory, "extension");
     await cp(new URL("../../extensions/chromium/", import.meta.url), extension, { recursive: true });
+    if (braveExecutable && capture && keyboard) {
+      const fixtureWorker = join(extension, "vault-popup-worker.mjs");
+      const source = await readFile(fixtureWorker, "utf8");
+      const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender))';
+      assert.ok(source.includes(dispatch), "The fixture must intercept the actual capture signal handler");
+      const drop = [
+        '    if (type === "login-edited" && globalThis.fixtureDropNextOffer) {',
+        "      globalThis.fixtureDropNextOffer = false;",
+        "      reply(false);",
+        "      return true;",
+        "    }",
+      ].join("\n");
+      await writeFile(fixtureWorker, source.replace(dispatch, drop + "\n" + dispatch));
+    }
     const manifestPath = join(extension, "manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     assert.equal(manifest.host_permissions, undefined);
