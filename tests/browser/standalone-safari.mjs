@@ -70,9 +70,22 @@ const missingVoiceOver = [];
 const watchVoiceOver = [
   "on run argv",
   "  set wantedPhrase to item 1 of argv",
-  "  with timeout of 3 seconds",
-  '    tell application "VoiceOver" to set initialPhrase to content of last phrase',
-  "  end timeout",
+  "  set baselineRead to false",
+  "  set baselineError to 0",
+  "  repeat 4 times",
+  "    try",
+  "      with timeout of 3 seconds",
+  '        tell application "VoiceOver" to set initialPhrase to content of last phrase',
+  "      end timeout",
+  "      set baselineRead to true",
+  "      exit repeat",
+  "    on error number errorNumber",
+  "      set baselineError to errorNumber",
+  "      if errorNumber is not -1712 then exit repeat",
+  "    end try",
+  "    delay 0.2",
+  "  end repeat",
+  '  if not baselineRead then return "baseline error " & baselineError',
   '  log "OPENPASS_VOICEOVER_READY"',
   "  set deadline to (current date) + 14",
   "  repeat while (current date) < deadline",
@@ -93,18 +106,26 @@ const watchVoiceOver = [
 async function hearStatus(marker, action) {
   if (!voiceOverEnabled) return action();
   const probe = spawn("/usr/bin/osascript", ["-e", watchVoiceOver, marker], {
-    stdio: ["ignore", "pipe", "pipe"], signal: AbortSignal.timeout(22_000),
+    stdio: ["ignore", "pipe", "pipe"], signal: AbortSignal.timeout(38_000),
   });
   let ready = false;
   let outcome = "";
   const errors = createInterface({ input: probe.stderr });
-  errors.on("line", line => { if (line.includes("OPENPASS_VOICEOVER_READY")) ready = true; });
+  let errorCode;
+  errors.on("line", line => {
+    if (line.includes("OPENPASS_VOICEOVER_READY")) ready = true;
+    errorCode = line.match(/\((-?\d+)\)\s*$/)?.[1] ?? errorCode;
+  });
   probe.stdout.setEncoding("utf8");
   probe.stdout.on("data", value => { outcome += value; });
   const finished = once(probe, "close").then(([code]) => code === 0, () => false);
   try {
-    await waitFor("the VoiceOver sampler", () => ready || probe.exitCode !== null, 9000);
-    assert.ok(ready, "The VoiceOver sampler could not read baseline speech");
+    await waitFor("the VoiceOver sampler", () => ready || probe.exitCode !== null, 18_000);
+    if (!ready) {
+      await finished;
+      const baseline = outcome.match(/^baseline error (-?\d+)\s*$/)?.[1] ?? errorCode;
+      assert.fail("The VoiceOver sampler could not read baseline speech" + (baseline ? " (AppleScript " + baseline + ")" : ""));
+    }
     await action();
     assert.ok(await finished, "The VoiceOver sampler did not finish");
     if (outcome.trim() === "heard") {
