@@ -4,6 +4,7 @@ import os
 import re
 import ssl
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -43,14 +44,18 @@ def get_json(opener, url, token, body=None, proof=None):
         headers["Content-Type"] = "application/json"
     if proof is not None:
         headers["X-OpenPass-Wallet-Proof"] = proof
-    with opener.open(urllib.request.Request(url, payload, headers), timeout=8) as response:
-        data = response.read(16385)
-        if response.status != 200 or len(data) > 16384:
-            raise ValueError("Unexpected pilot response")
-        result = json.loads(data)
-        if not isinstance(result, dict):
-            raise ValueError("Expected an object")
-        return result
+    try:
+        with opener.open(urllib.request.Request(url, payload, headers), timeout=8) as response:
+            data = response.read(16385)
+            if response.status != 200 or len(data) > 16384:
+                raise ValueError("Unexpected pilot response")
+            result = json.loads(data)
+            if not isinstance(result, dict):
+                raise ValueError("Expected an object")
+            return result
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
 
 
 def oidc(audience):
