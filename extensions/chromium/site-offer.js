@@ -1,4 +1,5 @@
 (() => {
+  const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   if (window !== window.top || globalThis.openPassOfferInstalled) return;
   globalThis.openPassOfferInstalled = true;
   let hint;
@@ -47,7 +48,7 @@
   const size = new ResizeObserver(showPicker);
   button.addEventListener("click", event => {
     if (!event.isTrusted) return;
-    void chrome.runtime.sendMessage({ type: "choose-login-inline" }).then(opened => {
+    void extensionApi.runtime.sendMessage({ type: "choose-login-inline" }).then(opened => {
       if (opened !== true) showHint("Open the openPass toolbar popup and choose a saved login there.");
     }, () => {});
   });
@@ -59,7 +60,7 @@
     if (!port) {
       clearTimeout(reconnect);
       try {
-        port = chrome.runtime.connect({ name: "openpass-picker" });
+        port = extensionApi.runtime.connect({ name: "openpass-picker" });
       } catch {
         return;
       }
@@ -134,7 +135,7 @@
     if (!pageActive) return;
     nextSignal = Date.now() + 1000;
     const generation = signalGeneration;
-    void chrome.runtime.sendMessage({ type: "login-edited" }).then(result => {
+    void extensionApi.runtime.sendMessage({ type: "login-edited" }).then(result => {
       if (result === true && pageActive && generation === signalGeneration) {
         clearSignalTimer();
         showHint();
@@ -157,7 +158,7 @@
     else if (signalTimer === undefined) signalTimer = setTimeout(signalEdit, delay);
   }, { capture: true });
 
-  chrome.runtime.onMessage.addListener(message => {
+  extensionApi.runtime.onMessage.addListener(message => {
     if (message?.type === "hide-login-offer") {
       signalGeneration++;
       clearSignalTimer();

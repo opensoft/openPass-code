@@ -214,6 +214,9 @@ jobs:
           OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
         run: node --test tests/windows/desktop/vault.test.mjs
 
+      - name: Test the Firefox extension's native toolbar with the standalone vault
+        run: node tests/windows/desktop/firefox-extension.mjs
+
   macos-desktop:
     name: openPass macOS desktop
     runs-on: macos-15

@@ -1,5 +1,6 @@
+const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
 const $ = id => document.getElementById(id);
-const port = chrome.runtime.connect({ name: "openpass-popup" });
+const port = extensionApi.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();
 let windowId;
 let view;
@@ -42,6 +43,7 @@ function render(next) {
   $("start").textContent = next.state === "signedOut" ? "Sign in" : "Unlock";
   $("lock").hidden = next.state !== "unlocked";
   $("site").hidden = !next.origin;
+  $("manual").hidden = !next.formTools;
   $("site-tools").hidden = !next.origin;
   $("origin").textContent = next.origin ?? "";
   $("approval").setAttribute("aria-checked", String(Boolean(next.approved)));
@@ -169,7 +171,7 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    windowId ??= (await chrome.windows.getCurrent()).id;
+    windowId ??= (await extensionApi.windows.getCurrent()).id;
     const next = await call("view");
     render(next);
     const openOnFirstView = firstView && next.canFill;
@@ -238,13 +240,13 @@ act("approval", async () => {
   }
 
   const id = crypto.randomUUID();
-  const started = chrome.runtime.sendMessage({ type: "begin-site-approval", origin, id, windowId });
-  // Request access in the click handler. The worker completes approval even if Chrome closes this popup.
-  const permission = chrome.permissions.request({ origins: [pattern] });
+  const started = extensionApi.runtime.sendMessage({ type: "begin-site-approval", origin, id, windowId });
+  // Request access in the click handler. The worker completes approval even if the browser closes this popup.
+  const permission = extensionApi.permissions.request({ origins: [pattern] });
   const [result, granted] = await Promise.all([started, permission.catch(() => false)]);
   if (!granted) {
-    await chrome.runtime.sendMessage({ type: "cancel-site-approval", id });
-    $("feedback").textContent = "Chrome site access was not granted.";
+    await extensionApi.runtime.sendMessage({ type: "cancel-site-approval", id });
+    $("feedback").textContent = "Browser site access was not granted.";
     return;
   }
   if (!result || result.error) throw new Error(result?.error ?? "Could not enable save prompts for this site.");
