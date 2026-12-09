@@ -112,6 +112,23 @@ class NativePopup {
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
   }
 
+  async press(key, windowsVirtualKeyCode) {
+    const text = key === "Enter" ? "\r" : "";
+    const event = { key, code: key, windowsVirtualKeyCode };
+    await this.send("Input.dispatchKeyEvent", {
+      ...event, type: text ? "keyDown" : "rawKeyDown", text, unmodifiedText: text,
+    });
+    await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+
+  async tabTo(selector) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return;
+      await this.press("Tab", 9);
+    }
+    assert.fail("Keyboard focus did not reach " + selector);
+  }
+
   close() {
     return this.devtools.send("Target.closeTarget", { targetId: this.targetId });
   }
@@ -274,14 +291,21 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function openCaptureReview(password, action) {
+    await inline.waitFor();
     await prepareCapture(password);
     const popup = await openToolbar();
     const reviewVisible = () => popup.evaluate(() => !document.querySelector("#review").hidden);
     await waitFor(reviewVisible, Boolean, "Brave did not offer to review the edited login");
-    await popup.click("#review");
+    await popup.tabTo("#review");
+    await popup.press("Enter", 13);
     await waitFor(() => popup.evaluate(expected => !document.querySelector("#confirmation").hidden &&
       document.querySelector("#save").textContent === expected, action), Boolean,
-    "Brave did not show the expected confirmation");
+    "Brave did not show the expected confirmation").catch(async error => {
+      const state = await popup.state().catch(() => null);
+      diagnostic.log(JSON.stringify({ approved: state?.approved, vaultState: state?.vaultState,
+        feedback: state?.feedback, expectedAction: action, attemptedWrites: writes }));
+      throw error;
+    });
     const review = await popup.evaluate(secret => ({
       account: document.querySelector("#account").textContent,
       origin: document.querySelector("#review-origin").textContent,
@@ -294,9 +318,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function confirmCapture(popup, previousVersion) {
+    await popup.tabTo("#save");
     const pending = vaultPage.waitForResponse(response => isItemWrite(response.request()));
     allowConfirmedWrite = true;
-    const [response] = await Promise.all([pending, popup.click("#save")]);
+    const [response] = await Promise.all([pending, popup.press("Enter", 13)]);
     assert.equal(response.status(), 201, "The confirmed Brave write must succeed");
     assert.equal(response.request().postDataJSON().expectedVersion, previousVersion);
     assert.equal((await response.json()).version, previousVersion + 1);
