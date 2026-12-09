@@ -83,7 +83,7 @@ async function launchSafari() {
     browserName: "safari", acceptInsecureCerts: true,
   } } });
   session = result.sessionId;
-  assert.equal(result.capabilities.browserName, "safari");
+  assert.equal(result.capabilities.browserName.toLowerCase(), "safari");
   console.log("Safari " + result.capabilities.browserVersion);
 }
 
