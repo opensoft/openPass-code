@@ -13,8 +13,22 @@ MARKERS = {
     "choose a saved login": "popup-choose",
     "fill selected login": "popup-confirm-fill",
     "login filled": "popup-filled",
+    "save or update login": "popup-review-login",
+    "save login": "popup-confirm-save",
+    "update login": "popup-confirm-update",
+    "login saved": "popup-login-saved",
+    "login updated": "popup-login-updated",
 }
-PROTECTED_VALUES = ("nvdafixtureprotectedpassword", "nvdafixturevaultpassphrase")
+PERMISSION_BUTTONS = {
+    "allow": "edge-permission-allow",
+    "allow access": "edge-permission-allow",
+    "allow extension": "edge-permission-allow",
+    "cancel": "edge-permission-deny",
+    "don't allow": "edge-permission-deny",
+    "deny": "edge-permission-deny",
+    "block": "edge-permission-deny",
+}
+PROTECTED_VALUES = ("nvdafixtureoriginalpassword", "nvdafixtureprotectedpassword", "nvdafixturevaultpassphrase")
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -32,9 +46,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         focus = api.getFocusObject()
         if getattr(getattr(focus, "appModule", None), "appName", None) != "msedge":
             return
-        text = " ".join(" ".join(part.casefold().split())
+        text = " ".join(" ".join(part.casefold().replace("’", "'").split())
                         for part in speechSequence if isinstance(part, str))
         labels = {label for phrase, label in MARKERS.items() if phrase in text}
+        if "popup-review-login" in labels:
+            labels.discard("popup-confirm-update")
+        button = (focus.name or "").casefold().replace("’", "'")
+        if button in PERMISSION_BUTTONS and re.search(r"(?<!\w)" + re.escape(button) + r"(?!\w)", text):
+            labels.add(PERMISSION_BUTTONS[button])
         compact = re.sub(r"[^a-z0-9]", "", text)
         if any(value in compact for value in PROTECTED_VALUES):
             labels.add("protected-value")

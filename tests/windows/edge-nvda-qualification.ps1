@@ -42,7 +42,7 @@ try {
         throw 'The NVDA marker probe failed to initialize.'
     }
     Write-Output 'Signed portable NVDA 2026.3.2 is running with the marker probe.'
-    node --test --test-name-pattern 'Edge native popup announces keyboard approval and autofill with NVDA' tests/browser/standalone-native-autofill.mjs
+    node --test --test-name-pattern 'Edge NVDA' tests/browser/standalone-native-autofill.mjs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 } finally {
     $process = Get-Process -Id $nvda.Id -ErrorAction SilentlyContinue

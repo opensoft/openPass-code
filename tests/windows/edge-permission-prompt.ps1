@@ -5,7 +5,13 @@ param(
 
     [Parameter(Mandatory = $true)]
     [ValidateSet('Allow', 'Deny')]
-    [string]$Decision
+    [string]$Decision,
+
+    [ValidateSet('edge-permission-allow', 'edge-permission-deny')]
+    [string]$SpeechMarker,
+
+    [ValidateRange(0, 2147483647)]
+    [int]$PreviousMarkerCount
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +66,19 @@ do {
     try {
         $choice = Find-PermissionButton
         if ($null -ne $choice) {
+            if ($SpeechMarker) {
+                $choice.SetFocus()
+                $speechDeadline = [DateTime]::UtcNow.AddSeconds(8)
+                do {
+                    $markers = Get-Content -LiteralPath $env:OPENPASS_EDGE_NVDA_RECEIPT
+                    if (@($markers | Where-Object { $_ -ceq $SpeechMarker }).Count -gt $PreviousMarkerCount) { break }
+                    Start-Sleep -Milliseconds 100
+                } while ([DateTime]::UtcNow -lt $speechDeadline)
+                if (@($markers | Where-Object { $_ -ceq $SpeechMarker }).Count -le $PreviousMarkerCount) {
+                    throw ('NVDA did not announce ' + $SpeechMarker + '.')
+                }
+                Write-Output ('NVDA announced ' + $SpeechMarker + '.')
+            }
             $pattern = $choice.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
             $pattern.Invoke()
             Write-Output ("Verified native Edge permission dialog for openPass vault fill and 127.0.0.2: " + $Decision)
