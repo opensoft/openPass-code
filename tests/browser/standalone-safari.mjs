@@ -258,13 +258,7 @@ async function qualifyOffline(passphrase, originalTitle, password) {
   assert.equal(await visible("#drafts button"), false);
   await click('a[href="/"]');
   await unlock(passphrase);
-  await click("#items button");
-  await uiText("#item-title", newTitle);
-  await click("#show");
-  assert.ok(await evaluate(
-    "return [...document.querySelectorAll('#protected-fields dd')].some(field => field.textContent === arguments[0]);",
-    nextPassword,
-  ), "The online vault must reopen the exact updated password");
+  await verifyOnlinePassword(newTitle, nextPassword);
   console.log("PASS reconnect synced the queued edit and restored the updated password online");
   return { title: newTitle, password: nextPassword };
 }
