@@ -338,8 +338,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function openCaptureReview(password, action) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       await prepareCapture(password);
-      const popup = await openToolbar();
       try {
+        const popup = await openToolbar();
         await reviewCapture(popup, password, action);
         return popup;
       } catch (error) {
@@ -371,9 +371,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await saved.waitFor();
     assert.equal(await saved.count(), 1, "The update must not create a duplicate item");
     await saved.click();
-    const revisions = await readLoginRevisions(vaultPage);
+    await readLoginRevisions(vaultPage);
     diagnostic.log("Edge reviewed and cancelled with zero writes, then saved revision 1 and updated the same item to revision 2.");
-    return revisions;
   }
 
   async function assertUnfilled() {
@@ -389,6 +388,29 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   try {
     await site.goto(siteUrl);
     await site.bringToFront();
+    if (diagnostic.capture) {
+      const firstPassword = randomBytes(24).toString("base64url");
+      await prepareCapture(firstPassword);
+      const unapproved = await openToolbar();
+      assert.equal(await unapproved.evaluate(() => document.querySelector("#review").hidden), true);
+      assert.equal(writes, 0, "An unapproved site must not attempt a write");
+      await unapproved.click("#approval");
+      await waitFor(() => unapproved.state(), state => state.approved, "Exact-origin approval was not recorded");
+      await closePopup(unapproved);
+
+      await site.reload();
+      await captureEdgeLogin(firstPassword);
+      await site.reload();
+      await assertUnfilled();
+      const saved = await chooseFromToolbar();
+      await saved.click("#fill");
+      await expectFilled(saved);
+      await closePopup(saved);
+      assert.equal(writes, 0, "Autofill must not attempt a write");
+      diagnostic.log("Edge autofilled the exact captured revision 2 login without submitting the form.");
+      return;
+    }
+
     await vaultPage.evaluate(() => {
       window.fixtureDropState = true;
       window.fixtureDroppedStateReplies = 0;
@@ -405,24 +427,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
     await vaultPage.evaluate(() => { window.fixtureDropState = false; });
     await closePopup(interrupted);
-    const firstPassword = installedEdge ? randomBytes(24).toString("base64url") : undefined;
-    if (installedEdge) await prepareCapture(firstPassword);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
-    if (installedEdge) {
-      assert.equal(await popup.evaluate(() => document.querySelector("#review").hidden), true);
-      assert.equal(writes, 0, "An unapproved site must not attempt a write");
-    }
     await popup.click("#approval");
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
     await site.reload();
-    let revisions = diagnostic;
-    if (installedEdge) {
-      revisions = await captureEdgeLogin(firstPassword);
-      await site.reload();
-    }
-
     // Observe pre-fill state before opening Edge's native, focus-sensitive popup.
     if (installedEdge) await assertUnfilled();
     await clickFieldControl();
@@ -480,7 +490,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     popup = await chooseFromToolbar();
     let readStarted = false;
     const releaseRead = Promise.withResolvers();
-    await vaultPage.route(revisions.itemList, async route => {
+    await vaultPage.route(diagnostic.itemList, async route => {
       assert.equal(route.request().method(), "GET");
       readStarted = true;
       await releaseRead.promise;
@@ -517,7 +527,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("Replacing the eligible form before confirmation blocked autofill.");
 
     await site.reload();
-    const { itemList, historical } = revisions;
+    const { itemList, historical } = diagnostic;
     let historicalReads = 0;
     await vaultPage.route(itemList, async route => {
       const response = await route.fetch();
@@ -558,7 +568,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 }
 
-test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 }, async t => {
+async function runNativePopup(t, capture) {
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
   let vault;
@@ -644,9 +654,9 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = randomBytes(24).toString("base64url");
     await unlockVault(page);
-    const seeded = installedEdge ? {} : await seedLogin(page, loginOrigin, currentSecret);
+    const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, currentSecret, extensionId, log: value => t.diagnostic(value),
+      ...seeded, capture, currentSecret, extensionId, log: value => t.diagnostic(value),
     });
   } finally {
     await context?.close();
@@ -655,4 +665,11 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     await issuer?.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-});
+}
+
+test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 },
+  t => runNativePopup(t, false));
+if (installedEdge) {
+  test("Edge native save and update require confirmation and autofill the updated login", { timeout: 120_000 },
+    t => runNativePopup(t, true));
+}
