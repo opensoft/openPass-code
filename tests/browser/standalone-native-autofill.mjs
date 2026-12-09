@@ -264,6 +264,28 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.ok(box, "The field control must be laid out beside the password field");
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
+  async function expectFilled(popup) {
+    await waitFor(() => site.evaluate(({ account, password }) =>
+      document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
+    { account: testAccount, password: diagnostic.currentSecret }), Boolean,
+    "Explicit fill did not put the exact current login in the approved document");
+    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    if (installedEdge) {
+      // Edge can dismiss the native popup when autofill returns focus to the form.
+      await waitFor(async () => {
+        if ((await popupTarget())?.targetId !== popup.targetId) return true;
+        try {
+          return (await popup.state()).feedback === "Login filled.";
+        } catch (error) {
+          if ((await popupTarget())?.targetId === popup.targetId) throw error;
+          return true;
+        }
+      }, Boolean, "Edge neither acknowledged the fill nor dismissed the popup");
+    } else {
+      await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not acknowledge completion");
+    }
+  }
+
   async function assertUnfilled() {
     const state = await site.evaluate(() => ({
       username: document.querySelector("#account").value,
@@ -305,13 +327,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
     await assertUnfilled();
     await popup.click("#fill");
-    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
-    assert.equal(await site.locator("#account").inputValue(), testAccount);
-    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-      diagnostic.currentSecret), true);
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    await expectFilled(popup);
     await closePopup(popup);
-    diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
+    diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
 
     await site.reload();
     await worker.evaluate(() => {
@@ -330,11 +348,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     popup = await chooseFromToolbar();
     await assertUnfilled();
     await popup.click("#fill");
-    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Fallback fill did not complete");
-    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-      diagnostic.currentSecret), true);
-    assert.equal(await site.locator("#account").inputValue(), testAccount);
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log(legacyChrome ? "After a simulated popup rejection on Chrome 120, the native toolbar shortcut opened the picker." :
       "Simulated browser rejection left the native toolbar Choose action usable.");
