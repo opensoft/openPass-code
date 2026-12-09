@@ -81,7 +81,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:OPENWALLET_FIXTURE_ROOT = Join-Path $env:GITHUB_WORKSPACE 'wallet-fixture'
             $env:OPENWALLET_FIXTURE_PYTHON = (Get-Command python -CommandType Application).Source
-            node --test --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
+            node --disable-warning=ExperimentalWarning --test --test-isolation=none --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             if (Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT) {
