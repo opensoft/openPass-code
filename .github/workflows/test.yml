@@ -100,6 +100,28 @@ jobs:
       - name: Run configured synthetic pilot
         run: node tests/qualification/run-pilot.ts
 
+  edge-extension:
+    name: openPass Microsoft Edge extension
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Verify the native extension popup in installed Microsoft Edge
+        env:
+          OPENPASS_TEST_EDGE: "1"
+        run: npm run test:chromium-native
+
   windows-desktop:
     name: openPass Windows desktop
     runs-on: windows-2025

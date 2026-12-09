@@ -18,6 +18,7 @@ const vaultOrigin = "https://127.0.0.1:8443";
 const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
 const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
+const installedEdge = process.env.OPENPASS_TEST_EDGE === "1";
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
 const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture</title>'
@@ -158,7 +159,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     return route.continue();
   });
-  const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+  const isVaultWorker = worker => {
+    const url = new URL(worker.url());
+    return url.protocol === "chrome-extension:" && url.pathname === "/worker.mjs" &&
+      (!diagnostic.extensionId || url.hostname === diagnostic.extensionId);
+  };
+  const worker = context.serviceWorkers().find(isVaultWorker) ??
+    await context.waitForEvent("serviceworker", { predicate: isVaultWorker });
   const popupUrl = (await worker.evaluate(() => chrome.action.getPopup({})));
   if (legacyChrome) {
     const command = await worker.evaluate(async () =>
@@ -454,14 +461,31 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
     const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
+    if (installedEdge) {
+      assert.ok(!executablePath && !legacyChrome, "Use the installed Edge channel on its own");
+    }
+    const source = executablePath ? { executablePath } : { channel: "chromium" };
+    const extensionArgs = installedEdge
+      ? ["--enable-unsafe-extension-debugging"]
+      : ["--disable-extensions-except=" + extension, "--load-extension=" + extension];
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
-      ...(executablePath ? { executablePath } : { channel: "chromium" }),
+      ...(installedEdge ? { channel: "msedge", ignoreDefaultArgs: ["--disable-extensions"] } : source),
       headless: false,
       viewport: { width: 1100, height: 800 },
       ignoreHTTPSErrors: true,
-      args: ["--window-size=1280,900", "--ignore-certificate-errors",
-        "--disable-extensions-except=" + extension, "--load-extension=" + extension],
+      args: ["--window-size=1280,900", "--ignore-certificate-errors", ...extensionArgs],
     });
+    let extensionId;
+    if (installedEdge) {
+      // Edge loads the unpacked fixture over the private DevTools pipe in this disposable profile.
+      const session = await context.browser().newBrowserCDPSession();
+      try {
+        ({ id: extensionId } = await session.send("Extensions.loadUnpacked", { path: extension }));
+      } finally {
+        await session.detach();
+      }
+      assert.ok(extensionId, "Edge must load the requested unpacked development extension");
+    }
     context.setDefaultTimeout(8000);
     const page = context.pages()[0] ?? await context.newPage();
     await page.route(vaultOrigin + "/assets/vault.mjs", async route => {
@@ -484,10 +508,13 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
       assert.equal(process.platform, "linux");
       assert.match(product, /^Chrome\/120\./);
     }
+    if (installedEdge) assert.match(product, /^Edg\/\d+\./);
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = randomBytes(24).toString("base64url");
     const seeded = await seedLogin(page, loginOrigin, currentSecret);
-    await verifyPopup(context, page, loginOrigin, { ...seeded, currentSecret, log: value => t.diagnostic(value) });
+    await verifyPopup(context, page, loginOrigin, {
+      ...seeded, currentSecret, extensionId, log: value => t.diagnostic(value),
+    });
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);
