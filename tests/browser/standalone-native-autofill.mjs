@@ -183,6 +183,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   const worker = context.serviceWorkers().find(isVaultWorker) ??
     await context.waitForEvent("serviceworker", { predicate: isVaultWorker });
   const popupUrl = (await worker.evaluate(() => chrome.action.getPopup({})));
+  const approvedOrigins = () => worker.evaluate(async () =>
+    (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins ?? []);
   if (legacyChrome) {
     const command = await worker.evaluate(async () =>
       (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action"));
@@ -247,6 +249,17 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
+  async function approveExactOrigin(popup) {
+    await popup.click("#approval");
+    if (installedEdge) {
+      // Edge may dismiss the popup before it renders the saved approval.
+      await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+        "Edge did not record exact-origin approval");
+    } else {
+      await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
+    }
+  }
+
   async function chooseFromToolbar() {
     // A navigation can finish before the extension registers the new document.
     await inline.waitFor();
@@ -420,13 +433,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
   async function verifyEdgePermissionPrompt() {
     const browserAllows = () => worker.evaluate(permissions => chrome.permissions.contains(permissions), sitePermission);
-    const storedOrigins = () => worker.evaluate(async () =>
-      (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins ?? []);
     assert.equal(await browserAllows(), false);
-    assert.deepEqual(await storedOrigins(), []);
+    assert.deepEqual(await approvedOrigins(), []);
     await answerEdgePermission("Deny");
     assert.equal(await browserAllows(), false);
-    assert.deepEqual(await storedOrigins(), []);
+    assert.deepEqual(await approvedOrigins(), []);
     const denied = await openToolbar();
     assert.equal((await denied.state()).choose, false);
     await closePopup(denied);
@@ -434,7 +445,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
     await answerEdgePermission("Allow");
     await waitFor(browserAllows, Boolean, "Edge did not record the native site permission");
-    await waitFor(storedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+    await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
       "openPass did not register the exact origin after browser approval");
     await site.reload();
     await assertUnfilled();
@@ -457,7 +468,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal((await retiring.state()).approved, true);
     await retiring.click("#approval");
     await waitFor(browserAllows, allowed => !allowed, "Turning off the site's approval did not remove the browser permission");
-    await waitFor(storedOrigins, origins => origins.length === 0, "Turning off site approval did not remove the exact origin");
+    await waitFor(approvedOrigins, origins => origins.length === 0, "Turning off site approval did not remove the exact origin");
     await closePopup(retiring);
     await site.reload();
     const retired = await openToolbar();
@@ -490,8 +501,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       const unapproved = await openToolbar();
       assert.equal(await unapproved.evaluate(() => document.querySelector("#review").hidden), true);
       assert.equal(writes, 0, "An unapproved site must not attempt a write");
-      await unapproved.click("#approval");
-      await waitFor(() => unapproved.state(), state => state.approved, "Exact-origin approval was not recorded");
+      await approveExactOrigin(unapproved);
       await closePopup(unapproved);
 
       await site.reload();
@@ -526,8 +536,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(interrupted);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
-    await popup.click("#approval");
-    await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
+    await approveExactOrigin(popup);
     await closePopup(popup);
     await site.reload();
     popup = await openNativeFieldPicker();
@@ -644,10 +653,23 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     popup = await chooseFromToolbar();
     await popup.click("#approval");
-    await waitFor(() => popup.state(), state => !state.approved && !state.picker && !state.fill,
-      "Withdrawing approval did not clear the existing picker");
-    const persisted = await worker.evaluate(async () => (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins);
-    assert.deepEqual(persisted, []);
+    if (installedEdge) {
+      await waitFor(approvedOrigins, origins => origins.length === 0, "Withdrawing approval did not clear the exact origin");
+      await waitFor(async () => {
+        if ((await popupTarget())?.targetId !== popup.targetId) return true;
+        try {
+          const state = await popup.state();
+          return !state.approved && !state.picker && !state.fill;
+        } catch (error) {
+          if ((await popupTarget())?.targetId === popup.targetId) throw error;
+          return true;
+        }
+      }, Boolean, "Withdrawing approval did not close or clear the Edge picker");
+    } else {
+      await waitFor(() => popup.state(), state => !state.approved && !state.picker && !state.fill,
+        "Withdrawing approval did not clear the existing picker");
+    }
+    assert.deepEqual(await approvedOrigins(), []);
     await assertUnfilled();
     await closePopup(popup);
     popup = await openToolbar();
