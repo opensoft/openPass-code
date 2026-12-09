@@ -53,18 +53,27 @@ const focused = selector => evaluate("return document.activeElement?.matches(arg
 const text = (selector, value) => waitFor(selector + " text", () =>
   evaluate("return document.querySelector(arguments[0])?.textContent.trim() === arguments[1];", selector, value));
 
-async function press(value) {
-  const action = { type: "key", id: "keyboard", actions: [{ type: "keyDown", value }, { type: "keyUp", value }] };
-  await wd("POST", "/actions", { actions: [action] });
+async function press(value, shift = false) {
+  const actions = [{ type: "keyDown", value }, { type: "keyUp", value }];
+  if (shift) {
+    actions.unshift({ type: "keyDown", value: "\uE008" });
+    actions.push({ type: "keyUp", value: "\uE008" });
+  }
+  await wd("POST", "/actions", { actions: [{ type: "key", id: "keyboard", actions }] });
 }
 
 async function tabTo(selector) {
   await waitFor(selector, () => visible(selector));
+  const reverse = await evaluate(
+    "return !!(document.activeElement.compareDocumentPosition(document.querySelector(arguments[0])) & Node.DOCUMENT_POSITION_PRECEDING);",
+    selector);
+  const reached = new Set();
   for (let index = 0; index < 45; index++) {
     if (await focused(selector)) return;
-    await press("\uE004");
+    reached.add(await evaluate("return document.activeElement.id || document.activeElement.localName;"));
+    await press("\uE004", reverse);
   }
-  assert.fail("Firefox keyboard focus could not reach " + selector);
+  assert.fail("Firefox keyboard focus could not reach " + selector + " from " + [...reached].join(", "));
 }
 
 async function activate(selector) {
