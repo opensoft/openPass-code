@@ -16,6 +16,11 @@ MARKERS = {
     "vault locked": "locked",
     "could not unlock the vault": "unlock-error",
     "vault recovered": "recovered",
+    "passkey in openwallet": "wallet-available",
+    "no matching passkey in openwallet": "wallet-no-match",
+    "unlock openwallet to check": "wallet-locked",
+    "passkey linked openwallet unavailable": "wallet-linked-unavailable",
+    "linked passkey unavailable": "wallet-reference-unavailable",
     "nvda-fixture-protected-password": "protected-value",
     "nvda-fixture-vault-passphrase": "protected-value",
 }
@@ -36,7 +41,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         focus = api.getFocusObject()
         if not focus or not focus.appModule or focus.appModule.appName != "msedge":
             return
-        text = " ".join(part.casefold() for part in speechSequence if isinstance(part, str))
+        text = " ".join(" ".join(part.casefold().replace("·", " ").split())
+                        for part in speechSequence if isinstance(part, str))
         labels = {label for phrase, label in MARKERS.items() if phrase in text}
         if labels:
             with RECEIPT.open("a", encoding="utf-8") as receipt:

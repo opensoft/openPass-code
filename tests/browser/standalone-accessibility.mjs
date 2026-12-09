@@ -3030,7 +3030,16 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
   }
 });
 
-test("standalone Chromium shows wallet-confirmed availability before linking and keeps passwords independent", { timeout: 70_000 }, async () => {
+test("standalone Chromium shows wallet-confirmed availability before linking and keeps passwords independent",
+  { timeout: process.env.OPENPASS_NVDA_RECEIPT ? 150_000 : 70_000 }, async () => {
+  const speechProbePath = globalThis.process.env.OPENPASS_NVDA_RECEIPT;
+  const speechMarkers = new Map([
+    ["Passkey in openWallet", "wallet-available"],
+    ["No matching passkey in openWallet", "wallet-no-match"],
+    ["Unlock openWallet to check", "wallet-locked"],
+    ["Passkey linked · OpenWallet unavailable", "wallet-linked-unavailable"],
+    ["Linked passkey unavailable", "wallet-reference-unavailable"],
+  ]);
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const site = "https://login.example.test";
@@ -3140,7 +3149,10 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ channel: "chromium", headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await chromium.launch({
+      channel: speechProbePath ? "msedge" : "chromium", headless: !speechProbePath,
+      args: ["--ignore-certificate-errors", ...(speechProbePath ? ["--force-renderer-accessibility"] : [])],
+    });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     await context.addInitScript(() => {
@@ -3169,6 +3181,11 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     }
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    if (speechProbePath) {
+      await page.locator("#passphrase").waitFor();
+      await page.bringToFront();
+      assert.ok(await page.evaluate(() => document.hasFocus()), "Edge wallet fixture needs Windows focus");
+    }
     await unlock(page, true);
     const otherItem = await createStandaloneLogin("Unselected login", otherSite + "/login");
     const selectedItem = await createStandaloneLogin("Lookup fixture", site + "/login");
@@ -3186,6 +3203,15 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       const labels = JSON.stringify(accessibility.map(({ name, value }) => [name?.value, value?.value]));
       assert.ok(!labels.includes("must not surface") && [...walletValues].every(value => !labels.includes(value)),
         "Accessibility labels must omit wallet account metadata");
+      const marker = speechProbePath && speechMarkers.get(text);
+      if (marker) {
+        for (let attempt = 0; attempt < 25; attempt++) {
+          const receipt = await readFile(speechProbePath, "utf8");
+          if (receipt.split(/\r?\n/).includes(marker)) return;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        assert.fail("NVDA did not queue the wallet status: " + marker);
+      }
     }
     await page.getByText("openWallet passkey", { exact: true }).click();
     await section.getByText("OpenWallet handoff is unavailable.", { exact: true }).waitFor();
