@@ -200,27 +200,30 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
   async function openToolbar() {
-    await invokeToolbar();
-    const popup = await attachPopup();
-    await waitFor(() => popup.state(),
-      state => state.vaultState === "Vault unlocked" && state.origin === loginOrigin,
-      "Toolbar did not report the unlocked vault and current site").catch(async error => {
-      const chromeContext = await worker.evaluate(async expected => {
-        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-        const windows = await chrome.windows.getAll({ populate: true });
-        return {
-          lastFocusedTabFound: Boolean(tab),
-          windows: windows.map(window => ({
-            type: window.type,
-            focused: window.focused,
-            activeFixtureTab: window.tabs?.some(tab => tab.active && tab.url === expected),
-          })),
-        };
+    const attempts = legacyChrome ? 3 : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await invokeToolbar();
+      const popup = await attachPopup();
+      const state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
+        "Toolbar did not report the unlocked vault");
+      if (state.origin === loginOrigin) return popup;
+      assert.equal(state.origin, "", "Toolbar identified a different site");
+
+      // A legacy X11 popup can take focus before Chrome gives the worker a tab.
+      // Reopen only before acting, with no picker or fill available in the failed view.
+      if (!legacyChrome) break;
+      assert.equal(state.choose || state.picker || state.fill, false);
+      const focusLost = await worker.evaluate(async expected => {
+        const [focusedTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const [window, ...others] = await chrome.windows.getAll({ populate: true });
+        return !focusedTab && window?.type === "normal" && !window.focused && !others.length &&
+          window.tabs?.some(tab => tab.active && tab.url === expected) === true;
       }, site.url());
-      diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
-      throw error;
-    });
-    return popup;
+      assert.equal(focusLost, true, "No site in the toolbar without the known Chrome 120 focus loss");
+      diagnostic.log("Chrome 120 lost browser focus in the native popup; no fill was available.");
+      await closePopup(popup);
+    }
+    assert.fail("Toolbar did not identify the current site");
   }
   async function closePopup(popup) {
     if (await popupTarget()) {
