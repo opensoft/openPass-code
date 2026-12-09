@@ -89,6 +89,7 @@ class NativePopup {
       return {
         vaultState: document.querySelector("#state-label")?.textContent,
         origin: document.querySelector("#origin")?.textContent,
+        approvalAvailable: visible("#approval"),
         approved: document.querySelector("#approval")?.getAttribute("aria-checked") === "true",
         choose: visible("#choose"),
         fill: visible("#fill"),
@@ -199,8 +200,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function openToolbar() {
     await invokeToolbar();
     const popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
-      "Toolbar did not report the unlocked vault");
+    await waitForPopup(popup, state => state.vaultState === "Vault unlocked" && state.origin === loginOrigin,
+      "Toolbar did not report the unlocked vault for the fixture site");
     return popup;
   }
   async function closePopup(popup) {
@@ -211,11 +212,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
-  async function chooseFromToolbar() {
-    // A navigation can finish before the extension registers the new document.
-    await inline.waitFor();
-    const popup = await openToolbar();
-    await waitFor(() => popup.state(), state => state.choose, "Toolbar fallback action not available").catch(async error => {
+  async function waitForPopup(popup, predicate, description) {
+    return waitFor(() => popup.state(), predicate, description).catch(async error => {
       const chromeContext = await worker.evaluate(async ({ expected, approvedOrigin, permission }) => {
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         const { loginPromptOrigins } = await chrome.storage.local.get("loginPromptOrigins");
@@ -232,6 +230,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
       throw error;
     });
+  }
+  async function chooseFromToolbar() {
+    // A navigation can finish before the extension registers the new document.
+    await inline.waitFor();
+    const popup = await openToolbar();
+    await waitForPopup(popup, state => state.choose, "Toolbar fallback action not available");
     await popup.click("#choose");
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
@@ -275,6 +279,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(interrupted);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
+    await waitForPopup(popup, state => state.approvalAvailable, "Site approval control did not become available");
     await popup.click("#approval");
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
@@ -332,7 +337,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await assertUnfilled();
     await inline.waitFor();
     popup = await openToolbar();
-    const replacement = await waitFor(() => popup.state(), state => state.choose, "New document did not offer fresh review");
+    const replacement = await waitForPopup(popup, state => state.choose, "New document did not offer fresh review");
     assert.equal(replacement.picker, false);
     await closePopup(popup);
     diagnostic.log("Same-origin navigation invalidated the selected login and left the new form blank.");
