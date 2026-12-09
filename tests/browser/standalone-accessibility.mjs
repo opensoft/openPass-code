@@ -3122,9 +3122,13 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     return result;
   }
   try {
-    const { OPENWALLET_FIXTURE_PYTHON, OPENWALLET_FIXTURE_ROOT } = globalThis.process.env;
+    const {
+      OPENWALLET_FIXTURE_PYTHON, OPENWALLET_FIXTURE_ROOT, OPENWALLET_FIXTURE_LIFECYCLE,
+    } = globalThis.process.env;
     assert.equal(Boolean(OPENWALLET_FIXTURE_PYTHON), Boolean(OPENWALLET_FIXTURE_ROOT),
       "Set both provider fixture environment variables when using openWallet");
+    assert.ok(!OPENWALLET_FIXTURE_LIFECYCLE || OPENWALLET_FIXTURE_PYTHON,
+      "A wallet lifecycle scenario requires the pinned openWallet fixture");
     if (OPENWALLET_FIXTURE_PYTHON && OPENWALLET_FIXTURE_ROOT) {
       const { spawn } = await import("node:child_process");
       const { createInterface } = await import("node:readline");
