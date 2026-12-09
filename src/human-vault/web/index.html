@@ -228,6 +228,22 @@
                 <button type="submit">Download encrypted login</button>
               </form>
             </details>
+            <details id="android-autofill" hidden>
+              <summary>Android Password Autofill</summary>
+              <form id="android-autofill-form">
+                <p>Use the package name and SHA-256 signing certificate fingerprint of the Android app you intend to fill. The copy expires in one hour. Changes in your vault do not revoke an existing copy.</p>
+                <label>Android app package name
+                  <input id="android-autofill-package" maxlength="255" autocomplete="off" spellcheck="false" required>
+                </label>
+                <label>App signing certificate SHA-256
+                  <input id="android-autofill-signer" maxlength="95" autocomplete="off" spellcheck="false" required>
+                </label>
+                <label>New Android transfer passphrase
+                  <input id="android-autofill-passphrase" type="password" minlength="16" maxlength="256" autocomplete="new-password" required>
+                </label>
+                <button type="submit">Download Android encrypted login</button>
+              </form>
+            </details>
             <details id="item-links" hidden>
               <summary>Item links</summary>
               <form id="item-link-form">

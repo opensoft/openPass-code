@@ -1,7 +1,8 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
-  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy } from "./crypto.mjs";
+  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy,
+  createAndroidAutoFillCopy, isAndroidAutoFillTarget } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createItemControl, downloadFile } from "./item-controls.mjs";
@@ -34,6 +35,7 @@ let epoch = 0;
 let busy = false;
 let sessionExpires;
 let iphoneAutoFillAvailable = false;
+let androidAutoFillAvailable = false;
 let extensionUnlock;
 let stopTotp;
 let checkout;
@@ -124,6 +126,9 @@ function concealDetail() {
   byId("iphone-autofill-form").reset();
   byId("iphone-autofill").open = false;
   byId("iphone-autofill").hidden = true;
+  byId("android-autofill-form").reset();
+  byId("android-autofill").open = false;
+  byId("android-autofill").hidden = true;
   itemLinkControls.reset();
   walletPasskeyControls.reset();
   hideProtected();
@@ -569,6 +574,7 @@ function select(entry, { focus = false } = {}) {
   itemLinkControls.show(entry);
   walletPasskeyControls.show(entry);
   byId("iphone-autofill").hidden = !iphoneAutoFillAvailable || !iphoneAutoFillOrigin(entry);
+  byId("android-autofill").hidden = !androidAutoFillAvailable || !transferableLogin(entry);
   renderCheckout();
   renderList();
   if (focus) byId("item-title").focus();
@@ -659,8 +665,12 @@ async function sealRevisionAttachment(active, id, version, source) {
   }
 }
 
+function transferableLogin(entry) {
+  return entry?.summary?.type === "login" && !entry.archived && Boolean(entry.envelope);
+}
+
 function iphoneAutoFillOrigin(entry) {
-  if (entry?.archived || entry?.summary?.type !== "login" || !entry.envelope) return;
+  if (!transferableLogin(entry)) return;
   try {
     const url = new URL(entry.summary.website);
     const labels = url.hostname.split(".");
@@ -709,6 +719,62 @@ byId("iphone-autofill-form").onsubmit = run(async active => {
   downloadFile(JSON.stringify(copy), "application/json", "openpass-iphone-autofill.json");
   status("Encrypted login downloaded. Import it in the openPass iPhone app.");
 }, "Could not download the encrypted login.");
+
+byId("android-autofill-form").onsubmit = run(async active => {
+  const entry = selected;
+  const available = () => active() && selected === entry && !document.hidden;
+  const packageName = byId("android-autofill-package").value.trim();
+  const signerSha256 = byId("android-autofill-signer").value.trim().replaceAll(":", "").toLowerCase();
+  const input = byId("android-autofill-passphrase");
+  const passphrase = input.value;
+  input.value = "";
+  if (!key || !androidAutoFillAvailable || !transferableLogin(entry) || !available()) return;
+  if (!isAndroidAutoFillTarget(packageName, signerSha256)) {
+    status("Enter a valid Android package name and SHA-256 signing certificate fingerprint.");
+    return;
+  }
+
+  async function currentRevision() {
+    const session = await api("/v1/session");
+    if (!available()) return;
+    if (session.csrf !== csrf) {
+      signedOut();
+      return;
+    }
+    androidAutoFillAvailable = session.androidAutoFillAvailable === true;
+    if (!androidAutoFillAvailable) {
+      byId("android-autofill").hidden = true;
+      status("This account cannot create Android Autofill copies.");
+      return;
+    }
+
+    const rows = await api(itemPath());
+    if (!available()) return;
+    const current = rows.find(row => row.id === entry.id);
+    if (!current?.envelope || current.archived || current.version !== entry.version) {
+      status("This login changed. Refresh the vault and select the active login again.");
+      return;
+    }
+    return current;
+  }
+
+  const current = await currentRevision();
+  if (!current || !available()) return;
+  const { password } = await openItemSecret(key, vault.id, entry.id, current, "login");
+  if (!available()) return;
+  if (!password) {
+    status("This login needs a saved password before you can use it with Android Autofill.");
+    return;
+  }
+  const copy = await createAndroidAutoFillCopy(passphrase, {
+    packageName, signerSha256, revision: current.version, username: entry.summary.username ?? "", password,
+  });
+  if (!available()) return;
+  const confirmed = await currentRevision();
+  if (!confirmed || !available()) return;
+  downloadFile(JSON.stringify(copy), "application/json", "openpass-android-autofill.json");
+  status("Encrypted login downloaded. Import it in the openPass Android app.");
+}, "Could not download the encrypted Android login.");
 
 async function downloadRevisionAttachment(active, id, version) {
   const file = await readRevisionAttachment(active, id, version);
@@ -1629,6 +1695,7 @@ try {
     csrf = session.csrf;
     sessionExpires = session.expires;
     iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
+    androidAutoFillAvailable = session.androidAutoFillAvailable === true;
     byId("family-link").hidden = !session.familyAvailable;
     byId("browser-handoff-link").hidden = !session.browserHandoffAvailable;
     byId("family-benefit-link").hidden = !session.familyBenefitAvailable;

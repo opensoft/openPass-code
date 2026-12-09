@@ -44,6 +44,7 @@ export interface VaultServerOptions {
   eventSubscribers?: readonly EventSubscriber[];
   browserHandoffGrants?: readonly BrowserHandoffGrant[];
   iphoneAutoFill?: boolean;
+  androidAutoFill?: boolean;
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
@@ -910,14 +911,17 @@ export function createVaultServer(options: VaultServerOptions) {
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;
     switch (request.method + " " + path) {
-      case "GET /v1/session":
+      case "GET /v1/session": {
+        const personalTransfer = regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
+          !configuredOrganization(actor);
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
-          ...(options.iphoneAutoFill && regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
-            !configuredOrganization(actor) && { iphoneAutoFillAvailable: true }),
+          ...(personalTransfer && options.iphoneAutoFill && { iphoneAutoFillAvailable: true }),
+          ...(personalTransfer && options.androidAutoFill && { androidAutoFillAvailable: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),
           ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
           ...(handoffs.available(actor) && { browserHandoffAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
+      }
       case "GET /v1/browser-handoff":
         return sendJson(response, 200, handoffs.list(actor));
       case "POST /v1/browser-handoff": {

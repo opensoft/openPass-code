@@ -75,8 +75,8 @@ async function isolatedExtension(directory) {
   const popupWorker = join(extension, "vault-popup-worker.mjs");
   const workerSource = await readFile(popupWorker, "utf8");
   // Playwright renders the real action document as a tab. Keep the fixture's source tab explicit.
-  await writeFile(popupWorker, workerSource.replace("async function activeTab() {",
-    "async function activeTab() { if (globalThis.popupTestSite) return chrome.tabs.get(globalThis.popupTestSite);")
+  await writeFile(popupWorker, workerSource.replace("async function activeTab(windowId) {",
+    "async function activeTab(windowId) { if (globalThis.popupTestSite) return chrome.tabs.get(globalThis.popupTestSite);")
     .replace("await chrome.action.openPopup({ windowId: sender.tab.windowId });",
       "globalThis.popupOpenRequests = (globalThis.popupOpenRequests ?? 0) + 1;"));
   await writeFile(join(extension, "worker.mjs"), `

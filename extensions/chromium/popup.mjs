@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 const port = chrome.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();
+let windowId;
 let view;
 let review;
 let picker;
@@ -19,7 +20,7 @@ function call(type, fields = {}) {
       if (message?.error) reject(new Error(message.error));
       else resolve(message);
     });
-    port.postMessage({ id, type, ...fields });
+    port.postMessage({ id, type, ...fields, windowId });
   });
 }
 
@@ -114,6 +115,8 @@ async function showPicker() {
 }
 
 async function refresh() {
+  // The popup belongs to its browser window even when the popup itself takes focus.
+  windowId ??= (await chrome.windows.getCurrent()).id;
   const next = await call("view");
   render(next);
   if (next.inlineFill && !picker) {
@@ -156,7 +159,7 @@ act("approval", async () => {
   }
 
   const id = crypto.randomUUID();
-  const started = chrome.runtime.sendMessage({ type: "begin-site-approval", origin, id });
+  const started = chrome.runtime.sendMessage({ type: "begin-site-approval", origin, id, windowId });
   // Request access in the click handler. The worker completes approval even if Chrome closes this popup.
   const permission = chrome.permissions.request({ origins: [pattern] });
   const [result, granted] = await Promise.all([started, permission.catch(() => false)]);
