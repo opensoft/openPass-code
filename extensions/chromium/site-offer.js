@@ -1,5 +1,5 @@
 (() => {
-  const extensionApi = globalThis.browser ?? globalThis.chrome;
+  const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   if (window !== window.top || globalThis.openPassOfferInstalled) return;
   globalThis.openPassOfferInstalled = true;
   let hint;
