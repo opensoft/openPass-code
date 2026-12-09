@@ -278,6 +278,26 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.ok(box, "The field control must be laid out beside the password field");
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
+  async function openNativeFieldPicker() {
+    const attempts = installedEdge ? 3 : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (installedEdge) await assertUnfilled();
+      await clickFieldControl();
+      try {
+        const popup = await attachPopup();
+        await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
+        return popup;
+      } catch (error) {
+        const lostWindow = /native popup target|No session with given id|Native popup timed out: Runtime\.evaluate/.test(error.message);
+        if (attempt === attempts || !lostWindow || await popupTarget()) throw error;
+        await assertUnfilled();
+        diagnostic.log("Edge dismissed the field popup before confirmation; reinvoking the field control on a fresh document.");
+        await site.reload();
+      }
+    }
+    assert.fail("The native field picker could not be opened");
+  }
+
   async function expectFilled(popup) {
     await waitFor(() => site.evaluate(({ account, password }) =>
       document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
@@ -419,8 +439,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const interrupted = await attachPopup();
     await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
       "The popup must stop reporting Vault unlocked after a state timeout").catch(async error => {
-      diagnostic.log(JSON.stringify({ popup: await interrupted.state(),
-        dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
+      const popup = (await popupTarget())?.targetId === interrupted.targetId
+        ? await interrupted.state().catch(() => "unavailable") : "closed";
+      diagnostic.log(JSON.stringify({ popup, dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
       throw error;
     });
     assert.ok(await vaultPage.evaluate(() => window.fixtureDroppedStateReplies > 0));
@@ -433,11 +454,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
     await site.reload();
-    // Observe pre-fill state before opening Edge's native, focus-sensitive popup.
-    if (installedEdge) await assertUnfilled();
-    await clickFieldControl();
-    popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
+    popup = await openNativeFieldPicker();
     if (!installedEdge) await assertUnfilled();
     await popup.click("#fill");
     await expectFilled(popup);
