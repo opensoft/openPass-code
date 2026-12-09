@@ -39,16 +39,17 @@ jobs:
           echo "OPENWALLET_FIXTURE_ROOT=$RUNNER_TEMP/openWallet-code-$revision" >> "$GITHUB_ENV"
           echo "OPENWALLET_FIXTURE_PYTHON=$RUNNER_TEMP/openwallet-fixture/bin/python" >> "$GITHUB_ENV"
       - name: Enable Safari WebDriver on the test runner
+        id: safari-driver
         timeout-minutes: 1
         run: |
           sw_vers
           sudo -n /usr/bin/safaridriver --enable
+          sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
       - name: Check the standalone vault and wallet preview in installed Safari
         timeout-minutes: 3
-        run: |
-          sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
-          node tests/browser/standalone-safari.mjs
+        run: node tests/browser/standalone-safari.mjs
       - name: Check VoiceOver access and standalone Safari announcements
+        if: ${{ !cancelled() && steps.safari-driver.outcome == 'success' }}
         timeout-minutes: 4
         env:
           OPENPASS_TEST_SAFARI_VOICEOVER: "1"

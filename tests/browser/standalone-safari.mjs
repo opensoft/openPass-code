@@ -470,7 +470,13 @@ async function qualifyOfflineConflict(passphrase, saved) {
   await click("#sync");
   await uiText("#status", "Sync finished. Review the preserved conflicts under Local edits.");
   await uiText("#drafts button", separateTitle + " · Conflict");
-  await click("#drafts button");
+  await waitFor("selected offline conflict", async () => {
+    if (await visible("#recover") && await evaluate(
+      "return document.querySelector('#editor-title')?.textContent === arguments[0];", separateTitle)) return true;
+    // Selecting the draft is idempotent and the last sync may still be releasing its storage lock.
+    await click("#drafts button");
+    return false;
+  });
   await click("#show-protected");
   await waitFor("preserved offline password", () => evaluate(
     "return document.querySelector('#password')?.value === arguments[0];", draftPassword,
@@ -498,7 +504,7 @@ try {
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
     accounts: [{ subject: keys.ids.operatorSubject, tenant: "macos-safari" }],
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-    walletLookup: walletLookup(),
+    ...(voiceOverEnabled ? {} : { walletLookup: walletLookup() }),
   });
   vault.listen(0, "127.0.0.1");
   await once(vault, "listening");
@@ -536,7 +542,7 @@ try {
   await type("#search", "safari fixture");
   await uiText("#empty-results", "1 matching item.");
   console.log("PASS signed in, created the standalone vault, and saved and searched a login");
-  await qualifyWallet(password);
+  if (!voiceOverEnabled) await qualifyWallet(password);
 
   await hearStatus("vault locked", () => click("#lock"));
   await uiText("#status", "Vault locked.");
@@ -544,10 +550,11 @@ try {
   await unlock(passphrase);
   await waitFor("saved login after unlock", () => visible("#items button"));
   console.log("PASS lock hid the login and unlock restored access");
-  assert.deepEqual(missingVoiceOver, [], "The VoiceOver probe missed expected Safari announcements");
-
-  const synced = await qualifyOffline(passphrase, title, password);
-  const updated = await qualifyOfflineConflict(passphrase, synced);
+  let updated = { title, password };
+  if (!voiceOverEnabled) {
+    const synced = await qualifyOffline(passphrase, title, password);
+    updated = await qualifyOfflineConflict(passphrase, synced);
+  }
 
   await click("#kit-settings > summary");
   await type("#kit-passphrase", passphrase);
@@ -588,6 +595,7 @@ try {
   await waitFor("sign-in after refresh", () => visible("#sign-in-link"));
   assert.equal(await visible("#items button"), false);
   console.log("PASS sign-out persisted after refresh");
+  assert.deepEqual(missingVoiceOver, [], "The VoiceOver probe missed expected Safari announcements");
 } finally {
   try {
     await closeSafari();
