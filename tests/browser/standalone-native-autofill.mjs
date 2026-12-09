@@ -450,6 +450,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         await toolbar.press("Enter", 13);
       }
       await waitFor(() => toolbar.state(), state => state.fill, "Toolbar did not open the picker");
+      await toolbar.tabTo("#search-logins");
     });
     await fill(toolbar);
     diagnostic.log("Keyboard confirmation in the native toolbar popup filled revision 2 without submitting.");

@@ -263,9 +263,13 @@ act("fill", async () => {
 act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
 act("save", async () => {
   const id = $("item").value;
-  clearReview();
-  await call("save", { item: id });
-  $("feedback").textContent = id ? "Login updated." : "Login saved.";
+  // Keep the popup layout steady until the confirmed write returns.
+  try {
+    await call("save", { item: id });
+    $("feedback").textContent = id ? "Login updated." : "Login saved.";
+  } finally {
+    clearReview();
+  }
 }, "Saving login…");
 
 void refresh().catch(() => render({ state: "unknown" }));
