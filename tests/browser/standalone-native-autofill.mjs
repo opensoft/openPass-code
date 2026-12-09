@@ -179,7 +179,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const target = await waitFor(popupTarget, Boolean, "Chrome did not create a native popup target");
     assert.equal(context.pages().some(page => page.url() === popupUrl), false, "The popup is not a browser tab");
     const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
-    return new NativePopup(devtools, target.targetId, sessionId);
+    const popup = new NativePopup(devtools, target.targetId, sessionId);
+    await waitFor(() => popup.evaluate(() => ({ viewport: innerWidth, content: document.documentElement?.scrollWidth })),
+      ({ viewport, content }) => viewport === 480 && content === viewport,
+      "The native popup must be 480 CSS pixels wide without horizontal overflow");
+    return popup;
   }
   async function invokeToolbar() {
     if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());

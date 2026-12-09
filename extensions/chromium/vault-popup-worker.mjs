@@ -371,12 +371,13 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const offer = state === "unlocked" ? await currentOffer(tab, origin) : null;
     if (message.type === "view") {
       if (review && (!offer || review.token !== vault?.state?.token)) review = undefined;
-      if (picker && (!target || picker.token !== vault?.state?.token || picker.target.document !== target.document)) {
+      if (picker && (!target || picker.token !== vault?.state?.token || picker.target.document !== target.document ||
+          picker.expires <= Date.now())) {
         picker = undefined;
       }
       const inline = inlineRequests.get(tab?.id);
       return { state, origin, pattern: site && pattern(site), approved, offer: Boolean(offer), canFill: Boolean(target),
-        inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
+        pickerOpen: Boolean(picker), inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
     }
     if (message.type === "cancel-fill") {
       picker = undefined;

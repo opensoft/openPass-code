@@ -258,7 +258,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     popup = await context.newPage();
     await popup.goto(popupUrl);
     await popup.locator("#state-label").getByText("Vault unlocked").waitFor();
-    await popup.getByText(loginOrigin, { exact: true }).waitFor();
+    await popup.locator("#origin").getByText(loginOrigin, { exact: true }).waitFor();
   }
 
   const account = "popup-fixture@example.test";
@@ -269,7 +269,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await page.locator("#secret").pressSequentially(value);
   };
   const button = name => popup.getByRole("button", { name, exact: true });
-  const review = () => button("Save or update login").click();
+  const confirmation = () => popup.locator("#confirmation");
   const status = value => popup.getByText(value, { exact: true }).waitFor();
 
   try {
@@ -279,7 +279,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "ON");
     await site.locator("#account").fill(account);
     await editPassword(site, secret);
-    assert.equal(await button("Save or update login").isVisible(), false);
+    assert.equal(await confirmation().isVisible(), false);
 
     await activate(popup, popup.getByRole("switch", { name: "Save prompts for this site", checked: false }));
     await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).waitFor();
@@ -288,8 +288,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await openPopup();
     await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).waitFor();
     await editPassword(site, secret);
-    await button("Save or update login").waitFor();
-    await review();
+    await button("Save login").waitFor();
     await status("Account: " + account);
     assert.ok(!(await popup.locator("body").innerText()).includes(secret));
     await button("Save login").click();
@@ -301,7 +300,6 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await site.reload();
     await site.locator("#account").fill(account);
     await editPassword(site, nextSecret);
-    await review();
     await button("Update login").click();
     await status("Login updated.");
     await vault.getByRole("button", { name: "Version history" }).click();
@@ -316,14 +314,24 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await site.mouse.click(icon.x + icon.width / 2, icon.y + icon.height / 2);
     await popup.getByRole("heading", { name: "Fill a saved login" }).waitFor();
     assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), 1);
-    assert.deepEqual((await popup.locator("#fill-item option:not([disabled])").allTextContents()).sort(),
-      ["127.0.0.2 · " + account, "Keyboard fixture login · keyboard@example.test"]);
-    await popup.getByLabel("Saved login", { exact: true }).selectOption({ label: "127.0.0.2 · " + account });
-    await button("Fill selected login").click();
+    assert.deepEqual((await popup.locator("#fill-items .result-name").allTextContents()).sort(),
+      ["127.0.0.2", "Keyboard fixture login"]);
+    const search = popup.getByRole("searchbox");
+    await search.fill("Keyboard fixture login");
+    assert.deepEqual(await popup.locator("#fill-items .result-name").allTextContents(), ["Keyboard fixture login"]);
+    await search.fill("no matching test login");
+    await status("No matching logins.");
+    assert.equal(await button("Autofill").isVisible(), false);
+    await search.fill(account);
+    assert.deepEqual(await popup.locator("#fill-items .result-account").allTextContents(), [account]);
+    await popup.getByRole("radio", { name: /popup-fixture@example\.test/ }).check();
+    await popup.locator("#detail-username").getByText(account, { exact: true }).waitFor();
+    await popup.locator("#fill-origin").getByText(loginOrigin, { exact: true }).waitFor();
+    await button("Autofill").click();
     await status("Login filled.");
     assert.equal(await site.locator("#account").inputValue(), account);
     assert.ok(await site.locator("#secret").inputValue() === nextSecret);
-    assert.equal(await button("Save or update login").isVisible(), false, "an extension fill must not offer to recapture");
+    assert.equal(await confirmation().isVisible(), false, "an extension fill must not offer to recapture");
 
     await site.evaluate(() => {
       window.detachedLoginFixture = document.querySelector("form");
@@ -367,7 +375,6 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await site.reload();
     await site.locator("#account").fill("replacement-fixture@example.test");
     await editPassword(site, secret);
-    await review();
     await status("Account: replacement-fixture@example.test");
     await site.evaluate(() => {
       const previous = document.querySelector("#secret");
@@ -386,7 +393,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
       await editPassword(sibling, secret);
       await popup.getByText(otherOrigin, { exact: true }).waitFor();
       await popup.getByRole("switch", { name: "Save prompts for this site", checked: false }).waitFor();
-      assert.equal(await button("Save or update login").isVisible(), false);
+      assert.equal(await confirmation().isVisible(), false);
     } finally {
       await sibling.close();
       await useSite(site);
@@ -416,7 +423,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await button("Lock").click();
     await status("Vault locked");
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
-    assert.equal(await button("Save or update login").isVisible(), false);
+    assert.equal(await confirmation().isVisible(), false);
   } finally {
     await popup?.close();
     await site.close();
