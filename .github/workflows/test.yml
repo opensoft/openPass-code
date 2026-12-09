@@ -171,4 +171,7 @@ jobs:
           sudo mkdir -p "$fixture/Contents/MacOS"
           sudo install -m 0755 "$shim" "$fixture/Contents/MacOS/Chromium"
           trap 'sudo rm -f -- "$fixture/Contents/MacOS/Chromium"; sudo rmdir "$fixture/Contents/MacOS" "$fixture/Contents" "$fixture"; rm -f -- "$shim"' EXIT
+          sw_vers -productVersion
+          uname -m
+          sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
           node --test tests/macos/desktop/vault.test.mjs
