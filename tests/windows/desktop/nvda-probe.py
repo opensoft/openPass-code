@@ -17,6 +17,8 @@ MARKERS = {
     "could not unlock the vault": "unlock-error",
     "vault recovered": "recovered",
     "passkey in openwallet": "wallet-available",
+    "checking openwallet": "wallet-checking",
+    "refresh passkey link": "wallet-refresh-focus",
     "no matching passkey in openwallet": "wallet-no-match",
     "unlock openwallet to check": "wallet-locked",
     "passkey linked openwallet unavailable": "wallet-linked-unavailable",
@@ -43,6 +45,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             return
         text = " ".join(" ".join(part.casefold().replace("·", " ").split())
                         for part in speechSequence if isinstance(part, str))
+        text = text.replace("open wallet", "openwallet")
         labels = {label for phrase, label in MARKERS.items() if phrase in text}
         if "wallet-no-match" in labels:
             labels.discard("wallet-available")

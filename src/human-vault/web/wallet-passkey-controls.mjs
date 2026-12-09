@@ -25,6 +25,7 @@ function savedMetadata(value) {
 export function createWalletPasskeyControls({ api, run, current, vaultId, itemKey }) {
   const details = document.querySelector("#wallet-passkey");
   const indicator = document.querySelector("#wallet-passkey-indicator");
+  const announcement = document.querySelector("#wallet-passkey-announcement");
   const status = document.querySelector("#wallet-passkey-status");
   const form = document.querySelector("#wallet-passkey-form");
   const input = document.querySelector("#wallet-passkey-reference");
@@ -36,6 +37,11 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
   let state, expiry;
   let generation = 0;
 
+  function showAvailability(message) {
+    indicator.textContent = message;
+    announcement.textContent = message;
+  }
+
   function reset() {
     generation++;
     clearTimeout(expiry);
@@ -43,7 +49,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     details.hidden = true;
     details.open = false;
     status.textContent = "";
-    indicator.textContent = "";
+    showAvailability("");
     form.reset();
     form.hidden = true;
     use.hidden = true;
@@ -103,7 +109,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       message = lookupMessages[lookupStatus] ?? "Checking openWallet…";
       status.textContent = "";
     }
-    indicator.textContent = origin && (lookup || sealed) ? message : "";
+    showAvailability(origin && (lookup || sealed) ? message : "");
   }
 
   async function lookupRequest(link, operation, values = {}) {
@@ -118,7 +124,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     const request = ++generation;
     clearTimeout(expiry);
     state = undefined;
-    indicator.textContent = "";
+    showAvailability("");
     status.textContent = "";
     use.hidden = true;
     confirm.hidden = true;
@@ -161,7 +167,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       if (!active() || !valid(entry, request)) return;
       if (state) display(state, "unavailable");
       else {
-        indicator.textContent = "OpenWallet unavailable";
+        showAvailability("OpenWallet unavailable");
         status.textContent = "Unable to read the wallet passkey link.";
       }
     }
