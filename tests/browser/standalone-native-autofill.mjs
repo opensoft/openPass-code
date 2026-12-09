@@ -299,11 +299,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function expectFilled(popup) {
-    await waitFor(() => site.evaluate(({ account, password }) =>
-      document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
-    { account: testAccount, password: diagnostic.currentSecret }), Boolean,
-    "Explicit fill did not put the exact current login in the approved document");
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    // Observe completion in the native popup before touching the page again.
     if (installedEdge) {
       // Edge can dismiss the native popup after the fill is confirmed.
       await waitFor(async () => {
@@ -318,6 +314,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     } else {
       await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not acknowledge completion");
     }
+    await waitFor(() => site.evaluate(({ account, password }) =>
+      document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
+    { account: testAccount, password: diagnostic.currentSecret }), Boolean,
+    "Explicit fill did not put the exact current login in the approved document");
+    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
   }
 
   async function prepareCapture(password) {
