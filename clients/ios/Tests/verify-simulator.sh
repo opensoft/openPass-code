@@ -60,9 +60,6 @@ plutil -insert LSSupportsOpeningDocumentsInPlace -bool YES "$app/Info.plist"
 codesign --force --sign - --preserve-metadata=identifier,entitlements,flags "$app"
 codesign --verify --deep --strict "$app"
 xcrun simctl install "$simulator" "$app"
-documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
-mkdir -p "$documents"
-cp "$fixture" "$documents/openpass-qa-login.json"
 
 stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
 test ! -e "$stored"
@@ -72,12 +69,7 @@ run_ui_test() {
     -parallel-testing-enabled NO "-only-testing:openPassAutoFillUITests/ImportUITests/$1" \
     test-without-building
 }
-run_ui_test testImportAnEncryptedLogin
-cmp "$fixture" "$stored"
-echo "The native importer stored the original encrypted envelope in the shared app group."
-run_ui_test testRemoveAnImportedLogin
-test ! -e "$stored"
-echo "The native remove action removed the encrypted envelope from the shared app group."
+
 
 safari_files="$derived_data/safari-fixture"
 bash clients/ios/Tests/safari-fixture-tls.sh "$simulator" "$safari_files"
@@ -85,8 +77,23 @@ node clients/ios/Tests/safari-fixture.mjs "$safari_files/server.key" "$safari_fi
   > "$safari_files/server.log" 2>&1 &
 safari_server=$!
 origin=https://127.0.0.1:8443
-curl --fail --silent --show-error --retry 10 --retry-connrefused --cacert "$safari_files/root.pem" \
+curl --fail --silent --show-error --connect-timeout 3 --max-time 8 --retry 10 --retry-connrefused --cacert "$safari_files/root.pem" \
   "$origin/login" > /dev/null
+documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
+mkdir -p "$documents"
 node clients/ios/Tests/export-fixture.mjs "$origin" > "$documents/openpass-qa-safari.json"
 xcrun simctl openurl "$simulator" "$origin/login"
 run_ui_test testSafariSystemAutofill
+
+# Xcode can reinstall the app between test sessions and replace its data container.
+documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
+mkdir -p "$documents"
+cp "$fixture" "$documents/openpass-qa-login.json"
+run_ui_test testImportAnEncryptedLogin
+stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
+cmp "$fixture" "$stored"
+echo "The native importer stored the original encrypted envelope in the shared app group."
+run_ui_test testRemoveAnImportedLogin
+stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
+test ! -e "$stored"
+echo "The native remove action removed the encrypted envelope from the shared app group."
