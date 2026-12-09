@@ -1,9 +1,8 @@
 import { checkoutFields, checkoutFieldsInPage } from "./checkout-fields.mjs";
 
 import { loginFieldsInPage } from "./login-fields.mjs";
-import { installVaultPopup } from "./vault-popup-worker.mjs";
+import { installVaultPopup, standaloneVaultOrigin as vaultOrigin } from "./vault-popup-worker.mjs";
 
-const vaultOrigin = "https://127.0.0.1:8443";
 const requestKey = "pendingCheckout";
 const lifetimeMs = 120_000;
 let queue = Promise.resolve();
