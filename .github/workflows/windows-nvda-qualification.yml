@@ -29,15 +29,15 @@ jobs:
           if (@(Compare-Object $expected $changed).Count) { throw 'Unexpected product changes in the wallet announcement candidate.' }
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Prepare the pinned source for Firefox qualification
+      - name: Prepare the pinned source for Firefox and Chromium qualification
         shell: pwsh
         run: |
           $revision = '97eccd68fc7bf282ec02c35db8afe734e3bef6db'
-          $candidate = Join-Path $env:RUNNER_TEMP 'openpass-firefox-pinned'
-          $archive = Join-Path $env:RUNNER_TEMP 'openpass-firefox-pinned.tar'
+          $candidate = Join-Path $env:RUNNER_TEMP 'openpass-browser-pinned'
+          $archive = Join-Path $env:RUNNER_TEMP 'openpass-browser-pinned.tar'
           git diff --exit-code $revision HEAD -- package.json package-lock.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git archive --format=tar --output=$archive $revision src tests/fixtures package.json
+          git archive --format=tar --output=$archive $revision src tests/fixtures extensions/chromium package.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path $candidate | Out-Null
           tar -xf $archive -C $candidate
@@ -47,6 +47,13 @@ jobs:
           Copy-Item -LiteralPath tests/windows/desktop/firefox-nvda.mjs -Destination $testDir
           New-Item -ItemType Junction -Path (Join-Path $candidate 'node_modules') -Target (Join-Path $env:GITHUB_WORKSPACE 'node_modules') | Out-Null
           "OPENPASS_FIREFOX_TEST=$(Join-Path $testDir 'firefox-nvda.mjs')" >> $env:GITHUB_ENV
+          $browserTestDir = Join-Path $candidate 'tests/browser'
+          New-Item -ItemType Directory -Path $browserTestDir | Out-Null
+          Copy-Item -LiteralPath tests/browser/standalone-native-autofill.mjs -Destination $browserTestDir
+          "OPENPASS_CHROMIUM_TEST=$(Join-Path $browserTestDir 'standalone-native-autofill.mjs')" >> $env:GITHUB_ENV
+      - name: Install the lockfile-pinned Playwright Chromium build
+        shell: pwsh
+        run: npx --no-install playwright install chromium --no-shell
       - name: Publish the Windows desktop launcher
         run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release -o dist/windows
       - name: Prepare signed portable NVDA
@@ -90,6 +97,9 @@ jobs:
             node --disable-warning=ExperimentalWarning --test --test-isolation=none --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             node $env:OPENPASS_FIREFOX_TEST
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:OPENPASS_NATIVE_POPUP_NVDA_RECEIPT = $env:OPENPASS_NVDA_RECEIPT
+            node --test $env:OPENPASS_CHROMIUM_TEST
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             if (Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT) {

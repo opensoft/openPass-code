@@ -18,6 +18,8 @@ const vaultOrigin = "https://127.0.0.1:8443";
 const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
 const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
+const speechPath = process.env.OPENPASS_NATIVE_POPUP_NVDA_RECEIPT;
+const speechMarkers = async () => (await readFile(speechPath, "utf8")).split(/\r?\n/);
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
 const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture</title>'
@@ -98,6 +100,20 @@ class NativePopup {
     });
   }
 
+  async press(key, windowsVirtualKeyCode) {
+    const event = { key, code: key, windowsVirtualKeyCode };
+    await this.send("Input.dispatchKeyEvent", { ...event, type: "rawKeyDown" });
+    await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+
+  async tabTo(selector) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return;
+      await this.press("Tab", 9);
+    }
+    assert.fail("Native Chromium keyboard focus could not reach " + selector);
+  }
+
   async click(selector) {
     const point = await this.evaluate(target => {
       const element = document.querySelector(target);
@@ -119,7 +135,7 @@ class NativePopup {
 async function seedLogin(page, origin, currentSecret) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
-  const passphrase = randomBytes(24).toString("base64url");
+  const passphrase = speechPath ? "nvda-fixture-vault-passphrase" : randomBytes(24).toString("base64url");
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
@@ -149,6 +165,22 @@ async function seedLogin(page, origin, currentSecret) {
 }
 
 async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
+  const unheard = [];
+  async function hear(marker, action) {
+    const count = async () => (await speechMarkers()).filter(value => value === marker).length;
+    const before = speechPath ? await count() : 0;
+    await action();
+    if (!speechPath) return;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (await count() > before) {
+        diagnostic.log("PASS NVDA native popup marker: " + marker);
+        return;
+      }
+      await delay(200);
+    }
+    unheard.push(marker);
+    diagnostic.log("OPEN NVDA native popup marker: " + marker);
+  }
   let writes = 0;
   await context.route(vaultOrigin + "/v1/vault/**", (route, request) => {
     const item = /\/items(?:\/|$)/.test(new URL(request.url()).pathname);
@@ -211,7 +243,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
-  async function chooseFromToolbar() {
+  async function chooseFromToolbar(verifySpeech = false) {
     // A navigation can finish before the extension registers the new document.
     await inline.waitFor();
     const popup = await openToolbar();
@@ -232,7 +264,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
       throw error;
     });
-    await popup.click("#choose");
+    if (verifySpeech && speechPath) {
+      await hear("popup-choose", () => popup.tabTo("#choose"));
+      await popup.press("Enter", 13);
+    } else {
+      await popup.click("#choose");
+    }
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
   }
@@ -275,7 +312,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(interrupted);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
-    await popup.click("#approval");
+    if (speechPath) {
+      await hear("popup-origin-approval", () => popup.tabTo("#approval"));
+      await popup.press("Enter", 13);
+    } else {
+      await popup.click("#approval");
+    }
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
     await site.reload();
@@ -284,7 +326,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     popup = await attachPopup();
     await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
     await assertUnfilled();
-    await popup.click("#fill");
+    if (speechPath) {
+      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
+      await hear("popup-filled", () => popup.press("Enter", 13));
+    } else {
+      await popup.click("#fill");
+    }
     await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
     assert.equal(await site.locator("#account").inputValue(), testAccount);
     assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
@@ -307,9 +354,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       return strings.includes("Open the openPass toolbar popup and choose a saved login there.");
     }, Boolean, "The field control did not announce the toolbar fallback");
     await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(true);
     await assertUnfilled();
-    await popup.click("#fill");
+    if (speechPath) {
+      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
+      await hear("popup-filled", () => popup.press("Enter", 13));
+    } else {
+      await popup.click("#fill");
+    }
     await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Fallback fill did not complete");
     assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
       diagnostic.currentSecret), true);
@@ -414,6 +466,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     assert.equal(writes, 0);
     diagnostic.log("Withdrawing exact-origin approval cleared Autofill and kept it unavailable on reopen.");
+    if (speechPath) {
+      assert.ok(!(await speechMarkers()).includes("protected-value"), "NVDA must not queue a complete synthetic protected value");
+      assert.deepEqual(unheard, [], "Native popup NVDA speech markers missing");
+    }
   } finally {
     await devtools.detach();
   }
@@ -460,6 +516,7 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
       viewport: { width: 1100, height: 800 },
       ignoreHTTPSErrors: true,
       args: ["--window-size=1280,900", "--ignore-certificate-errors",
+        ...(speechPath ? ["--force-renderer-accessibility"] : []),
         "--disable-extensions-except=" + extension, "--load-extension=" + extension],
     });
     context.setDefaultTimeout(8000);
@@ -485,7 +542,7 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
       assert.match(product, /^Chrome\/120\./);
     }
     t.diagnostic(product + ", unpacked extension " + manifest.version);
-    const currentSecret = randomBytes(24).toString("base64url");
+    const currentSecret = speechPath ? "nvda-fixture-protected-password" : randomBytes(24).toString("base64url");
     const seeded = await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, { ...seeded, currentSecret, log: value => t.diagnostic(value) });
   } finally {

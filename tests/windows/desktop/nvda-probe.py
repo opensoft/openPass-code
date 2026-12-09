@@ -16,6 +16,10 @@ MARKERS = {
     "1 matching item": "search-results",
     "one matching item": "search-results",
     "vault locked": "locked",
+    "save prompts for this site": "popup-origin-approval",
+    "choose a saved login": "popup-choose",
+    "fill selected login": "popup-confirm-fill",
+    "login filled": "popup-filled",
     "could not unlock the vault": "unlock-error",
     "vault recovered": "recovered",
     "passkey in openwallet": "wallet-available",
@@ -43,7 +47,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def capture(self, speechSequence, **kwargs):
         focus = api.getFocusObject()
-        if not focus or not focus.appModule or focus.appModule.appName not in {"msedge", "firefox"}:
+        if not focus or not focus.appModule or focus.appModule.appName not in {"msedge", "firefox", "chrome", "chromium"}:
             return
         text = " ".join(" ".join(part.casefold().replace("·", " ").split())
                         for part in speechSequence if isinstance(part, str))
