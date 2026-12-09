@@ -109,14 +109,17 @@ class NativePopup {
   }
 
   async click(selector, { optional = false } = {}) {
-    const point = await this.evaluate(target => {
+    const findPoint = () => this.evaluate(target => {
       const element = document.querySelector(target);
       if (!element?.getClientRects().length || element.disabled) return null;
       const box = element.getBoundingClientRect();
-      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      return element.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     }, selector);
-    if (optional && !point) return;
-    assert.ok(point, "Expected a visible, enabled action: " + selector);
+    const point = optional ? await findPoint() : await waitFor(findPoint, Boolean,
+      "Expected a visible, enabled action: " + selector);
+    if (!point) return;
     const click = { ...point, button: "left", clickCount: 1 };
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mousePressed" });
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
@@ -502,10 +505,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function openCaptureReview(password, action) {
+    await site.bringToFront();
+    await inline.waitFor();
+    await prepareCapture(password);
+    await waitFor(async () => {
+      const { strings } = await devtools.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
+      return strings.includes("Open the openPass toolbar to save or update this login.");
+    }, Boolean, "The approved page did not announce a registered save offer");
     for (let attempt = 1; attempt <= 3; attempt++) {
-      await site.bringToFront();
-      await inline.waitFor();
-      await prepareCapture(password);
       try {
         const popup = await openToolbar();
         await reviewCapture(popup, password, action);
@@ -761,6 +768,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await popup.click("#fill");
       await waitFor(() => readStarted,
         Boolean, "Autofill did not start the final vault read");
+      const pendingFill = await popup.evaluate(() => ({
+        enabledActions: document.querySelectorAll("button:enabled").length,
+        feedback: document.querySelector("#feedback").textContent,
+      }));
+      assert.deepEqual(pendingFill, { enabledActions: 0, feedback: "Filling login…" });
       await site.evaluate(() => history.pushState({}, "", "/account/login"));
       assert.equal(site.url(), loginOrigin + "/account/login");
       assert.equal(await site.locator("form").getAttribute("action"), "/login");
