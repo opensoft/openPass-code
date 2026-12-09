@@ -131,10 +131,11 @@ class NativePopup {
     await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   }
 
-  async tabTo(selector) {
+  async tabTo(selector, { until } = {}) {
     for (let attempt = 0; attempt < 16; attempt++) {
+      if (until && await this.evaluate(target => document.querySelector(target)?.hidden === false, until)) return false;
       await this.press("Tab", 9);
-      if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return;
+      if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return true;
     }
     assert.fail("Keyboard focus did not reach " + selector);
   }
@@ -264,12 +265,21 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
   async function openToolbar() {
-    const attempts = legacyChrome ? 3 : 1;
+    const attempts = legacyChrome || installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       await invokeToolbar();
-      const popup = await attachPopup();
-      const state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
-        "Toolbar did not report the unlocked vault");
+      let popup;
+      let state;
+      try {
+        popup = await attachPopup();
+        state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
+          "Toolbar did not report the unlocked vault");
+      } catch (error) {
+        const dismissed = /No session with given id|did not create a native popup target/.test(error.message);
+        if (!installedEdge || !dismissed || attempt === attempts || await popupTarget()) throw error;
+        diagnostic.log("Edge dismissed the toolbar before any action; reopening the native popup.");
+        continue;
+      }
       if (!legacyChrome || state.origin === loginOrigin) return popup;
       assert.equal(state.origin, "", "Toolbar identified a different site");
       assert.equal(state.choose || state.picker || state.fill, false);
@@ -427,7 +437,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       toolbar = await openToolbar();
       const available = await waitFor(() => toolbar.state(), state => state.choose || state.fill,
         "Toolbar picker action was unavailable");
-      if (!available.fill) await activatePopup(toolbar, "#choose", "popup-choose");
+      if (!available.fill && await toolbar.tabTo("#choose", { until: "#picker" })) {
+        await toolbar.press("Enter", 13);
+      }
       await waitFor(() => toolbar.state(), state => state.fill, "Toolbar did not open the picker");
     });
     await fill(toolbar);

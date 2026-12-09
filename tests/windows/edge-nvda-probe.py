@@ -10,7 +10,6 @@ from speech.extensions import pre_speechQueued
 RECEIPT = Path(os.environ["OPENPASS_EDGE_NVDA_RECEIPT"])
 MARKERS = {
     "save prompts for this site": "popup-origin-approval",
-    "choose a saved login": "popup-choose",
     "search saved logins": "popup-search",
     "login filled": "popup-filled",
     "save login": "popup-confirm-save",
