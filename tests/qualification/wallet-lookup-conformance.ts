@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readPinnedWalletArtifact } from "./wallet-conformance-artifact.ts";
 import { createWalletLookup, lookupVersion } from "../../src/human-vault/wallet-lookup.ts";
 import type { WalletLookup } from "../../src/human-vault/wallet-lookup.ts";
 
@@ -51,11 +50,9 @@ async function replay(vector: Vector) {
 }
 
 const [fixturePath, digest, ...extra] = process.argv.slice(2);
-assert.ok(fixturePath && digest && extra.length === 0 && /^sha256:[a-f0-9]{64}$/.test(digest),
+assert.ok(fixturePath && digest && extra.length === 0,
   "Usage: node tests/qualification/wallet-lookup-conformance.ts <fixture-file> <sha256:digest>");
-const bytes = readFileSync(fixturePath);
-assert.equal("sha256:" + createHash("sha256").update(bytes).digest("hex"), digest, "Wallet fixture digest mismatch");
-const fixture = JSON.parse(bytes.toString("utf8")) as { fixtureVersion: number; capability: string; vectors: Vector[] };
+const fixture = readPinnedWalletArtifact(fixturePath, digest) as { fixtureVersion: number; capability: string; vectors: Vector[] };
 assert.equal(fixture.fixtureVersion, 1, "Unsupported wallet fixture format");
 assert.equal(fixture.capability, lookupVersion, "Unsupported wallet lookup capability");
 assert.ok(Array.isArray(fixture.vectors) && fixture.vectors.length > 0, "Wallet fixture has no vectors");
