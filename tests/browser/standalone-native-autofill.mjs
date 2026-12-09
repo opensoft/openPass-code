@@ -336,7 +336,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       throw error;
     });
     // The picker may open on its own while the toolbar finishes loading.
-    if (!available.fill) await popup.click("#choose", { optional: true });
+    if (!available.fill && await popup.tabTo("#choose", { until: "#picker" })) await popup.press("Enter", 13);
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
   }
@@ -623,7 +623,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await inline.waitFor();
     const retiring = await openToolbar();
     assert.equal((await retiring.state()).approved, true);
-    await activatePopup(retiring, "#approval", "popup-origin-approval").catch(async error => {
+    const withdraw = async () => {
+      if (diagnostic.speech) return activatePopup(retiring, "#approval", "popup-origin-approval");
+      await retiring.tabTo("#approval");
+      await retiring.press("Enter", 13);
+    };
+    await withdraw().catch(async error => {
       // Edge can close the popup while removing the browser permission.
       if (!error.message.includes("No session with given id") ||
           (await popupTarget())?.targetId === retiring.targetId) throw error;
@@ -708,8 +713,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
     popup = await openNativeFieldPicker();
-    if (!installedEdge) await assertUnfilled();
-    await popup.click("#fill");
+    if (installedEdge) {
+      await popup.tabTo("#fill");
+      await popup.press("Enter", 13);
+    } else {
+      await assertUnfilled();
+      await popup.click("#fill");
+    }
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
