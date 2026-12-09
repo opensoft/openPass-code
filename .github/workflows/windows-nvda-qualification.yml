@@ -47,6 +47,8 @@ jobs:
           Copy-Item -LiteralPath tests/windows/desktop/firefox-nvda.mjs -Destination $testDir
           New-Item -ItemType Junction -Path (Join-Path $candidate 'node_modules') -Target (Join-Path $env:GITHUB_WORKSPACE 'node_modules') | Out-Null
           "OPENPASS_FIREFOX_TEST=$(Join-Path $testDir 'firefox-nvda.mjs')" >> $env:GITHUB_ENV
+          Copy-Item -LiteralPath tests/windows/desktop/vault.test.mjs -Destination $testDir
+          "OPENPASS_CHROMIUM_TAB_TEST=$(Join-Path $testDir 'vault.test.mjs')" >> $env:GITHUB_ENV
           $browserTestDir = Join-Path $candidate 'tests/browser'
           New-Item -ItemType Directory -Path $browserTestDir | Out-Null
           Copy-Item -LiteralPath tests/browser/standalone-native-autofill.mjs -Destination $browserTestDir
@@ -97,6 +99,9 @@ jobs:
             node --disable-warning=ExperimentalWarning --test --test-isolation=none --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             node $env:OPENPASS_FIREFOX_TEST
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:OPENPASS_TEST_CHROMIUM_TAB = '1'
+            node --test --test-name-pattern 'Chromium tab supports standalone' $env:OPENPASS_CHROMIUM_TAB_TEST
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:OPENPASS_NATIVE_POPUP_NVDA_RECEIPT = $env:OPENPASS_NVDA_RECEIPT
             node --test $env:OPENPASS_CHROMIUM_TEST

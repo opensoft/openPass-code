@@ -17,6 +17,8 @@ import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch 
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
 const speechProbePath = process.env.OPENPASS_NVDA_RECEIPT;
+const chromiumTab = process.env.OPENPASS_TEST_CHROMIUM_TAB === "1";
+const clientName = chromiumTab ? "Chromium tab" : "Windows Edge app";
 
 async function hear(marker, action) {
   const count = async () => {
@@ -64,7 +66,7 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
     }
   });
 
-test("Windows Edge app supports standalone vault workflows with the keyboard",
+test(clientName + " supports standalone vault workflows with the keyboard",
   { skip: process.platform !== "win32", timeout: speechProbePath ? 120_000 : 55_000 }, async testCase => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
@@ -84,8 +86,9 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
     const fixtureOrigins = new Set([origin, issuer.issuer]);
     async function openApp(profile) {
       const context = await chromium.launchPersistentContext(join(temp, profile), {
-        channel: "msedge", headless: !speechProbePath, timeout: 12_000,
-        args: ["--no-first-run", "--app=" + origin + "/", "--ignore-certificate-errors-spki-list=" + fixturePin,
+        channel: chromiumTab ? "chromium" : "msedge", headless: !speechProbePath, timeout: 12_000,
+        args: ["--no-first-run", "--ignore-certificate-errors-spki-list=" + fixturePin,
+          ...(chromiumTab ? [] : ["--app=" + origin + "/"]),
           ...(speechProbePath ? ["--force-renderer-accessibility"] : [])],
       });
       contexts.push(context);
@@ -97,15 +100,16 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
         return route.abort();
       });
       const [window] = context.pages();
-      assert.ok(window, "Edge should open an app window");
-      await window.waitForURL(origin + "/");
+      assert.ok(window, clientName + " should open a page");
+      if (chromiumTab) await window.goto(origin + "/");
+      else await window.waitForURL(origin + "/");
       const signIn = window.getByRole("link", { name: "Sign in", exact: true });
       await hear("sign-in", () => tabTo(window, signIn));
       await activate(window, signIn);
       if (speechProbePath) {
         await window.locator("#passphrase").waitFor();
         await window.bringToFront();
-        assert.ok(await window.evaluate(() => document.hasFocus()), "Edge vault must have Windows focus after sign-in");
+        assert.ok(await window.evaluate(() => document.hasFocus()), clientName + " vault must have Windows focus after sign-in");
       }
       return window;
     }
@@ -125,7 +129,7 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       const region = tree.find(node => node.role?.value === "status" &&
         node.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
         tree.some(child => child.parentId === node.nodeId && child.name?.value === message));
-      assert.ok(region, "Edge must expose the status as a polite live announcement");
+      assert.ok(region, clientName + " must expose the status as a polite live announcement");
     }
 
     try {
@@ -133,7 +137,16 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await once(vault, "listening");
       testCase.diagnostic("Vault listener is ready");
       const page = await openApp("owner");
-      testCase.diagnostic("Owner signed in through Edge app mode");
+      if (chromiumTab) {
+        const devtools = await page.context().newCDPSession(page);
+        try {
+          const { product } = await devtools.send("Browser.getVersion");
+          testCase.diagnostic(product + " regular web tab");
+        } finally {
+          await devtools.detach();
+        }
+      }
+      testCase.diagnostic("Owner signed in through " + clientName);
       const passphrase = speechProbePath ? "nvda-fixture-vault-passphrase" : randomBytes(24).toString("base64url");
       await unlock(page, passphrase, true);
       const title = "Windows desktop fixture";
@@ -146,7 +159,8 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await enterText(page, page.getByLabel("Password", { exact: true }), fixturePassword);
       await hear("saved-login", () => activate(page, page.getByRole("button", { name: "Save item", exact: true })));
       await assertFocus(details);
-      await enterText(page, searchField(page), "item outside fixture");
+      if (chromiumTab) await hear("no-search-results", () => enterText(page, searchField(page), "item outside fixture"));
+      else await enterText(page, searchField(page), "item outside fixture");
       await expectLiveStatus(page, "No matching items.");
       await hear("search-results", () => enterText(page, searchField(page), "windows desktop"));
       await expectLiveStatus(page, "1 matching item.");
@@ -181,7 +195,9 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await enterText(replacement, recoveryForm.getByLabel("Emergency kit code", { exact: true }), code);
       await enterText(replacement, recoveryForm.getByLabel("New vault passphrase", { exact: true }), next);
       await enterText(replacement, recoveryForm.getByLabel("Repeat new vault passphrase", { exact: true }), next);
-      await activate(replacement, replacement.getByRole("button", { name: "Recover vault", exact: true }));
+      const recover = () => activate(replacement, replacement.getByRole("button", { name: "Recover vault", exact: true }));
+      if (chromiumTab) await hear("recovered", recover);
+      else await recover();
       await expectLiveStatus(replacement, "Vault recovered. Unlock with your new passphrase.");
       await assertFocus(passphraseField(replacement));
 
@@ -200,6 +216,15 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       if (speechProbePath) {
         assert.ok(!(await readFile(speechProbePath, "utf8")).split(/\r?\n/).includes("protected-value"),
           "NVDA must not queue a full synthetic protected value");
+      }
+      if (chromiumTab) {
+        await activate(replacement, replacement.getByRole("button", { name: "Sign out", exact: true }));
+        const signIn = replacement.getByRole("link", { name: "Sign in", exact: true });
+        await signIn.waitFor();
+        await replacement.reload();
+        await signIn.waitFor();
+        assert.equal(await passwordVisible.isVisible(), false);
+        testCase.diagnostic("Sign-out persisted after reloading the standalone Chromium tab");
       }
       assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
     } finally {
