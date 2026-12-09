@@ -775,8 +775,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       const original = document.querySelector("form");
       original.replaceWith(original.cloneNode(true));
     });
-    await popup.click("#fill");
-    await waitFor(() => popup.state(), state => !state.fill && state.feedback.includes("form or vault changed"),
+    // The next view refresh can retire the picker before a click reaches it.
+    await popup.click("#fill", { optional: true });
+    await waitFor(() => popup.state(), state => !state.fill &&
+      (!state.picker || state.feedback.includes("form or vault changed")),
       "Replacing the form did not invalidate fill");
     await assertUnfilled();
     await closePopup(popup);
