@@ -83,17 +83,32 @@ documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documen
 mkdir -p "$documents"
 node clients/ios/Tests/export-fixture.mjs "$origin" > "$documents/openpass-qa-safari.json"
 xcrun simctl openurl "$simulator" "$origin/login"
+# Xcode stores simulator entitlements in the executable's __TEXT section.
+architecture=$(uname -m)
 for bundle_path in "$app" "$provider"; do
-  codesign -d --entitlements :- "$bundle_path" 2>/dev/null | python3 -c '
+  executable=$bundle_path/$(plutil -extract CFBundleExecutable raw -o - "$bundle_path/Info.plist")
+  if [[ $(xcrun lipo -archs "$executable") != "$architecture" ]]; then
+    xcrun lipo "$executable" -thin "$architecture" -output "$safari_files/entitlements-executable"
+    executable=$safari_files/entitlements-executable
+  fi
+  xcrun otool -l "$executable" | python3 -c '
+import pathlib
 import plistlib
+import re
 import sys
 
-entitlements = plistlib.loads(sys.stdin.buffer.read())
+section = re.search(r"sectname __entitlements\s+segname __TEXT\s+addr 0x[0-9a-f]+\s+size (0x[0-9a-f]+)\s+offset (\d+)", sys.stdin.read())
+if section is None:
+    raise SystemExit("No simulator entitlement section in " + pathlib.Path(sys.argv[1]).name)
+size, offset = int(section[1], 16), int(section[2])
+with open(sys.argv[1], "rb") as executable:
+    executable.seek(offset)
+    entitlements = plistlib.loads(executable.read(size).rstrip(b"\0"))
 assert entitlements.get("com.apple.developer.authentication-services.autofill-credential-provider") is True
-assert entitlements.get("com.apple.security.application-groups") == [sys.argv[1]]
-' "$group"
+assert entitlements.get("com.apple.security.application-groups") == [sys.argv[2]]
+' "$executable" "$group"
 done
-echo "Verified the AutoFill entitlement in both signed simulator bundles."
+echo "Verified the capability and shared app group in both simulator executables."
 if ! run_ui_test testSafariSystemAutofill; then
   xcrun simctl spawn "$simulator" log show --last 3m --style compact \
     --predicate '(process == "AuthenticationServicesAgent" OR process == "Preferences" OR process == "SpringBoard") AND (eventMessage CONTAINS[c] "openpass" OR eventMessage CONTAINS[c] "credential provider")' \
