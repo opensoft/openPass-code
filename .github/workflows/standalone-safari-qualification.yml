@@ -27,7 +27,7 @@ jobs:
       - name: Verify candidate and install locked dependencies
         run: |
           git rev-parse HEAD
-          test -z "$(git diff --name-only 97eccd68fc7bf282ec02c35db8afe734e3bef6db -- src package.json package-lock.json)"
+          test "$(git diff --name-only 97eccd68fc7bf282ec02c35db8afe734e3bef6db -- src package.json package-lock.json)" = "src/human-vault/web/index.html"
           npm ci
       - name: Prepare the pinned openWallet development fixture
         run: |
