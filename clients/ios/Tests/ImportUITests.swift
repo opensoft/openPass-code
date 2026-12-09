@@ -109,7 +109,8 @@ final class ImportUITests: XCTestCase {
             return
         }
         if (provider.value as? String) == "0" {
-            provider.tap()
+            // Settings exposes the whole row as a switch; the control is at its trailing edge.
+            provider.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)).tap()
         }
         let isOn = NSPredicate(format: "value == %@", "1")
         if XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: isOn, object: provider)], timeout: 4) != .completed {
