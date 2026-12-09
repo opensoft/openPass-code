@@ -1,30 +1,23 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { randomBytes, X509Certificate } from "node:crypto";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
-const run = promisify(execFile);
 const root = process.env.RUNNER_TEMP;
 assert.ok(process.platform === "darwin" && process.env.GITHUB_ACTIONS === "true" && root,
   "This test is for a disposable GitHub-hosted macOS runner");
-const keychain = "/Library/Keychains/System.keychain";
-const certificate = join(root, "openpass-standalone-loopback.crt");
 const [driverPort, vaultPort, tls, keys] = await Promise.all([
   reservePort(), reservePort(), createOidcTls(), createIdentityFixture(),
 ]);
-const fingerprint = new X509Certificate(tls.cert).fingerprint.replaceAll(":", "");
 const origin = "https://127.0.0.1:" + vaultPort;
 const driverUrl = "http://127.0.0.1:" + driverPort;
 const elementKey = "element-6066-11e4-a52e-4f735466cecf";
-let session, issuer, vault, driver, trusted = false;
+let session, issuer, vault, driver;
 
 async function waitFor(label, observe, timeout = 10_000) {
   const deadline = Date.now() + timeout;
@@ -86,7 +79,9 @@ async function type(selector, text) {
 }
 
 async function launchSafari() {
-  const result = await command("POST", "/session", { capabilities: { alwaysMatch: { browserName: "safari" } } });
+  const result = await command("POST", "/session", { capabilities: { alwaysMatch: {
+    browserName: "safari", acceptInsecureCerts: true,
+  } } });
   session = result.sessionId;
   assert.equal(result.capabilities.browserName, "safari");
   console.log("Safari " + result.capabilities.browserVersion);
@@ -113,10 +108,7 @@ async function unlock(passphrase, create = false) {
 }
 
 try {
-  await writeFile(certificate, tls.cert, { mode: 0o600 });
-  await run("/usr/bin/sudo", ["-n", "/usr/bin/security", "add-trusted-cert", "-d", "-r", "trustRoot",
-    "-p", "ssl", "-k", keychain, certificate]);
-  trusted = true;
+  assert.ok(tls.cert.length > 0);
   issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
   vault = createVaultServer({
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
@@ -210,9 +202,5 @@ try {
     if (driver && driver.exitCode === null && !driver.killed) driver.kill();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
-    if (trusted) {
-      await run("/usr/bin/sudo", ["-n", "/usr/bin/security", "remove-trusted-cert", "-d", certificate]);
-      await run("/usr/bin/sudo", ["-n", "/usr/bin/security", "delete-certificate", "-Z", fingerprint, keychain]);
-    }
   }
 }

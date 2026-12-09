@@ -25,9 +25,13 @@ jobs:
           git rev-parse HEAD
           test -z "$(git diff --name-only 97eccd68fc7bf282ec02c35db8afe734e3bef6db -- src package.json package-lock.json)"
           npm ci
-      - name: Check the standalone vault in installed Safari
+      - name: Enable Safari WebDriver on the test runner
+        timeout-minutes: 1
         run: |
           sw_vers
           sudo -n /usr/bin/safaridriver --enable
+      - name: Check the standalone vault in installed Safari
+        timeout-minutes: 3
+        run: |
           sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
           node tests/browser/standalone-safari.mjs
