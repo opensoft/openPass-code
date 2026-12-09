@@ -32,7 +32,7 @@ jobs:
       - name: Prepare the pinned source for Firefox and Chromium qualification
         shell: pwsh
         run: |
-          $revision = '97eccd68fc7bf282ec02c35db8afe734e3bef6db'
+          $revision = 'eb4f676f4c68be3c6d73a06e5bf7f91218008426'
           $candidate = Join-Path $env:RUNNER_TEMP 'openpass-browser-pinned'
           $archive = Join-Path $env:RUNNER_TEMP 'openpass-browser-pinned.tar'
           git diff --exit-code $revision HEAD -- package.json package-lock.json
