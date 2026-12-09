@@ -25,7 +25,7 @@ $allowed = @('Allow', 'Allow access', 'Allow extension')
 $denied = @('Cancel', "Don't allow", ('Don' + [char]0x2019 + 't allow'), 'Deny', 'Block')
 
 function Find-PermissionButton {
-    $matches = @()
+    $candidates = @()
     foreach ($window in $element::RootElement.FindAll($scope::Children, $process)) {
         foreach ($button in $window.FindAll($scope::Descendants, $buttons)) {
             $buttonInfo = $button.Current
@@ -44,15 +44,15 @@ function Find-PermissionButton {
                     ($description -match '(?<!\d)127\.0\.0\.2(?!\d)') -and
                     (@($names | Where-Object { $_ -in $allowed }).Count -gt 0) -and
                     (@($names | Where-Object { $_ -in $denied }).Count -gt 0)) {
-                    $matches += $button
+                    $candidates += $button
                     break
                 }
                 $parent = $walker.GetParent($parent)
             }
         }
     }
-    if ($matches.Count -gt 1) { throw 'More than one matching Edge permission prompt was visible.' }
-    if ($matches.Count -eq 1) { return $matches[0] }
+    if ($candidates.Count -gt 1) { throw 'More than one matching Edge permission prompt was visible.' }
+    if ($candidates.Count -eq 1) { return $candidates[0] }
 }
 
 $deadline = [DateTime]::UtcNow.AddSeconds(12)
