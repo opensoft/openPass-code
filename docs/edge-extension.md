@@ -7,8 +7,10 @@ Edge can load the development extension from this repository.
 1. Open `edge://extensions`.
 2. Enable **Developer mode**, choose **Load unpacked**, and select
    `extensions/chromium`.
-3. Open the vault, sign in, and unlock it. On a login page, use the toolbar
-   popup to approve that site and review a saved login before autofill.
+3. Open the vault, sign in, and unlock it. On a login page, approve the site
+   in the toolbar popup. After typing a login, use **Save or update login**
+   to review the account and site, then choose **Save login** or **Update
+   login** to confirm. Select a saved login and confirm before autofill.
 
 The extension uses explicit fill approval and validates the current form and
 the saved item revision. Ordinary password use works without openWallet.

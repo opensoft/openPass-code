@@ -117,7 +117,7 @@ class NativePopup {
   }
 }
 
-async function seedLogin(page, origin, currentSecret) {
+async function unlockVault(page) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
   const passphrase = randomBytes(24).toString("base64url");
@@ -125,7 +125,9 @@ async function seedLogin(page, origin, currentSecret) {
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
   await page.locator("#unlocked").waitFor();
+}
 
+async function seedLogin(page, origin, currentSecret) {
   await page.getByRole("button", { name: "New item", exact: true }).click();
   await page.locator("#title").fill(testTitle);
   await page.getByRole("textbox", { name: "Username", exact: true }).fill(testAccount);
@@ -139,7 +141,10 @@ async function seedLogin(page, origin, currentSecret) {
   await page.locator("#item-field-password").fill(currentSecret);
   await save.click();
   await title.waitFor();
+  return readLoginRevisions(page);
+}
 
+async function readLoginRevisions(page) {
   const itemResponse = page.waitForResponse(response => response.ok() && response.request().method() === "GET" &&
     /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(response.url()).pathname));
   await page.getByRole("button", { name: "Version history", exact: true }).click();
@@ -151,11 +156,20 @@ async function seedLogin(page, origin, currentSecret) {
 
 async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   let writes = 0;
+  let allowConfirmedWrite = false;
+  const isItemWrite = request => {
+    const url = new URL(request.url());
+    return url.origin === vaultOrigin && /\/items(?:\/|$)/.test(url.pathname) &&
+      !["GET", "HEAD"].includes(request.method());
+  };
   await context.route(vaultOrigin + "/v1/vault/**", (route, request) => {
-    const item = /\/items(?:\/|$)/.test(new URL(request.url()).pathname);
-    if (item && !["GET", "HEAD"].includes(request.method())) {
-      writes++;
-      return route.abort();
+    if (isItemWrite(request)) {
+      if (allowConfirmedWrite && request.method() === "PUT") {
+        allowConfirmedWrite = false;
+      } else {
+        writes++;
+        return route.abort();
+      }
     }
     return route.continue();
   });
@@ -286,6 +300,70 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
   }
 
+  async function prepareCapture(password) {
+    await site.locator("#account").fill(testAccount);
+    await site.locator("#secret").fill("");
+    await site.locator("#secret").pressSequentially(password);
+  }
+
+  async function reviewCapture(popup, password, action) {
+    const reviewVisible = () => popup.evaluate(() => !document.querySelector("#review").hidden);
+    await waitFor(reviewVisible, Boolean, "Edge did not offer to review the edited login");
+    await popup.click("#review");
+    const review = await waitFor(() => popup.evaluate(() => ({
+      action: document.querySelector("#save").textContent,
+      reviewing: !document.querySelector("#confirmation").hidden,
+      account: document.querySelector("#account").textContent,
+      origin: document.querySelector("#review-origin").textContent,
+      text: document.body.innerText,
+    })), state => state.reviewing && state.action === action, "Edge did not show the expected confirmation");
+    assert.equal(review.account, "Account: " + testAccount);
+    assert.equal(review.origin, loginOrigin);
+    assert.ok(!review.text.includes(password), "The confirmation must avoid showing the password");
+    assert.equal(writes, 0, "Opening the confirmation must not attempt a vault write");
+  }
+
+  async function confirmCapture(popup, previousVersion) {
+    const responsePromise = vaultPage.waitForResponse(response => isItemWrite(response.request()));
+    allowConfirmedWrite = true;
+    const [response] = await Promise.all([responsePromise, popup.click("#save")]);
+    assert.equal(response.status(), 201, "The confirmed Edge write must succeed");
+    assert.equal(response.request().postDataJSON().expectedVersion, previousVersion);
+    assert.equal((await response.json()).version, previousVersion + 1);
+    assert.equal(writes, 0, "One confirmation must authorize only one vault write");
+    await closePopup(popup);
+    return response.url();
+  }
+
+  async function captureEdgeLogin(password) {
+    let popup = await openToolbar();
+    await reviewCapture(popup, password, "Save login");
+    await popup.click("#cancel");
+    await waitFor(() => popup.state(), state => state.feedback === "Login dismissed.", "Cancelling did not dismiss the review");
+    assert.equal(writes, 0, "Cancelling a review must not attempt a vault write");
+    await closePopup(popup);
+
+    await site.reload();
+    await prepareCapture(password);
+    popup = await openToolbar();
+    await reviewCapture(popup, password, "Save login");
+    const first = await confirmCapture(popup, 0);
+
+    await site.reload();
+    await prepareCapture(diagnostic.currentSecret);
+    popup = await openToolbar();
+    await reviewCapture(popup, diagnostic.currentSecret, "Update login");
+    const second = await confirmCapture(popup, 1);
+    assert.equal(second, first, "Update must preserve the original vault item");
+    const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
+    await saved.waitFor();
+    assert.equal(await saved.count(), 1, "The update must not create a duplicate item");
+    await saved.click();
+    const revisions = await readLoginRevisions(vaultPage);
+    diagnostic.log("Edge reviewed and cancelled with zero writes, then saved revision 1 and updated the same item to revision 2.");
+    return revisions;
+  }
+
   async function assertUnfilled() {
     const state = await site.evaluate(() => ({
       username: document.querySelector("#account").value,
@@ -315,12 +393,24 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
     await vaultPage.evaluate(() => { window.fixtureDropState = false; });
     await closePopup(interrupted);
+    const firstPassword = installedEdge ? randomBytes(24).toString("base64url") : undefined;
+    if (installedEdge) await prepareCapture(firstPassword);
     let popup = await openToolbar();
     diagnostic.log("The toolbar recovered the live vault connection after one unanswered state check.");
+    if (installedEdge) {
+      assert.equal(await popup.evaluate(() => document.querySelector("#review").hidden), true);
+      assert.equal(writes, 0, "An unapproved site must not attempt a write");
+    }
     await popup.click("#approval");
     await waitFor(() => popup.state(), state => state.approved, "Exact-origin approval was not recorded");
     await closePopup(popup);
     await site.reload();
+    let revisions = diagnostic;
+    if (installedEdge) {
+      await prepareCapture(firstPassword);
+      revisions = await captureEdgeLogin(firstPassword);
+      await site.reload();
+    }
 
     // Observe pre-fill state before opening Edge's native, focus-sensitive popup.
     if (installedEdge) await assertUnfilled();
@@ -379,7 +469,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     popup = await chooseFromToolbar();
     let readStarted = false;
     const releaseRead = Promise.withResolvers();
-    await vaultPage.route(diagnostic.itemList, async route => {
+    await vaultPage.route(revisions.itemList, async route => {
       assert.equal(route.request().method(), "GET");
       readStarted = true;
       await releaseRead.promise;
@@ -416,7 +506,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("Replacing the eligible form before confirmation blocked autofill.");
 
     await site.reload();
-    const { itemList, historical } = diagnostic;
+    const { itemList, historical } = revisions;
     let historicalReads = 0;
     await vaultPage.route(itemList, async route => {
       const response = await route.fetch();
@@ -542,7 +632,8 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     if (installedEdge) assert.match(product, /^Edg\/\d+\./);
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = randomBytes(24).toString("base64url");
-    const seeded = await seedLogin(page, loginOrigin, currentSecret);
+    await unlockVault(page);
+    const seeded = installedEdge ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
       ...seeded, currentSecret, extensionId, log: value => t.diagnostic(value),
     });
