@@ -29,6 +29,24 @@ jobs:
           if (@(Compare-Object $expected $changed).Count) { throw 'Unexpected product changes in the wallet announcement candidate.' }
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Prepare the pinned source for Firefox qualification
+        shell: pwsh
+        run: |
+          $revision = '97eccd68fc7bf282ec02c35db8afe734e3bef6db'
+          $candidate = Join-Path $env:RUNNER_TEMP 'openpass-firefox-pinned'
+          $archive = Join-Path $env:RUNNER_TEMP 'openpass-firefox-pinned.tar'
+          git diff --exit-code $revision HEAD -- package.json package-lock.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git archive --format=tar --output=$archive $revision src tests/fixtures package.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path $candidate | Out-Null
+          tar -xf $archive -C $candidate
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $testDir = Join-Path $candidate 'tests/windows/desktop'
+          New-Item -ItemType Directory -Path $testDir -Force | Out-Null
+          Copy-Item -LiteralPath tests/windows/desktop/firefox-nvda.mjs -Destination $testDir
+          New-Item -ItemType Junction -Path (Join-Path $candidate 'node_modules') -Target (Join-Path $env:GITHUB_WORKSPACE 'node_modules') | Out-Null
+          "OPENPASS_FIREFOX_TEST=$(Join-Path $testDir 'firefox-nvda.mjs')" >> $env:GITHUB_ENV
       - name: Publish the Windows desktop launcher
         run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release -o dist/windows
       - name: Prepare signed portable NVDA
@@ -70,6 +88,8 @@ jobs:
             node --test tests/windows/desktop/vault.test.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             node --disable-warning=ExperimentalWarning --test --test-isolation=none --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            node $env:OPENPASS_FIREFOX_TEST
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             if (Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT) {

@@ -11,6 +11,8 @@ MARKERS = {
     "sign in": "sign-in",
     "new item": "new-item",
     "windows desktop fixture": "saved-login",
+    "firefox nvda fixture": "saved-login",
+    "no matching items": "no-search-results",
     "1 matching item": "search-results",
     "one matching item": "search-results",
     "vault locked": "locked",
@@ -41,7 +43,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def capture(self, speechSequence, **kwargs):
         focus = api.getFocusObject()
-        if not focus or not focus.appModule or focus.appModule.appName != "msedge":
+        if not focus or not focus.appModule or focus.appModule.appName not in {"msedge", "firefox"}:
             return
         text = " ".join(" ".join(part.casefold().replace("·", " ").split())
                         for part in speechSequence if isinstance(part, str))
