@@ -1,0 +1,33 @@
+name: Standalone Safari qualification
+
+on:
+  push:
+    branches: [test/macos-safari-standalone]
+
+permissions:
+  contents: read
+
+jobs:
+  safari:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify candidate and install locked dependencies
+        run: |
+          git rev-parse HEAD
+          test -z "$(git diff --name-only 97eccd68fc7bf282ec02c35db8afe734e3bef6db -- src package.json package-lock.json)"
+          npm ci
+      - name: Check the standalone vault in installed Safari
+        run: |
+          sw_vers
+          sudo -n /usr/bin/safaridriver --enable
+          sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
+          node tests/browser/standalone-safari.mjs
