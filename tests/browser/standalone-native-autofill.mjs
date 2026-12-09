@@ -7,6 +7,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
@@ -21,6 +22,7 @@ const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
 const installedEdge = process.env.OPENPASS_TEST_EDGE === "1";
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
+const edgePromptScript = fileURLToPath(new URL("../windows/edge-permission-prompt.ps1", import.meta.url));
 const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture</title>'
   + '<main><form method="post"><label>Username <input id="account" autocomplete="username"></label>'
   + '<label>Password <input id="secret" type="password" autocomplete="current-password"></label>'
@@ -396,6 +398,75 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("Edge reviewed and cancelled with zero writes, then saved revision 1 and updated the same item to revision 2.");
   }
 
+  async function answerEdgePermission(decision) {
+    const { processInfo } = await browserSession.send("SystemInfo.getProcessInfo");
+    const browser = processInfo.find(process => process.type === "browser");
+    assert.ok(browser?.id, "Identify the disposable Edge browser before responding to its native dialog");
+    const popup = await openToolbar();
+    assert.equal((await popup.state()).approved, false);
+    const [dialog, gesture] = await Promise.allSettled([
+      exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-File", edgePromptScript,
+        "-BrowserProcessId", String(browser.id), "-Decision", decision], { timeout: 20_000, windowsHide: true }),
+      popup.click("#approval"),
+    ]);
+    if (dialog.status === "rejected") throw dialog.reason;
+    if (gesture.status === "rejected" &&
+        (!gesture.reason.message.includes("No session with given id") || (await popupTarget())?.targetId === popup.targetId)) {
+      throw gesture.reason;
+    }
+    diagnostic.log(dialog.value.stdout.trim());
+    await closePopup(popup);
+  }
+
+  async function verifyEdgePermissionPrompt() {
+    const browserAllows = () => worker.evaluate(permissions => chrome.permissions.contains(permissions), sitePermission);
+    const storedOrigins = () => worker.evaluate(async () =>
+      (await chrome.storage.local.get("loginPromptOrigins")).loginPromptOrigins ?? []);
+    assert.equal(await browserAllows(), false);
+    assert.deepEqual(await storedOrigins(), []);
+    await answerEdgePermission("Deny");
+    assert.equal(await browserAllows(), false);
+    assert.deepEqual(await storedOrigins(), []);
+    const denied = await openToolbar();
+    assert.equal((await denied.state()).choose, false);
+    await closePopup(denied);
+    await assertUnfilled();
+
+    await answerEdgePermission("Allow");
+    await waitFor(browserAllows, Boolean, "Edge did not record the native site permission");
+    await waitFor(storedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
+      "openPass did not register the exact origin after browser approval");
+    await site.reload();
+    await assertUnfilled();
+    const approved = await chooseFromToolbar();
+    await approved.click("#fill");
+    await expectFilled(approved);
+    await closePopup(approved);
+
+    await site.goto(diagnostic.neighboringOrigin + "/login");
+    assert.equal(await browserAllows(), true);
+    const neighboring = await openToolbar();
+    const neighborState = await neighboring.state();
+    assert.equal(neighborState.origin, diagnostic.neighboringOrigin);
+    assert.equal(neighborState.approved || neighborState.choose, false);
+    await closePopup(neighboring);
+    await assertUnfilled();
+
+    await site.goto(siteUrl);
+    const retiring = await openToolbar();
+    assert.equal((await retiring.state()).approved, true);
+    await retiring.click("#approval");
+    await waitFor(browserAllows, allowed => !allowed, "Turning off the site's approval did not remove the browser permission");
+    await waitFor(storedOrigins, origins => origins.length === 0, "Turning off site approval did not remove the exact origin");
+    await closePopup(retiring);
+    await site.reload();
+    const retired = await openToolbar();
+    assert.equal((await retired.state()).choose, false);
+    await closePopup(retired);
+    await assertUnfilled();
+    diagnostic.log("Edge denial left both approvals absent; grant enabled only the exact origin; withdrawal removed browser access.");
+  }
+
   async function assertUnfilled() {
     const state = await site.evaluate(() => ({
       username: document.querySelector("#account").value,
@@ -409,6 +480,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   try {
     await site.goto(siteUrl);
     await site.bringToFront();
+    if (diagnostic.neighboringOrigin) {
+      await verifyEdgePermissionPrompt();
+      return;
+    }
     if (diagnostic.capture) {
       const firstPassword = randomBytes(24).toString("base64url");
       await prepareCapture(firstPassword);
@@ -586,11 +661,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 }
 
-async function runNativePopup(t, capture) {
+async function runNativePopup(t, { capture = false, nativePermission = false } = {}) {
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
   let vault;
   let site;
+  let neighbor;
   let context;
   try {
     const tls = await createOidcTls();
@@ -604,20 +680,28 @@ async function runNativePopup(t, capture) {
     vault.listen(8443, "127.0.0.1");
     await once(vault, "listening");
 
-    site = createServer(tls, (request, response) => {
+    const createLoginSite = () => createServer(tls, (request, response) => {
       assert.equal(request.method, "GET", "The fixture form must never submit");
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(loginForm);
     });
+    site = createLoginSite();
     site.listen(0, "127.0.0.2");
     await once(site, "listening");
     const loginOrigin = "https://127.0.0.2:" + site.address().port;
+    let neighboringOrigin;
+    if (nativePermission) {
+      neighbor = createLoginSite();
+      neighbor.listen(0, "127.0.0.2");
+      await once(neighbor, "listening");
+      neighboringOrigin = "https://127.0.0.2:" + neighbor.address().port;
+    }
     const extension = join(directory, "extension");
     await cp(new URL("../../extensions/chromium/", import.meta.url), extension, { recursive: true });
     const manifestPath = join(extension, "manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     assert.equal(manifest.host_permissions, undefined);
     // Scope the fixture's pre-granted Chrome permission to loopback; the popup still owns exact-origin approval.
-    manifest.host_permissions = sitePermission.origins;
+    if (!nativePermission) manifest.host_permissions = sitePermission.origins;
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
     const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
@@ -674,10 +758,11 @@ async function runNativePopup(t, capture) {
     await unlockVault(page);
     const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, capture, currentSecret, extensionId, log: value => t.diagnostic(value),
+      ...seeded, capture, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
     });
   } finally {
     await context?.close();
+    if (neighbor?.listening) await closeHttpsServer(neighbor);
     if (site?.listening) await closeHttpsServer(site);
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
@@ -686,8 +771,10 @@ async function runNativePopup(t, capture) {
 }
 
 test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 },
-  t => runNativePopup(t, false));
+  t => runNativePopup(t));
 if (installedEdge) {
   test("Edge native save and update require confirmation and autofill the updated login", { timeout: 120_000 },
-    t => runNativePopup(t, true));
+    t => runNativePopup(t, { capture: true }));
+  test("Edge native permission grants are explicit, scoped to one origin, and removable", { timeout: 120_000 },
+    t => runNativePopup(t, { nativePermission: true }));
 }
