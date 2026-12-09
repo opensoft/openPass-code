@@ -101,7 +101,7 @@ do {
     let message = error.localizedDescription
     FileHandle.standardError.write(Data(("openPass Desktop: " + message + "\n").utf8))
     if !commandLine && isatty(STDERR_FILENO) == 0 {
-        showLaunchError(message)
+        MainActor.assumeIsolated { showLaunchError(message) }
     }
     exit(EXIT_FAILURE)
 }

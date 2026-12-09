@@ -10,7 +10,9 @@ for _ in 0..<100 {
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         as? [[String: Any]] ?? []
     if windows.contains(where: {
-        $0[kCGWindowOwnerPID as String] as? Int == pid && $0[kCGWindowLayer as String] as? Int == 0
+        let bounds = $0[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        return $0[kCGWindowOwnerPID as String] as? Int == pid
+            && (bounds["Width"] ?? 0) >= 150 && (bounds["Height"] ?? 0) >= 70
     }) {
         exit(EXIT_SUCCESS)
     }
