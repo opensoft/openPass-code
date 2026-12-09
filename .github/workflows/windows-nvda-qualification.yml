@@ -28,7 +28,7 @@ jobs:
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Publish the Windows desktop launcher
-        run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release --no-restore -o dist/windows
+        run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release -o dist/windows
       - name: Prepare signed portable NVDA
         shell: pwsh
         run: |
