@@ -699,17 +699,31 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       window.fixtureDropState = true;
       window.fixtureDroppedStateReplies = 0;
     });
-    await invokeToolbar();
-    const interrupted = await attachPopup();
-    await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
-      "The popup must stop reporting Vault unlocked after a state timeout").catch(async error => {
-      const popup = (await popupTarget())?.targetId === interrupted.targetId
-        ? await interrupted.state().catch(() => "unavailable") : "closed";
-      diagnostic.log(JSON.stringify({ popup, dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
-      throw error;
-    });
+    let interrupted;
+    const outageAttempts = installedEdge ? 3 : 1;
+    for (let attempt = 1; attempt <= outageAttempts; attempt++) {
+      await invokeToolbar();
+      interrupted = await attachPopup();
+      try {
+        const state = await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
+          "The popup must stop reporting Vault unlocked after a state timeout");
+        assert.equal(state.choose || state.picker || state.fill, false, "A disconnected popup must offer no fill action");
+        break;
+      } catch (error) {
+        const target = await popupTarget();
+        const detached = /No session with given id|Native popup timed out: Runtime\.evaluate/.test(error.message);
+        if (!installedEdge || attempt === outageAttempts || !detached || target) {
+          const popup = target?.targetId === interrupted.targetId
+            ? await interrupted.state().catch(() => "unavailable") : "closed";
+          diagnostic.log(JSON.stringify({ popup, dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
+          throw error;
+        }
+        diagnostic.log("Edge dismissed the outage popup; reopening while the vault bridge is still unresponsive.");
+      }
+    }
     assert.ok(await vaultPage.evaluate(() => window.fixtureDroppedStateReplies > 0));
-    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
+    await waitFor(() => worker.evaluate(() => chrome.action.getBadgeText({})), badge => badge === "",
+      "The toolbar badge must clear during the vault outage");
     await vaultPage.evaluate(() => { window.fixtureDropState = false; });
     await closePopup(interrupted);
     let popup = await openToolbar();
