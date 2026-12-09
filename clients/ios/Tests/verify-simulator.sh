@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-app=$1
-screenshot=$2
+derived_data=$1
+fixture=$2
+screenshot=$3
+app="$derived_data/Build/Products/Debug-iphonesimulator/openPassAutoFill.app"
 bundle=one.opensoft.openpass.autofill
 group=group.one.opensoft.openpass.autofill
 
@@ -48,3 +50,30 @@ sleep 3
 test "$started" = "$(launch)"
 xcrun simctl io "$simulator" screenshot "$screenshot"
 echo "The iPhone simulator launched openPass AutoFill and resolved its shared app group on $runtime."
+
+# Expose only this simulator app's Documents folder to the system file chooser.
+# The separately built device application never receives these test settings.
+xcrun simctl terminate "$simulator" "$bundle"
+plutil -insert UIFileSharingEnabled -bool YES "$app/Info.plist"
+plutil -insert LSSupportsOpeningDocumentsInPlace -bool YES "$app/Info.plist"
+codesign --force --sign - --preserve-metadata=identifier,entitlements,flags "$app"
+codesign --verify --deep --strict "$app"
+xcrun simctl install "$simulator" "$app"
+documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
+mkdir -p "$documents"
+cp "$fixture" "$documents/openpass-qa-login.json"
+
+stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
+test ! -e "$stored"
+run_ui_test() {
+  xcodebuild -project clients/ios/openPassAutoFill.xcodeproj -scheme openPassAutoFill \
+    -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$derived_data" \
+    -parallel-testing-enabled NO "-only-testing:openPassAutoFillUITests/ImportUITests/$1" \
+    test-without-building
+}
+run_ui_test testImportAnEncryptedLogin
+cmp "$fixture" "$stored"
+echo "The native importer stored the original encrypted envelope in the shared app group."
+run_ui_test testRemoveAnImportedLogin
+test ! -e "$stored"
+echo "The native remove action removed the encrypted envelope from the shared app group."
