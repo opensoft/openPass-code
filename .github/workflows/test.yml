@@ -148,7 +148,7 @@ jobs:
 
       - name: Install locked dependencies and Chromium
         run: |
-          npm ci
+          npm ci --ignore-scripts
           node node_modules/playwright/cli.js install --no-shell chromium
 
       - name: Build the macOS app bundle

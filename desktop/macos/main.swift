@@ -18,16 +18,21 @@ enum LaunchError: LocalizedError {
 }
 
 func vaultOrigin(_ arguments: [String]) throws -> URL {
-    if arguments.isEmpty { return URL(string: "https://127.0.0.1:8443/")! }
-    guard arguments.count == 2, arguments[0] == "--origin",
-          let components = URLComponents(string: arguments[1]),
-          components.scheme == "https", components.host == "127.0.0.1" else {
-        throw LaunchError.origin
+    let scheme = "https"
+    let host = "127.0.0.1"
+    let address: String
+    if arguments.isEmpty {
+        address = "\(scheme)://\(host):8443"
+    } else {
+        guard arguments.count == 2, arguments[0] == "--origin" else { throw LaunchError.origin }
+        address = arguments[1]
     }
+    guard let components = URLComponents(string: address),
+          components.scheme == scheme, components.host == host else { throw LaunchError.origin }
     let port = components.port ?? 443
     guard (1...65_535).contains(port) else { throw LaunchError.origin }
-    let authority = "https://127.0.0.1" + (port == 443 ? "" : ":\(port)")
-    guard arguments[1] == authority || arguments[1] == authority + "/",
+    let authority = "\(scheme)://\(host)" + (port == 443 ? "" : ":\(port)")
+    guard address == authority || address == authority + "/",
           let url = URL(string: authority + "/") else { throw LaunchError.origin }
     return url
 }
