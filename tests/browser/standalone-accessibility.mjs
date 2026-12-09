@@ -3415,10 +3415,6 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     assert.ok(handoffReferences[2] !== handoffReferences[0], "The replacement must use a different opaque reference");
     assert.equal(calls.filter(action => action === "link").length, 2);
 
-    assert.equal((await fixture({ fixture: "retire" })).status, "retired");
-    await activate(page, refreshWallet);
-    await assertWalletAnnouncement("Linked passkey unavailable");
-    assert.equal(await continueInWallet.isVisible(), false);
     async function editLinkedLogin(field, value) {
       const beforeEdit = requestedItems.length;
       await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
@@ -3439,6 +3435,10 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await activate(page, page.getByRole("button", { name: "Show password" }));
     await page.getByText(password, { exact: true }).waitFor();
     assert.equal(calls.length, beforeUnlink);
+    const walletUse = { fixture: "use", origin: site, reference: handoffReferences[2] };
+    assert.equal((await fixture(walletUse)).status, "handed-off", "Local unlink leaves the wallet credential active");
+    assert.equal((await fixture({ fixture: "retire" })).status, "retired");
+    assert.equal((await fixture(walletUse)).status, "denied", "Only wallet retirement blocks the wallet credential");
     await assertReflow(page);
   } finally {
     process?.stdin.end();
