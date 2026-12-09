@@ -57,6 +57,7 @@ class NativePopup {
 
   async send(method, params) {
     const id = ++this.nextId;
+    const timedOut = new Error("Native popup timed out: " + method);
     let timer;
     let listener;
     const response = new Promise((resolveResponse, rejectResponse) => {
@@ -68,7 +69,7 @@ class NativePopup {
         else resolveResponse(event.result);
       };
       this.devtools.on("Target.receivedMessageFromTarget", listener);
-      timer = setTimeout(() => rejectResponse(new Error("Native popup timed out: " + method)), 5000);
+      timer = setTimeout(() => rejectResponse(timedOut), 5000);
     });
     const sent = this.devtools.send("Target.sendMessageToTarget", {
       sessionId: this.sessionId, message: JSON.stringify({ id, method, params }),
@@ -581,12 +582,24 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { processInfo } = await browserSession.send("SystemInfo.getProcessInfo");
     const browser = processInfo.find(process => process.type === "browser");
     assert.ok(browser?.id, "Identify the disposable Edge browser before responding to its native dialog");
-    const popup = await openToolbar();
-    assert.equal((await popup.state()).approved, false);
+    let popup;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      popup = await openToolbar();
+      assert.equal((await popup.state()).approved, false);
+      if (!diagnostic.speech) break;
+      try {
+        await hear("popup-origin-approval", () => popup.tabTo("#approval"));
+        break;
+      } catch (error) {
+        // A dismissed popup cannot receive a gesture. Retry only before activating the control.
+        if (attempt === 3 || await popupTarget()) throw error;
+        assert.deepEqual(await approvedOrigins(), []);
+        diagnostic.log("Edge dismissed the popup before permission activation; reopening for keyboard approval.");
+      }
+    }
     const args = ["-NoProfile", "-NonInteractive", "-STA", "-File", edgePromptScript,
       "-BrowserProcessId", String(browser.id), "-Decision", decision];
     if (diagnostic.speech) {
-      await hear("popup-origin-approval", () => popup.tabTo("#approval"));
       const marker = decision === "Allow" ? "edge-permission-allow" : "edge-permission-deny";
       args.push("-SpeechMarker", marker, "-PreviousMarkerCount", String(await countSpeechMarker(marker)));
     }
@@ -622,7 +635,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     await assertUnfilled();
     const approved = await chooseFromToolbar();
-    await approved.click("#fill");
+    if (diagnostic.speech) {
+      await hear("popup-confirm-fill", () => approved.tabTo("#fill"));
+      await approved.press("Enter", 13);
+    } else {
+      await approved.click("#fill");
+    }
     await expectFilled(approved);
     await closePopup(approved);
 
