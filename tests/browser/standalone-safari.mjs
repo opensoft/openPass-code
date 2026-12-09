@@ -26,7 +26,7 @@ let session, issuer, vault, driver, vaultLink;
 
 const runSystem = promisify(execFile);
 const voiceOverEnabled = process.env.OPENPASS_TEST_SAFARI_VOICEOVER === "1";
-let startedVoiceOver = false;
+let startedVoiceOver = false, signInObserved = false;
 
 async function startVoiceOver() {
   try {
@@ -66,21 +66,59 @@ async function lastVoiceOverPhrase() {
   }
 }
 
-async function hearStatus(marker) {
-  if (!voiceOverEnabled) return;
-  let phraseRead = false;
+const missingVoiceOver = [];
+const watchVoiceOver = [
+  "on run argv",
+  "  set wantedPhrase to item 1 of argv",
+  "  with timeout of 3 seconds",
+  '    tell application "VoiceOver" to set initialPhrase to content of last phrase',
+  "  end timeout",
+  '  log "OPENPASS_VOICEOVER_READY"',
+  "  set deadline to (current date) + 14",
+  "  repeat while (current date) < deadline",
+  "    try",
+  "      with timeout of 2 seconds",
+  '        tell application "VoiceOver" to set spokenPhrase to content of last phrase',
+  "      end timeout",
+  "      ignoring case",
+  '        if spokenPhrase is not initialPhrase and spokenPhrase contains wantedPhrase then return "heard"',
+  "      end ignoring",
+  "    end try",
+  "    delay 0.04",
+  "  end repeat",
+  '  return "missing"',
+  "end run",
+].join("\n");
+
+async function hearStatus(marker, action) {
+  if (!voiceOverEnabled) return action();
+  const probe = spawn("/usr/bin/osascript", ["-e", watchVoiceOver, marker], {
+    stdio: ["ignore", "pipe", "pipe"], signal: AbortSignal.timeout(22_000),
+  });
+  let ready = false;
+  let outcome = "";
+  const errors = createInterface({ input: probe.stderr });
+  errors.on("line", line => { if (line.includes("OPENPASS_VOICEOVER_READY")) ready = true; });
+  probe.stdout.setEncoding("utf8");
+  probe.stdout.on("data", value => { outcome += value; });
+  const finished = once(probe, "close").then(([code]) => code === 0, () => false);
   try {
-    await waitFor("VoiceOver to announce " + marker, async () => {
-      const phrase = await lastVoiceOverPhrase();
-      if (phrase === undefined) return false;
-      phraseRead = true;
-      return phrase.includes(marker);
-    }, 24_000);
-  } catch (error) {
-    if (phraseRead || !error.message.startsWith("Timed out")) throw error;
-    throw new Error("All VoiceOver phrase reads timed out with Safari open while checking " + marker + ".");
+    await waitFor("the VoiceOver sampler", () => ready || probe.exitCode !== null, 9000);
+    assert.ok(ready, "The VoiceOver sampler could not read baseline speech");
+    await action();
+    assert.ok(await finished, "The VoiceOver sampler did not finish");
+    if (outcome.trim() === "heard") {
+      console.log("PASS VoiceOver announced " + marker);
+    } else {
+      assert.equal(outcome.trim(), "missing", "Unexpected VoiceOver probe result");
+      missingVoiceOver.push(marker);
+      console.log("OPEN VoiceOver announcement: " + marker);
+    }
+  } finally {
+    if (probe.exitCode === null) probe.kill();
+    await finished;
+    errors.close();
   }
-  console.log("PASS VoiceOver announced " + marker);
 }
 
 function startVaultLink(upstreamPort) {
@@ -195,6 +233,15 @@ async function closeSafari() {
 
 async function signIn() {
   await wd("POST", "/url", { url: origin });
+  if (voiceOverEnabled) {
+    await runSystem("/usr/bin/open", ["-a", "Safari"], { timeout: 4000 });
+    await waitFor("Safari page focus", () => evaluate("return document.hasFocus();"));
+    if (!signInObserved) {
+      await waitFor("visible sign-in link", () => visible("#sign-in-link"));
+      await hearStatus("sign in", () => evaluate("document.querySelector('#sign-in-link').focus();"));
+      signInObserved = true;
+    }
+  }
   assert.equal(await evaluate("return window.isSecureContext && !!crypto.subtle;"), true);
   await click("#sign-in-link");
   await waitFor("locked vault", () => visible("#passphrase"));
@@ -484,21 +531,20 @@ try {
   await type("#item-field-password", password);
   await click("#item-form button[type=submit]");
   await uiText("#item-title", title);
-  await type("#search", "unmatched login");
+  await hearStatus("no matching items", () => type("#search", "unmatched login"));
   await uiText("#empty-results", "No matching items.");
-  await hearStatus("no matching items");
   await type("#search", "safari fixture");
   await uiText("#empty-results", "1 matching item.");
   console.log("PASS signed in, created the standalone vault, and saved and searched a login");
   await qualifyWallet(password);
 
-  await click("#lock");
+  await hearStatus("vault locked", () => click("#lock"));
   await uiText("#status", "Vault locked.");
-  await hearStatus("vault locked");
   assert.equal(await visible("#items button"), false);
   await unlock(passphrase);
   await waitFor("saved login after unlock", () => visible("#items button"));
   console.log("PASS lock hid the login and unlock restored access");
+  assert.deepEqual(missingVoiceOver, [], "The VoiceOver probe missed expected Safari announcements");
 
   const synced = await qualifyOffline(passphrase, title, password);
   const updated = await qualifyOfflineConflict(passphrase, synced);
