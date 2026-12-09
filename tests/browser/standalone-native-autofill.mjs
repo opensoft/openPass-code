@@ -271,7 +271,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     "Explicit fill did not put the exact current login in the approved document");
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
     if (installedEdge) {
-      // Edge can dismiss the native popup when autofill returns focus to the form.
+      // Edge can dismiss the native popup after the fill is confirmed.
       await waitFor(async () => {
         if ((await popupTarget())?.targetId !== popup.targetId) return true;
         try {
@@ -322,10 +322,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
 
+    // Observe pre-fill state before opening Edge's native, focus-sensitive popup.
+    if (installedEdge) await assertUnfilled();
     await clickFieldControl();
     popup = await attachPopup();
     await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
-    await assertUnfilled();
+    if (!installedEdge) await assertUnfilled();
     await popup.click("#fill");
     await expectFilled(popup);
     await closePopup(popup);
@@ -345,8 +347,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       return strings.includes("Open the openPass toolbar popup and choose a saved login there.");
     }, Boolean, "The field control did not announce the toolbar fallback");
     await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
+    if (installedEdge) await assertUnfilled();
     popup = await chooseFromToolbar();
-    await assertUnfilled();
+    if (!installedEdge) await assertUnfilled();
     await popup.click("#fill");
     await expectFilled(popup);
     await closePopup(popup);
