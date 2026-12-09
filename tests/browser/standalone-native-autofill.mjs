@@ -505,29 +505,32 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function openCaptureReview(password, action) {
-    await site.bringToFront();
-    await inline.waitFor();
-    await prepareCapture(password);
-    await waitFor(async () => {
-      const { strings } = await devtools.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
-      return strings.includes("Open the openPass toolbar to save or update this login.");
-    }, Boolean, "The approved page did not announce a registered save offer");
     for (let attempt = 1; attempt <= 3; attempt++) {
+      if (attempt > 1) await site.reload();
+      await site.bringToFront();
+      await inline.waitFor();
+      await prepareCapture(password);
+      await waitFor(async () => {
+        const { strings } = await devtools.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
+        return strings.includes("Open the openPass toolbar to save or update this login.");
+      }, Boolean, "The approved page did not announce a registered save offer");
+      let popup;
       try {
-        const popup = await openToolbar();
+        popup = await openToolbar();
         await reviewCapture(popup, password, action);
         return popup;
       } catch (error) {
         // Reopen only after a native window disappears before any confirmation.
-        if (!installedEdge || attempt === 3 || !error.message.includes("No session with given id") || await popupTarget()) {
-          const target = await popupTarget();
+        const target = await popupTarget();
+        if (!installedEdge || attempt === 3 || !error.message.includes("No session with given id") || target) {
           const approvals = await approvedOrigins();
+          const state = popup && target?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
           diagnostic.log(JSON.stringify({ popupOpen: Boolean(target), approved: approvals.includes(loginOrigin),
-            attemptedWrites: writes, expectedAction: action }));
+            attemptedWrites: writes, expectedAction: action, state }));
           throw error;
         }
         assert.equal(writes, 0, "An interrupted review must not attempt a write");
-        diagnostic.log("Edge dismissed an unconfirmed review without a vault write; opening a fresh review.");
+        diagnostic.log("Edge dismissed an unconfirmed review without a vault write; registering fresh input in a new document.");
       }
     }
     assert.fail("Edge did not keep a native popup open for confirmation");
