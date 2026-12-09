@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
@@ -10,10 +10,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
-import { createVaultServer } from "../../../src/human-vault/server.ts";
-import { createIdentityFixture } from "../../fixtures/identity.ts";
-import { reservePort } from "../../fixtures/oidc.ts";
-import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
+import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
+import { createDesktopVaultFixture } from "../../fixtures/desktop-vault.mjs";
 
 const launcher = fileURLToPath(new URL("../../../desktop/linux/openpass-desktop.mjs", import.meta.url));
 const exec = promisify(execFile);
@@ -36,16 +34,7 @@ test("Linux desktop launches the standalone vault with an isolated profile",
     const temp = await mkdtemp(join(tempRoot, "openpass-linux-desktop-"));
     assert.equal(dirname(temp), tempRoot);
 
-    const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
-    const origin = "https://127.0.0.1:" + port;
-    const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
-    const vault = createVaultServer({
-      origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
-      accounts: [{ subject: keys.ids.operatorSubject, tenant: "linux-desktop" }],
-      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-    });
-    const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
-    const fixturePin = createHash("sha256").update(spki).digest("base64");
+    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("linux-desktop");
     const browsers = [];
     const argsPath = join(temp, "browser-args");
     const env = {

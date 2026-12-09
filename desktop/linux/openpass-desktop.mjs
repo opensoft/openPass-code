@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -31,11 +32,13 @@ async function linuxProfile(origin) {
   return path;
 }
 
+const chromium = existsSync("/usr/local/bin/chromium") ? "/usr/local/bin/chromium" : "/usr/bin/chromium";
+
 try {
   if (process.platform !== "linux") throw new Error("This launcher requires a Linux desktop.");
   const origin = launchOrigin(process.argv.slice(2));
   const profile = await linuxProfile(origin);
-  const browser = spawn("/usr/bin/chromium", ["--user-data-dir=" + profile, "--no-first-run", "--app=" + origin.href], {
+  const browser = spawn(chromium, ["--user-data-dir=" + profile, "--no-first-run", "--app=" + origin.href], {
     detached: true,
     stdio: "ignore",
   });
@@ -43,7 +46,7 @@ try {
   browser.unref();
 } catch (error) {
   let message = error.message;
-  if (error.code === "ENOENT" && error.path === "/usr/bin/chromium") {
+  if (error.code === "ENOENT" && error.path === chromium) {
     message = "Install Chromium from a system package that provides /usr/bin/chromium.";
   } else if (error.code) {
     message = "openPass could not prepare the browser profile or start Chromium.";

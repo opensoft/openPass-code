@@ -61,7 +61,7 @@ jobs:
 
       - name: Test the Linux desktop launcher with the standalone vault
         run: |
-          if test -e /usr/bin/chromium || test -L /usr/bin/chromium; then
+          if test -e /usr/local/bin/chromium || test -L /usr/local/bin/chromium; then
             echo 'The disposable runner must have an unused Chromium fixture path.'
             exit 1
           fi
@@ -72,8 +72,8 @@ jobs:
           printf '%s\n' "$@" > "$OPENPASS_FIXTURE_ARGS"
           exec "$OPENPASS_FIXTURE_CHROMIUM" --remote-debugging-port=0 --no-sandbox --disable-background-networking --ignore-certificate-errors-spki-list="$OPENPASS_FIXTURE_SPKI" "$@"
           SHIM
-          sudo install -m 0755 "$shim" /usr/bin/chromium
-          trap 'sudo rm -f -- /usr/bin/chromium; rm -f -- "$shim"' EXIT
+          sudo install -m 0755 "$shim" /usr/local/bin/chromium
+          trap 'sudo rm -f -- /usr/local/bin/chromium; rm -f -- "$shim"' EXIT
           xvfb-run -a node --test tests/linux/desktop/vault.test.mjs
 
       - name: Test native Chromium popup and vault bridge recovery
