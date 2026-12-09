@@ -174,10 +174,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
   const site = await context.newPage();
   const devtools = await context.newCDPSession(site);
+  const browserSession = installedEdge ? await context.browser().newBrowserCDPSession() : undefined;
+  const popupSession = browserSession ?? devtools;
   const siteUrl = loginOrigin + "/login";
   const inline = site.locator("[data-openpass-fill]");
   const popupTarget = async () => {
-    const { targetInfos } = await devtools.send("Target.getTargets");
+    const { targetInfos } = await popupSession.send("Target.getTargets");
     const matches = targetInfos.filter(target => target.url === popupUrl);
     assert.ok(matches.length <= 1, "Only one Chrome popup may own the picker");
     return matches[0] ?? null;
@@ -185,10 +187,21 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function attachPopup() {
     const target = await waitFor(popupTarget, Boolean, "Chrome did not create a native popup target");
     assert.equal(context.pages().some(page => page.url() === popupUrl), false, "The popup is not a browser tab");
-    const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
-    return new NativePopup(devtools, target.targetId, sessionId);
+    const { sessionId } = await popupSession.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
+    return new NativePopup(popupSession, target.targetId, sessionId);
   }
   async function invokeToolbar() {
+    if (browserSession) {
+      await site.bringToFront();
+      const { targetInfos } = await browserSession.send("Target.getTargets", {
+        filter: [{ type: "tab" }, { exclude: true }],
+      });
+      const tabs = targetInfos.filter(target => target.url === site.url());
+      assert.equal(tabs.length, 1, "Edge must have exactly one tab for the test document");
+      return browserSession.send("Extensions.triggerAction", {
+        id: diagnostic.extensionId, targetId: tabs[0].targetId,
+      });
+    }
     if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
     await site.bringToFront();
     const options = { timeout: 5000 };
@@ -422,6 +435,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(writes, 0);
     diagnostic.log("Withdrawing exact-origin approval cleared Autofill and kept it unavailable on reopen.");
   } finally {
+    await browserSession?.detach();
     await devtools.detach();
   }
 }
