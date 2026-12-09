@@ -32,3 +32,7 @@ jobs:
       - name: Verify standalone account recovery and pilot operator access with Keycloak
         timeout-minutes: 5
         run: node tests/browser/keycloak-provider-recovery.mjs
+      - name: Rehearse Phase 3 SQLite backup, restore, and custody retirement
+        env:
+          OPENPASS_REHEARSE_SQLITE_RUNBOOK: '1'
+        run: node --test --test-name-pattern="Phase 3 Metadata recovery" tests/qualification/phase2.test.ts

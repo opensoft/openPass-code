@@ -5,7 +5,7 @@ import { once } from "node:events";
 import type { RequestListener } from "node:http";
 import { createServer as createHttpsServer, Server as HttpsServer } from "node:https";
 import { createServer } from "node:net";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -562,11 +562,15 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
   const vaultUrl = "https://openpass-pilot-recovery.vault.azure.net";
   const vaultClients = pilotVaultClients(vaultUrl, custody);
   const providerVersions: string[] = [];
+  const retiredProviderVersions = new Set<string>();
   const vault = createKeyVaultCustody({ vaultUrl, readerClientId: randomUUID(), writerClientId: randomUUID() }, {
     reader: {
       getSecret(name, options) {
         assert.ok(options?.version);
         providerVersions.push(options.version);
+        if (retiredProviderVersions.has(options.version)) {
+          return Promise.resolve({ name, properties: { name, vaultUrl, version: options.version, enabled: false } });
+        }
         return vaultClients.reader.getSecret(name, options);
       },
     },
@@ -669,6 +673,15 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
     return post("/v1/agent/uses", body, { Authorization: "Bearer " + token,
       "X-OpenPass-Wallet-Proof": await signer(signerToken, body) });
   };
+  async function retireCredential(token: string, version: unknown) {
+    assert.ok(typeof version === "string");
+    assert.ok(validTokens.delete(token));
+    await assert.rejects(connector.read(token), { status: 502 });
+    retiredProviderVersions.add(version);
+    await assert.rejects(vault.reader.read("pilot-recovery-fixture", version), { code: "disabled" });
+    assert.equal(providerVersions.at(-1), version);
+  }
+
   const beforeDenied = [upstreamCalls.length, providerVersions.length];
   const publicWorkload = await github.sign(PILOT_TRUST.brokerAudience, { ...pilotClaims, repository_visibility: "public" });
   assert.equal((await use(randomUUID(), publicWorkload)).status, 401);
@@ -686,13 +699,29 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
   assert.equal((await use()).status, 200);
   assert.equal(upstreamCalls.at(-1), replacement);
   assert.equal(providerVersions.at(-1), currentVersion?.backend_version);
-  validTokens.delete(initial);
-  await assert.rejects(connector.read(initial), { status: 502 });
+  await retireCredential(initial, originalVersion?.backend_version);
+  assert.equal((await use()).status, 200);
+  assert.equal(upstreamCalls.at(-1), replacement);
+  assert.equal(providerVersions.at(-1), currentVersion?.backend_version);
 
-  const saved = join(directory, "backup.db");
-  const source = new DatabaseSync(dbPath, { readOnly: true });
-  try { await backup(source, saved); } finally { source.close(); }
+  const backupDir = join(directory, "backup");
+  await mkdir(backupDir, { mode: 0o700 });
+  const saved = join(backupDir, "broker.sqlite");
   const hashFile = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
+  if (process.env.OPENPASS_REHEARSE_SQLITE_RUNBOOK === "1") {
+    assert.ok((await stat(dbPath + "-wal")).size > 32);
+    assert.doesNotMatch(saved, /['\r\n]/);
+    const exec = promisify(execFile);
+    await exec("sqlite3", ["-readonly", dbPath, ".backup '" + saved + "'"]);
+    const integrity = await exec("sqlite3", ["-readonly", saved, "PRAGMA integrity_check; PRAGMA foreign_key_check;"]);
+    assert.equal(integrity.stdout.trim(), "ok");
+    const receipt = await exec("sha256sum", ["--", saved]);
+    assert.equal(receipt.stdout.slice(0, 64), await hashFile(saved));
+    t.diagnostic("SQLite runbook commands validated the online WAL-backed backup and its SHA-256");
+  } else {
+    const source = new DatabaseSync(dbPath, { readOnly: true });
+    try { await backup(source, saved); } finally { source.close(); }
+  }
   const digest = await hashFile(saved);
   const snapshot = new DatabaseSync(saved, { readOnly: true });
   let lastBackupSequence;
@@ -760,6 +789,6 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
 
   issuer.revoke();
   assert.equal(decodeJwt(await issuer.snapshot()).active, null);
-  validTokens.delete(replacement);
-  await assert.rejects(connector.read(replacement), { status: 502 });
+  await retireCredential(replacement, currentVersion?.backend_version);
+  t.diagnostic("Both synthetic upstream credentials and their exact custody versions were retired");
 });
