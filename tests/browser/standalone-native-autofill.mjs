@@ -47,6 +47,10 @@ async function waitFor(read, predicate, description) {
   assert.fail(description);
 }
 
+function popupConnectionError(error) {
+  return /No session with given id|No target with given id found|Native popup timed out: Runtime\.evaluate/.test(error.message);
+}
+
 class NativePopup {
   constructor(devtools, targetId, sessionId) {
     this.devtools = devtools;
@@ -278,7 +282,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
           "Toolbar did not report the unlocked vault");
       } catch (error) {
-        const dismissed = /No session with given id|did not create a native popup target/.test(error.message);
+        const dismissed = popupConnectionError(error) || error.message.includes("did not create a native popup target");
         if (!installedEdge || !dismissed || attempt === attempts || await popupTarget()) throw error;
         diagnostic.log("Edge dismissed the toolbar before any action; reopening the native popup.");
         continue;
@@ -359,7 +363,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
         return popup;
       } catch (error) {
-        const lostWindow = /native popup target|No session with given id|Native popup timed out: Runtime\.evaluate/.test(error.message);
+        const lostWindow = popupConnectionError(error) || error.message.includes("did not create a native popup target");
         if (attempt === attempts || !lostWindow || await popupTarget()) throw error;
         await assertUnfilled();
         diagnostic.log("Edge dismissed the field popup before confirmation; reinvoking the field control on a fresh document.");
@@ -531,7 +535,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       } catch (error) {
         // Reopen only after a native window disappears before any confirmation.
         const target = await popupTarget();
-        const interrupted = /No session with given id|Native popup timed out: Runtime\.evaluate/.test(error.message);
+        const interrupted = popupConnectionError(error);
         if (!installedEdge || attempt === 3 || !interrupted || target) {
           const approvals = await approvedOrigins();
           const state = popup && target?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
@@ -739,17 +743,17 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const outageAttempts = installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= outageAttempts; attempt++) {
       await invokeToolbar();
-      interrupted = await attachPopup();
       try {
+        interrupted = await attachPopup();
         const state = await waitFor(() => interrupted.state(), state => state.vaultState === "Signed out",
           "The popup must stop reporting Vault unlocked after a state timeout");
         assert.equal(state.choose || state.picker || state.fill, false, "A disconnected popup must offer no fill action");
         break;
       } catch (error) {
         const target = await popupTarget();
-        const detached = /No session with given id|Native popup timed out: Runtime\.evaluate/.test(error.message);
+        const detached = popupConnectionError(error) || error.message.includes("did not create a native popup target");
         if (!installedEdge || attempt === outageAttempts || !detached || target) {
-          const popup = target?.targetId === interrupted.targetId
+          const popup = interrupted && target?.targetId === interrupted.targetId
             ? await interrupted.state().catch(() => "unavailable") : "closed";
           diagnostic.log(JSON.stringify({ popup, dropped: await vaultPage.evaluate(() => window.fixtureDroppedStateReplies) }));
           throw error;
