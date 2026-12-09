@@ -36,3 +36,22 @@ jobs:
         env:
           OPENPASS_REHEARSE_SQLITE_RUNBOOK: '1'
         run: node --test --test-name-pattern="Phase 3 Metadata recovery" tests/qualification/phase2.test.ts
+      - name: Check out the pinned openWallet development provider
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: opensoft/openWallet-code
+          ref: dc080049e2e87ec02704b7eb97403987ad049ffa
+          path: wallet-development-fixture
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Verify old-reference refusal and explicit wallet replacement linking
+        env:
+          OPENWALLET_FIXTURE_ROOT: ${{ github.workspace }}/wallet-development-fixture
+        run: |
+          test "$(git -C "$OPENWALLET_FIXTURE_ROOT" rev-parse HEAD)" = dc080049e2e87ec02704b7eb97403987ad049ffa
+          python -m venv "$RUNNER_TEMP/wallet-fixture"
+          export OPENWALLET_FIXTURE_PYTHON="$RUNNER_TEMP/wallet-fixture/bin/python"
+          "$OPENWALLET_FIXTURE_PYTHON" -m pip install --require-hashes -r "$OPENWALLET_FIXTURE_ROOT/requirements.txt"
+          node --test --test-name-pattern="standalone Chromium shows wallet-confirmed availability" tests/browser/standalone-accessibility.mjs

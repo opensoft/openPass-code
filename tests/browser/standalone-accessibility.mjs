@@ -3016,7 +3016,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   const temp = await mkdtemp(join(tmpdir(), "openpass-wallet-lookup-"));
   const dbPath = join(temp, "vault.sqlite");
   const binding = randomBytes(32).toString("base64url");
-  const reference = randomBytes(32).toString("base64url");
+  let activeReference = randomBytes(32).toString("base64url");
   const agentToken = randomBytes(32).toString("base64url");
   const agentPath = "/v1/browser-handoff/agents/wallet-scope-fixture";
   const recipient = "lookup-recipient";
@@ -3028,20 +3028,26 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   const calls = [];
   const walletValues = new Set();
   const handoffOutcomes = [];
+  const handoffReferences = [];
   async function fixture(query) {
     if (!process) {
+      if (query.fixture === "replace") {
+        activeReference = randomBytes(32).toString("base64url");
+        return { status: "replaced" };
+      }
       if (query.fixture === "retire") {
         retired = true;
         return { status: "retired" };
       }
       if (query.fixture === "use") {
-        return { status: !retired && query.origin === site && query.reference === reference ? "handed-off" : "denied" };
+        return { status: !retired && query.origin === site && query.reference === activeReference ? "handed-off" : "denied" };
       }
       const envelope = { version: query.version, correlationId: query.correlationId };
       if (query.operation === "confirm") return { ...envelope, status: "confirmed", binding };
-      if (query.operation === "link") return { ...envelope, status: "approved", reference };
+      if (query.operation === "link") return { ...envelope, status: "approved", reference: activeReference };
       if (!(query.binding || query.reference)) return { ...envelope, status: "selection-required" };
-      return { ...envelope, status: retired ? "reference-unavailable" : "available", expiresAt: Date.now() + 55_000 };
+      const unavailable = retired || (query.reference && query.reference !== activeReference);
+      return { ...envelope, status: unavailable ? "reference-unavailable" : "available", expiresAt: Date.now() + 55_000 };
     }
     process.stdin.write(JSON.stringify(query) + "\n");
     const next = await lines.next();
@@ -3109,6 +3115,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
           assertFields(result, ["status"]);
           assert.ok(["handed-off", "denied"].includes(result.status), "Unexpected wallet handoff status");
           handoffOutcomes.push(result.status);
+          handoffReferences.push(reference.credentialRef);
           return result.status;
         },
       },
@@ -3377,14 +3384,41 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await activate(page, refreshWallet);
     await assertWalletAnnouncement("Passkey in openWallet");
     await continueInWallet.waitFor();
-    assert.equal((await fixture({ fixture: "retire" })).status, "retired");
-    // The prior lookup is still current in the browser. Handoff must recheck the provider.
+    assert.equal((await fixture({ fixture: "replace" })).status, "replaced");
+    // The previous positive result is still fresh in the browser.
     await activate(page, continueInWallet);
     await page.getByText("The wallet could not authorize this handoff.", { exact: true }).waitFor();
     assert.deepEqual(handoffOutcomes, ["handed-off", "denied"]);
     await activate(page, refreshWallet);
     await assertWalletAnnouncement("Linked passkey unavailable");
-    assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
+    assert.equal(await continueInWallet.isVisible(), false);
+    assert.equal(calls.filter(action => action === "link").length, 1);
+
+    // Reopen the saved login under a fresh session after the lookup stress cases.
+    await activate(page, page.getByRole("button", { name: "Sign out", exact: true }));
+    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await unlock(page);
+    await activate(page, page.getByRole("button", { name: "Lookup fixture", exact: true }));
+    await assertWalletAnnouncement("Linked passkey unavailable");
+    await page.getByText("openWallet passkey", { exact: true }).click();
+    await activate(page, section.getByRole("button", { name: "Unlink passkey" }));
+    await assertWalletAnnouncement("Check in openWallet");
+    await activate(page, section.getByRole("button", { name: "Check in openWallet" }));
+    await indicator.getByText("Passkey in openWallet", { exact: true }).waitFor({ timeout: 25_000 });
+    assert.equal(await continueInWallet.isVisible(), false);
+    assert.equal(calls.filter(action => action === "link").length, 1);
+    await activate(page, section.getByRole("button", { name: "Link passkey", exact: true }));
+    await continueInWallet.waitFor();
+    await activate(page, continueInWallet);
+    await page.getByText("Continue in openWallet to sign in.", { exact: true }).waitFor();
+    assert.deepEqual(handoffOutcomes, ["handed-off", "denied", "handed-off"]);
+    assert.ok(handoffReferences[2] !== handoffReferences[0], "The replacement must use a different opaque reference");
+    assert.equal(calls.filter(action => action === "link").length, 2);
+
+    assert.equal((await fixture({ fixture: "retire" })).status, "retired");
+    await activate(page, refreshWallet);
+    await assertWalletAnnouncement("Linked passkey unavailable");
+    assert.equal(await continueInWallet.isVisible(), false);
     async function editLinkedLogin(field, value) {
       const beforeEdit = requestedItems.length;
       await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
