@@ -117,7 +117,7 @@ class NativePopup {
   }
 }
 
-async function seedLogin(page, origin, currentSecret) {
+async function unlockVault(page) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
   const passphrase = randomBytes(24).toString("base64url");
@@ -125,7 +125,9 @@ async function seedLogin(page, origin, currentSecret) {
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
   await page.locator("#unlocked").waitFor();
+}
 
+async function seedLogin(page, origin, currentSecret) {
   await page.getByRole("button", { name: "New item", exact: true }).click();
   await page.locator("#title").fill(testTitle);
   await page.getByRole("textbox", { name: "Username", exact: true }).fill(testAccount);
@@ -140,6 +142,10 @@ async function seedLogin(page, origin, currentSecret) {
   await save.click();
   await title.waitFor();
 
+  return readLoginRevisions(page);
+}
+
+async function readLoginRevisions(page) {
   const itemResponse = page.waitForResponse(response => response.ok() && response.request().method() === "GET" &&
     /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(response.url()).pathname));
   await page.getByRole("button", { name: "Version history", exact: true }).click();
@@ -151,11 +157,17 @@ async function seedLogin(page, origin, currentSecret) {
 
 async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   let writes = 0;
+  let allowConfirmedWrite = false;
+  const isItemWrite = request => /\/items(?:\/|$)/.test(new URL(request.url()).pathname) &&
+    !["GET", "HEAD"].includes(request.method());
   await context.route(vaultOrigin + "/v1/vault/**", (route, request) => {
-    const item = /\/items(?:\/|$)/.test(new URL(request.url()).pathname);
-    if (item && !["GET", "HEAD"].includes(request.method())) {
-      writes++;
-      return route.abort();
+    if (isItemWrite(request)) {
+      if (allowConfirmedWrite && request.method() === "PUT") {
+        allowConfirmedWrite = false;
+      } else {
+        writes++;
+        return route.abort();
+      }
     }
     return route.continue();
   });
@@ -255,9 +267,106 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(writes, 0);
   }
 
+  async function prepareCapture(password) {
+    await site.locator("#account").fill(testAccount);
+    await site.locator("#secret").fill("");
+    await site.locator("#secret").pressSequentially(password);
+  }
+
+  async function openCaptureReview(password, action) {
+    await prepareCapture(password);
+    const popup = await openToolbar();
+    const reviewVisible = () => popup.evaluate(() => !document.querySelector("#review").hidden);
+    await waitFor(reviewVisible, Boolean, "Brave did not offer to review the edited login");
+    await popup.click("#review");
+    await waitFor(() => popup.evaluate(expected => !document.querySelector("#confirmation").hidden &&
+      document.querySelector("#save").textContent === expected, action), Boolean,
+    "Brave did not show the expected confirmation");
+    const review = await popup.evaluate(secret => ({
+      account: document.querySelector("#account").textContent,
+      origin: document.querySelector("#review-origin").textContent,
+      exposed: document.body.innerText.includes(secret) ||
+        [...document.querySelectorAll("input")].some(input => input.value.includes(secret)),
+    }), password);
+    assert.deepEqual(review, { account: "Account: " + testAccount, origin: loginOrigin, exposed: false });
+    assert.equal(writes, 0, "Opening the confirmation must not attempt a vault write");
+    return popup;
+  }
+
+  async function confirmCapture(popup, previousVersion) {
+    const pending = vaultPage.waitForResponse(response => isItemWrite(response.request()));
+    allowConfirmedWrite = true;
+    const [response] = await Promise.all([pending, popup.click("#save")]);
+    assert.equal(response.status(), 201, "The confirmed Brave write must succeed");
+    assert.equal(response.request().postDataJSON().expectedVersion, previousVersion);
+    assert.equal((await response.json()).version, previousVersion + 1);
+    const feedback = previousVersion ? "Login updated." : "Login saved.";
+    await waitFor(() => popup.state(), state => state.feedback === feedback,
+      "Brave did not acknowledge the confirmed write");
+    assert.equal(writes, 0, "One confirmation must authorize only one vault write");
+    await closePopup(popup);
+    return response.url();
+  }
+
+  async function verifyCapture() {
+    const password = randomBytes(24).toString("base64url");
+    await prepareCapture(password);
+    const unapproved = await openToolbar();
+    assert.equal(await unapproved.evaluate(() => document.querySelector("#review").hidden), true);
+    assert.equal(writes, 0, "An unapproved site must not attempt a vault write");
+    await unapproved.click("#approval");
+    await waitFor(() => unapproved.state(), state => state.approved, "Exact-origin approval was not recorded");
+    await closePopup(unapproved);
+
+    await site.reload();
+    const dismissed = await openCaptureReview(password, "Save login");
+    await closePopup(dismissed);
+    assert.equal(writes, 0, "Closing review must not attempt a vault write");
+
+    await site.reload();
+    const cancelled = await openCaptureReview(password, "Save login");
+    await cancelled.click("#cancel");
+    await waitFor(() => cancelled.state(), state => state.feedback === "Login dismissed.",
+      "Cancelling did not dismiss review");
+    assert.equal(writes, 0, "Cancelling review must not attempt a vault write");
+    await closePopup(cancelled);
+
+    await site.reload();
+    const first = await confirmCapture(await openCaptureReview(password, "Save login"), 0);
+    await site.reload();
+    const second = await confirmCapture(await openCaptureReview(diagnostic.currentSecret, "Update login"), 1);
+    assert.equal(second, first, "Update must preserve the original vault item");
+    const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
+    await saved.waitFor();
+    assert.equal(await saved.count(), 1, "The update must not create a duplicate item");
+    await saved.click();
+    await readLoginRevisions(vaultPage);
+
+    await site.reload();
+    await assertUnfilled();
+    await fillFromPopup(await chooseFromToolbar());
+    assert.equal(writes, 0, "Autofill must not attempt a vault write");
+    diagnostic.log("Brave native review disclosed no password and dismissal and cancellation attempted zero writes.");
+    diagnostic.log("One confirmation created revision 1, one updated it to revision 2, and autofill used revision 2 without submitting.");
+  }
+
+  async function fillFromPopup(popup) {
+    await popup.click("#fill");
+    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
+    assert.equal(await site.locator("#account").inputValue(), testAccount);
+    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
+      diagnostic.currentSecret), true);
+    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+    await closePopup(popup);
+  }
+
   try {
     await site.goto(siteUrl);
     await site.bringToFront();
+    if (diagnostic.capture) {
+      await verifyCapture();
+      return;
+    }
     await vaultPage.evaluate(() => {
       window.fixtureDropState = true;
       window.fixtureDroppedStateReplies = 0;
@@ -285,13 +394,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     popup = await attachPopup();
     await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
     await assertUnfilled();
-    await popup.click("#fill");
-    await waitFor(() => popup.state(), state => state.feedback === "Login filled.", "Native fill did not complete");
-    assert.equal(await site.locator("#account").inputValue(), testAccount);
-    assert.equal(await site.locator("#secret").evaluate((input, expected) => input.value === expected,
-      diagnostic.currentSecret), true);
-    assert.equal(await site.evaluate(() => window.activity.submissions), 0);
-    await closePopup(popup);
+    await fillFromPopup(popup);
     diagnostic.log("Native field control opened Chrome's popup and explicit fill matched revision 2.");
 
     await site.reload();
@@ -420,7 +523,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 }
 
-test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 }, async t => {
+async function runNativePopup(t, { capture = false } = {}) {
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
   let vault;
@@ -489,12 +592,13 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     }
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = randomBytes(24).toString("base64url");
-    const seeded = await seedLogin(page, loginOrigin, currentSecret);
+    await unlockVault(page);
+    const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     if (braveExecutable) {
       assert.equal(await page.evaluate(() => navigator.brave?.isBrave()), true, "Use the pinned Brave build");
       t.diagnostic("Verified Brave on the standalone vault origin.");
     }
-    await verifyPopup(context, page, loginOrigin, { ...seeded, currentSecret, log: value => t.diagnostic(value) });
+    await verifyPopup(context, page, loginOrigin, { ...seeded, capture, currentSecret, log: value => t.diagnostic(value) });
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);
@@ -502,4 +606,11 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     await issuer?.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-});
+}
+
+test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 },
+  t => runNativePopup(t));
+if (braveExecutable) {
+  test("Brave native save and update require one confirmation each", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true }));
+}
