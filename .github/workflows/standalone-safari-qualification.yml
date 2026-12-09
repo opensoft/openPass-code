@@ -25,12 +25,25 @@ jobs:
           git rev-parse HEAD
           test -z "$(git diff --name-only 97eccd68fc7bf282ec02c35db8afe734e3bef6db -- src package.json package-lock.json)"
           npm ci
+      - name: Prepare the pinned openWallet development fixture
+        run: |
+          revision=dc080049e2e87ec02704b7eb97403987ad049ffa
+          archive="$RUNNER_TEMP/openwallet-source.zip"
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
+            "https://codeload.github.com/opensoft/openWallet-code/zip/$revision" --output "$archive"
+          echo "36c1bb7a9332cc221e4e9e03335e768eb2e0ab972683b716661f99c752ea8448  $archive" | shasum -a 256 -c
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          python3 -m venv "$RUNNER_TEMP/openwallet-fixture"
+          "$RUNNER_TEMP/openwallet-fixture/bin/python" -m pip install --only-binary=:all: \
+            cryptography==50.0.1 rfc8785==0.1.4 pytest==9.1.1
+          echo "OPENWALLET_FIXTURE_ROOT=$RUNNER_TEMP/openWallet-code-$revision" >> "$GITHUB_ENV"
+          echo "OPENWALLET_FIXTURE_PYTHON=$RUNNER_TEMP/openwallet-fixture/bin/python" >> "$GITHUB_ENV"
       - name: Enable Safari WebDriver on the test runner
         timeout-minutes: 1
         run: |
           sw_vers
           sudo -n /usr/bin/safaridriver --enable
-      - name: Check the standalone vault in installed Safari
+      - name: Check the standalone vault and wallet preview in installed Safari
         timeout-minutes: 3
         run: |
           sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up

@@ -4,6 +4,9 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { connect, createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { delimiter, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
@@ -230,12 +233,102 @@ async function selectOnlineLogin(title) {
 
 async function verifyOnlinePassword(title, password) {
   await selectOnlineLogin(title);
-  await click("#show");
+  await verifySelectedPassword(password);
+}
+
+async function verifySelectedPassword(password) {
+  if (!(await visible("#protected-fields"))) await click("#show");
   await waitFor("exact online password", () => evaluate(
     "return [...document.querySelectorAll('#protected-fields dd')].some(field => field.textContent === arguments[0]);",
     password,
   ));
 }
+
+const walletSite = "https://login.example.test";
+let walletProvider, walletLines;
+let walletEnrolled = false;
+const walletCalls = [];
+
+function startWalletFixture() {
+  const { OPENWALLET_FIXTURE_ROOT: providerRoot, OPENWALLET_FIXTURE_PYTHON: python } = process.env;
+  assert.ok(providerRoot && python, "The Safari wallet check requires the pinned development provider");
+  walletProvider = spawn(python, ["-B", fileURLToPath(new URL("../fixtures/openwallet-passkey-handoff.py", import.meta.url))], {
+    cwd: providerRoot,
+    env: { ...process.env, PYTHONOPTIMIZE: "", PYTHONPATH: [providerRoot, join(providerRoot, "tests", "passkeys")].join(delimiter) },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  walletLines = createInterface({ input: walletProvider.stdout })[Symbol.asyncIterator]();
+}
+
+async function walletRequest(request) {
+  walletProvider.stdin.write(JSON.stringify(request) + "\n");
+  const next = await walletLines.next();
+  assert.ok(!next.done, "The openWallet fixture ended before replying");
+  return JSON.parse(next.value);
+}
+
+function walletLookup() {
+  return {
+    capabilities: ["passkey-lookup.v1"],
+    enrolled: actor => walletEnrolled && actor.issuer === issuer.issuer &&
+      actor.tenant === "macos-safari" && actor.subject === keys.ids.operatorSubject,
+    async request(actor, query) {
+      assert.equal(actor.subject, keys.ids.operatorSubject);
+      assert.equal(query.origin, walletSite);
+      walletCalls.push(query.operation);
+      return walletRequest(query);
+    },
+    async use({ actor, operation, reference }) {
+      assert.equal(actor.subject, keys.ids.operatorSubject);
+      assert.equal(operation, "use");
+      assert.equal(reference.origin, walletSite);
+      walletCalls.push(operation);
+      const result = await walletRequest({ fixture: operation, origin: reference.origin, reference: reference.credentialRef });
+      assert.deepEqual(Object.keys(result), ["status"]);
+      return result.status;
+    },
+  };
+}
+
+async function qualifyWallet(password) {
+  await click("#wallet-passkey > summary");
+  await uiText("#wallet-passkey-status", "OpenWallet handoff is unavailable.");
+  await verifySelectedPassword(password);
+  assert.deepEqual(walletCalls, []);
+  console.log("PASS standalone Safari saved and revealed the login before wallet enrollment with zero provider requests");
+
+  walletEnrolled = true;
+  if (!(await evaluate("return document.querySelector('#wallet-passkey').open;"))) await click("#wallet-passkey > summary");
+  await click("#wallet-passkey-refresh");
+  await uiText("#wallet-passkey-indicator", "Check in openWallet");
+  await click("#wallet-passkey-confirm");
+  await uiText("#wallet-passkey-indicator", "Passkey in openWallet");
+  assert.equal(await visible("#wallet-passkey-use"), false);
+  await click("#wallet-passkey-link");
+  await waitFor("linked passkey handoff", () => visible("#wallet-passkey-use"));
+  await click("#wallet-passkey-use");
+  await uiText("#wallet-passkey-status", "Continue in openWallet to sign in.");
+  assert.deepEqual(walletCalls.slice(0, 3), ["lookup", "confirm", "lookup"]);
+  assert.equal(walletCalls.filter(operation => operation === "link").length, 1);
+  assert.equal(walletCalls.at(-1), "use");
+  console.log("PASS Safari confirmed the account, separately linked the passkey, and handed off an assertion verified by the fixture relying party");
+
+  assert.deepEqual(await walletRequest({ fixture: "retire" }), { status: "retired" });
+  await click("#wallet-passkey-use");
+  await uiText("#status", "The wallet could not authorize this handoff.");
+  await click("#wallet-passkey-refresh");
+  await uiText("#wallet-passkey-indicator", "Linked passkey unavailable");
+  assert.equal(await visible("#wallet-passkey-use"), false);
+
+  walletEnrolled = false;
+  const beforeUnlink = walletCalls.length;
+  await click("#wallet-passkey-unlink");
+  await waitFor("removed wallet link", async () => !(await visible("#wallet-passkey-unlink")));
+  await verifySelectedPassword(password);
+  assert.equal(walletCalls.length, beforeUnlink);
+  console.log("PASS retirement denied handoff, and unlink while disconnected made no provider calls and preserved the exact password");
+}
+
 
 async function qualifyOfflineConflict(passphrase, saved) {
   const separateTitle = "Recovered Safari offline draft";
@@ -298,11 +391,13 @@ async function qualifyOfflineConflict(passphrase, saved) {
 
 try {
   assert.ok(tls.cert.length > 0);
+  startWalletFixture();
   issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
   vault = createVaultServer({
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
     accounts: [{ subject: keys.ids.operatorSubject, tenant: "macos-safari" }],
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    walletLookup: walletLookup(),
   });
   vault.listen(0, "127.0.0.1");
   await once(vault, "listening");
@@ -339,6 +434,7 @@ try {
   await type("#search", "safari fixture");
   await uiText("#empty-results", "1 matching item.");
   console.log("PASS signed in, created the standalone vault, and saved and searched a login");
+  await qualifyWallet(password);
 
   await click("#lock");
   await uiText("#status", "Vault locked.");
@@ -394,6 +490,7 @@ try {
     await closeSafari();
   } finally {
     if (driver && driver.exitCode === null && !driver.killed) driver.kill();
+    walletProvider?.stdin.end();
     await vaultLink?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
