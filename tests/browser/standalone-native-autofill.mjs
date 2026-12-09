@@ -374,7 +374,16 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function verifyEdgeSpeech() {
     async function fill(popup) {
       await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
-      await hear("popup-filled", () => popup.press("Enter", 13));
+      await hear("popup-filled", () => popup.press("Enter", 13)).catch(async error => {
+        const open = (await popupTarget())?.targetId === popup.targetId;
+        const state = open ? await popup.state().catch(() => null) : null;
+        const filled = await site.evaluate(({ account, password }) =>
+          document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
+        { account: testAccount, password: diagnostic.currentSecret });
+        diagnostic.log(JSON.stringify({ popupOpen: open, popupReportedSuccess: state?.feedback === "Login filled.",
+          matchedRevision: filled }));
+        throw error;
+      });
       await expectFilled(popup);
       await closePopup(popup);
     }
