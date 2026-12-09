@@ -3230,6 +3230,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
     assert.deepEqual(calls, ["lookup", "confirm", "lookup"]);
+    await assertFocus(section.getByRole("button", { name: "Refresh passkey link" }));
 
     for (const [status, text] of [
       ["no-match", "No matching passkey in openWallet"],

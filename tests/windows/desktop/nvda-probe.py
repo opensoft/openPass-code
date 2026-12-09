@@ -44,6 +44,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         text = " ".join(" ".join(part.casefold().replace("·", " ").split())
                         for part in speechSequence if isinstance(part, str))
         labels = {label for phrase, label in MARKERS.items() if phrase in text}
+        if "wallet-no-match" in labels:
+            labels.discard("wallet-available")
         if labels:
             with RECEIPT.open("a", encoding="utf-8") as receipt:
                 for label in sorted(labels):

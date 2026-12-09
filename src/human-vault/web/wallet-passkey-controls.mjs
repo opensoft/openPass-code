@@ -42,7 +42,6 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     state = undefined;
     details.hidden = true;
     details.open = false;
-    indicator.hidden = true;
     status.textContent = "";
     indicator.textContent = "";
     form.reset();
@@ -84,14 +83,14 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     use.hidden = !supportedLink || !link.matchesItem || !(legacy ? available : lookup && lookupStatus === "available");
     confirm.hidden = !lookup || lookupStatus !== "selection-required" || Boolean(sealed);
     linkButton.hidden = !lookup || !link.binding || lookupStatus !== "available";
-    indicator.hidden = !origin || (!lookup && !sealed);
+    let message;
 
     if (savedForOtherOrigin) {
       status.textContent = link.changedRevision ? "The login changed. Clear its wallet match and check again."
         : "This link is unavailable for the saved website. You can remove it.";
-      indicator.textContent = linked ? "Linked passkey unavailable" : "";
+      message = linked ? "Linked passkey unavailable" : "";
     } else if (!lookup || lookupStatus === "unavailable") {
-      indicator.textContent = linked ? "Passkey linked · OpenWallet unavailable" : "OpenWallet unavailable";
+      message = linked ? "Passkey linked · OpenWallet unavailable" : "OpenWallet unavailable";
       if (!available) {
         status.textContent = linked ? "Passkey linked. OpenWallet handoff is unavailable." : "OpenWallet handoff is unavailable.";
       } else if (!origin) {
@@ -99,11 +98,12 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       } else {
         status.textContent = linked ? "Passkey linked for " + origin + "." : "Link an approved reference for " + origin + ".";
       }
-      if (legacy && available) indicator.textContent = "Passkey linked";
+      if (legacy && available) message = "Passkey linked";
     } else {
-      indicator.textContent = lookupMessages[lookupStatus] ?? "Checking openWallet…";
+      message = lookupMessages[lookupStatus] ?? "Checking openWallet…";
       status.textContent = "";
     }
+    indicator.textContent = origin && (lookup || sealed) ? message : "";
   }
 
   async function lookupRequest(link, operation, values = {}) {
@@ -118,8 +118,9 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     const request = ++generation;
     clearTimeout(expiry);
     state = undefined;
-    indicator.hidden = true;
+    indicator.textContent = "";
     status.textContent = "";
+    if ([use, confirm, linkButton].includes(document.activeElement)) refresh.focus();
     use.hidden = true;
     confirm.hidden = true;
     linkButton.hidden = true;

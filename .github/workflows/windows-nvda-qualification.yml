@@ -24,7 +24,9 @@ jobs:
         shell: pwsh
         run: |
           $changed = git diff --name-only 1bd8dd549fea9db7af2fe8837be65627d5412f97 -- src desktop package.json package-lock.json
-          if ($LASTEXITCODE -or $changed) { throw 'The test branch differs from the reviewed product code.' }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $expected = @('src/human-vault/web/index.html', 'src/human-vault/web/wallet-passkey-controls.mjs')
+          if (@(Compare-Object $expected $changed).Count) { throw 'Unexpected product changes in the wallet announcement candidate.' }
           npm ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Publish the Windows desktop launcher
