@@ -65,10 +65,20 @@ final class ImportUITests: XCTestCase {
         XCTAssertTrue(safari.staticTexts["Could not open the login. Check the transfer passphrase and the imported file."]
             .waitForExistence(timeout: 12))
         safari.buttons["Cancel"].tap()
-        let verifyBlank = safari.webViews.buttons["Check empty login"]
-        XCTAssertTrue(verifyBlank.waitForExistence(timeout: 12), safari.debugDescription)
-        verifyBlank.tap()
-        XCTAssertTrue(safari.webViews.staticTexts["Both synthetic login fields are empty"].waitForExistence(timeout: 8))
+        verifyBlankLogin(in: safari)
+
+        safari.webViews.links["Open different port"].tap()
+        XCTAssertTrue(safari.webViews.staticTexts["Different-port login fixture"].waitForExistence(timeout: 12))
+        let otherPort = try openPassConfirmation(in: safari)
+        otherPort.tap()
+        otherPort.typeText(passphrase)
+        safari.buttons["Fill password"].tap()
+        XCTAssertTrue(safari.staticTexts["The imported login belongs to a different website."]
+            .waitForExistence(timeout: 12))
+        safari.buttons["Cancel"].tap()
+        verifyBlankLogin(in: safari)
+        safari.webViews.links["Return to approved port"].tap()
+        XCTAssertTrue(safari.webViews.staticTexts["openPass Safari QA"].waitForExistence(timeout: 12))
 
         let retry = try openPassConfirmation(in: safari)
         retry.tap()
@@ -78,6 +88,13 @@ final class ImportUITests: XCTestCase {
         XCTAssertTrue(submit.waitForExistence(timeout: 12), safari.debugDescription)
         submit.tap()
         XCTAssertTrue(safari.webViews.staticTexts["Synthetic Safari login verified"].waitForExistence(timeout: 12))
+    }
+
+    private func verifyBlankLogin(in safari: XCUIApplication) {
+        let verifyBlank = safari.webViews.buttons["Check empty login"]
+        XCTAssertTrue(verifyBlank.waitForExistence(timeout: 12), safari.debugDescription)
+        verifyBlank.tap()
+        XCTAssertTrue(safari.webViews.staticTexts["Both synthetic login fields are empty"].waitForExistence(timeout: 8))
     }
 
     private func openPassConfirmation(in safari: XCUIApplication) throws -> XCUIElement {

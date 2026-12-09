@@ -3,28 +3,39 @@ import { createServer } from "node:https";
 
 const [keyPath, certificatePath] = process.argv.slice(2);
 const host = "127.0.0.1";
-const port = 8443;
-const form = `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width">
-  <title>openPass Safari QA</title><h1>openPass Safari QA</h1>
-  <form method="post" action="/login">
-    <label for="username">QA username</label>
-    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none">
-    <label for="password">QA password</label>
-    <input id="password" name="password" type="password" autocomplete="current-password">
-    <button type="submit">Verify synthetic login</button>
-    <button type="button" id="check-empty">Check empty login</button>
-    <output id="check-result"></output>
-  </form>
-  <script>
-    document.querySelector("#check-empty").addEventListener("click", () => {
-      const blank = ["#username", "#password"].every(selector => document.querySelector(selector).value === "");
-      document.querySelector("#check-result").textContent = blank
-        ? "Both synthetic login fields are empty"
-        : "Unexpected data in the synthetic login fields";
-    });
-  </script></html>`;
+const approvedPort = 8443;
+const differentPort = 8444;
+const tls = { key: readFileSync(keyPath), cert: readFileSync(certificatePath) };
 
-createServer({ key: readFileSync(keyPath), cert: readFileSync(certificatePath) }, async (request, response) => {
+function form(port) {
+  const approved = port === approvedPort;
+  const title = approved ? "openPass Safari QA" : "Different-port login fixture";
+  const link = approved
+    ? '<a href="https://127.0.0.1:8444/login">Open different port</a>'
+    : '<a href="https://127.0.0.1:8443/login">Return to approved port</a>';
+  return `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width">
+    <title>${title}</title><h1>${title}</h1>
+    <form method="post" action="/login">
+      <label for="username">QA username</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none">
+      <label for="password">QA password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password">
+      <button type="submit">Verify synthetic login</button>
+      <button type="button" id="check-empty">Check empty login</button>
+      <output id="check-result"></output>
+    </form>
+    ${link}
+    <script>
+      document.querySelector("#check-empty").addEventListener("click", () => {
+        const blank = ["#username", "#password"].every(selector => document.querySelector(selector).value === "");
+        document.querySelector("#check-result").textContent = blank
+          ? "Both synthetic login fields are empty"
+          : "Unexpected data in the synthetic login fields";
+      });
+    </script></html>`;
+}
+
+async function respond(request, response) {
   response.setHeader("Content-Type", "text/html; charset=utf-8");
   response.setHeader("Cache-Control", "no-store");
   if (request.url !== "/login") {
@@ -32,10 +43,10 @@ createServer({ key: readFileSync(keyPath), cert: readFileSync(certificatePath) }
     return;
   }
   if (request.method === "GET") {
-    response.end(form);
+    response.end(form(request.socket.localPort));
     return;
   }
-  if (request.method !== "POST") {
+  if (request.method !== "POST" || request.socket.localPort !== approvedPort) {
     response.writeHead(405).end();
     return;
   }
@@ -52,4 +63,8 @@ createServer({ key: readFileSync(keyPath), cert: readFileSync(certificatePath) }
     login.get("password") === "synthetic-login-password";
   const text = passed ? "Synthetic Safari login verified" : "Synthetic Safari login did not match";
   response.writeHead(passed ? 200 : 401).end("<!doctype html><h1>" + text + "</h1>");
-}).listen(port, host);
+}
+
+for (const port of [approvedPort, differentPort]) {
+  createServer(tls, respond).listen(port, host);
+}
