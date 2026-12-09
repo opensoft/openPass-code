@@ -582,9 +582,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await assertUnfilled();
 
     await site.goto(siteUrl);
+    await inline.waitFor();
     const retiring = await openToolbar();
     assert.equal((await retiring.state()).approved, true);
-    await retiring.click("#approval");
+    await activatePopup(retiring, "#approval", "popup-origin-approval").catch(async error => {
+      // Edge can close the popup while removing the browser permission.
+      if (!error.message.includes("No session with given id") ||
+          (await popupTarget())?.targetId === retiring.targetId) throw error;
+    });
     await waitFor(browserAllows, allowed => !allowed, "Turning off the site's approval did not remove the browser permission");
     await waitFor(approvedOrigins, origins => origins.length === 0, "Turning off site approval did not remove the exact origin");
     await closePopup(retiring);
