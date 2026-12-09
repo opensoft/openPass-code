@@ -71,6 +71,19 @@ run_ui_test() {
 }
 
 
+# Xcode can reinstall the app between test sessions and replace its data container.
+documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
+mkdir -p "$documents"
+cp "$fixture" "$documents/openpass-qa-login.json"
+run_ui_test testImportAnEncryptedLogin
+stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
+cmp "$fixture" "$stored"
+echo "The native importer stored the original encrypted envelope in the shared app group."
+run_ui_test testRemoveAnImportedLogin
+stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
+test ! -e "$stored"
+echo "The native remove action removed the encrypted envelope from the shared app group."
+
 safari_files="$derived_data/safari-fixture"
 bash clients/ios/Tests/safari-fixture-tls.sh "$simulator" "$safari_files"
 node clients/ios/Tests/safari-fixture.mjs "$safari_files/server.key" "$safari_files/server.pem" \
@@ -115,16 +128,3 @@ if ! run_ui_test testSafariSystemAutofill; then
     | tail -n 100 >&2 || true
   exit 1
 fi
-
-# Xcode can reinstall the app between test sessions and replace its data container.
-documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
-mkdir -p "$documents"
-cp "$fixture" "$documents/openpass-qa-login.json"
-run_ui_test testImportAnEncryptedLogin
-stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
-cmp "$fixture" "$stored"
-echo "The native importer stored the original encrypted envelope in the shared app group."
-run_ui_test testRemoveAnImportedLogin
-stored="$(xcrun simctl get_app_container "$simulator" "$bundle" "$group")/PasswordAutoFill/login.json"
-test ! -e "$stored"
-echo "The native remove action removed the encrypted envelope from the shared app group."
