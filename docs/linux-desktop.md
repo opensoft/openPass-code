@@ -2,7 +2,7 @@
 
 The Linux development launcher opens the standalone vault in a Chromium app
 window. Install the repository's supported Node.js version and Chromium. The
-browser must be available as `chromium` on your desktop's PATH.
+system package must provide `/usr/bin/chromium`.
 
 1. [Configure and start the standalone vault](standalone-vault.md#start-on-a-development-machine)
    with a trusted HTTPS certificate and your configured sign-in provider.

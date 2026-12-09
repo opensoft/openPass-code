@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -35,13 +35,7 @@ test("Linux desktop launches the standalone vault with an isolated profile",
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-linux-desktop-"));
     assert.equal(dirname(temp), tempRoot);
-    const bin = join(temp, "bin");
-    await mkdir(bin);
-    // Only the disposable Chromium process gets CDP and trust for the fixture key.
-    await writeFile(join(bin, "chromium"), `#!/bin/sh
-printf '%s\\n' "$@" > "$OPENPASS_FIXTURE_ARGS"
-exec "$OPENPASS_FIXTURE_CHROMIUM" --remote-debugging-port=0 --no-sandbox --disable-background-networking --ignore-certificate-errors-spki-list="$OPENPASS_FIXTURE_SPKI" "$@"
-`, { mode: 0o700 });
+
     const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
     const origin = "https://127.0.0.1:" + port;
     const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -55,14 +49,18 @@ exec "$OPENPASS_FIXTURE_CHROMIUM" --remote-debugging-port=0 --no-sandbox --disab
     const browsers = [];
     const argsPath = join(temp, "browser-args");
     const env = {
-      ...process.env, PATH: bin + ":" + process.env.PATH,
+      ...process.env,
       OPENPASS_FIXTURE_CHROMIUM: chromium.executablePath(),
       OPENPASS_FIXTURE_SPKI: fixturePin, OPENPASS_FIXTURE_ARGS: argsPath,
     };
+    const expectedDigest = createHash("sha256").update(origin + "/").digest("hex");
+    const profileFor = state => join(state, "openpass", "desktop", "profiles", expectedDigest);
+    const runLauncher = state => exec(launcher, ["--origin", origin], {
+      env: { ...env, XDG_STATE_HOME: state }, timeout: 8000,
+    });
     async function launch(state) {
-      await exec(launcher, ["--origin", origin], { env: { ...env, XDG_STATE_HOME: state }, timeout: 8000 });
-      const expected = createHash("sha256").update(origin + "/").digest("hex");
-      const profile = join(state, "openpass", "desktop", "profiles", expected);
+      await runLauncher(state);
+      const profile = profileFor(state);
       const browser = await chromium.connectOverCDP("http://127.0.0.1:" + await devToolsPort(profile));
       browsers.push(browser);
       const args = (await readFile(argsPath, "utf8")).trimEnd().split("\n");
@@ -85,8 +83,15 @@ exec "$OPENPASS_FIXTURE_CHROMIUM" --remote-debugging-port=0 --no-sandbox --disab
         await assert.rejects(exec(launcher, ["--origin", invalid], { env, timeout: 4000 }),
           { code: 1, stderr: /canonical HTTPS loopback/ });
       }
+      const publicState = join(temp, "public-profile");
+      await mkdir(profileFor(publicState), { recursive: true, mode: 0o755 });
+      await assert.rejects(runLauncher(publicState), { code: 1, stderr: /private directory/ });
+      const linkedState = join(temp, "linked-profile");
+      await mkdir(dirname(profileFor(linkedState)), { recursive: true, mode: 0o700 });
+      await symlink(profileFor(publicState), profileFor(linkedState), "dir");
+      await assert.rejects(runLauncher(linkedState), { code: 1, stderr: /private directory/ });
       await assert.rejects(readFile(argsPath, "utf8"), { code: "ENOENT" });
-      t.diagnostic("Unsafe launch addresses were refused before starting Chromium");
+      t.diagnostic("Unsafe launch addresses and profiles were refused before starting Chromium");
 
       vault.listen(port, "127.0.0.1");
       await once(vault, "listening");
