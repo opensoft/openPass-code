@@ -534,8 +534,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         if (!installedEdge || attempt === 3 || !interrupted || target) {
           const approvals = await approvedOrigins();
           const state = popup && target?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
+          const captureTrace = braveExecutable
+            ? await worker.evaluate(() => (globalThis.fixtureCaptureTrace ?? []).slice(-12)).catch(() => null)
+            : undefined;
           diagnostic.log(JSON.stringify({ popupOpen: Boolean(target), approved: approvals.includes(loginOrigin),
-            attemptedWrites: writes, expectedAction: action, state }));
+            attemptedWrites: writes, expectedAction: action, state, captureTrace }));
           throw error;
         }
         assert.equal(writes, 0, "An interrupted review must not attempt a write");
@@ -951,6 +954,10 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
       ].join("\n");
       const activeTabReturn = "  return tab;\n}\n\nasync function currentOffer";
       assert.ok(source.includes(activeTabReturn), "The fixture must intercept the popup's actual active tab lookup");
+      const offerRegistration = "  offers.set(tab, offer);";
+      const offerDiscard = "  if (!offers.delete(tabId)) return;";
+      assert.ok(source.includes(offerRegistration) && source.includes(offerDiscard),
+        "The fixture must track the actual offer lifecycle");
       const transientOrigin = [
         "  if (tab?.url && globalThis.fixtureDropNextTabUrl) {",
         "    globalThis.fixtureDropNextTabUrl = false;",
@@ -958,7 +965,11 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
         "  }",
       ].join("\n");
       await writeFile(fixtureWorker, source.replace(dispatch, drop + "\n" + dispatch)
-        .replace(activeTabReturn, transientOrigin + "\n" + activeTabReturn));
+        .replace(activeTabReturn, transientOrigin + "\n" + activeTabReturn)
+        .replace(offerRegistration, offerRegistration +
+          '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "registered" });')
+        .replace(offerDiscard, offerDiscard +
+          '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "discarded", caller: new Error().stack.split("\\n")[2]?.trim() });'));
     }
     const manifestPath = join(extension, "manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
