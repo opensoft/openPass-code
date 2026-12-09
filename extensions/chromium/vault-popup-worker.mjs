@@ -111,18 +111,26 @@ function vaultCall(vault, type, data = {}) {
 
 async function freshVault(vault = getVault()) {
   if (!vault) return null;
-  const state = await vaultCall(vault, "state");
-  if (!vaults.has(vault.port)) return null;
-  vault.state = state;
-  refreshBadges();
-  return state ? vault : null;
+  if (vault.stateRead) return vault.stateRead;
+  const revision = vault.stateRevision;
+  vault.stateRead = vaultCall(vault, "state").then(state => {
+    if (!vaults.has(vault.port)) return null;
+    // A newer notification owns the state even if this older read times out.
+    if (vault.stateRevision === revision) {
+      vault.state = state;
+      refreshBadges();
+    }
+    return vault.state ? vault : null;
+  }).finally(() => { vault.stateRead = null; });
+  return vault.stateRead;
 }
 
 function connectVault(port) {
-  const vault = { port, state: null, pending: new Map() };
+  const vault = { port, state: null, stateRead: null, stateRevision: 0, pending: new Map() };
   vaults.set(port, vault);
   port.onMessage.addListener(message => {
     if (Object.hasOwn(message, "state")) {
+      vault.stateRevision++;
       vault.state = message.state;
       refreshBadges();
     } else {

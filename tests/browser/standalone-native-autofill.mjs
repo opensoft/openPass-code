@@ -969,7 +969,7 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
         .replace(offerRegistration, offerRegistration +
           '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "registered" });')
         .replace(offerDiscard, offerDiscard +
-          '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "discarded", caller: new Error().stack.split("\\n")[2]?.trim() });'));
+          '\n  (globalThis.fixtureCaptureTrace ??= []).push({ event: "discarded", caller: new Error().stack.split("\\n").slice(2, 5).map(line => line.trim()) });'));
     }
     const manifestPath = join(extension, "manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
