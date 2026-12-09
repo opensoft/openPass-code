@@ -1,0 +1,76 @@
+name: Windows NVDA standalone qualification
+
+on:
+  push:
+    branches: [test/windows-nvda-standalone]
+
+permissions:
+  contents: read
+
+jobs:
+  nvda:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify candidate and install locked dependencies
+        shell: pwsh
+        run: |
+          $changed = git diff --name-only 1bd8dd549fea9db7af2fe8837be65627d5412f97 -- src desktop package.json package-lock.json
+          if ($LASTEXITCODE -or $changed) { throw 'The test branch differs from the reviewed product code.' }
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Publish the Windows desktop launcher
+        run: dotnet publish desktop/windows/openPass.Desktop.csproj -c Release --no-restore -o dist/windows
+      - name: Prepare signed portable NVDA
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'nvda_2026.3.2.exe'
+          $portable = Join-Path $env:RUNNER_TEMP 'openpass-nvda-portable'
+          $sha256 = 'DAF2ABFE6F94BA4CB842D39F1A65224A6C6954AD1CB965332D554B70169BD13E'
+          Invoke-WebRequest -Uri 'https://download.nvaccess.org/releases/2026.3.2/nvda_2026.3.2.exe' -OutFile $installer -TimeoutSec 75
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) { throw 'Unexpected NVDA release hash.' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'NV Access Limited') { throw 'Unexpected NVDA publisher.' }
+          $setup = Start-Process -FilePath $installer -ArgumentList '--create-portable-silent', ('--portable-path="' + $portable + '"') -WindowStyle Hidden -PassThru
+          if (!$setup.WaitForExit(90000)) { throw 'Portable NVDA did not finish creating its scratch copy.' }
+          if ($setup.ExitCode -ne 0 -or !(Test-Path -LiteralPath (Join-Path $portable 'nvda.exe'))) { throw 'Portable NVDA was not created.' }
+      - name: Qualify the Windows launcher and the standalone vault with NVDA
+        shell: pwsh
+        env:
+          OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
+        run: |
+          $portable = Join-Path $env:RUNNER_TEMP 'openpass-nvda-portable'
+          $config = Join-Path $env:RUNNER_TEMP 'openpass-nvda-config'
+          $pluginDir = Join-Path $config 'scratchpad/globalPlugins'
+          $env:OPENPASS_NVDA_RECEIPT = Join-Path $env:RUNNER_TEMP 'openpass-nvda-markers.txt'
+          New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
+          Copy-Item -LiteralPath tests/windows/desktop/nvda-probe.py -Destination (Join-Path $pluginDir 'openpass_fixture.py')
+          @'
+          [development]
+          enableScratchpadDir = True
+          [update]
+          autoCheck = False
+          startupNotification = False
+          '@ | Set-Content -LiteralPath (Join-Path $config 'nvda.ini') -Encoding utf8NoBOM
+          $exe = Join-Path $portable 'nvda.exe'
+          $nvda = Start-Process -FilePath $exe -ArgumentList '--minimal','--no-logging','--no-sr-flag','--lang=en',('--config-path="' + $config + '"') -WindowStyle Hidden -PassThru
+          try {
+            for ($i = 0; $i -lt 40 -and !(Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT); $i++) { Start-Sleep -Milliseconds 500 }
+            if (!(Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT)) { throw 'The marker-only NVDA probe did not start.' }
+            node --test tests/windows/desktop/vault.test.mjs
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT) {
+              Get-Content -LiteralPath $env:OPENPASS_NVDA_RECEIPT | Sort-Object -Unique
+            }
+            $live = Get-Process -Id $nvda.Id -ErrorAction SilentlyContinue
+            if ($live -and $live.Path -eq $exe) { Stop-Process -Id $live.Id }
+          }
