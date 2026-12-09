@@ -9,8 +9,8 @@ desktop Firefox 153 or later for document identifier support.
 
 1. Start the [standalone vault](standalone-vault.md#start-on-a-development-machine)
    at `https://127.0.0.1:8443` with an HTTPS certificate Firefox trusts.
-2. From the code checkout, run `node scripts/build-firefox-extension.mjs dist/firefox`.
-   The build writes its files into a new directory.
+2. From the code checkout, run `node scripts/build-firefox-extension.mjs`.
+   The build writes to a new `dist/firefox` directory.
 3. Open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**,
    and select `dist/firefox/manifest.json`. Pin openPass from the Extensions menu
    if you want it on the toolbar. Firefox removes the temporary build at restart.

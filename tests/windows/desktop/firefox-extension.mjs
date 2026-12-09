@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { buildFirefoxExtension } from "../../../scripts/build-firefox-extension.mjs";
 import { createVaultServer } from "../../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../../fixtures/identity.ts";
 import { reservePort } from "../../fixtures/oidc.ts";
@@ -75,7 +76,7 @@ async function packageAddon() {
   const unpacked = join(temp, "extension");
   const zip = join(temp, "extension.zip");
   const xpi = join(temp, "extension.xpi");
-  await run(process.execPath, ["scripts/build-firefox-extension.mjs", unpacked], { timeout: 10_000 });
+  await buildFirefoxExtension(unpacked);
   await run("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
     "Compress-Archive -Path (Join-Path $env:OPENPASS_ADDON_SOURCE '*') -DestinationPath $env:OPENPASS_ADDON_ZIP"],
   { timeout: 12_000, windowsHide: true, env: { ...process.env, OPENPASS_ADDON_SOURCE: unpacked, OPENPASS_ADDON_ZIP: zip } });
