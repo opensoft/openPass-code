@@ -238,8 +238,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return popup;
   }
   async function invokeToolbar() {
+    await site.bringToFront();
     if (browserSession) {
-      await site.bringToFront();
       const { targetInfos } = await browserSession.send("Target.getTargets", {
         filter: [{ type: "tab" }, { exclude: true }],
       });
@@ -250,7 +250,6 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       });
     }
     if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
-    await site.bringToFront();
     const options = { timeout: 5000 };
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
@@ -385,7 +384,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await waitFor(() => site.evaluate(({ account, password }) =>
       document.querySelector("#account").value === account && document.querySelector("#secret").value === password,
     { account: testAccount, password: diagnostic.currentSecret }), Boolean,
-    "Explicit fill did not put the exact current login in the approved document");
+    "Explicit fill did not put the exact current login in the approved document").catch(async error => {
+      const state = (await popupTarget())?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
+      const activity = await site.evaluate(() => ({ accountBlank: !document.querySelector("#account").value,
+        passwordBlank: !document.querySelector("#secret").value, ...window.activity }));
+      diagnostic.log(JSON.stringify({ popupOpen: Boolean(state), approved: state?.approved, feedback: state?.feedback,
+        ...activity }));
+      throw error;
+    });
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
   }
 
@@ -492,6 +498,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
   async function openCaptureReview(password, action) {
     for (let attempt = 1; attempt <= 3; attempt++) {
+      await site.bringToFront();
+      await inline.waitFor();
       await prepareCapture(password);
       try {
         const popup = await openToolbar();
@@ -499,7 +507,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         return popup;
       } catch (error) {
         // Reopen only after a native window disappears before any confirmation.
-        if (attempt === 3 || !error.message.includes("No session with given id") || await popupTarget()) throw error;
+        if (!installedEdge || attempt === 3 || !error.message.includes("No session with given id") || await popupTarget()) {
+          const target = await popupTarget();
+          const approvals = await approvedOrigins();
+          diagnostic.log(JSON.stringify({ popupOpen: Boolean(target), approved: approvals.includes(loginOrigin),
+            attemptedWrites: writes, expectedAction: action }));
+          throw error;
+        }
         assert.equal(writes, 0, "An interrupted review must not attempt a write");
         diagnostic.log("Edge dismissed an unconfirmed review without a vault write; opening a fresh review.");
       }
