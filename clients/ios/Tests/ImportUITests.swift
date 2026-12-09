@@ -38,9 +38,97 @@ final class ImportUITests: XCTestCase {
             .waitForExistence(timeout: 8))
     }
 
-    private func chooseFixture(in app: XCUIApplication) {
+    func testSafariSystemAutofill() {
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["Choose encrypted login"].tap()
+        chooseFixture(in: app, named: "openpass-qa-safari")
+        let transferField = app.secureTextFields["Transfer passphrase"]
+        XCTAssertTrue(transferField.waitForExistence(timeout: 8))
+        transferField.tap()
+        transferField.typeText(passphrase)
+        app.buttons["Import login"].tap()
+        XCTAssertTrue(app.staticTexts["Imported one login for 127.0.0.1:8443."]
+            .waitForExistence(timeout: 8))
+
+        enableOpenPassProvider()
+
+        let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+        safari.activate()
+        if let firstRun = visible(safari.buttons.matching(identifier: "Continue"), timeout: 3) {
+            firstRun.tap()
+        }
+        let webPassword = safari.webViews.secureTextFields.matching(identifier: "QA password")
+        guard let password = visible(webPassword, timeout: 15) else {
+            XCTFail("Safari did not display the test login. " + safari.debugDescription)
+            return
+        }
+        password.tap()
+
+        let passwordButton = safari.buttons.matching(
+            NSPredicate(format: "label MATCHES[c] %@", "Passwords|Password AutoFill|AutoFill Passwords|Other Passwords"))
+        guard let autofill = visible(passwordButton) else {
+            XCTFail("The system password picker action was unavailable. " + safari.debugDescription)
+            return
+        }
+        autofill.tap()
+        if let other = visible(safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Other Passwords")), timeout: 3) {
+            other.tap()
+        }
+        let providers = safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass"))
+        guard let provider = visible(providers) else {
+            XCTFail("The Safari picker did not list openPass. " + safari.debugDescription)
+            return
+        }
+        provider.tap()
+        let confirmation = safari.secureTextFields["Transfer passphrase"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 12), safari.debugDescription)
+        confirmation.tap()
+        confirmation.typeText(passphrase)
+        safari.buttons["Fill password"].tap()
+        let submit = safari.webViews.buttons["Verify synthetic login"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 12), safari.debugDescription)
+        submit.tap()
+        XCTAssertTrue(safari.webViews.staticTexts["Synthetic Safari login verified"].waitForExistence(timeout: 12))
+    }
+
+    private func enableOpenPassProvider() {
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        tapSettingsRow("General", in: settings)
+        tapSettingsRow("AutoFill & Passwords", in: settings)
+
+        let global = settings.switches["AutoFill Passwords and Passkeys"]
+        if global.exists, (global.value as? String) == "0" {
+            global.tap()
+        }
+
+        let providers = settings.switches.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass"))
+        guard let provider = visible(providers) else {
+            XCTFail("iOS settings did not list the installed openPass provider. " + settings.debugDescription)
+            return
+        }
+        if (provider.value as? String) == "0" {
+            provider.tap()
+        }
+        XCTAssertEqual(provider.value as? String, "1")
+    }
+
+    private func tapSettingsRow(_ title: String, in app: XCUIApplication) {
+        let rows = app.staticTexts.matching(identifier: title)
+        for _ in 0..<4 {
+            if let row = visible(rows, timeout: 2) {
+                row.tap()
+                return
+            }
+            app.swipeUp()
+        }
+        XCTFail("Settings did not display " + title + ". " + app.debugDescription)
+    }
+
+    private func chooseFixture(in app: XCUIApplication, named name: String? = nil) {
         let file = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label BEGINSWITH %@", fixtureName))
+            NSPredicate(format: "label BEGINSWITH %@", name ?? fixtureName))
         if let recent = visible(file, timeout: 3) {
             recent.tap()
             return

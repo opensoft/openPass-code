@@ -24,6 +24,7 @@ phone=$(xcrun simctl list --json devices available | node -e '
 echo "Creating $phone for $runtime"
 simulator=$(xcrun simctl create "openPass AutoFill QA" "$phone" "$runtime")
 cleanup() {
+  if [[ -n ${safari_server:-} ]]; then kill "$safari_server" 2>/dev/null || true; fi
   xcrun simctl shutdown "$simulator" >/dev/null 2>&1 || true
   xcrun simctl delete "$simulator"
 }
@@ -77,3 +78,15 @@ echo "The native importer stored the original encrypted envelope in the shared a
 run_ui_test testRemoveAnImportedLogin
 test ! -e "$stored"
 echo "The native remove action removed the encrypted envelope from the shared app group."
+
+safari_files="$derived_data/safari-fixture"
+bash clients/ios/Tests/safari-fixture-tls.sh "$simulator" "$safari_files"
+node clients/ios/Tests/safari-fixture.mjs "$safari_files/server.key" "$safari_files/server.pem" \
+  > "$safari_files/server.log" 2>&1 &
+safari_server=$!
+origin=https://127.0.0.1:8443
+curl --fail --silent --show-error --retry 10 --retry-connrefused --cacert "$safari_files/root.pem" \
+  "$origin/login" > /dev/null
+node clients/ios/Tests/export-fixture.mjs "$origin" > "$documents/openpass-qa-safari.json"
+xcrun simctl openurl "$simulator" "$origin/login"
+run_ui_test testSafariSystemAutofill
