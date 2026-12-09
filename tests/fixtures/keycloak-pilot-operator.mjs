@@ -67,7 +67,7 @@ export async function verifyPhase3Operator({ browser, origin, keycloakOrigin, ce
   const database = join(temp, "pilot.sqlite");
   const certFile = join(tls, "cert.pem");
   const keyFile = join(tls, "key.pem");
-  const vaultUrl = "https://openpass-operator-fixture.vault.azure.net";
+  const vaultUrl = "https://openpass-pilot-operator.vault.azure.net";
   const readerClientId = randomUUID(), writerClientId = randomUUID();
   const custody = pilotVaultClients(vaultUrl);
   const fixtureVersions = [];
