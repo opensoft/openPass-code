@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { reservePort } from "../fixtures/oidc.ts";
+import { pilotOperatorRealm, verifyPhase3Operator } from "../fixtures/keycloak-pilot-operator.mjs";
 import { closeHttpsServer, createOidcTls, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 const run = promisify(execFile);
@@ -98,11 +99,12 @@ async function readResetLink(mailOrigin, keycloakOrigin) {
   return link;
 }
 
-const [vaultPort, keycloakPort, mailPort, cert] = await Promise.all([
-  reservePort(), reservePort(), reservePort(), createOidcTls(),
+const [vaultPort, keycloakPort, mailPort, brokerPort, cert] = await Promise.all([
+  reservePort(), reservePort(), reservePort(), reservePort(), createOidcTls(),
 ]);
 const origin = "https://127.0.0.1:" + vaultPort;
-const keycloakOrigin = "https://127.0.0.1:" + keycloakPort;
+const brokerOrigin = "https://127.0.0.1:" + brokerPort;
+const keycloakOrigin = "https://127.0.0.2:" + keycloakPort;
 const issuer = keycloakOrigin + "/realms/" + realm;
 const mailOrigin = "http://127.0.0.1:" + mailPort;
 const temp = await mkdtemp(join(tmpdir(), "openpass-provider-recovery-"));
@@ -141,6 +143,7 @@ try {
   await Promise.all([mkdir(seed), mkdir(tls)]);
   await Promise.all([
     writeFile(join(seed, realm + "-realm.json"), JSON.stringify(realmConfig(origin)), { mode: 0o644 }),
+    writeFile(join(seed, "openpass-pilot-operator-realm.json"), JSON.stringify(pilotOperatorRealm(brokerOrigin)), { mode: 0o644 }),
     writeFile(join(tls, "key.pem"), cert.key, { mode: 0o644 }),
     writeFile(join(tls, "cert.pem"), cert.cert, { mode: 0o644 }),
   ]);
@@ -148,7 +151,7 @@ try {
   await docker(["run", "--rm", "--detach", "--name", mail, "--network", prefix, "--network-alias", "fixture-mail",
     "--publish", "127.0.0.1:" + mailPort + ":8025", mailImage]);
   await docker(["run", "--rm", "--detach", "--name", keycloak, "--network", prefix,
-    "--publish", "127.0.0.1:" + keycloakPort + ":8443",
+    "--publish", "127.0.0.2:" + keycloakPort + ":8443",
     "--mount", "type=bind,source=" + seed + ",target=/opt/keycloak/data/import,readonly",
     "--mount", "type=bind,source=" + tls + ",target=/fixture-tls,readonly",
     keycloakImage, "start-dev", "--import-realm", "--hostname=" + keycloakOrigin,
@@ -221,6 +224,8 @@ try {
   assert.ok(await protectedValue.textContent() === savedPassword, "The exact original synthetic password did not survive");
   assert.deepEqual([...unexpected], [], "The browser must stay on the local vault and Keycloak fixture");
   console.log("PASS the old provider password was refused and the recovered account could only unlock with the vault passphrase");
+  await replacement.context().close();
+  await verifyPhase3Operator({ browser, origin: brokerOrigin, keycloakOrigin, cert: cert.cert, tls, temp });
 } finally {
   try {
     await browser?.close();

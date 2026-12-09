@@ -29,6 +29,6 @@ jobs:
         run: |
           npm ci
           npx --no-install playwright install --with-deps chromium --no-shell
-      - name: Verify self-service account recovery with Keycloak
+      - name: Verify standalone account recovery and pilot operator access with Keycloak
         timeout-minutes: 5
         run: node tests/browser/keycloak-provider-recovery.mjs
