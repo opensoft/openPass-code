@@ -35,5 +35,5 @@ jobs:
       - name: Install the required Android SDK
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;35.0.0'
-      - name: Build the Android provider
-        run: gradle --no-daemon -p clients/android assembleDebug
+      - name: Build and lint the Android provider
+        run: gradle --no-daemon -p clients/android lintDebug assembleDebug

@@ -6,6 +6,7 @@
         </intent>
     </queries>
     <application android:allowBackup="false" android:usesCleartextTraffic="false" android:label="openPass Autofill"
+        android:dataExtractionRules="@xml/backup_rules"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".ImportActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize">
