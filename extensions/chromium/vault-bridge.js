@@ -1,5 +1,5 @@
 (() => {
-  const extensionApi = globalThis.browser ?? globalThis.chrome;
+  const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   const origin = "https://127.0.0.1:8443";
   if (window !== window.top || location.origin !== origin || location.pathname !== "/") return;
 

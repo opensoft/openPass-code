@@ -1,4 +1,4 @@
-const extensionApi = globalThis.browser ?? globalThis.chrome;
+const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
 const $ = id => document.getElementById(id);
 const port = extensionApi.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();

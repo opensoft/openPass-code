@@ -1,6 +1,6 @@
 import { loginFieldsInPage } from "./login-fields.mjs";
 
-const extensionApi = globalThis.browser ?? globalThis.chrome;
+const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
 export const standaloneVaultOrigin = "https://127.0.0.1:8443";
 
 const approvalKey = "loginPromptOrigins";
