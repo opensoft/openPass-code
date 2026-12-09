@@ -523,7 +523,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       } catch (error) {
         // Reopen only after a native window disappears before any confirmation.
         const target = await popupTarget();
-        if (!installedEdge || attempt === 3 || !error.message.includes("No session with given id") || target) {
+        const interrupted = /No session with given id|Native popup timed out: Runtime\.evaluate/.test(error.message);
+        if (!installedEdge || attempt === 3 || !interrupted || target) {
           const approvals = await approvedOrigins();
           const state = popup && target?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
           diagnostic.log(JSON.stringify({ popupOpen: Boolean(target), approved: approvals.includes(loginOrigin),
