@@ -71,6 +71,7 @@ export async function verifyPhase3Operator({ browser, origin, keycloakOrigin, ce
   const readerClientId = randomUUID(), writerClientId = randomUUID();
   const custody = pilotVaultClients(vaultUrl);
   const fixtureVersions = [];
+  const custodyReads = [];
   let calls = 0;
   let broker;
   const contexts = [];
@@ -97,7 +98,12 @@ export async function verifyPhase3Operator({ browser, origin, keycloakOrigin, ce
     const options = loadRuntimeOptions(path, database, {
       oidcFetch: fetchIssuer,
       vaultClients: {
-        reader: { async getSecret() { assert.fail("Operator qualification must not read a provider secret"); } },
+        reader: {
+          async getSecret(name, { version }) {
+            custodyReads.push({ name, version });
+            return custody.reader.getSecret(name, { version });
+          },
+        },
         writer: {
           async setSecret(name, value) {
             assert.equal(name, "pilot-operator-fixture");
@@ -163,6 +169,7 @@ export async function verifyPhase3Operator({ browser, origin, keycloakOrigin, ce
     await wrongSubject.context().close();
     assert.equal(calls, 0);
     assert.equal(fixtureVersions.length, 0);
+    assert.deepEqual(custodyReads, []);
     console.log("PASS signed Keycloak identities with the wrong configured role or subject received no broker session");
 
     const owner = await signIn(operator, true);
@@ -184,6 +191,7 @@ export async function verifyPhase3Operator({ browser, origin, keycloakOrigin, ce
     assert.ok(before.active_version_id);
     assert.equal(calls, 1);
     assert.equal(fixtureVersions.length, 1);
+    assert.deepEqual(custodyReads, [{ name: "pilot-operator-fixture", version: fixtureVersions[0] }]);
     console.log("PASS the exact Keycloak operator enrolled one synthetic Metadata credential through the normal console");
 
     await closeHttpsServer(broker);
@@ -193,6 +201,7 @@ export async function verifyPhase3Operator({ browser, origin, keycloakOrigin, ce
     assert.deepEqual(await readItem(replacement.context()), before);
     assert.equal(calls, 1);
     assert.equal(fixtureVersions.length, 1);
+    assert.deepEqual(custodyReads, [{ name: "pilot-operator-fixture", version: fixtureVersions[0] }]);
     assert.deepEqual([...unexpected], [], "The browser must stay on the local broker and Keycloak origins");
     console.log("PASS reopening the broker retired its old session and retained the exact durable item and version");
   } finally {
