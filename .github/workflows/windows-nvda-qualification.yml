@@ -20,18 +20,6 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: opensoft/openWallet-code
-          ref: dc080049e2e87ec02704b7eb97403987ad049ffa
-          path: wallet-fixture
-          persist-credentials: false
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
-        with:
-          python-version: 3.14.0
-      - name: Install the pinned development provider dependencies
-        run: |
-          python -m pip install --only-binary=:all: cryptography==50.0.1 rfc8785==0.1.4 cffi==2.1.1 pycparser==3.12
       - name: Verify candidate and install locked dependencies
         shell: pwsh
         run: |
@@ -79,8 +67,6 @@ jobs:
             if (!(Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT)) { throw 'The marker-only NVDA probe did not start.' }
             node --test tests/windows/desktop/vault.test.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            $env:OPENWALLET_FIXTURE_ROOT = Join-Path $env:GITHUB_WORKSPACE 'wallet-fixture'
-            $env:OPENWALLET_FIXTURE_PYTHON = (Get-Command python -CommandType Application).Source
             node --disable-warning=ExperimentalWarning --test --test-isolation=none --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
