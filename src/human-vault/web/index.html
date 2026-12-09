@@ -29,6 +29,7 @@
   </header>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
+    <p id="search-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
     <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a></section>
     <details id="travel-settings" hidden>
       <summary>Travel settings</summary>
@@ -183,7 +184,7 @@
               </div>
             </form>
           </details>
-          <p id="empty-results" role="status" aria-live="polite" aria-atomic="true"></p>
+          <p id="empty-results"></p>
           <ul id="items"></ul>
         </aside>
         <div id="content">
