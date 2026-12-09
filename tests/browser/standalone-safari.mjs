@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { connect, createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
@@ -17,7 +18,43 @@ const [driverPort, vaultPort, tls, keys] = await Promise.all([
 const origin = "https://127.0.0.1:" + vaultPort;
 const driverUrl = "http://127.0.0.1:" + driverPort;
 const elementKey = "element-6066-11e4-a52e-4f735466cecf";
-let session, issuer, vault, driver;
+let session, issuer, vault, driver, vaultLink;
+
+function startVaultLink(upstreamPort) {
+  let connected = true;
+  let blocked = 0;
+  const sockets = new Set();
+  const server = createServer(browser => {
+    if (!connected) {
+      blocked++;
+      browser.destroy();
+      return;
+    }
+    const vault = connect(upstreamPort, "127.0.0.1");
+    for (const [socket, peer] of [[browser, vault], [vault, browser]]) {
+      sockets.add(socket);
+      socket.on("error", () => peer.destroy());
+      socket.on("close", () => {
+        sockets.delete(socket);
+        peer.destroy();
+      });
+    }
+    browser.pipe(vault);
+    vault.pipe(browser);
+  });
+  function setConnected(value) {
+    connected = value;
+    if (!value) for (const socket of sockets) socket.destroy();
+  }
+  return {
+    server, setConnected,
+    blockedCount: () => blocked,
+    async close() {
+      setConnected(false);
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
 
 async function waitFor(label, observe, timeout = 10_000) {
   const deadline = Date.now() + timeout;
@@ -107,6 +144,81 @@ async function unlock(passphrase, create = false) {
   await waitFor("unlocked item list", () => visible("#search"));
 }
 
+async function offlineUnlock(passphrase) {
+  await type("#passphrase", passphrase);
+  await click("#unlock");
+  await waitFor("unlocked offline vault", () => visible("#unlocked"));
+}
+
+function browserCanReachVault() {
+  return wd("POST", "/execute/async", { args: [], script: [
+    "const done = arguments[arguments.length - 1];",
+    "fetch('/v1/session', { cache: 'no-store' }).then(response => done(response.ok), () => done(false));",
+  ].join("\n") });
+}
+
+async function qualifyOffline(passphrase, originalTitle, password) {
+  await click('a[href="/offline/"]');
+  await uiText("#unlock", "Enable offline access");
+  await offlineUnlock(passphrase);
+  await waitFor("installed offline service worker", () => evaluate("return !!navigator.serviceWorker.controller;"));
+  assert.equal(await browserCanReachVault(), true);
+
+  const newTitle = originalTitle + " after offline sync";
+  const nextPassword = randomBytes(24).toString("base64url");
+  const blockedBefore = vaultLink.blockedCount();
+  vaultLink.setConnected(false);
+  try {
+    assert.equal(await browserCanReachVault(), false);
+    assert.ok(vaultLink.blockedCount() > blockedBefore, "Safari must hit the disconnected loopback link");
+    await wd("POST", "/refresh", {});
+    await offlineUnlock(passphrase);
+    await click("#items button");
+    await click("#show-protected");
+    await waitFor("saved password while the vault is unreachable", () => evaluate(
+      "return document.querySelector('#password')?.value === arguments[0];", password,
+    ));
+    await type("#title", newTitle);
+    await type("#password", nextPassword);
+    await click("#save-local");
+    await uiText("#drafts button", newTitle + " · Pending sync");
+    const sealed = await wd("POST", "/execute/async", { args: [newTitle, nextPassword], script: [
+      "const done = arguments[arguments.length - 1], markers = [...arguments].slice(0, -1);",
+      "import('/assets/offline-cache.mjs').then(async ({readOffline}) => {",
+      "  const state = await readOffline(), serialized = JSON.stringify(state);",
+      "  done(state?.drafts.length === 1 && markers.every(marker => !serialized.includes(marker)));",
+      "}).catch(() => done(false));",
+    ].join("\n") });
+    assert.ok(sealed, "Safari must hold the pending edit without plaintext title or password");
+    await click("#lock");
+    assert.equal(await visible("#password"), false);
+    await offlineUnlock(passphrase);
+    await uiText("#drafts button", newTitle + " · Pending sync");
+    await click("#sync");
+    await uiText("#status", "Connect to the vault service to sync. Local edits are still stored.");
+    await uiText("#drafts button", newTitle + " · Pending sync");
+    console.log("PASS service worker reload, encrypted offline draft, lock and unlock, and retention on sync refusal");
+  } finally {
+    vaultLink.setConnected(true);
+  }
+
+  assert.equal(await browserCanReachVault(), true);
+  await click("#sync");
+  await uiText("#status", "Synced with the online vault.");
+  assert.equal(await visible("#drafts button"), false);
+  await click('a[href="/"]');
+  await unlock(passphrase);
+  await click("#items button");
+  await uiText("#item-title", newTitle);
+  await click("#show");
+  assert.ok(await evaluate(
+    "return [...document.querySelectorAll('#protected-fields dd')].some(field => field.textContent === arguments[0]);",
+    nextPassword,
+  ), "The online vault must reopen the exact updated password");
+  console.log("PASS reconnect synced the queued edit and restored the updated password online");
+  return { title: newTitle, password: nextPassword };
+}
+
 try {
   assert.ok(tls.cert.length > 0);
   issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -115,8 +227,11 @@ try {
     accounts: [{ subject: keys.ids.operatorSubject, tenant: "macos-safari" }],
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
   });
-  vault.listen(vaultPort, "127.0.0.1");
+  vault.listen(0, "127.0.0.1");
   await once(vault, "listening");
+  vaultLink = startVaultLink(vault.address().port);
+  vaultLink.server.listen(vaultPort, "127.0.0.1");
+  await once(vaultLink.server, "listening");
   driver = spawn("/usr/bin/safaridriver", ["-p", String(driverPort)], { stdio: "ignore" });
   await waitFor("Safari WebDriver", async () => {
     if (driver.exitCode !== null) assert.fail("Safari WebDriver exited before listening");
@@ -155,6 +270,8 @@ try {
   await waitFor("saved login after unlock", () => visible("#items button"));
   console.log("PASS lock hid the login and unlock restored access");
 
+  const updated = await qualifyOffline(passphrase, title, password);
+
   await click("#kit-settings > summary");
   await type("#kit-passphrase", passphrase);
   await click("#kit-form button[type=submit]");
@@ -181,11 +298,11 @@ try {
   await uiText("#status", "Could not unlock the vault. Check your vault passphrase and try again.");
   await unlock(replacement);
   await click("#items button");
-  await uiText("#item-title", title);
+  await uiText("#item-title", updated.title);
   await click("#show");
   await waitFor("exact recovered password", () => evaluate(
     "return [...document.querySelectorAll('#protected-fields dd')].some(field => field.textContent === arguments[0]);",
-    password,
+    updated.password,
   ));
   console.log("PASS emergency kit recovered the exact password in a fresh Safari session and retired the old passphrase");
 
@@ -200,6 +317,7 @@ try {
     await closeSafari();
   } finally {
     if (driver && driver.exitCode === null && !driver.killed) driver.kill();
+    await vaultLink?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer?.close();
   }
