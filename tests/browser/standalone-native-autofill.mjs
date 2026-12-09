@@ -18,6 +18,7 @@ const vaultOrigin = "https://127.0.0.1:8443";
 const testAccount = "autofill-fixture@example.test";
 const testTitle = "Native autofill fixture";
 const legacyChrome = process.env.OPENPASS_TEST_CHROME_LEGACY === "1";
+const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const exec = promisify(execFile);
 const sitePermission = { origins: ["https://127.0.0.2/*"] };
 const loginForm = '<!doctype html><meta charset="utf-8"><title>Autofill fixture</title>'
@@ -453,7 +454,9 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     manifest.host_permissions = sitePermission.origins;
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
-    const executablePath = process.env.OPENPASS_TEST_CHROME_PATH;
+    const chromeExecutable = process.env.OPENPASS_TEST_CHROME_PATH;
+    if (braveExecutable) assert.ok(!chromeExecutable && !legacyChrome, "Select only one browser profile");
+    const executablePath = braveExecutable || chromeExecutable;
     context = await chromium.launchPersistentContext(join(directory, "profile"), {
       ...(executablePath ? { executablePath } : { channel: "chromium" }),
       headless: false,
@@ -487,6 +490,10 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = randomBytes(24).toString("base64url");
     const seeded = await seedLogin(page, loginOrigin, currentSecret);
+    if (braveExecutable) {
+      assert.equal(await page.evaluate(() => navigator.brave?.isBrave()), true, "Use the pinned Brave build");
+      t.diagnostic("Verified Brave on the standalone vault origin.");
+    }
     await verifyPopup(context, page, loginOrigin, { ...seeded, currentSecret, log: value => t.diagnostic(value) });
   } finally {
     await context?.close();
