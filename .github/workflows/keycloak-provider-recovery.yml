@@ -55,3 +55,30 @@ jobs:
           export OPENWALLET_FIXTURE_PYTHON="$RUNNER_TEMP/wallet-fixture/bin/python"
           "$OPENWALLET_FIXTURE_PYTHON" -m pip install --require-hashes -r "$OPENWALLET_FIXTURE_ROOT/requirements.txt"
           node --test --test-name-pattern="standalone Chromium shows wallet-confirmed availability" tests/browser/standalone-accessibility.mjs
+
+  windows-launcher:
+    name: Windows executable standalone qualification
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify the assembly-pinned source and build the Windows executable
+        shell: pwsh
+        run: |
+          git diff --exit-code 97eccd68fc7bf282ec02c35db8afe734e3bef6db HEAD -- src desktop package.json package-lock.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish desktop/windows/openPass.Desktop.csproj -c Release -o dist/windows
+      - name: Use the published executable to open and recover the standalone vault
+        env:
+          OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
+          OPENPASS_TEST_DESKTOP_THROUGH_LAUNCHER: '1'
+        run: node --test --test-name-pattern="Windows Edge app supports standalone" tests/windows/desktop/vault.test.mjs

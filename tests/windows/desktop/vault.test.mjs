@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -15,6 +16,7 @@ import { reservePort } from "../../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
+const throughLauncher = process.env.OPENPASS_TEST_DESKTOP_THROUGH_LAUNCHER === "1";
 
 test("the published Windows launcher opens Edge for the selected HTTPS loopback origin",
   { skip: process.platform !== "win32" || !desktopLauncher, timeout: 20_000 }, async () => {
@@ -65,20 +67,64 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
     const contexts = [];
     const unexpected = new Set();
     const fixtureOrigins = new Set([origin, issuer.issuer]);
-    async function openApp(profile) {
-      const context = await chromium.launchPersistentContext(join(temp, profile), {
-        channel: "msedge", headless: true, timeout: 12_000,
-        args: ["--no-first-run", "--app=" + origin + "/", "--ignore-certificate-errors-spki-list=" + fixturePin],
+    let launcherProfile;
+    let launcherContext;
+
+    async function instrumentEdge(profile, appMode) {
+      const context = await chromium.launchPersistentContext(profile, {
+        channel: "msedge", headless: appMode, timeout: 12_000,
+        args: ["--no-first-run", "--ignore-certificate-errors-spki-list=" + fixturePin,
+          ...(appMode ? ["--app=" + origin + "/"] : [])],
       });
       contexts.push(context);
       context.setDefaultTimeout(8000);
       await context.route("**/*", route => {
-        const target = new URL(route.request().url());
+        const target = new URL(route.request().url()).origin;
         if (fixtureOrigins.has(target.origin)) return route.continue();
         unexpected.add(target.origin);
         return route.abort();
       });
-      const [window] = context.pages();
+      return context;
+    }
+
+    async function windowId(context, page) {
+      const session = await context.newCDPSession(page);
+      try {
+        return (await session.send("Browser.getWindowForTarget")).windowId;
+      } finally {
+        await session.detach();
+      }
+    }
+
+    async function openThroughExecutable() {
+      assert.ok(desktopLauncher && process.env.LOCALAPPDATA && process.env.GITHUB_ACTIONS === "true",
+        "Test the published executable only on the disposable Windows runner");
+      if (!launcherContext) {
+        const name = createHash("sha256").update(origin + "/").digest("hex").toUpperCase();
+        const candidate = resolve(process.env.LOCALAPPDATA, "openPass", "Desktop", "Profiles", name);
+        assert.equal(existsSync(candidate), false, "The disposable Edge profile must be new");
+        launcherProfile = candidate;
+        launcherContext = await instrumentEdge(launcherProfile, false);
+      } else {
+        await launcherContext.clearCookies();
+      }
+      const [initial] = launcherContext.pages();
+      assert.ok(initial);
+      const opened = launcherContext.waitForEvent("page");
+      const launcher = spawn(resolve(desktopLauncher), ["--origin", origin], {
+        stdio: "ignore", windowsHide: true, signal: AbortSignal.timeout(10_000),
+      });
+      const launch = once(launcher, "exit").then(([code]) => assert.equal(code, 0, "The launcher must exit successfully"));
+      const [window] = await Promise.all([opened, launch]);
+      await window.waitForURL(origin + "/");
+      assert.notEqual(await windowId(launcherContext, window), await windowId(launcherContext, initial),
+        "The executable must open the vault in a separate Edge window");
+      testCase.diagnostic("Published launcher opened a distinct Edge app window at the pinned TLS fixture");
+      return window;
+    }
+
+    async function openApp(profile) {
+      const window = throughLauncher ? await openThroughExecutable() : (await instrumentEdge(join(temp, profile), true)).pages()[0];
       assert.ok(window, "Edge should open an app window");
       await window.waitForURL(origin + "/");
       await activate(window, window.getByRole("link", { name: "Sign in", exact: true }));
@@ -147,6 +193,7 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
 
       testCase.diagnostic("Emergency kit activated");
+      if (throughLauncher) await page.close();
       const replacement = await openApp("replacement");
       await activate(replacement, replacement.locator("#passphrase-help > summary").filter({ hasText: "Forgot your vault passphrase?" }));
       const recoveryForm = replacement.locator("#recovery-form");
@@ -170,9 +217,20 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await passwordVisible.waitFor();
       assert.ok(await replacement.locator("#protected-fields dd").textContent() === fixturePassword,
         "Recovery must preserve the exact saved password");
+      await activate(replacement, replacement.getByRole("button", { name: "Sign out", exact: true }));
+      await replacement.getByText("Signed out of openPass.", { exact: true }).waitFor();
+      await replacement.reload();
+      await replacement.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+      testCase.diagnostic("Standalone sign-in, save, search, lock, recovery, exact readback, and sign-out passed");
       assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
     } finally {
       await Promise.all(contexts.map(context => context.close()));
+      if (launcherProfile && existsSync(launcherProfile)) {
+        const physical = await realpath(launcherProfile);
+        assert.equal(physical.toLowerCase(), launcherProfile.toLowerCase(),
+          "Only remove the disposable profile at its resolved Windows path");
+        await rm(physical, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      }
       if (vault.listening) await closeHttpsServer(vault);
       await issuer.close();
       await rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
