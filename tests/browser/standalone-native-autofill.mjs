@@ -258,7 +258,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return popup;
   }
   async function changeSiteApproval(popup, approved) {
-    await waitForPopup(popup, state => state.origin === loginOrigin &&
+    await waitFor(() => popup.state(), state => state.origin === loginOrigin &&
       state.approvalAvailable && state.approved === approved,
       "The approval control did not become available for the fixture origin");
     await popup.click("#approval");
