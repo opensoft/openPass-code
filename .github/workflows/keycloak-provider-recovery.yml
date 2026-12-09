@@ -1,0 +1,34 @@
+name: Standalone Keycloak account recovery
+
+on:
+  push:
+    branches: [test/keycloak-provider-recovery]
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OPENPASS_TEST_KEYCLOAK_IMAGE: quay.io/keycloak/keycloak@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+      OPENPASS_TEST_MAILPIT_IMAGE: ghcr.io/axllent/mailpit@sha256:496dcbca337f65368b7e7046a1e247ad0076b22f2fa4ce516cd2feef65f46a47
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify the assembly-pinned product source
+        run: git diff --exit-code 97eccd68fc7bf282ec02c35db8afe734e3bef6db HEAD -- src package.json package-lock.json
+      - name: Install locked dependencies and Chromium
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium --no-shell
+      - name: Verify self-service account recovery with Keycloak
+        timeout-minutes: 5
+        run: node tests/browser/keycloak-provider-recovery.mjs
