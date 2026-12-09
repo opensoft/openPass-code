@@ -487,7 +487,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const outcome = previousVersion === 0 ? "popup-login-saved" : "popup-login-updated";
     const confirm = () => diagnostic.speech || diagnostic.keyboard ? popup.press("Enter", 13) : popup.click("#save");
     const confirmation = diagnostic.speech ? hear(outcome, confirm) : confirm();
-    const [response] = await Promise.all([responsePromise, confirmation]);
+    const [response] = await Promise.all([responsePromise, confirmation]).catch(async error => {
+      const state = (await popupTarget())?.targetId === popup.targetId ? await popup.state().catch(() => null) : null;
+      diagnostic.log(JSON.stringify({ popupOpen: Boolean(state), feedback: state?.feedback,
+        confirmedWriteObserved: !allowConfirmedWrite, unexpectedWrites: writes }));
+      throw error;
+    });
     assert.equal(response.status(), 201, "The confirmed write must succeed");
     assert.equal(response.request().postDataJSON().expectedVersion, previousVersion);
     assert.equal((await response.json()).version, previousVersion + 1);

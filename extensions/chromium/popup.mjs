@@ -260,8 +260,7 @@ act("save", async () => {
   clearReview();
   await call("save", { item: id });
   $("feedback").textContent = id ? "Login updated." : "Login saved.";
-  $("feedback").focus();
-});
+}, "Saving login…");
 
 void refresh().catch(() => render({ state: "unknown" }));
 setInterval(() => {
