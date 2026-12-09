@@ -48,3 +48,8 @@ jobs:
         run: |
           sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
           node tests/browser/standalone-safari.mjs
+      - name: Check VoiceOver access and standalone Safari announcements
+        timeout-minutes: 4
+        env:
+          OPENPASS_TEST_SAFARI_VOICEOVER: "1"
+        run: node tests/browser/standalone-safari.mjs

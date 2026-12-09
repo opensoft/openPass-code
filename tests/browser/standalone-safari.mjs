@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { connect, createServer } from "node:net";
@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
@@ -22,6 +23,48 @@ const origin = "https://127.0.0.1:" + vaultPort;
 const driverUrl = "http://127.0.0.1:" + driverPort;
 const elementKey = "element-6066-11e4-a52e-4f735466cecf";
 let session, issuer, vault, driver, vaultLink;
+
+const runSystem = promisify(execFile);
+const voiceOverEnabled = process.env.OPENPASS_TEST_SAFARI_VOICEOVER === "1";
+let startedVoiceOver = false;
+
+async function startVoiceOver() {
+  try {
+    await runSystem("/usr/bin/pgrep", ["-x", "VoiceOver"], { timeout: 2000 });
+  } catch (error) {
+    if (error.code !== 1) throw error;
+    startedVoiceOver = true;
+    await runSystem("/usr/bin/open", ["-g", "/System/Library/CoreServices/VoiceOver.app"], { timeout: 4000 });
+  }
+  async function verifyScripting() {
+    try {
+      await lastVoiceOverPhrase();
+      return true;
+    } catch (error) {
+      const code = String(error.stderr ?? "").match(/\((-\d+)\)\s*$/)?.[1];
+      if (code === "-1743" || code === "-1708") {
+        throw new Error("VoiceOver AppleScript permission is unavailable on this hosted runner (" + code + ").");
+      }
+      if (error.killed) throw new Error("VoiceOver AppleScript did not respond on this hosted runner.");
+      return false;
+    }
+  }
+  await waitFor("VoiceOver AppleScript read access", verifyScripting, 12_000);
+  console.log("PASS VoiceOver is running and can report its last phrase");
+}
+
+async function lastVoiceOverPhrase() {
+  const command = 'tell application "VoiceOver" to return content of last phrase';
+  const { stdout } = await runSystem("/usr/bin/osascript", ["-e", command], { timeout: 2000, maxBuffer: 8192 });
+  return stdout.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+async function hearStatus(marker) {
+  if (!voiceOverEnabled) return;
+  await waitFor("VoiceOver to announce " + marker, async () => (await lastVoiceOverPhrase()).includes(marker));
+  console.log("PASS VoiceOver announced " + marker);
+}
+
 
 function startVaultLink(upstreamPort) {
   let connected = true;
@@ -416,6 +459,7 @@ try {
     }
   });
 
+  if (voiceOverEnabled) await startVoiceOver();
   await launchSafari();
   await signIn();
   const passphrase = randomBytes(24).toString("base64url");
@@ -431,6 +475,7 @@ try {
   await uiText("#item-title", title);
   await type("#search", "unmatched login");
   await uiText("#empty-results", "No matching items.");
+  await hearStatus("no matching items");
   await type("#search", "safari fixture");
   await uiText("#empty-results", "1 matching item.");
   console.log("PASS signed in, created the standalone vault, and saved and searched a login");
@@ -438,6 +483,7 @@ try {
 
   await click("#lock");
   await uiText("#status", "Vault locked.");
+  await hearStatus("vault locked");
   assert.equal(await visible("#items button"), false);
   await unlock(passphrase);
   await waitFor("saved login after unlock", () => visible("#items button"));
@@ -489,6 +535,7 @@ try {
   try {
     await closeSafari();
   } finally {
+    if (startedVoiceOver) await runSystem("/usr/bin/pkill", ["-TERM", "-x", "VoiceOver"], { timeout: 2000 }).catch(() => {});
     if (driver && driver.exitCode === null && !driver.killed) driver.kill();
     walletProvider?.stdin.end();
     await vaultLink?.close();
