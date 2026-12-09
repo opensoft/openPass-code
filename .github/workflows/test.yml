@@ -129,3 +129,46 @@ jobs:
         env:
           OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
         run: node --test tests/windows/desktop/vault.test.mjs
+
+  macos-desktop:
+    name: openPass macOS desktop
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies and Chromium
+        run: |
+          npm ci
+          node node_modules/playwright/cli.js install --no-shell chromium
+
+      - name: Build the macOS app bundle
+        run: ./desktop/macos/build.sh
+
+      - name: Test the macOS desktop launcher with the standalone vault
+        run: |
+          fixture=/Applications/Chromium.app
+          if test -e "$fixture" || test -L "$fixture"; then
+            echo 'The disposable runner must have an unused Chromium fixture path.'
+            exit 1
+          fi
+          shim=$(mktemp)
+          # Only the disposable renderer gets CDP and trust for the fixture key.
+          cat > "$shim" <<'SHIM'
+          #!/bin/sh
+          printf '%s\n' "$@" > "$OPENPASS_FIXTURE_ARGS"
+          exec "$OPENPASS_FIXTURE_CHROMIUM" --remote-debugging-port=0 --use-mock-keychain --disable-background-networking --ignore-certificate-errors-spki-list="$OPENPASS_FIXTURE_SPKI" "$@"
+          SHIM
+          sudo mkdir -p "$fixture/Contents/MacOS"
+          sudo install -m 0755 "$shim" "$fixture/Contents/MacOS/Chromium"
+          trap 'sudo rm -f -- "$fixture/Contents/MacOS/Chromium"; sudo rmdir "$fixture/Contents/MacOS" "$fixture/Contents" "$fixture"; rm -f -- "$shim"' EXIT
+          node --test tests/macos/desktop/vault.test.mjs
