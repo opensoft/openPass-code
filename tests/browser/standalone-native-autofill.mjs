@@ -188,8 +188,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
-    await exec("xdotool", ["windowactivate", "--sync", windowId], options);
-    // Wait for Chrome to agree with the X11 focus change before sending the native shortcut.
+    const { stdout: activeWindow } = await exec("xdotool", ["getactivewindow"], options);
+    if (activeWindow.trim() !== windowId) {
+      await exec("xdotool", ["windowactivate", "--sync", windowId], options);
+    }
+    // Do not send a second activation to an already focused window before opening its popup.
     await waitFor(async () => worker.evaluate(async expected => {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       return tab?.url === expected && !tab.pendingUrl;
@@ -199,8 +202,24 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function openToolbar() {
     await invokeToolbar();
     const popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
-      "Toolbar did not report the unlocked vault");
+    await waitFor(() => popup.state(),
+      state => state.vaultState === "Vault unlocked" && state.origin === loginOrigin,
+      "Toolbar did not report the unlocked vault and current site").catch(async error => {
+      const chromeContext = await worker.evaluate(async expected => {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const windows = await chrome.windows.getAll({ populate: true });
+        return {
+          lastFocusedTabFound: Boolean(tab),
+          windows: windows.map(window => ({
+            type: window.type,
+            focused: window.focused,
+            activeFixtureTab: window.tabs?.some(tab => tab.active && tab.url === expected),
+          })),
+        };
+      }, site.url());
+      diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
+      throw error;
+    });
     return popup;
   }
   async function closePopup(popup) {
