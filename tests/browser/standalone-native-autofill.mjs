@@ -505,7 +505,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return response.url();
   }
 
-  async function openCaptureReview(password, action) {
+  async function openCaptureReview(password, action, { transientOrigin = false } = {}) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (attempt > 1) await site.reload();
       await site.bringToFront();
@@ -517,8 +517,15 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       }, Boolean, "The approved page did not announce a registered save offer");
       let popup;
       try {
+        if (transientOrigin && attempt === 1) {
+          await worker.evaluate(() => { globalThis.fixtureDropNextTabUrl = true; });
+        }
         popup = await openToolbar();
         await reviewCapture(popup, password, action);
+        if (transientOrigin) {
+          assert.equal(await worker.evaluate(() => globalThis.fixtureDropNextTabUrl), false);
+          diagnostic.log("The pending capture remained usable after the browser reported the tab origin again.");
+        }
         return popup;
       } catch (error) {
         // Reopen only after a native window disappears before any confirmation.
@@ -539,7 +546,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function captureLogin(password) {
-    const dismissed = await openCaptureReview(password, "Save login");
+    const dismissed = await openCaptureReview(password, "Save login",
+      { transientOrigin: Boolean(braveExecutable && !diagnostic.keyboard) });
     await closePopup(dismissed);
     assert.equal(writes, 0, "Closing a review must not attempt a vault write");
 
@@ -929,7 +937,7 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     }
     const extension = join(directory, "extension");
     await cp(new URL("../../extensions/chromium/", import.meta.url), extension, { recursive: true });
-    if (braveExecutable && capture && keyboard) {
+    if (braveExecutable && capture) {
       const fixtureWorker = join(extension, "vault-popup-worker.mjs");
       const source = await readFile(fixtureWorker, "utf8");
       const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender))';
@@ -941,7 +949,16 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
         "      return true;",
         "    }",
       ].join("\n");
-      await writeFile(fixtureWorker, source.replace(dispatch, drop + "\n" + dispatch));
+      const activeTabReturn = "  return tab;\n}\n\nasync function currentOffer";
+      assert.ok(source.includes(activeTabReturn), "The fixture must intercept the popup's actual active tab lookup");
+      const transientOrigin = [
+        "  if (tab?.url && globalThis.fixtureDropNextTabUrl) {",
+        "    globalThis.fixtureDropNextTabUrl = false;",
+        "    return { ...tab, url: undefined };",
+        "  }",
+      ].join("\n");
+      await writeFile(fixtureWorker, source.replace(dispatch, drop + "\n" + dispatch)
+        .replace(activeTabReturn, transientOrigin + "\n" + activeTabReturn));
     }
     const manifestPath = join(extension, "manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));

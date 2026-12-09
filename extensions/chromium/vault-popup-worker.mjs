@@ -145,6 +145,9 @@ async function activeTab() {
 }
 
 async function currentOffer(tab, origin) {
+  // Some native popup transitions temporarily lack a tab URL. Withhold the
+  // offer until that context is known again without treating this as navigation.
+  if (!origin) return null;
   const offer = offers.get(tab?.id);
   if (!offer) return null;
   if (offer.origin === origin && offer.expires > Date.now() && await allowed(origin)) return offer;
