@@ -139,8 +139,9 @@ function connectVault(port) {
   void freshVault(vault);
 }
 
-async function activeTab() {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+async function activeTab(windowId) {
+  const window = Number.isInteger(windowId) ? { windowId } : { lastFocusedWindow: true };
+  const [tab] = await chrome.tabs.query({ active: true, ...window });
   return tab;
 }
 
@@ -279,9 +280,9 @@ async function changeApproval(url, enable, tabId) {
 async function completeApproval() {
   const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
   if (!pending) return;
-  const { origin, tabId, expires } = pending;
+  const { origin, tabId, windowId, expires } = pending;
   const site = link(origin);
-  const tab = expires > Date.now() && await activeTab();
+  const tab = expires > Date.now() && Number.isInteger(windowId) && await activeTab(windowId);
   if (!site || !tab || tab.id !== tabId || link(tab.url)?.origin !== site.origin) {
     await chrome.storage.session.remove(pendingApprovalKey);
     return;
@@ -292,12 +293,13 @@ async function completeApproval() {
 }
 
 async function beginApproval(message, vaultOrigin) {
-  const tab = await activeTab();
+  const { windowId } = message;
+  const tab = Number.isInteger(windowId) && await activeTab(windowId);
   const site = link(tab?.url);
   if (!Number.isInteger(tab?.id) || !site || site.origin === vaultOrigin || site.origin !== message.origin ||
       typeof message.id !== "string") return asError("Return to the original site and try again.");
   await chrome.storage.session.set({
-    [pendingApprovalKey]: { id: message.id, origin: site.origin, tabId: tab.id, expires: Date.now() + approvalMs },
+    [pendingApprovalKey]: { id: message.id, origin: site.origin, tabId: tab.id, windowId, expires: Date.now() + approvalMs },
   });
   // The permission change can reach the worker before this message or after the toolbar popup closes.
   await completeApproval();
@@ -318,7 +320,9 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
   let closed = false;
 
   async function dispatch(message) {
-    const tab = await activeTab();
+    const { windowId } = message;
+    const currentTab = () => Number.isInteger(windowId) ? activeTab(windowId) : undefined;
+    const tab = await currentTab();
     const url = link(tab?.url);
     const site = url?.origin !== vaultOrigin && url;
     const origin = site?.origin;
@@ -400,10 +404,10 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
           confirmed.target.document !== target.document || confirmed.expires < Date.now() || closed) return asError(noForm);
       const item = confirmed.items.find(item => item.id === message.item);
       if (!item || !await inspect(confirmed.target, "fill-target") || closed || !await allowed(origin) ||
-          (await activeTab())?.id !== target.tab) return asError(noForm);
+          (await currentTab())?.id !== target.tab) return asError(noForm);
       const values = await vaultCall(vault, "fill", { token: confirmed.token, origin, item });
       if (!values || closed || vault.state?.token !== confirmed.token || !await allowed(origin) ||
-          (await activeTab())?.id !== target.tab) return asError(noForm);
+          (await currentTab())?.id !== target.tab) return asError(noForm);
       const result = await inspect(confirmed.target, "fill-selected", values);
       return result?.filled ? {} : asError("Could not fill this form. Clear the password field and try again.");
     }
@@ -414,7 +418,7 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     if (message.type === "review") {
       const token = vault.state.token;
       if (!await vaultCall(vault, "verify", { token }) || !await allowed(origin) ||
-          (await activeTab())?.id !== offer.tab || closed) return asError(noForm);
+          (await currentTab())?.id !== offer.tab || closed) return asError(noForm);
       const credential = await inspect(offer, "review");
       if (!credential || closed) return asError(noForm);
       const items = await vaultCall(vault, "matches", { token, origin, username: credential.username });
@@ -430,11 +434,11 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       const item = confirmed.items.find(item => item.id === message.item);
       if (message.item && !item) return asError(noForm);
       if (!await vaultCall(vault, "verify", { token: confirmed.token }) || !await allowed(origin) ||
-          (await activeTab())?.id !== offer.tab || closed) return asError(noForm);
+          (await currentTab())?.id !== offer.tab || closed) return asError(noForm);
       const credential = await inspect(offer, "review");
       if (!credential || credential.username !== confirmed.credential.username ||
           credential.password !== confirmed.credential.password || closed ||
-          !await allowed(origin) || (await activeTab())?.id !== offer.tab || vault.state?.token !== confirmed.token) {
+          !await allowed(origin) || (await currentTab())?.id !== offer.tab || vault.state?.token !== confirmed.token) {
         discard(offer.tab);
         return asError(noForm);
       }

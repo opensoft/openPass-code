@@ -153,7 +153,9 @@ test("Chrome site access commits the exact site approval after the popup closes"
       onConnect: { addListener() {} },
     },
     tabs: {
-      async query() { return [{ id: 7, url: activeUrl }]; },
+      async query({ active, windowId }: { active: boolean; windowId: number }) {
+        return active && windowId === 5 ? [{ id: 7, url: activeUrl }] : [];
+      },
       async get() { return { id: 7, url: activeUrl, active: true }; },
       onRemoved: { addListener() {} },
       onUpdated: { addListener() {} },
@@ -188,8 +190,9 @@ test("Chrome site access commits the exact site approval after the popup closes"
   const { installVaultPopup } = await import(module.href);
   installVaultPopup("https://127.0.0.1:8443");
 
-  const begin = (origin: string, id: string) => new Promise(resolve =>
-    receive({ type: "begin-site-approval", origin, id }, { url: popup }, resolve));
+  const begin = (origin: string, id: string, windowId = 5) => new Promise(resolve =>
+    receive({ type: "begin-site-approval", origin, id, windowId }, { url: popup }, resolve));
+  assert.deepEqual(await begin(site, "wrong-window", 8), { error: "Return to the original site and try again." });
   assert.deepEqual(await begin(site, "first"), {});
   assert.equal(installed.length, 0);
   activeUrl = otherPort + "/";
