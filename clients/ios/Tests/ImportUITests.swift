@@ -109,17 +109,25 @@ final class ImportUITests: XCTestCase {
             return
         }
         if (provider.value as? String) == "0" {
-            // Settings exposes the whole row as a switch; the control is at its trailing edge.
-            provider.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)).tap()
+            // iOS exposes the row and its actual switch separately in the accessibility tree.
+            let childSwitch = provider.descendants(matching: .switch).matching(
+                NSPredicate(format: "label == nil OR label == ''"))
+            guard let toggle = visible(childSwitch, timeout: 5) else {
+                XCTFail("iOS did not expose the openPass toggle inside its provider row. " + settings.debugDescription)
+                return
+            }
+            toggle.tap()
         }
         let isOn = NSPredicate(format: "value == %@", "1")
         if XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: isOn, object: provider)], timeout: 4) != .completed {
-            let consent = settings.alerts.staticTexts.matching(
-                NSPredicate(format: "label CONTAINS[c] %@", "openPass"))
-            let confirm = settings.alerts.buttons.matching(
-                NSPredicate(format: "label MATCHES[c] %@", "Allow|Enable|Turn On|OK|Continue"))
-            if consent.firstMatch.exists, let action = visible(confirm, timeout: 3) {
-                action.tap()
+            for prompt in [settings.alerts.firstMatch, settings.sheets.firstMatch] where prompt.exists {
+                let consent = prompt.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "openPass"))
+                let confirm = prompt.buttons.matching(NSPredicate(
+                    format: "label MATCHES[c] %@", "(Allow|Enable|Turn On|OK|Continue)( openPass AutoFill)?"))
+                if consent.firstMatch.exists, let action = visible(confirm, timeout: 3) {
+                    action.tap()
+                    break
+                }
             }
         }
         let enabled = XCTNSPredicateExpectation(predicate: isOn, object: provider)

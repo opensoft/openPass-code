@@ -83,7 +83,23 @@ documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documen
 mkdir -p "$documents"
 node clients/ios/Tests/export-fixture.mjs "$origin" > "$documents/openpass-qa-safari.json"
 xcrun simctl openurl "$simulator" "$origin/login"
-run_ui_test testSafariSystemAutofill
+for bundle_path in "$app" "$provider"; do
+  codesign -d --entitlements :- "$bundle_path" 2>/dev/null | python3 -c '
+import plistlib
+import sys
+
+entitlements = plistlib.load(sys.stdin.buffer)
+assert entitlements.get("com.apple.developer.authentication-services.autofill-credential-provider") is True
+assert entitlements.get("com.apple.security.application-groups") == [sys.argv[1]]
+' "$group"
+done
+echo "Verified the AutoFill entitlement in both signed simulator bundles."
+if ! run_ui_test testSafariSystemAutofill; then
+  xcrun simctl spawn "$simulator" log show --last 3m --style compact \
+    --predicate '(process == "AuthenticationServicesAgent" OR process == "Preferences" OR process == "SpringBoard") AND (eventMessage CONTAINS[c] "openpass" OR eventMessage CONTAINS[c] "credential provider")' \
+    | tail -n 100 >&2 || true
+  exit 1
+fi
 
 # Xcode can reinstall the app between test sessions and replace its data container.
 documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
