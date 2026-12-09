@@ -94,14 +94,15 @@ jobs:
           try {
             for ($i = 0; $i -lt 40 -and !(Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT); $i++) { Start-Sleep -Milliseconds 500 }
             if (!(Test-Path -LiteralPath $env:OPENPASS_NVDA_RECEIPT)) { throw 'The marker-only NVDA probe did not start.' }
+            $env:OPENPASS_TEST_CHROMIUM_TAB = '1'
+            node --test --test-name-pattern 'Chromium tab supports standalone' $env:OPENPASS_CHROMIUM_TAB_TEST
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Remove-Item Env:OPENPASS_TEST_CHROMIUM_TAB
             node --test tests/windows/desktop/vault.test.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             node --disable-warning=ExperimentalWarning --test --test-isolation=none --test-name-pattern 'wallet-confirmed availability before linking' tests/browser/standalone-accessibility.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             node $env:OPENPASS_FIREFOX_TEST
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            $env:OPENPASS_TEST_CHROMIUM_TAB = '1'
-            node --test --test-name-pattern 'Chromium tab supports standalone' $env:OPENPASS_CHROMIUM_TAB_TEST
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:OPENPASS_NATIVE_POPUP_NVDA_RECEIPT = $env:OPENPASS_NVDA_RECEIPT
             node --test $env:OPENPASS_CHROMIUM_TEST

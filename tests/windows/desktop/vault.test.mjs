@@ -104,6 +104,12 @@ test(clientName + " supports standalone vault workflows with the keyboard",
       if (chromiumTab) await window.goto(origin + "/");
       else await window.waitForURL(origin + "/");
       const signIn = window.getByRole("link", { name: "Sign in", exact: true });
+      if (chromiumTab && speechProbePath) {
+        await signIn.waitFor();
+        await window.bringToFront();
+        await window.waitForFunction(() => document.hasFocus());
+        testCase.diagnostic("The regular Chromium tab had focus before the sign-in announcement check");
+      }
       await hear("sign-in", () => tabTo(window, signIn));
       await activate(window, signIn);
       if (speechProbePath) {
