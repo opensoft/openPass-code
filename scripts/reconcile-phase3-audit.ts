@@ -39,15 +39,13 @@ async function watch(database: string, projection: string, deliveryWait: number,
     const report = reconcilePilotAudit(database, current);
     if (report.status === "conflict") return print(report);
     const elapsed = performance.now() - started;
+    if (elapsed >= deliveryWait && report.status === "reconciled") return print(report);
     if (elapsed >= totalWait) {
       return reportedGap ? 2 : print({ status: "incomplete", reason: "watch-deadline-expired" });
     }
-    if (elapsed >= deliveryWait) {
-      if (report.status === "reconciled") return print(report);
-      if (!reportedGap) {
-        print(report);
-        reportedGap = true;
-      }
+    if (elapsed >= deliveryWait && !reportedGap) {
+      print(report);
+      reportedGap = true;
     }
 
     const nextDeadline = reportedGap ? totalWait : deliveryWait;

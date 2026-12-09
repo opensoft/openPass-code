@@ -85,7 +85,8 @@ test("Phase 3 audit watch reports and recovers a delivery gap for the independen
 
   const gap = { status: "incomplete", reason: "custody-read-missing" };
   publish([]);
-  assert.deepEqual(await watch(5000, () => publish([read])),
+  // The recovery window is shorter than one polling interval.
+  assert.deepEqual(await watch(290, () => publish([read])),
     { code: 0, events: [gap, { status: "reconciled" }] });
 
   publish([]);

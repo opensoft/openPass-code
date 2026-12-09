@@ -62,7 +62,7 @@ Run a bounded watch from the separate monitoring path. Use the consistent read-o
 node scripts/reconcile-phase3-audit.ts /absolute/protected/broker.sqlite /absolute/protected/custody-projection.json --watch 600000 900000
 ```
 
-The watch checks the same request through the delivery deadline. An incomplete result at that deadline is the alert. Capture that JSON line even if the next result succeeds. The watch exits 0 on reconciliation, 2 when evidence remains incomplete at the end of the window, and 1 if the files become unavailable, the expected scope changes, or the evidence conflicts. Verify the collector's source-to-sink checkpoint separately and retain the gap and recovery records.
+The watch checks the same request through the delivery deadline. An incomplete result at that deadline is the alert. Capture that JSON line even if the next result succeeds. The watch exits 0 on reconciliation, including on its final poll. It exits 2 when the final poll still finds incomplete evidence, and 1 if the files become unavailable, the expected scope changes, or the evidence conflicts. Verify the collector's source-to-sink checkpoint separately and retain the gap and recovery records.
 
 ## Back up, restore, and replay
 
