@@ -37,7 +37,7 @@ async function replay(vector: Vector) {
   assert.equal(answer.status, vector.expectedStatus, vector.id);
   if (version !== lookupVersion) {
     assert.equal(requests.length, 0, vector.id);
-    assert.deepEqual(Object.keys(answer).sort(), ["correlationId", "status", "version"], vector.id);
+    assert.deepEqual(new Set(Object.keys(answer)), new Set(["correlationId", "status", "version"]), vector.id);
     assert.equal(answer.version, lookupVersion, vector.id);
     return "unsupported";
   }
@@ -59,17 +59,15 @@ const fixture = JSON.parse(bytes.toString("utf8")) as { fixtureVersion: number; 
 assert.equal(fixture.fixtureVersion, 1, "Unsupported wallet fixture format");
 assert.equal(fixture.capability, lookupVersion, "Unsupported wallet lookup capability");
 assert.ok(Array.isArray(fixture.vectors) && fixture.vectors.length > 0, "Wallet fixture has no vectors");
-const seen = new Set<string>();
-const outcomes = new Set<string>();
-for (const vector of fixture.vectors) {
-  assert.ok(typeof vector.id === "string" && vector.id.length > 0 && !seen.has(vector.id), "Invalid or duplicate vector ID");
-  seen.add(vector.id);
-  outcomes.add(await replay(vector));
-}
-assert.deepEqual(outcomes, new Set(["response", "unsupported"]), "Wallet fixture must exercise supported and unsupported versions");
+const ids = fixture.vectors.map(vector => vector.id);
+assert.ok(ids.every(id => typeof id === "string" && id.length > 0) && new Set(ids).size === ids.length,
+  "Invalid or duplicate vector ID");
+const outcomes = await Promise.all(fixture.vectors.map(replay));
+assert.deepEqual(new Set(outcomes), new Set(["response", "unsupported"]),
+  "Wallet fixture must exercise supported and unsupported versions");
 const standalone = await createWalletLookup(undefined, () => 0).request({}, actor, {
   operation: "lookup",
   origin: "https://login.example.test",
 });
 assert.equal(standalone.status, "unavailable");
-console.log(`Wallet fixture digest verified. Passed ${seen.size} vectors and the no-provider check.`);
+console.log(`Wallet fixture digest verified. Passed ${ids.length} vectors and the no-provider check.`);
