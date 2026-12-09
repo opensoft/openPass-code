@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:https";
 
-const [keyPath, certificatePath] = process.argv.slice(2);
+const [keyPath, certificatePath, fixtureExpiry] = process.argv.slice(2);
 const host = "127.0.0.1";
 const approvedPort = 8443;
 const differentPort = 8444;
@@ -25,7 +25,14 @@ function form(port) {
       <output id="check-result"></output>
     </form>
     ${link}
+    <output id="expiry-result" aria-live="polite"></output>
     <script>
+      const expiry = ${JSON.stringify(fixtureExpiry ? Number(fixtureExpiry) : null)};
+      if (expiry !== null) {
+        setTimeout(() => {
+          document.querySelector("#expiry-result").textContent = "Synthetic copy has reached its expiry";
+        }, Math.max(0, expiry - Date.now() + 1000));
+      }
       document.querySelector("#check-empty").addEventListener("click", () => {
         const blank = ["#username", "#password"].every(selector => document.querySelector(selector).value === "");
         document.querySelector("#check-result").textContent = blank

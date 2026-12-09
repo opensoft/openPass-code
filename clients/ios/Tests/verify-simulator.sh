@@ -5,8 +5,8 @@ derived_data=$1
 fixture=$2
 screenshot=$3
 scenario=$4
-if [[ $scenario != import && $scenario != safari ]]; then
-  echo "Expected import or safari simulator scenario" >&2
+if [[ $scenario != import && $scenario != safari && $scenario != expiry ]]; then
+  echo "Expected import, safari, or expiry simulator scenario" >&2
   exit 2
 fi
 app="$derived_data/Build/Products/Debug-iphonesimulator/openPassAutoFill.app"
@@ -94,7 +94,13 @@ fi
 
 safari_files="$derived_data/safari-fixture"
 bash clients/ios/Tests/safari-fixture-tls.sh "$simulator" "$safari_files"
-node clients/ios/Tests/safari-fixture.mjs "$safari_files/server.key" "$safari_files/server.pem" \
+fixture_expiry=""
+safari_test=testSafariSystemAutofill
+if [[ $scenario == expiry ]]; then
+  fixture_expiry=$(( ($(date +%s) + 210) * 1000 ))
+  safari_test=testExpiredSafariCopyCannotFill
+fi
+node clients/ios/Tests/safari-fixture.mjs "$safari_files/server.key" "$safari_files/server.pem" "$fixture_expiry" \
   > "$safari_files/server.log" 2>&1 &
 safari_server=$!
 origin=https://127.0.0.1:8443
@@ -102,7 +108,7 @@ curl --fail --silent --show-error --connect-timeout 3 --max-time 8 --retry 10 --
   "$origin/login" > /dev/null
 documents="$(xcrun simctl get_app_container "$simulator" "$bundle" data)/Documents"
 mkdir -p "$documents"
-node clients/ios/Tests/export-fixture.mjs "$origin" > "$documents/openpass-qa-safari.json"
+node clients/ios/Tests/export-fixture.mjs "$origin" "$fixture_expiry" > "$documents/openpass-qa-safari.json"
 xcrun simctl openurl "$simulator" "$origin/login"
 # Xcode stores simulator entitlements in the executable's __TEXT section.
 architecture=$(uname -m)
@@ -130,7 +136,7 @@ assert entitlements.get("com.apple.security.application-groups") == [sys.argv[2]
 ' "$executable" "$group"
 done
 echo "Verified the capability and shared app group in both simulator executables."
-if ! run_ui_test testSafariSystemAutofill; then
+if ! run_ui_test "$safari_test"; then
   xcrun simctl spawn "$simulator" log show --last 3m --style compact \
     --predicate '(process == "AuthenticationServicesAgent" OR process == "Preferences" OR process == "SpringBoard") AND (eventMessage CONTAINS[c] "openpass" OR eventMessage CONTAINS[c] "credential provider")' \
     | tail -n 100 >&2 || true

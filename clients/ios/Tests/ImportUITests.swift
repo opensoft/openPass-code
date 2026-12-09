@@ -39,25 +39,7 @@ final class ImportUITests: XCTestCase {
     }
 
     func testSafariSystemAutofill() throws {
-        let app = XCUIApplication()
-        app.launch()
-        app.buttons["Choose encrypted login"].tap()
-        chooseFixture(in: app, named: "openpass-qa-safari")
-        let transferField = app.secureTextFields["Transfer passphrase"]
-        XCTAssertTrue(transferField.waitForExistence(timeout: 8))
-        transferField.tap()
-        transferField.typeText(passphrase)
-        app.buttons["Import login"].tap()
-        XCTAssertTrue(app.staticTexts["Imported one login for 127.0.0.1:8443."]
-            .waitForExistence(timeout: 8))
-
-        enableOpenPassProvider()
-
-        let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
-        safari.activate()
-        if let firstRun = visible(safari.buttons.matching(identifier: "Continue"), timeout: 3) {
-            firstRun.tap()
-        }
+        let safari = startSafariWithImportedLogin()
         let confirmation = try openPassConfirmation(in: safari)
         confirmation.tap()
         confirmation.typeText("incorrect-transfer-passphrase")
@@ -88,6 +70,43 @@ final class ImportUITests: XCTestCase {
         XCTAssertTrue(submit.waitForExistence(timeout: 12), safari.debugDescription)
         submit.tap()
         XCTAssertTrue(safari.webViews.staticTexts["Synthetic Safari login verified"].waitForExistence(timeout: 12))
+    }
+
+    func testExpiredSafariCopyCannotFill() throws {
+        let safari = startSafariWithImportedLogin()
+        let expired = safari.webViews.staticTexts["Synthetic copy has reached its expiry"]
+        XCTAssertTrue(expired.waitForExistence(timeout: 240), "The test copy never reached its planned expiry")
+
+        let confirmation = try openPassConfirmation(in: safari)
+        confirmation.tap()
+        confirmation.typeText(passphrase)
+        safari.buttons["Fill password"].tap()
+        XCTAssertTrue(safari.staticTexts["This copy expired. Import a fresh login."].waitForExistence(timeout: 12))
+        safari.buttons["Cancel"].tap()
+        verifyBlankLogin(in: safari)
+    }
+
+    private func startSafariWithImportedLogin() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["Choose encrypted login"].tap()
+        chooseFixture(in: app, named: "openpass-qa-safari")
+        let transferField = app.secureTextFields["Transfer passphrase"]
+        XCTAssertTrue(transferField.waitForExistence(timeout: 8))
+        transferField.tap()
+        transferField.typeText(passphrase)
+        app.buttons["Import login"].tap()
+        XCTAssertTrue(app.staticTexts["Imported one login for 127.0.0.1:8443."]
+            .waitForExistence(timeout: 8))
+
+        enableOpenPassProvider()
+
+        let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+        safari.activate()
+        if let firstRun = visible(safari.buttons.matching(identifier: "Continue"), timeout: 3) {
+            firstRun.tap()
+        }
+        return safari
     }
 
     private func verifyBlankLogin(in safari: XCUIApplication) {
