@@ -69,15 +69,30 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
     const fixtureOrigins = new Set([origin, issuer.issuer]);
     let launcherProfile;
     let launcherContext;
+    const observed = [];
 
     async function instrumentEdge(profile, appMode) {
       const context = await chromium.launchPersistentContext(profile, {
-        channel: "msedge", headless: appMode, timeout: 12_000,
+        channel: "msedge", headless: appMode, timeout: 12_000, ignoreHTTPSErrors: throughLauncher,
         args: ["--no-first-run", "--ignore-certificate-errors-spki-list=" + fixturePin,
           ...(appMode ? ["--app=" + origin + "/"] : [])],
       });
       contexts.push(context);
       context.setDefaultTimeout(8000);
+      context.on("response", response => {
+        if (!response.request().isNavigationRequest()) return;
+        const target = new URL(response.url());
+        if (fixtureOrigins.has(target.origin)) {
+          observed.push([target.origin === origin ? "vault" : "provider", target.pathname, response.status()]);
+        }
+      });
+      context.on("requestfailed", request => {
+        if (!request.isNavigationRequest()) return;
+        const target = new URL(request.url());
+        if (fixtureOrigins.has(target.origin)) {
+          observed.push([target.origin === origin ? "vault" : "provider", target.pathname, request.failure()?.errorText]);
+        }
+      });
       await context.route("**/*", route => {
         const target = new URL(route.request().url()).origin;
         if (fixtureOrigins.has(target.origin)) return route.continue();
@@ -127,6 +142,10 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       const window = throughLauncher ? await openThroughExecutable() : (await instrumentEdge(join(temp, profile), true)).pages()[0];
       assert.ok(window, "Edge should open an app window");
       await window.waitForURL(origin + "/");
+      if (throughLauncher && !(await window.getByRole("link", { name: "Sign in", exact: true }).isVisible())) {
+        // The app window can start its initial TLS request before the test controller attaches.
+        await window.reload();
+      }
       await activate(window, window.getByRole("link", { name: "Sign in", exact: true }));
       return window;
     }
@@ -223,6 +242,9 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await replacement.getByRole("link", { name: "Sign in", exact: true }).waitFor();
       testCase.diagnostic("Standalone sign-in, save, search, lock, recovery, exact readback, and sign-out passed");
       assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
+    } catch (error) {
+      testCase.diagnostic("Fixture navigation (paths and statuses only): " + JSON.stringify(observed));
+      throw error;
     } finally {
       await Promise.all(contexts.map(context => context.close()));
       if (launcherProfile && existsSync(launcherProfile)) {
