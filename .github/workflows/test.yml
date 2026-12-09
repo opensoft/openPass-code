@@ -59,6 +59,9 @@ jobs:
       - name: Install Chromium for browser accessibility tests
         run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
 
+      - name: Test the Linux desktop launcher with the standalone vault
+        run: xvfb-run -a node --test tests/linux/desktop/vault.test.mjs
+
       - name: Test native Chromium popup and vault bridge recovery
         run: xvfb-run -a npm run test:chromium-native
 
