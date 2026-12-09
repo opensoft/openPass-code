@@ -12,7 +12,17 @@ const form = `<!doctype html><html lang="en"><meta name="viewport" content="widt
     <label for="password">QA password</label>
     <input id="password" name="password" type="password" autocomplete="current-password">
     <button type="submit">Verify synthetic login</button>
-  </form></html>`;
+    <button type="button" id="check-empty">Check empty login</button>
+    <output id="check-result"></output>
+  </form>
+  <script>
+    document.querySelector("#check-empty").addEventListener("click", () => {
+      const blank = ["#username", "#password"].every(selector => document.querySelector(selector).value === "");
+      document.querySelector("#check-result").textContent = blank
+        ? "Both synthetic login fields are empty"
+        : "Unexpected data in the synthetic login fields";
+    });
+  </script></html>`;
 
 createServer({ key: readFileSync(keyPath), cert: readFileSync(certificatePath) }, async (request, response) => {
   response.setHeader("Content-Type", "text/html; charset=utf-8");

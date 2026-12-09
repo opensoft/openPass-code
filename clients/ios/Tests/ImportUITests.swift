@@ -38,7 +38,7 @@ final class ImportUITests: XCTestCase {
             .waitForExistence(timeout: 8))
     }
 
-    func testSafariSystemAutofill() {
+    func testSafariSystemAutofill() throws {
         let app = XCUIApplication()
         app.launch()
         app.buttons["Choose encrypted login"].tap()
@@ -58,38 +58,47 @@ final class ImportUITests: XCTestCase {
         if let firstRun = visible(safari.buttons.matching(identifier: "Continue"), timeout: 3) {
             firstRun.tap()
         }
-        let webPassword = safari.webViews.secureTextFields.matching(identifier: "QA password")
-        guard let password = visible(webPassword, timeout: 15) else {
-            XCTFail("Safari did not display the test login. " + safari.debugDescription)
-            return
-        }
-        password.tap()
-
-        let passwordButton = safari.buttons.matching(
-            NSPredicate(format: "label MATCHES[c] %@", "Passwords|Password AutoFill|AutoFill Passwords|Other Passwords"))
-        guard let autofill = visible(passwordButton) else {
-            XCTFail("The system password picker action was unavailable. " + safari.debugDescription)
-            return
-        }
-        autofill.tap()
-        if let other = visible(safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Other Passwords")), timeout: 3) {
-            other.tap()
-        }
-        let providers = safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass"))
-        guard let provider = visible(providers) else {
-            XCTFail("The Safari picker did not list openPass. " + safari.debugDescription)
-            return
-        }
-        provider.tap()
-        let confirmation = safari.secureTextFields["Transfer passphrase"]
-        XCTAssertTrue(confirmation.waitForExistence(timeout: 12), safari.debugDescription)
+        let confirmation = try openPassConfirmation(in: safari)
         confirmation.tap()
-        confirmation.typeText(passphrase)
+        confirmation.typeText("incorrect-transfer-passphrase")
+        safari.buttons["Fill password"].tap()
+        XCTAssertTrue(safari.staticTexts["Could not open the login. Check the transfer passphrase and the imported file."]
+            .waitForExistence(timeout: 12))
+        safari.buttons["Cancel"].tap()
+        let verifyBlank = safari.webViews.buttons["Check empty login"]
+        XCTAssertTrue(verifyBlank.waitForExistence(timeout: 12), safari.debugDescription)
+        verifyBlank.tap()
+        XCTAssertTrue(safari.webViews.staticTexts["Both synthetic login fields are empty"].waitForExistence(timeout: 8))
+
+        let retry = try openPassConfirmation(in: safari)
+        retry.tap()
+        retry.typeText(passphrase)
         safari.buttons["Fill password"].tap()
         let submit = safari.webViews.buttons["Verify synthetic login"]
         XCTAssertTrue(submit.waitForExistence(timeout: 12), safari.debugDescription)
         submit.tap()
         XCTAssertTrue(safari.webViews.staticTexts["Synthetic Safari login verified"].waitForExistence(timeout: 12))
+    }
+
+    private func openPassConfirmation(in safari: XCUIApplication) throws -> XCUIElement {
+        let webPassword = safari.webViews.secureTextFields.matching(identifier: "QA password")
+        let password = try XCTUnwrap(visible(webPassword, timeout: 15),
+                                     "Safari did not display the test login. " + safari.debugDescription)
+        password.tap()
+        let passwordButton = safari.buttons.matching(
+            NSPredicate(format: "label MATCHES[c] %@", "Passwords|Password AutoFill|AutoFill Passwords|Other Passwords"))
+        let autofill = try XCTUnwrap(visible(passwordButton),
+                                     "The system password picker action was unavailable. " + safari.debugDescription)
+        autofill.tap()
+        if let other = visible(safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Other Passwords")), timeout: 3) {
+            other.tap()
+        }
+        let providers = safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass"))
+        let provider = try XCTUnwrap(visible(providers), "The Safari picker did not list openPass. " + safari.debugDescription)
+        provider.tap()
+        let confirmation = safari.secureTextFields["Transfer passphrase"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 12), safari.debugDescription)
+        return confirmation
     }
 
     private func enableOpenPassProvider() {
