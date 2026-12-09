@@ -193,12 +193,15 @@ async function refresh() {
   }
 }
 
-function act(id, operation) {
+function act(id, operation, pendingStatus = "") {
   $(id).onclick = async event => {
     if (!event.isTrusted || busy) return;
     busy = true;
+    const feedback = $("feedback");
+    feedback.textContent = pendingStatus;
+    // Keep keyboard focus in the popup while the selected action is hidden.
+    if (pendingStatus) feedback.focus();
     $(id).disabled = true;
-    $("feedback").textContent = "";
     try { await operation(); }
     catch (error) { $("feedback").textContent = error.message; }
     finally {
@@ -250,16 +253,13 @@ act("fill", async () => {
   clearPicker();
   await call("fill", { item });
   $("feedback").textContent = "Login filled.";
-  $("feedback").tabIndex = -1;
-  $("feedback").focus();
-});
+}, "Filling login…");
 act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
 act("save", async () => {
   const id = $("item").value;
   clearReview();
   await call("save", { item: id });
   $("feedback").textContent = id ? "Login updated." : "Login saved.";
-  $("feedback").tabIndex = -1;
   $("feedback").focus();
 });
 

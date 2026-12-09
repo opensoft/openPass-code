@@ -366,7 +366,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     }
     await useSite(site);
     await openPopup();
-    await button("Choose a saved login").waitFor();
+    await popup.getByRole("heading", { name: "Fill a saved login" }).or(button("Choose a saved login")).waitFor();
     await inline.waitFor();
     await button("Lock").click();
     await inline.waitFor({ state: "hidden" });
