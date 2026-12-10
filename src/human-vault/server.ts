@@ -45,6 +45,7 @@ export interface VaultServerOptions {
   browserHandoffGrants?: readonly BrowserHandoffGrant[];
   iphoneAutoFill?: boolean;
   androidAutoFill?: boolean;
+  browserOfflineAccess?: boolean;
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
@@ -231,6 +232,7 @@ export function createVaultServer(options: VaultServerOptions) {
   const url = new URL(options.origin);
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
   const clock = options.clock ?? Date.now;
+  const browserOfflineAccess = options.browserOfflineAccess !== false;
   const passkeyLookup = createWalletLookup(options.walletLookup, clock);
   const sessions = new Map<string, Session>();
   const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
@@ -304,6 +306,7 @@ export function createVaultServer(options: VaultServerOptions) {
 
   try {
     db.partners.retireUnconfigured(partners.versions);
+    if (!browserOfflineAccess) db.retireOfflineDevices();
   } catch (error) {
     db.close();
     throw error;
@@ -513,13 +516,15 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "PUT") throw new Problem(400);
 
     audit.action = "write_version";
+    const offline = request.headers["x-openpass-write"] === "offline";
+    if (offline && !browserOfflineAccess) throw new Problem(403);
     const body = await readWrite(request, access, ["expectedVersion", "envelope"], maxItemWrite);
     const { expectedVersion } = body;
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion > maxItemVersion) throw new Problem(400);
     const { sealed, attachment } = itemContent(body.envelope);
 
-    const proof = request.headers["x-openpass-write"] === "offline" ? offlineDeviceProof(request) : undefined;
+    const proof = offline ? offlineDeviceProof(request) : undefined;
     const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId, proof);
     return sendJson(response, 201, { version });
   }
@@ -898,6 +903,10 @@ export function createVaultServer(options: VaultServerOptions) {
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
+      if (!browserOfflineAccess) {
+        audit.action = "offline_access_disabled";
+        throw new Problem(403);
+      }
       return serveOfflineDevices(request, response, path, access, audit);
     }
     if (path === "/v1/recovery-requests" || path.startsWith("/v1/recovery-requests/")) {
@@ -915,6 +924,7 @@ export function createVaultServer(options: VaultServerOptions) {
         const personalTransfer = regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
           !configuredOrganization(actor);
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
+          ...(!browserOfflineAccess && { browserOfflineAccessDisabled: true }),
           ...(personalTransfer && options.iphoneAutoFill && { iphoneAutoFillAvailable: true }),
           ...(personalTransfer && options.androidAutoFill && { androidAutoFillAvailable: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),

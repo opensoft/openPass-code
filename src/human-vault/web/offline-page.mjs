@@ -5,7 +5,8 @@ import { itemTypes } from "./item-types.mjs";
 import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowMs,
   purgeTravelCopy, readOffline, removeOffline, saveOffline, suspendOfflineUnlock, travelExcludes } from "./offline-cache.mjs";
 import { checkConnection, checkOfflineDevice, draftVersion, enrollOfflineDevice, listOfflineDevices,
-  OfflineRequestError, readOfflineRows, readTravelPolicy, removeOfflineDevice, sealDraft, synchronizeDrafts,
+  OfflineAccessDisabledError, OfflineRequestError, readOfflineRows, readTravelPolicy, removeOfflineDevice, sealDraft,
+  synchronizeDrafts,
 } from "./offline-sync.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 
@@ -205,6 +206,10 @@ async function configureLocked(active, lockMessage) {
     }
     if (cached && signInRequired(error)) await suspendOffline();
     if (!active()) return;
+    if (error instanceof OfflineAccessDisabledError) {
+      status("Offline access is disabled for this deployment. Open the online vault to continue.");
+      return;
+    }
     byId("sign-in-link").hidden = !signInRequired(error);
     const message = signInRequired(error) ? "Sign in to the same vault to continue." : "The vault service could not be checked.";
     status(lockMessage ? lockMessage + " " + message : message);

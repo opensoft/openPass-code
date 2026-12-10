@@ -1694,6 +1694,7 @@ try {
   } else {
     csrf = session.csrf;
     sessionExpires = session.expires;
+    if (session.browserOfflineAccessDisabled === true) await disableOfflineUnlock().catch(() => {});
     iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
     androidAutoFillAvailable = session.androidAutoFillAvailable === true;
     byId("family-link").hidden = !session.familyAvailable;

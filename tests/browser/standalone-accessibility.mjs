@@ -547,6 +547,129 @@ async function verifyOfflineVault(context) {
   }
 }
 
+
+test("online-only policy suspends browser copies and requires fresh offline enrollment", { timeout: 60_000 }, async () => {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const vaultOrigin = "https://127.0.0.1:" + port;
+  const offlineUrl = vaultOrigin + "/offline/";
+  const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+  const directory = await mkdtemp(join(tmpdir(), "openpass-online-only-"));
+  const fixtureTitle = "Online-only policy fixture";
+  const draftTitle = "Unsynced policy fixture";
+  let vault, browser;
+  const disabledNotice = "Offline access is disabled for this deployment. Open the online vault to continue.";
+
+  async function start(browserOfflineAccess) {
+    if (vault?.listening) await closeHttpsServer(vault);
+    vault = createVaultServer({
+      dbPath: join(directory, "vault.sqlite"), tls, origin: vaultOrigin, oidc: issuer, jwks: identities.operatorJwks,
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]), browserOfflineAccess,
+      accounts: [{ subject: identities.ids.operatorSubject, tenant: "online-only-fixture" }],
+    });
+    vault.listen(port, "127.0.0.1");
+    await once(vault, "listening");
+  }
+
+  async function signIn(page) {
+    await page.goto(vaultOrigin);
+    await page.getByRole("link", { name: "Sign in", exact: true }).click();
+    await page.locator("#unlock").waitFor();
+  }
+
+  async function offlineStatuses(page, snapshot) {
+    const { vault: { id }, device: { proof }, drafts: [draft] } = snapshot;
+    return page.evaluate(async ({ id, proof, draft }) => {
+      const session = await (await fetch("/v1/session", { cache: "no-store" })).json();
+      const scope = { "x-openpass-vault": id };
+      const write = { "x-csrf-token": session.csrf, "content-type": "application/json" };
+      const get = (path, headers) => fetch(path, { cache: "no-store", headers }).then(reply => reply.status);
+      return {
+        disabled: session.browserOfflineAccessDisabled === true,
+        current: await get("/v1/offline-devices/current", { ...scope, "x-openpass-device": proof }),
+        enroll: await fetch("/v1/offline-devices", {
+          method: "POST", headers: { ...scope, ...write }, body: "{}",
+        }).then(reply => reply.status),
+        sync: await fetch("/v1/vault/" + id + "/items/" + draft.id, {
+          method: "PUT", headers: { ...write, "x-openpass-device": proof, "x-openpass-write": "offline" },
+          body: JSON.stringify({ expectedVersion: draft.expectedVersion, envelope: draft.envelope }),
+        }).then(reply => reply.status),
+        online: await get("/v1/vault/" + id + "/items", {}),
+      };
+    }, { id, proof, draft });
+  }
+
+  try {
+    await start();
+    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(8000);
+    const owner = await context.newPage();
+    await signIn(owner);
+    await unlock(owner, true);
+    await owner.getByRole("button", { name: "New item", exact: true }).click();
+    await owner.locator("#title").fill(fixtureTitle);
+    await owner.locator("#item-field-password").fill(password);
+    await owner.getByRole("button", { name: "Save item", exact: true }).click();
+    await owner.getByRole("heading", { name: fixtureTitle, exact: true }).waitFor();
+
+    const offline = await context.newPage();
+    await offline.goto(offlineUrl);
+    await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
+    await unlock(offline);
+    await offline.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await offline.getByRole("button", { name: fixtureTitle, exact: true }).click();
+    await offline.locator("#title").fill(draftTitle);
+    await offline.getByRole("button", { name: "Save local edit", exact: true }).click();
+    const draft = offline.getByRole("button", { name: draftTitle + " · Pending sync", exact: true });
+    await draft.waitFor();
+    const enrolled = await readCachedVault(offline);
+    assert.equal(enrolled.drafts.length, 1);
+
+    await start(false);
+    await signIn(owner);
+    await unlock(owner);
+    await owner.getByRole("button", { name: fixtureTitle, exact: true }).waitFor();
+    assert.deepEqual(await offlineStatuses(owner, enrolled), { disabled: true, current: 403, enroll: 403, sync: 403, online: 200 });
+    await offline.reload();
+    await offline.getByText(disabledNotice, { exact: true }).waitFor();
+    assert.equal(await offline.locator("#offline-unlock").isVisible(), false);
+    const suspended = await readCachedVault(offline);
+    assert.equal(suspended.checkedAt, null);
+    assert.deepEqual(suspended.drafts, enrolled.drafts);
+
+    const fresh = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const unregistered = await fresh.newPage();
+      await signIn(unregistered);
+      await unregistered.goto(offlineUrl);
+      await unregistered.getByText(disabledNotice, { exact: true }).waitFor();
+      assert.equal(await unregistered.locator("#offline-unlock").isVisible(), false);
+      assert.equal(await readCachedVault(unregistered), undefined);
+    } finally {
+      await fresh.close();
+    }
+
+    await context.setOffline(true);
+    await offline.reload();
+    await offline.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+    assert.equal(await offline.locator("#offline-unlock").isVisible(), false);
+    await context.setOffline(false);
+
+    await start(true);
+    await signIn(owner);
+    await offline.reload();
+    await offline.getByRole("button", { name: "Enroll this browser again", exact: true }).waitFor();
+    await unlock(offline);
+    assert.notEqual((await readCachedVault(offline)).device.id, enrolled.device.id);
+    await draft.waitFor();
+  } finally {
+    await browser?.close();
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+  }
+});
+
 test("standalone Chromium syncs offline items and recovers documents with conflicting attachments", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;

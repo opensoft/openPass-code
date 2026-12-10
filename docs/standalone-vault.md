@@ -225,6 +225,20 @@ Run the Chromium qualification with `npm ci`, `npx playwright install --no-shell
 
 ## Enable offline access and sync edits
 
+To require online personal browser access, start the standalone vault with
+`"browserOfflineAccess": false` in its protected configuration. This stops
+offline browser enrollment, refresh, and sync. Startup retires existing
+enrollments, so enabling offline access again requires explicit enrollment.
+A browser that observes the setting locks its offline vault and preserves
+encrypted drafts. Ordinary online use continues.
+
+Choose this setting from the start where offline leases are unacceptable.
+Before converting an existing deployment, sync needed drafts and reconnect
+or retire previously enrolled profiles. A disconnected browser can use an
+existing encrypted snapshot until it learns about the change or the 24-hour
+window ends. Native password transfer is separately controlled by
+`iphoneAutoFill` and `androidAutoFill`.
+
 In a Chromium browser profile you control, sign in to the online vault and open **Offline vault**. Enter your vault passphrase and choose **Enable offline access**. Bookmark the offline page so you can reopen it when the vault service is unreachable. The browser stores its offline page and an encrypted snapshot of active personal items and their current attachments, including documents. Use **Show password** or **Show protected fields** to load saved sensitive values. Use **Download attachment** to open a copy of a cached file. Shared vaults remain online.
 
 Select a file up to 1 MiB to add or replace an attachment while editing an item. Leave the file field blank to retain its saved attachment. Remove an attachment in the online vault.

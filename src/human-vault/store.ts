@@ -192,6 +192,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return atomic(() => travel.setManaged(actor, subject, enabled, operation));
   }
 
+  function retireOfflineDevices() {
+    db.prepare("DELETE FROM offline_devices").run();
+  }
+
   function listOfflineDevices(actor: Actor, vault: string) {
     requireVault(actor, vault);
     return db.prepare("SELECT id, enrolled_at AS enrolledAt FROM offline_devices WHERE vault = ? ORDER BY enrolled_at, id")
@@ -596,7 +600,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
 
   return {
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
-    listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice,
+    listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
     setPersonalTravel, setManagedTravel,

@@ -18,13 +18,16 @@ import { RestoreHoldError } from "./restore-hold.ts";
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
   exact(config, ["origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
-    ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill"]
+    ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill", "browserOfflineAccess"]
       .filter(key => Object.hasOwn(config, key))]);
   if (config.iphoneAutoFill !== undefined && typeof config.iphoneAutoFill !== "boolean") {
     throw new TypeError("Invalid iPhone AutoFill setting");
   }
   if (config.androidAutoFill !== undefined && typeof config.androidAutoFill !== "boolean") {
     throw new TypeError("Invalid Android AutoFill setting");
+  }
+  if (config.browserOfflineAccess !== undefined && typeof config.browserOfflineAccess !== "boolean") {
+    throw new TypeError("Invalid browser offline access setting");
   }
   const url = new URL(string(config.origin));
   if (url.hostname !== "127.0.0.1" || url.origin !== config.origin) throw new TypeError("Expected a canonical IPv4 loopback origin");
@@ -56,6 +59,7 @@ try {
     },
     oidc, jwks, providers, directories, eventSubscribers, browserHandoffGrants, partnerIntegrations, accounts,
     iphoneAutoFill: config.iphoneAutoFill === true, androidAutoFill: config.androidAutoFill === true,
+    browserOfflineAccess: config.browserOfflineAccess,
   });
   server.on("error", () => {
     console.error("Standalone vault listener failed");
