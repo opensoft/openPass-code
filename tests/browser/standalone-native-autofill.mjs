@@ -308,10 +308,15 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     if (await popupTarget()) await popup.close();
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
-  async function approveExactOrigin(popup) {
-    await waitFor(() => popup.state(), state => state.approvalAvailable,
-      "Site approval control did not become available");
+  async function changeSiteApproval(popup, approved) {
+    await waitFor(() => popup.state(), state => state.origin === loginOrigin &&
+      state.approvalAvailable && state.approved === approved,
+      "The approval control did not become available for the fixture origin");
     await popup.click("#approval");
+  }
+
+  async function approveExactOrigin(popup) {
+    await changeSiteApproval(popup, false);
     if (installedEdge) {
       // Edge may dismiss the popup before it renders the saved approval.
       await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
@@ -897,7 +902,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
     await site.reload();
     popup = await chooseFromToolbar();
-    await popup.click("#approval");
+    await changeSiteApproval(popup, true);
     if (installedEdge) {
       await waitFor(approvedOrigins, origins => origins.length === 0, "Withdrawing approval did not clear the exact origin");
       await waitFor(async () => {
