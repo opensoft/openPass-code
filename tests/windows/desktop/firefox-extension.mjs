@@ -124,6 +124,54 @@ async function popupClick(selector, { unless } = {}) {
   assert.ok(result === true, result?.testError ?? "The native popup click failed");
 }
 
+async function popupKey(key) {
+  const result = await wd("POST", "/execute/async", { args: [key], script: popupBrowser + `
+    const [key, done] = arguments;
+    const actor = popup.browsingContext.currentWindowGlobal.getActor("MarionetteCommands");
+    actor.executeScript("return document.activeElement;", [], { sandboxName: null, timeout: 5000 })
+      .then(element => actor.sendKeysToElement(element, key, new Map([
+        ["moz:webdriverClick", true], ["moz:accessibilityChecks", false],
+      ])))
+      .then(() => done(true), error => done({ testError: error.message }));
+  ` });
+  assert.ok(result === true, result?.testError ?? "Firefox did not send the popup key");
+}
+
+async function popupSemantics(selector, role, label) {
+  const actual = await wd("POST", "/execute/async", { args: [selector, label !== undefined], script: popupBrowser + `
+    const [selector, readLabel, done] = arguments;
+    const actor = popup.browsingContext.currentWindowGlobal.getActor("MarionetteCommands");
+    actor.executeScript("return document.querySelector(arguments[0]);", [selector], { sandboxName: null, timeout: 5000 })
+      .then(async element => ({
+        role: await actor.getComputedRole(element),
+        ...(readLabel && { label: await actor.getComputedLabel(element) }),
+      }))
+      .then(done, error => done({ testError: error.message }));
+  ` });
+  assert.deepEqual(actual, { role, ...(label !== undefined && { label }) });
+}
+
+async function popupKeyboardActivate(selector) {
+  for (let count = 0; count < 15; count++) {
+    if (await popupEvaluate("return document.activeElement?.matches(arguments[0]);", selector)) {
+      assert.ok(await popupEvaluate("return document.activeElement.matches(':focus-visible');"),
+        "Keyboard focus must be visible inside the popup");
+      await popupEvaluate(
+        "window.openpassTrustedEnter = false;" +
+        "window.addEventListener('keydown', event => {" +
+          "window.openpassTrustedEnter = event.key === 'Enter' && event.isTrusted;" +
+        "}, {capture:true, once:true});",
+      );
+      await popupKey(String.fromCodePoint(0xe007));
+      assert.equal(await popupEvaluate("return window.openpassTrustedEnter;"), true,
+        "The focused control must receive a trusted Enter event");
+      return;
+    }
+    await popupKey(String.fromCodePoint(0xe004));
+  }
+  assert.fail("Tab could not reach " + selector + " inside the Firefox popup");
+}
+
 async function openToolbarPopup() {
   await context("chrome");
   await click("#" + widget + " .unified-extensions-item-action-button");
@@ -156,7 +204,9 @@ try {
   });
   vault.listen(8443, "127.0.0.1");
   await once(vault, "listening");
-  const renderLogin = (_request, response) => {
+  let siteSubmissions = 0;
+  const renderLogin = (request, response) => {
+    if (request.method === "POST") siteSubmissions++;
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     response.end(`<!doctype html><title>openPass Firefox fixture</title>
       <form action="/login" method="post">
@@ -204,13 +254,15 @@ try {
   await type("#confirmation", passphrase);
   await click("#unlock");
   await element("#search");
+  const vaultTab = await wd("GET", "/window");
   const { handle: siteTab } = await wd("POST", "/window/new", { type: "tab" });
   await wd("POST", "/window", { handle: siteTab });
   await navigate(siteUrl);
   await openToolbarPopup();
   assert.equal(await popupEvaluate("return document.querySelector('#manual')?.hidden;"), true);
   await popupText("#approval-state", "Off");
-  await popupClick("#approval");
+  await popupSemantics("#approval", "switch", "Save prompts for this site");
+  await popupKeyboardActivate("#approval");
   await waitFor("Firefox host permission prompt", () => execute(
     "const panel = document.querySelector('#notification-popup'); if (panel?.state !== 'open') return false;" +
     "const button = panel.querySelector('.popup-notification-primary-button')?.shadowRoot?.querySelector('button');" +
@@ -231,7 +283,8 @@ try {
   await type("#password", oldPassword);
   await openToolbarPopup();
   await popupText("#save", "Save login");
-  await popupClick("#save");
+  await popupSemantics("#save", "button", "Save login");
+  await popupKeyboardActivate("#save");
   await popupText("#feedback", "Login saved.");
   console.log("PASS Firefox native popup saved the first login");
   await closeToolbarPopup();
@@ -242,7 +295,8 @@ try {
   await type("#password", newPassword);
   await openToolbarPopup();
   await popupText("#save", "Update login");
-  await popupClick("#save");
+  await popupSemantics("#save", "button", "Update login");
+  await popupKeyboardActivate("#save");
   await popupText("#feedback", "Login updated.");
   await closeToolbarPopup();
   console.log("PASS Firefox native popup explicitly saved and updated the synthetic login");
@@ -264,9 +318,15 @@ try {
   await navigate(siteUrl + "?form=clean");
   await waitForApprovedForm();
   await openToolbarPopup();
-  await popupClick("#choose", { unless: "#picker" });
-  await popupClick("#fill");
+  if (!await popupEvaluate("return !!document.querySelector('#picker')?.getClientRects().length;")) {
+    await popupKeyboardActivate("#choose");
+  }
+  await waitFor("focus on the login search", () => popupEvaluate("return document.activeElement?.id === 'search-logins';"));
+  await popupSemantics("#search-logins", "searchbox", "Search saved logins");
+  await popupSemantics("#fill", "button", "Autofill");
+  await popupKeyboardActivate("#fill");
   await popupText("#feedback", "Login filled.");
+  await popupSemantics("#feedback", "status");
   await closeToolbarPopup();
   assert.ok(await execute("return document.querySelector('#username').value === arguments[0] && " +
     "document.querySelector('#password').value === arguments[1];", username, newPassword),
@@ -286,7 +346,7 @@ try {
   await navigate(siteUrl + "?form=permission-withdrawal");
   await openToolbarPopup();
   await popupText("#approval-state", "On");
-  await popupClick("#approval");
+  await popupKeyboardActivate("#approval");
   await popupText("#approval-state", "Off");
   assert.equal(await popupEvaluate("return ['#choose', '#picker', '#fill']" +
     ".some(selector => document.querySelector(selector)?.getClientRects().length);"), false);
@@ -294,6 +354,18 @@ try {
   assert.ok(await execute("return !document.querySelector('#username').value && !document.querySelector('#password').value;"),
     "Removing approval must leave the form empty");
   console.log("PASS Firefox refused the neighboring origin and removed the fill option after approval withdrawal");
+
+  assert.equal(siteSubmissions, 0, "Keyboard fill must leave submission to the user");
+  await wd("POST", "/window", { handle: vaultTab });
+  const revisions = await wd("POST", "/execute/async", { args: [], script:
+    "const done = arguments[0];" +
+    "fetch('/v1/vault').then(response => response.json())" +
+    ".then(vault => fetch('/v1/vault/' + vault.id + '/items'))" +
+    ".then(response => response.json()).then(items => done(items.map(item => item.version)))" +
+    ".catch(() => done(null));",
+  });
+  assert.deepEqual(revisions, [2], "One save and one update must leave exactly one revision-2 login");
+  console.log("PASS Firefox keyboard confirmation produced one revision-2 login and no form submission");
 
 } finally {
   if (session) await wd("DELETE", "").catch(() => {});
