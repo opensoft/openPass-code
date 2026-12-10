@@ -261,6 +261,8 @@ try {
   await openToolbarPopup();
   assert.equal(await popupEvaluate("return document.querySelector('#manual')?.hidden;"), true);
   await popupText("#approval-state", "Off");
+  await popupText("#feedback", "");
+  await popupSemantics("#feedback", "status");
   await popupSemantics("#approval", "switch", "Save prompts for this site");
   await popupKeyboardActivate("#approval");
   await waitFor("Firefox host permission prompt", () => execute(

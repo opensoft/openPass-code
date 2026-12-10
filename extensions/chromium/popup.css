@@ -101,7 +101,16 @@ dd { font-weight: 580; }
 #item { display: block; max-width: 100%; margin: 4px 0 8px; padding: 6px 8px; }
 footer { padding: 3px 12px 8px; }
 #feedback { padding: 9px 16px; border-top: 1px solid var(--border); color: var(--ink); }
-#feedback:empty { display: none; }
+#feedback:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 @media (max-width: 440px) {
   .site { align-items: flex-start; flex-direction: column; }
   .picker-grid { grid-template-columns: minmax(0, 1fr); }
