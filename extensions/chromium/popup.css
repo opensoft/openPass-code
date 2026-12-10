@@ -101,6 +101,7 @@ dd { font-weight: 580; }
 #item { display: block; max-width: 100%; margin: 4px 0 8px; padding: 6px 8px; }
 footer { padding: 3px 12px 8px; }
 #feedback { padding: 9px 16px; border-top: 1px solid var(--border); color: var(--ink); }
+#feedback h2 { font: inherit; }
 #feedback:empty {
   position: absolute;
   width: 1px;

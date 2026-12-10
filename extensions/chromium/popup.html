@@ -38,8 +38,7 @@
   </section>
   <section id="picker" class="picker" hidden aria-labelledby="picker-label">
     <div class="picker-header">
-      <label class="sr-only" for="search-logins">Search saved logins</label>
-      <input id="search-logins" type="search" placeholder="Search saved logins" autocomplete="off">
+      <input id="search-logins" type="search" aria-label="Search saved logins" placeholder="Search saved logins" autocomplete="off">
       <button id="cancel-fill" class="quiet">Close picker</button>
     </div>
     <div class="picker-grid">
@@ -80,6 +79,6 @@
   <footer id="site-tools" hidden>
     <button id="manual" class="quiet" hidden>Open form tools in vault</button>
   </footer>
-  <p id="feedback" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
+  <div id="feedback" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></div>
 </body>
 </html>

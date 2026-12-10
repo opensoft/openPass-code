@@ -205,16 +205,33 @@ function setBusy(next) {
   $("save").disabled = busy || !review;
 }
 
+function showActionResult(feedback, message) {
+  if (document.activeElement !== feedback) {
+    feedback.textContent = message;
+    return;
+  }
+  // The confirmation control disappeared. Keep focus on the completed result.
+  feedback.setAttribute("aria-live", "off");
+  const result = document.createElement("h2");
+  result.tabIndex = -1;
+  result.textContent = message;
+  feedback.replaceChildren(result);
+  result.focus();
+}
+
 function act(id, operation, pendingStatus = "") {
   $(id).onclick = async event => {
     if (!event.isTrusted || busy) return;
     const feedback = $("feedback");
+    feedback.setAttribute("aria-live", "polite");
     feedback.textContent = pendingStatus;
     // Keep keyboard focus in the popup while the selected action is hidden.
     if (pendingStatus) feedback.focus();
     setBusy(true);
-    try { await operation(); }
-    catch (error) { $("feedback").textContent = error.message; }
+    try {
+      const message = await operation();
+      if (pendingStatus && message) showActionResult(feedback, message);
+    } catch (error) { feedback.textContent = error.message; }
     finally {
       try { await refresh(); } catch { render({ state: "unknown" }); }
       setBusy(false);
@@ -262,7 +279,7 @@ act("fill", async () => {
   if (!item) return;
   clearPicker();
   await call("fill", { item });
-  $("feedback").textContent = "Login filled.";
+  return "Login filled.";
 }, "Filling login…");
 act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
 act("save", async () => {
@@ -270,7 +287,7 @@ act("save", async () => {
   // Keep the popup layout steady until the confirmed write returns.
   try {
     await call("save", { item: id });
-    $("feedback").textContent = id ? "Login updated." : "Login saved.";
+    return id ? "Login updated." : "Login saved.";
   } finally {
     clearReview();
   }
