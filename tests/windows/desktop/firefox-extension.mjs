@@ -138,7 +138,7 @@ async function popupKey(key) {
 }
 
 async function popupSemantics(selector, role, label) {
-  const actual = await wd("POST", "/execute/async", { args: [selector, label !== undefined], script: popupBrowser + `
+  const getSemantics = () => wd("POST", "/execute/async", { args: [selector, label !== undefined], script: popupBrowser + `
     const [selector, readLabel, done] = arguments;
     const actor = popup.browsingContext.currentWindowGlobal.getActor("MarionetteCommands");
     actor.executeScript("return document.querySelector(arguments[0]);", [selector], { sandboxName: null, timeout: 5000 })
@@ -148,28 +148,38 @@ async function popupSemantics(selector, role, label) {
       }))
       .then(done, error => done({ testError: error.message }));
   ` });
+  let actual;
+  for (let attempt = 0; attempt < 32; attempt++) {
+    actual = await getSemantics();
+    if (actual.role === role && (label === undefined || actual.label === label)) break;
+    await delay(100);
+  }
   assert.deepEqual(actual, { role, ...(label !== undefined && { label }) });
 }
 
-async function popupKeyboardActivate(selector) {
+async function popupKeyboardFocus(selector) {
   for (let count = 0; count < 15; count++) {
-    if (await popupEvaluate("return document.activeElement?.matches(arguments[0]);", selector)) {
-      assert.ok(await popupEvaluate("return document.activeElement.matches(':focus-visible');"),
-        "Keyboard focus must be visible inside the popup");
-      await popupEvaluate(
-        "window.openpassTrustedEnter = false;" +
-        "window.addEventListener('keydown', event => {" +
-          "window.openpassTrustedEnter = event.key === 'Enter' && event.isTrusted;" +
-        "}, {capture:true, once:true});",
-      );
-      await popupKey(String.fromCodePoint(0xe007));
-      assert.equal(await popupEvaluate("return window.openpassTrustedEnter;"), true,
-        "The focused control must receive a trusted Enter event");
-      return;
-    }
+    const focused = await popupEvaluate(
+      "return document.activeElement?.matches(arguments[0]) && document.activeElement.matches(':focus-visible');",
+      selector,
+    );
+    if (focused) return;
     await popupKey(String.fromCodePoint(0xe004));
   }
-  assert.fail("Tab could not reach " + selector + " inside the Firefox popup");
+  assert.fail("Tab did not give " + selector + " visible keyboard focus inside the Firefox popup");
+}
+
+async function popupKeyboardActivate(selector) {
+  await popupKeyboardFocus(selector);
+  await popupEvaluate(
+    "window.openpassTrustedEnter = false;" +
+    "window.addEventListener('keydown', event => {" +
+      "window.openpassTrustedEnter = event.key === 'Enter' && event.isTrusted;" +
+    "}, {capture:true, once:true});",
+  );
+  await popupKey(String.fromCodePoint(0xe007));
+  assert.equal(await popupEvaluate("return window.openpassTrustedEnter;"), true,
+    "The focused control must receive a trusted Enter event");
 }
 
 async function openToolbarPopup() {
@@ -323,7 +333,7 @@ try {
   if (!await popupEvaluate("return !!document.querySelector('#picker')?.getClientRects().length;")) {
     await popupKeyboardActivate("#choose");
   }
-  await waitFor("focus on the login search", () => popupEvaluate("return document.activeElement?.id === 'search-logins';"));
+  await popupKeyboardFocus("#search-logins");
   await popupSemantics("#search-logins", "searchbox", "Search saved logins");
   await popupSemantics("#fill", "button", "Autofill");
   await popupKeyboardActivate("#fill");

@@ -1,4 +1,5 @@
-const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
+const firefox = Boolean(globalThis.browser?.runtime?.getBrowserInfo);
+const extensionApi = firefox ? globalThis.browser : globalThis.chrome;
 const $ = id => document.getElementById(id);
 const port = extensionApi.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();
@@ -161,7 +162,8 @@ async function showPicker(explicit = false) {
     $("search-logins").value = "";
     renderResults();
     $("picker").hidden = false;
-    $("search-logins").focus();
+    // Let keyboard users enter Firefox’s newly opened toolbar panel first.
+    if (explicit || !firefox) $("search-logins").focus();
   } finally {
     fetchingPicker = false;
   }
