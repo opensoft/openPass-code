@@ -52,7 +52,7 @@ function render(next) {
   $("choose").hidden = !next.canFill || next.offer || Boolean(picker);
   if (review && (!next.offer || next.origin !== review.origin)) {
     clearReview();
-    $("feedback").textContent = "The form or vault changed. Start again from the login page.";
+    showStatus("The form or vault changed. Start again from the login page.");
   }
 }
 
@@ -191,7 +191,7 @@ async function refresh() {
         await showPicker();
       }
     } catch (error) {
-      $("feedback").textContent = error.message;
+      showStatus(error.message);
     }
   } finally {
     refreshing = false;
@@ -205,9 +205,15 @@ function setBusy(next) {
   $("save").disabled = busy || !review;
 }
 
+function showStatus(message) {
+  const feedback = $("feedback");
+  feedback.setAttribute("aria-live", "polite");
+  feedback.textContent = message;
+}
+
 function showActionResult(feedback, message) {
   if (document.activeElement !== feedback) {
-    feedback.textContent = message;
+    showStatus(message);
     return;
   }
   // The confirmation control disappeared. Keep focus on the completed result.
@@ -223,15 +229,14 @@ function act(id, operation, pendingStatus = "") {
   $(id).onclick = async event => {
     if (!event.isTrusted || busy) return;
     const feedback = $("feedback");
-    feedback.setAttribute("aria-live", "polite");
-    feedback.textContent = pendingStatus;
+    showStatus(pendingStatus);
     // Keep keyboard focus in the popup while the selected action is hidden.
     if (pendingStatus) feedback.focus();
     setBusy(true);
     try {
       const message = await operation();
       if (pendingStatus && message) showActionResult(feedback, message);
-    } catch (error) { feedback.textContent = error.message; }
+    } catch (error) { showStatus(error.message); }
     finally {
       try { await refresh(); } catch { render({ state: "unknown" }); }
       setBusy(false);
@@ -263,14 +268,14 @@ act("approval", async () => {
   const [result, granted] = await Promise.all([started, permission.catch(() => false)]);
   if (!granted) {
     await extensionApi.runtime.sendMessage({ type: "cancel-site-approval", id });
-    $("feedback").textContent = "Browser site access was not granted.";
+    showStatus("Browser site access was not granted.");
     return;
   }
   if (!result || result.error) throw new Error(result?.error ?? "Could not enable save prompts for this site.");
 });
 act("manual", async () => {
   await call("manual");
-  $("feedback").textContent = "Continue in the vault tab. If the form expires, return here to start again.";
+  showStatus("Continue in the vault tab. If the form expires, return here to start again.");
 });
 act("choose", () => showPicker(true));
 act("cancel-fill", async () => { clearPicker(); await call("cancel-fill"); });
@@ -281,7 +286,7 @@ act("fill", async () => {
   await call("fill", { item });
   return "Login filled.";
 }, "Filling login…");
-act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
+act("cancel", async () => { clearReview(); await call("dismiss"); showStatus("Login dismissed."); });
 act("save", async () => {
   const id = $("item").value;
   // Keep the popup layout steady until the confirmed write returns.
