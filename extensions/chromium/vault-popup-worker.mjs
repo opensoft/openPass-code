@@ -1,5 +1,8 @@
 import { loginFieldsInPage } from "./login-fields.mjs";
 
+const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
+export const standaloneVaultOrigin = "https://127.0.0.1:8443";
+
 const approvalKey = "loginPromptOrigins";
 const pendingApprovalKey = "pendingLoginPromptApproval";
 const approvalMs = 120000;
@@ -30,27 +33,27 @@ const pattern = url => "https://" + url.hostname + "/*";
 
 async function allowed(origin) {
   const url = link(origin);
-  return Boolean(url && origins.has(origin) && await chrome.permissions.contains({ origins: [pattern(url)] }));
+  return Boolean(url && origins.has(origin) && await extensionApi.permissions.contains({ origins: [pattern(url)] }));
 }
 
 async function scriptRegistration() {
   const id = "approved-login-prompts";
   const matches = [...new Set(origins.values())];
-  const [registered] = await chrome.scripting.getRegisteredContentScripts({ ids: [id] });
+  const [registered] = await extensionApi.scripting.getRegisteredContentScripts({ ids: [id] });
   if (!matches.length) {
-    if (registered) await chrome.scripting.unregisterContentScripts({ ids: [id] });
+    if (registered) await extensionApi.scripting.unregisterContentScripts({ ids: [id] });
     return;
   }
-  if (registered) await chrome.scripting.updateContentScripts([{ id, matches }]);
-  else await chrome.scripting.registerContentScripts([{ id, matches, js: ["site-offer.js"], persistAcrossSessions: true }]);
+  if (registered) await extensionApi.scripting.updateContentScripts([{ id, matches }]);
+  else await extensionApi.scripting.registerContentScripts([{ id, matches, js: ["site-offer.js"], persistAcrossSessions: true }]);
 }
 
 async function setBadge() {
   const unlocked = getVault()?.state?.mode === "unlocked";
   await Promise.all([
-    chrome.action.setBadgeText({ text: unlocked ? "ON" : "" }),
-    chrome.action.setBadgeBackgroundColor({ color: unlocked ? "#157347" : "#53565a" }),
-    chrome.action.setTitle({ title: unlocked ? "openPass · Vault unlocked" : "openPass · Vault locked or signed out" }),
+    extensionApi.action.setBadgeText({ text: unlocked ? "ON" : "" }),
+    extensionApi.action.setBadgeBackgroundColor({ color: unlocked ? "#157347" : "#53565a" }),
+    extensionApi.action.setTitle({ title: unlocked ? "openPass · Vault unlocked" : "openPass · Vault locked or signed out" }),
   ]).catch(() => {});
 }
 
@@ -64,7 +67,7 @@ function getVault() {
 
 function discard(tabId) {
   if (!offers.delete(tabId)) return;
-  void chrome.tabs.sendMessage(tabId, { type: "hide-login-offer" }).catch(() => {});
+  void extensionApi.tabs.sendMessage(tabId, { type: "hide-login-offer" }).catch(() => {});
 }
 
 function refreshBadges() {
@@ -80,7 +83,7 @@ function refreshBadges() {
 
 function sendPickerState(target, unlocked) {
   if (!target.port) {
-    void chrome.tabs.sendMessage(target.tab, { type: "login-picker-state", unlocked },
+    void extensionApi.tabs.sendMessage(target.tab, { type: "login-picker-state", unlocked },
       { documentId: target.document }).catch(() => {});
     return;
   }
@@ -140,7 +143,7 @@ function connectVault(port) {
 }
 
 async function activeTab() {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const [tab] = await extensionApi.tabs.query({ active: true, lastFocusedWindow: true });
   return tab;
 }
 
@@ -155,7 +158,7 @@ async function currentOffer(tab, origin) {
 async function inspectDocument(target, type, values) {
   const scope = { tabId: target.tab };
   if (target.document) scope.documentIds = [target.document];
-  const [result] = await chrome.scripting.executeScript({
+  const [result] = await extensionApi.scripting.executeScript({
     target: scope,
     func: loginFieldsInPage,
     args: [target.origin, { type, offerId: target.form, values }],
@@ -170,7 +173,7 @@ async function inspect(target, type, values) {
 async function restorePickerTabs() {
   const matches = [...new Set(origins.values())];
   if (!matches.length) return;
-  const tabs = await chrome.tabs.query({ url: matches });
+  const tabs = await extensionApi.tabs.query({ url: matches });
   for (const tab of tabs) {
     const origin = link(tab.url)?.origin;
     if (!Number.isInteger(tab.id) || !await allowed(origin) || pickerTabs.has(tab.id)) continue;
@@ -250,7 +253,7 @@ async function openInlinePicker(sender) {
   if (!vault?.state?.token || (await activeTab())?.id !== target.tab) return false;
   inlineRequests.set(target.tab, { document: target.document, expires: Date.now() + 10000 });
   try {
-    await chrome.action.openPopup({ windowId: sender.tab.windowId });
+    await extensionApi.action.openPopup({ windowId: sender.tab.windowId });
     return true;
   } catch {
     // The toolbar picker remains available if this Chrome cannot open a popup programmatically.
@@ -262,14 +265,14 @@ async function openInlinePicker(sender) {
 async function changeApproval(url, enable, tabId) {
   const host = pattern(url);
   if (enable) {
-    if (!await chrome.permissions.contains({ origins: [host] })) throw new Error("Chrome site access is required.");
+    if (!await extensionApi.permissions.contains({ origins: [host] })) throw new Error("Browser site access is required.");
     origins.set(url.origin, host);
   } else origins.delete(url.origin);
-  await chrome.storage.local.set({ [approvalKey]: [...origins.keys()] });
-  if (!enable && ![...origins.values()].includes(host)) await chrome.permissions.remove({ origins: [host] });
+  await extensionApi.storage.local.set({ [approvalKey]: [...origins.keys()] });
+  if (!enable && ![...origins.values()].includes(host)) await extensionApi.permissions.remove({ origins: [host] });
   await scriptRegistration();
   if (enable) {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["site-offer.js"] }).catch(() => {});
+    await extensionApi.scripting.executeScript({ target: { tabId }, files: ["site-offer.js"] }).catch(() => {});
   } else {
     for (const [id, offer] of offers) if (offer.origin === url.origin) discard(id);
     for (const [id, target] of pickerTabs) if (target.origin === url.origin) forgetPicker(id);
@@ -277,18 +280,18 @@ async function changeApproval(url, enable, tabId) {
 }
 
 async function completeApproval() {
-  const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
+  const { [pendingApprovalKey]: pending } = await extensionApi.storage.session.get(pendingApprovalKey);
   if (!pending) return;
   const { origin, tabId, expires } = pending;
   const site = link(origin);
   const tab = expires > Date.now() && await activeTab();
   if (!site || !tab || tab.id !== tabId || link(tab.url)?.origin !== site.origin) {
-    await chrome.storage.session.remove(pendingApprovalKey);
+    await extensionApi.storage.session.remove(pendingApprovalKey);
     return;
   }
-  if (!await chrome.permissions.contains({ origins: [pattern(site)] })) return;
+  if (!await extensionApi.permissions.contains({ origins: [pattern(site)] })) return;
   await changeApproval(site, true, tab.id);
-  await chrome.storage.session.remove(pendingApprovalKey);
+  await extensionApi.storage.session.remove(pendingApprovalKey);
 }
 
 async function beginApproval(message, vaultOrigin) {
@@ -296,7 +299,7 @@ async function beginApproval(message, vaultOrigin) {
   const site = link(tab?.url);
   if (!Number.isInteger(tab?.id) || !site || site.origin === vaultOrigin || site.origin !== message.origin ||
       typeof message.id !== "string") return asError("Return to the original site and try again.");
-  await chrome.storage.session.set({
+  await extensionApi.storage.session.set({
     [pendingApprovalKey]: { id: message.id, origin: site.origin, tabId: tab.id, expires: Date.now() + approvalMs },
   });
   // The permission change can reach the worker before this message or after the toolbar popup closes.
@@ -305,8 +308,8 @@ async function beginApproval(message, vaultOrigin) {
 }
 
 async function cancelApproval(id) {
-  const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
-  if (pending?.id === id) await chrome.storage.session.remove(pendingApprovalKey);
+  const { [pendingApprovalKey]: pending } = await extensionApi.storage.session.get(pendingApprovalKey);
+  if (pending?.id === id) await extensionApi.storage.session.remove(pendingApprovalKey);
   return {};
 }
 
@@ -324,15 +327,15 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const origin = site?.origin;
 
     if (message.type === "disable-approval" && origin && origin === message.origin) {
-      const { [pendingApprovalKey]: pending } = await chrome.storage.session.get(pendingApprovalKey);
-      if (pending?.origin === origin) await chrome.storage.session.remove(pendingApprovalKey);
+      const { [pendingApprovalKey]: pending } = await extensionApi.storage.session.get(pendingApprovalKey);
+      if (pending?.origin === origin) await extensionApi.storage.session.remove(pendingApprovalKey);
       await changeApproval(site, false, tab.id);
       review = undefined;
       picker = undefined;
       return {};
     }
     if (message.type === "manual") {
-      if (site && await beginCheckout(tab)) return {};
+      if (site && beginCheckout && await beginCheckout(tab)) return {};
       return asError("Open a supported HTTPS login or checkout form and try again.");
     }
     if (message.type === "dismiss") {
@@ -348,10 +351,10 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       const signIn = message.signIn === true && state === "signedOut";
       const target = vaultOrigin + (signIn ? "/auth/login" : "/");
       const vaultTab = vault?.port.sender.tab;
-      if (!vaultTab) await chrome.tabs.create({ url: target });
+      if (!vaultTab) await extensionApi.tabs.create({ url: target });
       else {
-        await chrome.tabs.update(vaultTab.id, signIn ? { active: true, url: target } : { active: true });
-        await chrome.windows.update(vaultTab.windowId, { focused: true });
+        await extensionApi.tabs.update(vaultTab.id, signIn ? { active: true, url: target } : { active: true });
+        await extensionApi.windows.update(vaultTab.windowId, { focused: true });
       }
       return {};
     }
@@ -375,7 +378,8 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
         picker = undefined;
       }
       const inline = inlineRequests.get(tab?.id);
-      return { state, origin, pattern: site && pattern(site), approved, offer: Boolean(offer), canFill: Boolean(target),
+      return { state, origin, pattern: site && pattern(site), approved, formTools: Boolean(beginCheckout),
+        offer: Boolean(offer), canFill: Boolean(target),
         inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
     }
     if (message.type === "cancel-fill") {
@@ -459,7 +463,7 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
 
 export function installVaultPopup(vaultOrigin, beginCheckout) {
   void queue(async () => {
-    const data = await chrome.storage.local.get(approvalKey);
+    const data = await extensionApi.storage.local.get(approvalKey);
     for (const origin of data[approvalKey] ?? []) {
       const url = link(origin);
       if (url?.origin === origin && origin !== vaultOrigin) origins.set(origin, pattern(url));
@@ -474,8 +478,8 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
     discard(id);
     forgetPicker(id);
   }
-  chrome.tabs.onRemoved.addListener(forgetTab);
-  chrome.tabs.onUpdated.addListener((id, details) => {
+  extensionApi.tabs.onRemoved.addListener(forgetTab);
+  extensionApi.tabs.onUpdated.addListener((id, details) => {
     if (details.url || details.status === "loading") {
       discard(id);
       inlineRequests.delete(id);
@@ -483,23 +487,23 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
       if (details.status === "loading" && !pickerTabs.get(id)?.port) forgetPicker(id);
     }
   });
-  chrome.permissions.onAdded.addListener(() => {
+  extensionApi.permissions.onAdded.addListener(() => {
     void queue(completeApproval).catch(() => {});
   });
-  chrome.permissions.onRemoved.addListener(() => {
+  extensionApi.permissions.onRemoved.addListener(() => {
     void queue(async () => {
       for (const origin of origins.keys()) if (!await allowed(origin)) origins.delete(origin);
-      await chrome.storage.local.set({ [approvalKey]: [...origins.keys()] });
+      await extensionApi.storage.local.set({ [approvalKey]: [...origins.keys()] });
       await scriptRegistration();
       for (const [id, offer] of offers) if (!origins.has(offer.origin)) discard(id);
       for (const [id, target] of pickerTabs) if (!origins.has(target.origin)) forgetPicker(id);
     }).catch(() => {});
   });
 
-  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  extensionApi.runtime.onMessage.addListener((message, sender, reply) => {
     const type = message?.type;
     if (type === "begin-site-approval" || type === "cancel-site-approval") {
-      if (sender.url !== chrome.runtime.getURL("popup.html")) return;
+      if (sender.url !== extensionApi.runtime.getURL("popup.html")) return;
       void queue(() => type === "begin-site-approval" ? beginApproval(message, vaultOrigin) :
         cancelApproval(message.id)).then(reply, () => reply(asError("Could not change save prompts for this site.")));
       return true;
@@ -508,12 +512,12 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
     void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender)).then(reply, () => reply(false));
     return true;
   });
-  chrome.runtime.onConnect.addListener(port => {
+  extensionApi.runtime.onConnect.addListener(port => {
     const { sender } = port;
     if (port.name === "openpass-picker") connectPicker(port);
     if (port.name === "openpass-vault" && sender.frameId === 0 && sender.tab &&
         sender.origin === vaultOrigin && link(sender.url)?.pathname === "/") connectVault(port);
-    if (port.name === "openpass-popup" && sender.url === chrome.runtime.getURL("popup.html")) {
+    if (port.name === "openpass-popup" && sender.url === extensionApi.runtime.getURL("popup.html")) {
       connectPopup(port, vaultOrigin, beginCheckout);
     }
   });

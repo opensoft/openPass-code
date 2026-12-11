@@ -1,4 +1,5 @@
 (() => {
+  const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   const origin = "https://127.0.0.1:8443";
   if (window !== window.top || location.origin !== origin || location.pathname !== "/") return;
 
@@ -13,7 +14,7 @@
 
   function connect() {
     if (port) return;
-    try { port = chrome.runtime.connect({ name: "openpass-vault" }); } catch { return; }
+    try { port = extensionApi.runtime.connect({ name: "openpass-vault" }); } catch { return; }
     port.onMessage.addListener(message => {
       pending.add(message.id);
       setTimeout(() => pending.delete(message.id), 11000);

@@ -1,5 +1,6 @@
+const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
 const $ = id => document.getElementById(id);
-const port = chrome.runtime.connect({ name: "openpass-popup" });
+const port = extensionApi.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();
 let view;
 let review;
@@ -43,6 +44,7 @@ function render(next) {
   $("approval-state").textContent = next.approved ? "On" : "Off";
   $("review").hidden = !next.offer || Boolean(review);
   $("choose").hidden = !next.canFill || Boolean(picker);
+  $("manual").hidden = !next.formTools;
   if (picker && (!next.canFill || next.origin !== picker.origin)) clearPicker();
   if (review && (!next.offer || next.origin !== review.origin)) {
     clearReview();
@@ -156,13 +158,13 @@ act("approval", async () => {
   }
 
   const id = crypto.randomUUID();
-  const started = chrome.runtime.sendMessage({ type: "begin-site-approval", origin, id });
-  // Request access in the click handler. The worker completes approval even if Chrome closes this popup.
-  const permission = chrome.permissions.request({ origins: [pattern] });
+  const started = extensionApi.runtime.sendMessage({ type: "begin-site-approval", origin, id });
+  // Request access in the click handler. The worker completes approval even if the browser closes this popup.
+  const permission = extensionApi.permissions.request({ origins: [pattern] });
   const [result, granted] = await Promise.all([started, permission.catch(() => false)]);
   if (!granted) {
-    await chrome.runtime.sendMessage({ type: "cancel-site-approval", id });
-    $("feedback").textContent = "Chrome site access was not granted.";
+    await extensionApi.runtime.sendMessage({ type: "cancel-site-approval", id });
+    $("feedback").textContent = "Browser site access was not granted.";
     return;
   }
   if (!result || result.error) throw new Error(result?.error ?? "Could not enable save prompts for this site.");

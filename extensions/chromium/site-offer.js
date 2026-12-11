@@ -1,4 +1,5 @@
 (() => {
+  const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   if (window !== window.top || globalThis.openPassOfferInstalled) return;
   globalThis.openPassOfferInstalled = true;
   let hint;
@@ -45,7 +46,7 @@
   const size = new ResizeObserver(showPicker);
   button.addEventListener("click", event => {
     if (!event.isTrusted) return;
-    void chrome.runtime.sendMessage({ type: "choose-login-inline" }).then(opened => {
+    void extensionApi.runtime.sendMessage({ type: "choose-login-inline" }).then(opened => {
       if (opened !== true) showHint("Open the openPass toolbar popup and choose a saved login there.");
     }, () => {});
   });
@@ -57,7 +58,7 @@
     if (!port) {
       clearTimeout(reconnect);
       try {
-        port = chrome.runtime.connect({ name: "openpass-picker" });
+        port = extensionApi.runtime.connect({ name: "openpass-picker" });
       } catch {
         return;
       }
@@ -134,12 +135,12 @@
     globalThis.openPassEditedLogin = edit;
     if (Date.now() < nextSignal) return;
     nextSignal = Date.now() + 1000;
-    void chrome.runtime.sendMessage({ type: "login-edited" }).then(result => {
+    void extensionApi.runtime.sendMessage({ type: "login-edited" }).then(result => {
       if (result === true) showHint();
     }, () => {});
   }, { capture: true });
 
-  chrome.runtime.onMessage.addListener(message => {
+  extensionApi.runtime.onMessage.addListener(message => {
     if (message?.type === "hide-login-offer") removeHint();
     if (pageActive && message?.type === "login-picker-state") {
       unlocked = message.unlocked === true;
