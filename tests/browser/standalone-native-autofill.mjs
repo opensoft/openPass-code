@@ -272,10 +272,19 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }, site.url()), Boolean, "Chrome did not activate the current fixture document");
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
-  async function openToolbar() {
+  async function openToolbar(edgeKey) {
     const attempts = legacyChrome || installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      await invokeToolbar();
+      if (edgeKey) {
+        await site.bringToFront();
+        await site.locator("#account").click();
+        await waitFor(() => site.evaluate(() => document.hasFocus() &&
+          document.activeElement?.matches("#account")), Boolean, "The fixture login field must have desktop focus");
+        assert.equal(await popupTarget(), null, "The native toolbar must start closed");
+        await edgeKey("OpenToolbar");
+      } else {
+        await invokeToolbar();
+      }
       let popup;
       let state;
       try {
@@ -284,7 +293,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
           "Toolbar did not report the unlocked vault");
       } catch (error) {
         const dismissed = popupConnectionError(error) || error.message.includes("did not create a native popup target");
-        if (!installedEdge || !dismissed || attempt === attempts || await popupTarget()) throw error;
+        if (!installedEdge || !dismissed || attempt === attempts) throw error;
+        const target = await popupTarget();
+        if (target) {
+          if (!edgeKey) throw error;
+          await browserSession.send("Target.closeTarget", { targetId: target.targetId });
+          await waitFor(popupTarget, current => !current, "The failed toolbar attempt must close before retry");
+        }
         diagnostic.log("Edge dismissed the toolbar before any action; reopening the native popup.");
         continue;
       }
@@ -326,10 +341,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
   }
 
-  async function chooseFromToolbar() {
+  async function chooseFromToolbar(edgeKey) {
     // A navigation can finish before the extension registers the new document.
     await inline.waitFor();
-    const popup = await openToolbar();
+    const popup = await openToolbar(edgeKey);
     const available = await waitFor(() => popup.state(), state => state.choose || state.fill,
       "Toolbar fallback action not available").catch(async error => {
       const chromeContext = await worker.evaluate(async ({ expected, approvedOrigin, permission }) => {
@@ -846,17 +861,27 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       return strings.includes("Open the openPass toolbar popup and choose a saved login there.");
     }, Boolean, "The field control did not announce the toolbar fallback");
     await worker.evaluate(() => { chrome.action.openPopup = globalThis.fixtureOpenPopup; });
-    if (installedEdge) await assertUnfilled();
-    popup = await chooseFromToolbar();
-    if (!installedEdge) await assertUnfilled();
-    await popup.click("#fill");
+    const edgeKey = installedEdge ? (await getEdgeDesktop()).key : undefined;
+    if (edgeKey) {
+      const command = await worker.evaluate(async () =>
+        (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action"));
+      assert.equal(command?.shortcut, "Alt+Shift+Y", "The temporary Edge profile must register the toolbar shortcut");
+      await assertUnfilled();
+      popup = await chooseFromToolbar(edgeKey);
+      await desktopTabTo(popup, edgeKey, "#fill");
+      await edgeKey("Enter");
+    } else {
+      popup = await chooseFromToolbar();
+      await assertUnfilled();
+      await popup.click("#fill");
+    }
     await expectFilled(popup);
     await closePopup(popup);
-    diagnostic.log(legacyChrome ? "After a simulated popup rejection on Chrome 120, the native toolbar shortcut opened the picker." :
+    diagnostic.log(legacyChrome || edgeKey ? "After a simulated popup rejection, the native toolbar shortcut opened the picker." :
       "Simulated browser rejection left the native toolbar picker usable.");
 
     await site.reload();
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(edgeKey);
     await site.goto(loginOrigin + "/next-login");
     if (await popupTarget()) {
       const state = await popup.state();
@@ -866,14 +891,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(popup);
     }
     await assertUnfilled();
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(edgeKey);
     await assertUnfilled();
     await closePopup(popup);
     diagnostic.log("Same-origin navigation invalidated the selected login and left the new form blank.");
 
     await site.goto(siteUrl);
     await site.locator("form").evaluate(form => form.setAttribute("action", "/login"));
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(edgeKey);
     let readStarted = false;
     const releaseRead = Promise.withResolvers();
     await vaultPage.route(diagnostic.itemList, async route => {
@@ -905,7 +930,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("A same-document route change during the final vault read left both fields blank.");
 
     await site.goto(siteUrl);
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(edgeKey);
     await site.evaluate(() => {
       const original = document.querySelector("form");
       original.replaceWith(original.cloneNode(true));
@@ -929,7 +954,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       historicalReads++;
       await route.fulfill({ response, json: [{ ...current, ...historical }] });
     }, { times: 1 });
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(edgeKey);
     assert.equal(historicalReads, 1, "Only the picker used the genuine historical revision");
     const liveRead = vaultPage.waitForResponse(response => response.url() === itemList && response.ok());
     await popup.click("#fill");
@@ -942,7 +967,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("The genuine revision 1 picker choice was refused against live revision 2.");
 
     await site.reload();
-    popup = await chooseFromToolbar();
+    popup = await chooseFromToolbar(edgeKey);
     await changeSiteApproval(popup, true);
     if (installedEdge) {
       await waitFor(approvedOrigins, origins => origins.length === 0, "Withdrawing approval did not clear the exact origin");
@@ -963,7 +988,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.deepEqual(await approvedOrigins(), []);
     await assertUnfilled();
     await closePopup(popup);
-    popup = await openToolbar();
+    popup = await openToolbar(edgeKey);
     assert.equal((await popup.state()).choose, false);
     await closePopup(popup);
     assert.equal(writes, 0);
@@ -1048,7 +1073,7 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     // Scope the fixture's pre-granted Chrome permission to loopback; the popup still owns exact-origin approval.
     if (!nativePermission) manifest.host_permissions = sitePermission.origins;
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
-    if (installedEdge && (speech || nativePermission)) manifest.commands._execute_action.suggested_key = { windows: "Alt+Shift+Y" };
+    if (installedEdge) manifest.commands._execute_action.suggested_key = { windows: "Alt+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
     const chromeExecutable = process.env.OPENPASS_TEST_CHROME_PATH;
     if (braveExecutable) assert.ok(!chromeExecutable && !installedEdge && !legacyChrome, "Select only one browser profile");
