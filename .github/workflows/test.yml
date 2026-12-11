@@ -59,6 +59,23 @@ jobs:
       - name: Install Chromium for browser accessibility tests
         run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
 
+      - name: Test the Linux desktop launcher with the standalone vault
+        run: |
+          if test -e /usr/local/bin/chromium || test -L /usr/local/bin/chromium; then
+            echo 'The disposable runner must have an unused Chromium fixture path.'
+            exit 1
+          fi
+          shim=$(mktemp)
+          # Only the disposable renderer gets CDP and trust for the fixture key.
+          cat > "$shim" <<'SHIM'
+          #!/bin/sh
+          printf '%s\n' "$@" > "$OPENPASS_FIXTURE_ARGS"
+          exec "$OPENPASS_FIXTURE_CHROMIUM" --remote-debugging-port=0 --no-sandbox --disable-background-networking --ignore-certificate-errors-spki-list="$OPENPASS_FIXTURE_SPKI" "$@"
+          SHIM
+          sudo install -m 0755 "$shim" /usr/local/bin/chromium
+          trap 'sudo rm -f -- /usr/local/bin/chromium; rm -f -- "$shim"' EXIT
+          xvfb-run -a node --test tests/linux/desktop/vault.test.mjs
+
       - name: Test native Chromium popup and vault bridge recovery
         run: xvfb-run -a npm run test:chromium-native
 
