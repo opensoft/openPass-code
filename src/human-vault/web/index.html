@@ -29,6 +29,7 @@
   </header>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
+    <output id="wallet-passkey-announcement" aria-live="polite" aria-atomic="true"></output>
     <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a></section>
     <details id="travel-settings" hidden>
       <summary>Travel settings</summary>
@@ -204,7 +205,7 @@
               <button id="checkout-update" type="button" hidden>Update login from page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
-            <p><output id="wallet-passkey-indicator" aria-atomic="true" hidden></output></p>
+            <p><span id="wallet-passkey-indicator"></span></p>
             <details id="wallet-passkey" hidden>
               <summary>openWallet passkey</summary>
               <p><output id="wallet-passkey-status" aria-atomic="true"></output></p>
