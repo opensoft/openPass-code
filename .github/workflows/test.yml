@@ -81,6 +81,9 @@ jobs:
       - name: Test the Phase 2 acceptance client
         run: python3 tests/qualification/phase2-workflow.test.py
 
+      - name: Test the Phase 3 pilot client
+        run: python3 tests/qualification/phase3-workflow.test.py
+
       - name: Test the Phase 3 private dispatch readback
         run: python3 tests/qualification/phase3-dispatch-readback.test.py
 

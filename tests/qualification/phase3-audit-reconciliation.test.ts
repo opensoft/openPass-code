@@ -14,7 +14,7 @@ import { openStore } from "../../src/storage/store.ts";
 import { finishUse } from "../../src/storage/uses.ts";
 import { activateVersion, recordBackendVersion, stageVersion } from "../../src/storage/versions.ts";
 
-test("Phase 3 evidence detects a withheld exact-version read and reconciles once it is delivered", async t => {
+test("Phase 3 audit distinguishes delayed custody from an interrupted admission after restart", async t => {
   const directory = mkdtempSync(join(tmpdir(), "openpass-audit-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const database = join(directory, "broker.sqlite");
@@ -25,6 +25,7 @@ test("Phase 3 evidence detects a withheld exact-version read and reconciles once
   const readerClientId = randomUUID(), writerClientId = randomUUID();
   const vaultOrigin = "https://openpass-fixture.vault.azure.net";
   const backendVersion = "7".repeat(32);
+  const rotatedBackendVersion = "8".repeat(32);
   const start = Date.parse("2026-12-08T18:00:00.000Z");
   let now = start;
   const clock = () => now;
@@ -34,6 +35,19 @@ test("Phase 3 evidence detects a withheld exact-version read and reconciles once
     secretId: vaultOrigin + "/secrets/pilot-fixture/" + backendVersion, succeeded: true,
   };
   const delivered: typeof matching[] = [];
+  const { reader } = createKeyVaultCustody({ vaultUrl: vaultOrigin, readerClientId, writerClientId }, {
+    reader: { async getSecret(name, options) {
+      assert.equal(name, "pilot-fixture");
+      const version = delivered.length === 0 ? backendVersion : rotatedBackendVersion;
+      assert.equal(options?.version, version);
+      delivered.push({
+        at: stamp(now), callerClientId: readerClientId,
+        secretId: vaultOrigin + "/secrets/" + name + "/" + version, succeeded: true,
+      });
+      return { name, value: "synthetic-credential", properties: { name, vaultUrl: vaultOrigin, version, enabled: true } };
+    } },
+    writer: { async setSecret() { assert.fail("The fixture reader must not write"); } },
+  });
   const expected = {
     tenantId: tenant, requestId, itemId, grantId, holderRef: actor, vaultOrigin, readerClientId,
     windowStart: stamp(start - 1000), windowEnd: stamp(start + 3000), secretGets: delivered,
@@ -49,24 +63,12 @@ test("Phase 3 evidence detects a withheld exact-version read and reconciles once
       .run(tenant, grantId, itemId, grant.issuerGrantId, actor, grant.compositionId, stamp(start + 60_000));
     const selected = admitUse(db, operation, grant, [start + 60_000]);
     now += 500;
-    const { reader } = createKeyVaultCustody({ vaultUrl: vaultOrigin, readerClientId, writerClientId }, {
-      reader: { async getSecret(name, options) {
-        assert.equal(name, "pilot-fixture");
-        assert.equal(options?.version, backendVersion);
-        delivered.push({
-          at: stamp(now), callerClientId: readerClientId,
-          secretId: vaultOrigin + "/secrets/" + name + "/" + options.version, succeeded: true,
-        });
-        return { name, value: "synthetic-credential", properties: { name, vaultUrl: vaultOrigin, version: backendVersion, enabled: true } };
-      } },
-      writer: { async setSecret() { assert.fail("The fixture reader must not write"); } },
-    });
     assert.equal(await reader.read(selected.name, selected.backendVersion), "synthetic-credential");
     now += 500;
     finishUse(db, operation, "succeeded", "succeeded");
     assert.throws(() => admitUse(db, operation, grant, [start + 60_000]), { status: 409 });
     const rotation = stageVersion(db, operation, { expectedVersion: version.versionId });
-    recordBackendVersion(db, operation, rotation, "8".repeat(32));
+    recordBackendVersion(db, operation, rotation, rotatedBackendVersion);
     activateVersion(db, operation, rotation);
   } finally {
     db.close();
@@ -74,16 +76,19 @@ test("Phase 3 evidence detects a withheld exact-version read and reconciles once
 
   assert.deepEqual(delivered, [matching]);
   const original = readFileSync(database);
-  function invoke(secretGets: typeof delivered, options: { operatingWindow?: { start: string; end: string } } = {},
-    snapshot = database) {
+  type ScopeOverride = Partial<Pick<typeof expected, "requestId" | "windowStart" | "windowEnd">> & {
+    operatingWindow?: { start: string; end: string };
+  };
+  function invoke(secretGets: typeof delivered, options: ScopeOverride = {}, snapshot = database) {
     writeFileSync(projection, JSON.stringify({ ...expected, secretGets, ...options }));
     const check = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", cli, snapshot, projection],
       { encoding: "utf8", timeout: 7000, windowsHide: true });
     assert.ifError(check.error);
     assert.equal(check.stderr, "");
     assert.equal(check.stdout.includes(readerClientId), false);
-    assert.equal(check.stdout.includes(requestId), false);
+    assert.equal(check.stdout.includes(options.requestId ?? requestId), false);
     assert.equal(check.stdout.includes(backendVersion), false);
+    assert.equal(check.stdout.includes(rotatedBackendVersion), false);
     return { status: check.status, result: JSON.parse(check.stdout) };
   }
 
@@ -102,12 +107,21 @@ test("Phase 3 evidence detects a withheld exact-version read and reconciles once
 
   const secondAdmission = join(directory, "second-admission.sqlite");
   copyFileSync(database, secondAdmission);
+  const interrupted = { ...operation, requestId: randomUUID() };
+  const interruptedWindow = { start: stamp(start + 3500), end: stamp(start + 7000) };
+  const scope = {
+    requestId: interrupted.requestId, windowStart: interruptedWindow.start, windowEnd: interruptedWindow.end,
+    operatingWindow: interruptedWindow,
+  };
   const second = openStore(secondAdmission, clock, STAGING_DESTINATION, STAGING_OPERATION);
+  let interruptedVersion;
   try {
     now = start + 4000;
-    const another = { ...operation, requestId: randomUUID() };
-    admitUse(second, another, grant, [start + 60_000]);
-    finishUse(second, another, "failed", "custody_unavailable");
+    const selected = admitUse(second, interrupted, grant, [start + 60_000]);
+    assert.equal(selected.backendVersion, rotatedBackendVersion);
+    interruptedVersion = selected.versionId;
+    now += 500;
+    assert.equal(await reader.read(selected.name, selected.backendVersion), "synthetic-credential");
   } finally { second.close(); }
   const secondSnapshot = readFileSync(secondAdmission);
   assert.deepEqual(invoke(delivered, { operatingWindow }, secondAdmission), {
@@ -115,10 +129,37 @@ test("Phase 3 evidence detects a withheld exact-version read and reconciles once
   });
   assert.deepEqual(invoke(delivered, { operatingWindow: { ...operatingWindow, end: stamp(start + 3500) } },
     secondAdmission), { status: 0, result: { status: "reconciled", singleAdmission: true } });
+  assert.deepEqual(invoke(delivered, scope, secondAdmission), {
+    status: 2, result: { status: "incomplete", reason: "terminal-missing" },
+  });
   assert.deepEqual(readFileSync(secondAdmission), secondSnapshot);
+
+  now += 500;
+  const restarted = openStore(secondAdmission, clock, STAGING_DESTINATION, STAGING_OPERATION);
+  try {
+    const use = restarted.prepare("SELECT version,state FROM uses WHERE tenant=? AND request_id=?")
+      .get(tenant, interrupted.requestId);
+    assert.equal(use?.version, interruptedVersion);
+    assert.equal(use?.state, "unknown");
+    assert.throws(() => admitUse(restarted, interrupted, grant, [start + 60_000]), { status: 409 });
+  } finally { restarted.close(); }
+
+  const restartedAgain = openStore(secondAdmission, clock, STAGING_DESTINATION, STAGING_OPERATION);
+  try {
+    const events = restartedAgain.prepare("SELECT outcome,detail FROM audit WHERE tenant=? AND request_id=? AND action='use' ORDER BY seq")
+      .all(tenant, interrupted.requestId);
+    assert.deepEqual(events.map(row => [row.outcome, row.detail]), [
+      ["admitted", "authorized"], ["unknown", "interrupted"], ["denied", "duplicate_request"],
+    ]);
+  } finally { restartedAgain.close(); }
+  assert.deepEqual(invoke(delivered, scope, secondAdmission), {
+    status: 1, result: { status: "conflict", reason: "unexpected-terminal-outcome" },
+  });
+  assert.deepEqual(invoke(delivered, { operatingWindow: { ...operatingWindow, end: interruptedWindow.start } },
+    secondAdmission), { status: 0, result: { status: "reconciled", singleAdmission: true } });
   for (const conflicting of [
     [matching, matching],
-    [{ ...matching, secretId: matching.secretId.replace(backendVersion, "8".repeat(32)) }],
+    [{ ...matching, secretId: matching.secretId.replace(backendVersion, rotatedBackendVersion) }],
     [{ ...matching, callerClientId: writerClientId }],
     [{ ...matching, succeeded: false }],
     [{ ...matching, at: stamp(start + 2000) }],
