@@ -188,8 +188,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
-    await exec("xdotool", ["windowactivate", "--sync", windowId], options);
-    // Wait for Chrome to agree with the X11 focus change before sending the native shortcut.
+    const { stdout: activeWindow } = await exec("xdotool", ["getactivewindow"], options);
+    if (activeWindow.trim() !== windowId) {
+      await exec("xdotool", ["windowactivate", "--sync", windowId], options);
+    }
+    // Do not send a second activation to an already focused window before opening its popup.
     await waitFor(async () => worker.evaluate(async expected => {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       return tab?.url === expected && !tab.pendingUrl;
@@ -197,18 +200,35 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
   async function openToolbar() {
-    await invokeToolbar();
-    const popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
-      "Toolbar did not report the unlocked vault");
-    return popup;
+    const attempts = legacyChrome ? 3 : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await invokeToolbar();
+      const popup = await attachPopup();
+      const state = await waitFor(() => popup.state(), state => state.vaultState === "Vault unlocked",
+        "Toolbar did not report the unlocked vault");
+      if (state.origin === loginOrigin) return popup;
+      assert.equal(state.origin, "", "Toolbar identified a different site");
+
+      // A legacy X11 popup can take focus before Chrome gives the worker a tab.
+      // Reopen only before acting, with no picker or fill available in the failed view.
+      if (!legacyChrome) break;
+      assert.equal(state.choose || state.picker || state.fill, false);
+      const focusLost = await worker.evaluate(async expected => {
+        const [focusedTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const [window, ...others] = await chrome.windows.getAll({ populate: true });
+        return !focusedTab && window?.type === "normal" && !window.focused && !others.length &&
+          window.tabs?.some(tab => tab.active && tab.url === expected) === true;
+      }, site.url());
+      assert.equal(focusLost, true, "No site in the toolbar without the known Chrome 120 focus loss");
+      diagnostic.log("Chrome 120 lost browser focus in the native popup; no fill was available.");
+      await closePopup(popup);
+    }
+    assert.fail("Toolbar did not identify the current site");
   }
   async function closePopup(popup) {
-    if (await popupTarget()) {
-      // Let Chrome restore native focus before the next real shortcut on the legacy path.
-      if (legacyChrome) await exec("xdotool", ["key", "--clearmodifiers", "Escape"], { timeout: 5000 });
-      else await popup.close();
-    }
+    // A popup can stay open after the window loses focus, so close its attached
+    // target directly. The legacy toolbar still opens with the native shortcut.
+    if (await popupTarget()) await popup.close();
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
   async function chooseFromToolbar() {
