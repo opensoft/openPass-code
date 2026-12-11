@@ -1752,6 +1752,10 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), false);
     const oldKey = await unlockKey(shared.id, wrappedKey, shared.code);
     const oldWrite = { ...write, expectedVersion: item.version, keyGeneration: 1 };
+    await activate(editor, editor.getByRole("button", { name: editedTitle, exact: true }));
+    await activate(editor, editor.getByRole("button", { name: "Reveal password", exact: true }));
+    await editor.locator("#secret").waitFor();
+    assert.ok(await editor.locator("#revealed").textContent() === sharedPassword);
     assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
     await activate(owner, owner.locator("#rotation summary"));
     await activate(owner, owner.getByRole("button", { name: "Generate replacement code" }));
@@ -1777,6 +1781,34 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
     assert.equal((await request(guest, sharedPath)).status, 403);
     assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), true);
+
+    await editor.locator("#refresh-items").evaluate(button => {
+      if (button.offsetParent) button.click();
+    });
+    await editor.getByText("The shared vault key changed. Unlock with the replacement code.").waitFor();
+    assert.equal(await editor.locator("#revealed").textContent(), "");
+    assert.equal(await editor.locator("#unlocked").isVisible(), false);
+    await editor.getByLabel("Shared vault", { exact: true }).selectOption(shared.id);
+    await enterText(editor, editor.getByLabel("Shared vault unlock code", { exact: true }), shared.code);
+    await activate(editor, editor.getByRole("button", { name: "Unlock shared vault", exact: true }));
+    await editor.getByText("Could not unlock the shared vault. Check its unlock code.").waitFor();
+    assert.equal(await editor.locator("#unlocked").isVisible(), false);
+
+    await openSharedVault(editor, { id: shared.id, code: replacement });
+    await activate(editor, editor.getByRole("button", { name: editedTitle, exact: true }));
+    await activate(editor, editor.getByRole("button", { name: "Edit shared login" }));
+    const postRotationTitle = "Shared login edited after rotation";
+    await enterText(editor, editor.getByLabel("Title", { exact: true }), postRotationTitle);
+    await activate(editor, editor.getByRole("button", { name: "Save shared login", exact: true }));
+    await editor.getByText("Shared login saved.").waitFor();
+    const { value: [updated] } = await request(owner, sharedPath + "/items");
+    assert.equal(updated.id, item.id);
+    assert.equal(updated.version, rotated.version + 1);
+    await assert.rejects(openItemSummary(oldKey, shared.id, item.id, updated));
+    await assert.rejects(openItemSecret(oldKey, shared.id, item.id, updated, "login"));
+    assert.equal((await openItemSummary(newKey, shared.id, item.id, updated)).title, postRotationTitle);
+    assert.ok((await openItemSecret(newKey, shared.id, item.id, updated, "login")).password === sharedPassword);
+    assert.equal((await request(guest, sharedPath + "/items")).status, 403);
 
     const personal = await owner.context().newPage();
     await personal.goto(origin);
