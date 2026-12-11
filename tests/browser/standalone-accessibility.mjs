@@ -151,12 +151,15 @@ async function verifyOnlineVault(page, loginOrigin) {
   await enterText(page, search, "no such fixture");
   const count = page.locator("#empty-results");
   assert.equal(await count.textContent(), "No matching items.");
+  await page.waitForFunction(() => document.querySelector("#search-announcement").textContent === "No matching items.");
   await enterText(page, search, "keyboard");
   assert.equal(await count.textContent(), "1 matching item.");
+  await page.waitForFunction(() => document.querySelector("#search-announcement").textContent === "1 matching item.");
   const tree = await accessibilityTree(page);
   assert.ok(tree.some(node => node.role?.value === "status" &&
-    node.properties?.some(property => property.name === "live" && property.value?.value === "polite")),
-    "Chromium must expose a polite status region");
+    node.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
+    tree.some(child => child.parentId === node.nodeId && child.name?.value === "1 matching item.")),
+    "Chromium must expose the current search count in a polite status region");
   assert.ok(tree.some(node => node.role?.value === "searchbox" && node.name?.value === "Search items"));
   await activate(page, page.getByRole("button", { name: title, exact: true }));
   await assertFocus(heading);
@@ -218,6 +221,7 @@ async function verifyOnlineVault(page, loginOrigin) {
   const lock = page.getByRole("button", { name: "Lock vault" });
   assert.ok((await lock.boundingBox()).height >= 44);
   await activate(page, lock);
+  assert.equal(await page.locator("#search-announcement").textContent(), "");
   await assertFocus(page.locator("#passphrase"));
   await enterText(page, page.locator("#passphrase"), randomBytes(24).toString("base64url"));
   await activate(page, page.locator("#unlock"));

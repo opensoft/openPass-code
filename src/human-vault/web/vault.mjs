@@ -151,6 +151,8 @@ function clearEditor() {
 }
 
 function lock() {
+  clearTimeout(searchAnnouncementTimer);
+  byId("search-announcement").textContent = "";
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
@@ -426,6 +428,8 @@ async function saveCollections(active, next, selectedName) {
   renderCollections(selectedName);
 }
 
+let searchAnnouncementTimer;
+
 function renderList() {
   const filters = currentFilters();
   if (selected?.archived && filters.mode !== "archive" && !editing) {
@@ -452,6 +456,15 @@ function renderList() {
   const suffix = matching.length === 1 ? "" : "s";
   const message = matching.length ? matching.length + " matching item" + suffix + "." : "No matching items.";
   if (count.textContent !== message) count.textContent = message;
+
+  const announcement = byId("search-announcement");
+  clearTimeout(searchAnnouncementTimer);
+  if (announcement.textContent !== message) {
+    // Wait for the user's input to settle before announcing the updated count.
+    searchAnnouncementTimer = setTimeout(() => {
+      if (key && !byId("unlocked").hidden) announcement.textContent = message;
+    }, 300);
+  }
 }
 
 async function readEntries(active) {
