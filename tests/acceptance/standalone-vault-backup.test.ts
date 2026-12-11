@@ -359,6 +359,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   const login = randomUUID();
   const note = randomUUID();
   const recoveryCodes = randomUUID();
+  const apiCredential = randomUUID();
   const migration = randomUUID();
   const peerVault = randomUUID();
   const previousPassphrase = randomBytes(24).toString("base64url");
@@ -375,10 +376,21 @@ test("incident restore replaces the data key and can be backed up and restored a
   const recoveryCodesSummary = { title: "Synthetic service recovery codes", type: "recovery-codes" };
   const originalCodes = { codes: retiredCodes.join("\n") };
   const operatorToken = randomUUID();
+  const retiredApiToken = randomUUID();
+  const replacementApiToken = randomUUID();
+  const apiSummary = { title: "Synthetic metadata API token", type: "secure-note" };
+  let acceptedApiToken = retiredApiToken;
   let acceptedCodes = new Set<string>(retiredCodes);
   const tls = await createOidcTls();
   const relyingService = createServer(tls, (request, response) => {
     const credential = request.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
+    if (request.method === "GET" && request.url === "/metadata" && credential === acceptedApiToken) {
+      return response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ name: "fixture" }));
+    }
+    if (request.method === "POST" && request.url === "/rotate-api" && credential === operatorToken) {
+      acceptedApiToken = replacementApiToken;
+      return response.writeHead(204).end();
+    }
     if (request.method === "POST" && request.url === "/rotate" && credential === operatorToken) {
       acceptedCodes = new Set([verificationCode, retainedCode]);
       return response.writeHead(204).end();
@@ -398,6 +410,12 @@ test("incident restore replaces the data key and can be backed up and restored a
   const relyingRequest = (path: string, credential: string) => relyingFetch(relyingOrigin + path, {
     method: "POST", headers: { authorization: "Bearer " + credential },
   });
+  const metadataRequest = (token: string) => relyingFetch(relyingOrigin + "/metadata", {
+    headers: { authorization: "Bearer " + token },
+  });
+  const originalMetadata = await metadataRequest(retiredApiToken);
+  assert.equal(originalMetadata.status, 200);
+  assert.deepEqual(await originalMetadata.json(), { name: "fixture" });
   assert.equal((await relyingRequest("/recover", retiredCodes[0]!)).status, 204);
   const file = { name: "incident-fixture.txt", data: Uint8Array.from(randomBytes(27)) };
   const collections = [{ name: "Incident collection", query: "incident", tag: "", mode: "items" }];
@@ -422,6 +440,10 @@ test("incident restore replaces the data key and can be backed up and restored a
       summary: recoveryCodesSummary, secret: originalCodes,
     });
     source.put(owner, vault, recoveryCodes, 0, recoveryRecord, undefined, randomUUID());
+    const apiRecord = await cryptoClient.sealItem(retiredKey, vault, apiCredential, 1, {
+      summary: apiSummary, secret: { note: retiredApiToken },
+    });
+    source.put(owner, vault, apiCredential, 0, apiRecord, undefined, randomUUID());
     const { marker } = source.readMigration(owner, vault, randomUUID());
     source.importMigration(owner, vault, marker, [{
       id: migration, envelope: await cryptoClient.sealLogin(retiredKey, vault, migration, 1, contents),
@@ -447,7 +469,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   await assert.rejects(stat(heldPath), { code: "ENOENT" });
   const receipt = await restoreVaultBackup(archive, heldPath, privateKey, digest, incident);
   assert.equal(receipt.hold, "pending");
-  assert.deepEqual(receipt.rekey, { vault, revisions: 5, attachments: 1, collections: 1, migrationReceipts: 1 });
+  assert.deepEqual(receipt.rekey, { vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1 });
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.equal(receipt.retired.offlineEnrollments, 1);
   assert.throws(() => openHumanVault(heldPath), RestoreHoldError);
@@ -518,6 +540,18 @@ test("incident restore replaces the data key and can be backed up and restored a
     });
     restored.put(owner, vault, recoveryCodes, 1, updatedCodes, undefined, randomUUID());
 
+    const [apiRevision] = restored.history(owner, vault, apiCredential);
+    const restoredApi = await cryptoClient.openItemSecret(replacementKey, vault, apiCredential, apiRevision!, "secure-note");
+    assert.ok(restoredApi.note === retiredApiToken);
+    await assert.rejects(cryptoClient.openItemSecret(retiredKey, vault, apiCredential, apiRevision!, "secure-note"));
+    assert.equal((await relyingRequest("/rotate-api", restoredApi.note!)).status, 401);
+    assert.equal((await relyingRequest("/rotate-api", operatorToken)).status, 204);
+    assert.equal((await metadataRequest(restoredApi.note!)).status, 401);
+    const updatedApi = await cryptoClient.sealItem(replacementKey, vault, apiCredential, 2, {
+      summary: apiSummary, secret: { note: replacementApiToken },
+    });
+    restored.put(owner, vault, apiCredential, 1, updatedApi, undefined, randomUUID());
+
     const nextKit = await cryptoClient.prepareRecoveryKit(vault, newWrap, replacementPassphrase);
     const { expectedGeneration, kit, signature } = nextKit.request;
     restored.updateRecoveryKit(owner, vault, expectedGeneration, kit, signature, randomUUID());
@@ -535,6 +569,14 @@ test("incident restore replaces the data key and can be backed up and restored a
     assert.ok(recoveredCodes.codes === retainedCode);
     await assert.rejects(cryptoClient.openItemSecret(retiredKey, vault, recoveryCodes, savedCodes!, "recovery-codes"));
     assert.equal((await relyingRequest("/recover", recoveredCodes.codes!)).status, 204);
+    const [savedApi] = restored.history(owner, vault, apiCredential);
+    assert.equal(savedApi?.version, 2);
+    const recoveredApi = await cryptoClient.openItemSecret(recoveredKey, vault, apiCredential, savedApi!, "secure-note");
+    assert.ok(recoveredApi.note === replacementApiToken);
+    await assert.rejects(cryptoClient.openItemSecret(retiredKey, vault, apiCredential, savedApi!, "secure-note"));
+    const metadata = await metadataRequest(recoveredApi.note!);
+    assert.equal(metadata.status, 200);
+    assert.deepEqual(await metadata.json(), { name: "fixture" });
   } finally {
     restored.close();
   }
