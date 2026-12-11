@@ -8,6 +8,25 @@ The pilot performs only `GET https://api.github.com/repos/opensoft/openPass-spec
 - Copy the [workflow template](../infra/phase3-pilot-workflow.yml) to `.github/workflows/phase3-pilot.yml` on the dispatch repository's protected `main`. Replace `__DISPATCH_REPOSITORY__` with the exact `opensoft/NAME`, `__DISPATCH_REPOSITORY_ID__` with its repository ID, and `__OPENPASS_CODE_SHA__` with the merged 40-character openPass-code revision from the qualified assembly. Have the operator read back the rendered workflow and all three pins before opening the runner group. The code checkout remains pinned to the assembly-tested revision.
 - Under the protected broker `identity.workloadSubject` and signer `workloadPins.subject`, enroll the same immutable subject `repo:opensoft@638385/NAME@ID:environment:openpass-phase3-pilot`. Use the reviewed dispatch commit for both `workflowSha` and `executionSha` in this directly dispatched workflow. The broker and signer require that exact workflow on `main`, private repository visibility, Brett's existing GitHub account ID, and the first attempt on a self-hosted runner. [GitHub OIDC claims](https://docs.github.com/en/actions/reference/security/oidc#oidc-token-claims)
 
+After the configuration is installed, read it back using a GitHub CLI session
+with read access to the private repository and the organization runner group.
+From the openPass code checkout, run this with the approved dispatch and code
+revisions and the environment reviewer's numeric GitHub ID.
+
+```sh
+python3 scripts/check-phase3-dispatch.py REPOSITORY REPOSITORY_ID DISPATCH_SHA CODE_SHA REVIEWER_ID
+```
+
+The command verifies the exact rendered workflow against the template in the
+pinned code revision. It checks that the private repository is active and
+defaults to protected `main`, that GitHub Actions reports the workflow as
+active, and that the deployment approval rule disallows administrator bypass.
+It also checks the reviewer, deployment branch, required variable names, and
+the runner group's exact scope.
+It issues only GitHub GET requests and prints no variable values. A passing
+readback covers GitHub configuration. Continue with the private target and
+runner qualification before any live dispatch.
+
 ## Commission closed
 
 1. Pin the assembly, broker source, protected workflow and execution revisions. Prepare a private Linux broker with one process, an encrypted persistent data mount and a restart policy. Make the service depend on the mount so it cannot start against an empty fallback directory. Use a private route to its loopback TLS endpoint. Restrict the workload route to the separate pilot single-job runner. Keep it closed until the target is qualified.
