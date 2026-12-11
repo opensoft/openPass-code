@@ -5,8 +5,13 @@ import type { Actor, ItemEnvelope, VaultKeyWrap } from "./store.ts";
 
 export type MemberRole = "editor" | "viewer" | "guest";
 export type SharedVaultRole = MemberRole | "owner";
+export const maxSharedItems = 100;
+export const sharedVaultKeyTables = ["shared_vault_key_state"] as const;
 type GuestPolicy = (actor: Actor) => boolean;
-type VaultRow = { id: string; owner: string; key: string; membership: MemberRole | null };
+type VaultRow = {
+  id: string; owner: string; key: string; membership: MemberRole | null; generation: number; rotationRequired: number;
+};
+type SharedItem = { id: string; version: number; envelope: ItemEnvelope };
 type Audit = {
   requestId: string; action: string; vault: string | null; item: string | null; target: string | null;
   role: MemberRole | null;
@@ -14,6 +19,19 @@ type Audit = {
 
 export function isMemberRole(value: unknown): value is MemberRole {
   return value === "editor" || value === "viewer" || value === "guest";
+}
+
+export function initializeSharedVaultKeyState(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS shared_vault_key_state (
+      vault TEXT PRIMARY KEY REFERENCES shared_vaults(id), generation INTEGER NOT NULL CHECK (generation >= 1),
+      rotation_required INTEGER NOT NULL CHECK (rotation_required IN (0, 1))
+    ) STRICT;
+    CREATE TRIGGER IF NOT EXISTS shared_vault_member_removed AFTER DELETE ON shared_vault_members BEGIN
+      INSERT INTO shared_vault_key_state (vault, generation, rotation_required) VALUES (OLD.vault, 1, 1)
+      ON CONFLICT (vault) DO UPDATE SET rotation_required = 1;
+    END;
+  `);
 }
 
 export function initializeSharedVaults(db: DatabaseSync) {
@@ -34,14 +52,17 @@ export function initializeSharedVaults(db: DatabaseSync) {
       actor TEXT NOT NULL, action TEXT NOT NULL, vault TEXT, item TEXT, target TEXT, role TEXT, status INTEGER NOT NULL
     ) STRICT;
   `);
+  initializeSharedVaultKeyState(db);
 }
 
 export function sharedVaults(db: DatabaseSync, clock: () => number, guest: GuestPolicy,
   organization: Pick<ReturnType<typeof organizations>, "effectiveRole" | "canGrant">,
   atomic: <T>(operation: () => T) => T) {
   const readVault = db.prepare(`
-    SELECT v.id, v.owner, v.key, m.role AS membership FROM shared_vaults v
+    SELECT v.id, v.owner, v.key, m.role AS membership, COALESCE(k.generation, 1) AS generation,
+      COALESCE(k.rotation_required, 0) AS rotationRequired FROM shared_vaults v
     LEFT JOIN shared_vault_members m ON m.vault = v.id AND m.subject = ?
+    LEFT JOIN shared_vault_key_state k ON k.vault = v.id
     WHERE v.issuer = ? AND v.tenant = ? AND v.id = ?
   `);
   const scanVaults = db.prepare(`
@@ -62,7 +83,7 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
         (scope === "owner" && role !== "owner") || (scope === "editor" && role !== "owner" && role !== "editor")) {
       throw new Problem(403);
     }
-    return { id, role, key: row.key };
+    return { id, role, key: row.key, keyGeneration: row.generation, rotationRequired: Boolean(row.rotationRequired) };
   }
 
   function audit(actor: Actor, event: Audit, status: number) {
@@ -95,10 +116,10 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
 
   function open(actor: Actor, id: string, event?: Audit) {
     return atomic(() => {
-      const { role, key } = authorized(actor, id);
+      const { role, key, keyGeneration, rotationRequired } = authorized(actor, id);
       const wrap = JSON.parse(key) as VaultKeyWrap;
       if (event) audit(actor, event, 200);
-      return { id, role, key: wrap };
+      return { id, role, key: wrap, keyGeneration, rotationRequired };
     });
   }
 
@@ -143,16 +164,18 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  function write(actor: Actor, vault: string, item: string, expected: number, envelope: ItemEnvelope, event: Audit) {
+  function write(actor: Actor, vault: string, item: string, expected: number, envelope: ItemEnvelope, event: Audit,
+    expectedKeyGeneration = 1) {
     return atomic(() => {
-      authorized(actor, vault, "editor");
+      const { keyGeneration, rotationRequired } = authorized(actor, vault, "editor");
+      if (rotationRequired || keyGeneration !== expectedKeyGeneration) throw new Problem(409);
       const version = expected + 1;
       const sealed = JSON.stringify(envelope);
       if (expected === 0) {
         const created = db.prepare(`
           INSERT OR IGNORE INTO shared_vault_items
-          SELECT ?, ?, 1, ? WHERE (SELECT COUNT(*) FROM shared_vault_items WHERE vault = ?) < 100
-        `).run(vault, item, sealed, vault);
+          SELECT ?, ?, 1, ? WHERE (SELECT COUNT(*) FROM shared_vault_items WHERE vault = ?) < ?
+        `).run(vault, item, sealed, vault, maxSharedItems);
         if (!created.changes) throw new Problem(409);
       } else {
         const updated = db.prepare("UPDATE shared_vault_items SET version = ?, envelope = ? WHERE vault = ? AND id = ? AND version = ?")
@@ -164,5 +187,32 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  return { audit, list, create, open, members, setMember, items, write };
+  function rotate(actor: Actor, vault: string, expectedKeyGeneration: number, key: VaultKeyWrap,
+    replacements: readonly SharedItem[], event: Audit) {
+    return atomic(() => {
+      const current = authorized(actor, vault, "owner");
+      const previous = JSON.parse(current.key) as VaultKeyWrap;
+      if (!current.rotationRequired || current.keyGeneration !== expectedKeyGeneration ||
+          previous.salt === key.salt || previous.wrapped.data === key.wrapped.data) throw new Problem(409);
+      const rows = db.prepare("SELECT id, version, envelope FROM shared_vault_items WHERE vault = ?").all(vault);
+      const updates = new Map(replacements.map(row => [row.id, row]));
+      if (updates.size !== replacements.length || updates.size !== rows.length) throw new Problem(409);
+      const replace = db.prepare("UPDATE shared_vault_items SET envelope = ? WHERE vault = ? AND id = ?");
+      for (const row of rows) {
+        const next = updates.get(String(row.id));
+        const old = JSON.parse(String(row.envelope)) as ItemEnvelope;
+        if (!next || next.version !== row.version || next.envelope.summary.data === old.summary.data ||
+            next.envelope.secret.data === old.secret.data) throw new Problem(409);
+        replace.run(JSON.stringify(next.envelope), vault, next.id);
+      }
+      const keyGeneration = current.keyGeneration + 1;
+      db.prepare("UPDATE shared_vaults SET key = ? WHERE id = ?").run(JSON.stringify(key), vault);
+      db.prepare("UPDATE shared_vault_key_state SET generation = ?, rotation_required = 0 WHERE vault = ?")
+        .run(keyGeneration, vault);
+      audit(actor, event, 200);
+      return keyGeneration;
+    });
+  }
+
+  return { audit, list, create, open, members, setMember, items, write, rotate };
 }

@@ -1570,6 +1570,36 @@ async function verifySharedVaults(issuer, now, dbPath) {
       snapshot.close();
     }
 
+    await owner.locator("#rotation-needed").waitFor();
+    assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), false);
+    const oldKey = await unlockKey(shared.id, wrappedKey, shared.code);
+    const oldWrite = { ...write, expectedVersion: item.version, keyGeneration: 1 };
+    assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
+    await activate(owner, owner.locator("#rotation summary"));
+    await activate(owner, owner.getByRole("button", { name: "Generate replacement code" }));
+    const replacement = await owner.locator("#replacement-code").inputValue();
+    assert.ok(replacement && replacement !== shared.code);
+    assert.equal(await owner.getByRole("button", { name: "Rotate key", exact: true }).isEnabled(), false);
+    await owner.locator("#replacement-saved").check();
+    await activate(owner, owner.getByRole("button", { name: "Rotate key", exact: true }));
+    await owner.getByText("Shared vault key rotated. Share the saved replacement code with current members.").waitFor();
+    const { value: newState } = await request(owner, sharedPath);
+    assert.equal(newState.keyGeneration, 2);
+    assert.equal(newState.rotationRequired, false);
+    assert.equal(await owner.locator("#replacement-code").inputValue(), "");
+    await assert.rejects(unlockKey(shared.id, newState.key, shared.code));
+    const newKey = await unlockKey(shared.id, newState.key, replacement);
+    const { value: [rotated] } = await request(owner, sharedPath + "/items");
+    assert.equal(rotated.id, item.id);
+    assert.equal(rotated.version, item.version);
+    await assert.rejects(openItemSummary(oldKey, shared.id, item.id, rotated));
+    await assert.rejects(openItemSecret(oldKey, shared.id, item.id, rotated, "login"));
+    assert.equal((await openItemSummary(newKey, shared.id, item.id, rotated)).title, editedTitle);
+    assert.ok((await openItemSecret(newKey, shared.id, item.id, rotated, "login")).password === sharedPassword);
+    assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
+    assert.equal((await request(guest, sharedPath)).status, 403);
+    assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), true);
+
     const personal = await owner.context().newPage();
     await personal.goto(origin);
     await unlock(personal, true);
