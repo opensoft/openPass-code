@@ -96,10 +96,10 @@ async function isolatedExtension(directory) {
     .replace("await extensionApi.action.openPopup({ windowId: sender.tab.windowId });",
       "globalThis.popupOpenRequests = (globalThis.popupOpenRequests ?? 0) + 1;"));
   await writeFile(join(extension, "worker.mjs"), `
-globalThis.startCheckoutForTest = url => serialize(async () => {
+globalThis.startCheckoutForTest = async url => {
   const tabs = await chrome.tabs.query({ url });
   return beginCheckout(tabs[0]);
-});
+};
 `, { flag: "a" });
   return extension;
 }
@@ -900,6 +900,7 @@ async function verifyRotation(page) {
     const next = randomBytes(24).toString("base64url");
     await changeVaultPassphrase(page, next);
     await context.setOffline(false);
+    await restoreLoopbackOnlineState(offline);
     await offline.locator("#offline-unlock").waitFor();
     await expectOldPassphraseRefused(offline);
     await unlock(offline, false, next);
@@ -962,6 +963,7 @@ async function verifyTrustedBrowsers(ownerContext, value) {
     await device.getByRole("button", { name: "Draft before removal · Pending sync" }).waitFor();
 
     await isolated.setOffline(false);
+    await restoreLoopbackOnlineState(device);
     await device.getByRole("button", { name: "Enroll this browser again" }).waitFor();
     assert.equal(await device.locator("#unlocked").isVisible(), false);
     const suspended = await readCachedVault(device);
@@ -974,6 +976,7 @@ async function verifyTrustedBrowsers(ownerContext, value) {
     assert.equal(await device.locator("#offline-unlock").isVisible(), false);
 
     await isolated.setOffline(false);
+    await restoreLoopbackOnlineState(device);
     await device.getByRole("button", { name: "Enroll this browser again" }).waitFor();
     await unlock(device, false, value);
     assert.notEqual((await readCachedVault(device)).device.id, enrolled.id);

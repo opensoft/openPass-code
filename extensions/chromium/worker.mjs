@@ -13,7 +13,11 @@ function serialize(operation) {
   return result;
 }
 
-export async function beginCheckout(tab) {
+export function beginCheckout(tab) {
+  return serialize(() => openCheckout(tab));
+}
+
+async function openCheckout(tab) {
   if (!Number.isInteger(tab.id) || !tab.url) return false;
   const url = new URL(tab.url);
   if (url.protocol !== "https:" || url.origin === vaultOrigin) return false;
@@ -33,13 +37,19 @@ export async function beginCheckout(tab) {
   if (login) fields[login.kind] = login.fields;
   if (!Object.values(fields).some(names => names.length)) return false;
 
-  const vaultTab = await chrome.tabs.create({ url: "about:blank", windowId: tab.windowId });
   const nonce = crypto.randomUUID();
-  await chrome.storage.session.set({
-    [requestKey]: { nonce, origin: url.origin, targetTab: tab.id, targetDocument: document.documentId,
-      vaultTab: vaultTab.id, fields, login, expires: Date.now() + lifetimeMs },
-  });
-  await chrome.tabs.update(vaultTab.id, { url: vaultOrigin + "/#checkout=" + nonce });
+  const vaultTab = await chrome.tabs.create({ url: vaultOrigin + "/#checkout=" + nonce, windowId: tab.windowId });
+  if (!Number.isInteger(vaultTab.id)) return false;
+  try {
+    // Messages from the new tab wait on the same queue until its authorization is stored.
+    await chrome.storage.session.set({
+      [requestKey]: { nonce, origin: url.origin, targetTab: tab.id, targetDocument: document.documentId,
+        vaultTab: vaultTab.id, fields, login, expires: Date.now() + lifetimeMs },
+    });
+  } catch (error) {
+    await chrome.tabs.remove(vaultTab.id).catch(() => {});
+    throw error;
+  }
   return true;
 }
 
@@ -85,7 +95,7 @@ async function respond(message, sender) {
   return document.result;
 }
 
-installVaultPopup(vaultOrigin, tab => serialize(() => beginCheckout(tab)));
+installVaultPopup(vaultOrigin, beginCheckout);
 
 chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
   void serialize(() => respond(message, sender)).then(reply, () => reply(null));

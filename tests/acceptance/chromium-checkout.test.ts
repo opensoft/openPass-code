@@ -18,8 +18,9 @@ type External = (message: unknown, sender: Sender, reply: (result: unknown) => v
 
 test("checkout approval binds the vault tab and consumes one request for the selected document", async t => {
   let external: External;
-  let routeToVault: () => void;
-  let vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
+  let earlyDescription: Promise<unknown> | undefined;
+  let refuseCheckoutStorage = false;
+  const closedTabs: number[] = [];
 
   let currentDocument = "selected-document";
   let loginMode = false;
@@ -45,6 +46,7 @@ test("checkout approval binds the vault tab and consumes one request for the sel
       local: { async get() { return {}; } },
       session: {
         async set(record: Record<string, unknown>) {
+          if (refuseCheckoutStorage && "pendingCheckout" in record) throw new Error("Fixture checkout storage unavailable");
           for (const [key, value] of Object.entries(record)) state.set(key, value);
         },
         async get(key: string) { return { [key]: state.get(key) }; },
@@ -54,10 +56,22 @@ test("checkout approval binds the vault tab and consumes one request for the sel
     tabs: {
       onRemoved: { addListener() {} },
       onUpdated: { addListener() {} },
-      async create() { return { id: 8 }; },
-      async update(_tab: number, options: { url?: string }) {
-        if (options.url) routeToVault();
+      async create({ url, windowId }: { url: string; windowId: number }) {
+        assert.equal(windowId, 1);
+        const target = new URL(url);
+        assert.equal(target.origin, vaultOrigin);
+        assert.equal(target.pathname, "/");
+        const nonce = /^#checkout=([0-9a-f-]{36})$/.exec(target.hash)?.[1];
+        assert.ok(nonce);
+        earlyDescription = new Promise(resolve => external({ type: "describe", nonce },
+          { tab: { id: 8 }, frameId: 0, origin: vaultOrigin, url }, resolve));
+        return { id: 8 };
       },
+      async update(tabId: number, options: { active?: boolean }) {
+        assert.equal(tabId, 7);
+        assert.deepEqual(options, { active: true });
+      },
+      async remove(tabId: number) { closedTabs.push(tabId); },
     },
     scripting: {
       async getRegisteredContentScripts() { return []; },
@@ -84,7 +98,7 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   const request = (message: unknown, from = sender) => new Promise(resolve => external(message, from, resolve));
   async function start() {
     assert.equal(await beginCheckout(tab), true);
-    await vaultOpened;
+    assert.ok(await earlyDescription, "The approval page can ask for its description during tab creation");
     return (state.get("pendingCheckout") as { nonce: string }).nonce;
   }
   const nonce = await start();
@@ -102,7 +116,6 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   assert.deepEqual(operations[2]!.target, { tabId: 7, documentIds: ["selected-document"] });
   assert.equal(operations[2]!.args[0], checkoutOrigin);
 
-  vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
   const retry = await start();
   currentDocument = "different-document";
   assert.equal(await request({ ...fill, nonce: retry }), null);
@@ -110,7 +123,6 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   assert.equal(await request({ type: "describe", nonce: retry }), null);
 
   loginMode = true;
-  vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
   const captureNonce = await start();
   assert.deepEqual(await request({ type: "describe", nonce: captureNonce }), {
     origin: checkoutOrigin,
@@ -125,11 +137,16 @@ test("checkout approval binds the vault tab and consumes one request for the sel
   assert.deepEqual(operations.at(-1)?.target, { tabId: 7, documentIds: ["different-document"] });
   assert.deepEqual(operations.at(-1)?.args, [checkoutOrigin, { type: "capture", kind: "login", values: undefined }]);
 
-  vaultOpened = new Promise<void>(resolve => { routeToVault = resolve; });
   const staleCapture = await start();
   const pending = state.get("pendingCheckout") as { expires: number };
   pending.expires = 0;
   assert.equal(await request({ ...capture, nonce: staleCapture }), null);
+
+  refuseCheckoutStorage = true;
+  await assert.rejects(beginCheckout(tab), /Fixture checkout storage unavailable/);
+  assert.deepEqual(closedTabs, [8]);
+  assert.equal(await earlyDescription, null);
+  assert.equal(state.get("pendingCheckout"), pending);
 });
 
 test("Chrome site access commits the exact site approval after the popup closes", async t => {
