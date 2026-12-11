@@ -107,7 +107,7 @@ test("Linux desktop launches the standalone vault with an isolated profile",
       await page.getByRole("button", { name: "Save item", exact: true }).click();
       const search = page.getByRole("searchbox", { name: "Search items" });
       await search.fill("not the fixture");
-      await page.getByText("No matching items.", { exact: true }).waitFor();
+      await page.locator("#empty-results").filter({ hasText: /^No matching items\.$/ }).waitFor();
       await search.fill("Linux desktop");
       await login(page).waitFor();
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
