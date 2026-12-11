@@ -462,11 +462,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function verifyEdgeSpeech() {
-    const { key: desktopKey } = await getEdgeDesktop();
-
-    async function fill(popup, desktop = false) {
-      await hear("popup-confirm-fill", () => desktop ? desktopTabTo(popup, desktopKey, "#fill") : popup.tabTo("#fill"));
-      await hear("popup-filled", () => desktop ? desktopKey("Enter") : popup.press("Enter", 13)).catch(async error => {
+    async function fill(popup) {
+      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
+      await hear("popup-filled", () => popup.press("Enter", 13)).catch(async error => {
         const open = (await popupTarget())?.targetId === popup.targetId;
         const state = open ? await popup.state().catch(() => null) : null;
         const filled = await site.evaluate(({ account, password }) =>
@@ -500,18 +498,18 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       assert.equal(command?.shortcut, "Alt+Shift+Y", "The temporary Edge profile must register the toolbar shortcut");
       await site.bringToFront();
       assert.equal(await popupTarget(), null, "The toolbar must start closed");
-      // Edge gives the shortcut-opened popup keyboard focus in the desktop window.
-      await desktopKey("OpenToolbar");
-      toolbar = await attachPopup();
+      // Use the same native popup path as the permission speech check.
+      // The independent fallback scenario verifies the desktop shortcut.
+      toolbar = await openToolbar();
       const available = await waitFor(() => toolbar.state(), state => state.choose || state.fill,
         "Toolbar picker action was unavailable");
       if (!available.fill && await toolbar.tabTo("#choose", { until: "#picker" })) {
         await toolbar.press("Enter", 13);
       }
       await waitFor(() => toolbar.state(), state => state.fill, "Toolbar did not open the picker");
-      await desktopTabTo(toolbar, desktopKey, "#search-logins");
+      await toolbar.tabTo("#search-logins");
     });
-    await fill(toolbar, true);
+    await fill(toolbar);
     diagnostic.log("Keyboard confirmation in the native toolbar popup filled revision 2 without submitting.");
     assert.equal(writes, 0, "Autofill must not attempt a write");
   }
