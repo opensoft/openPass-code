@@ -1317,6 +1317,7 @@ async function verifyTravel(issuer, now) {
     assert.equal((await readCachedVault(offline)).drafts.length, 1);
 
     await device.context().setOffline(false);
+    await Promise.all([restoreLoopbackOnlineState(device), restoreLoopbackOnlineState(offline)]);
     await device.getByRole("heading", { name: "Vault unavailable during travel" }).waitFor();
     await offline.getByText("This vault is unavailable during travel.", { exact: true }).waitFor();
     await offline.waitForFunction(async () => {
