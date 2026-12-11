@@ -2355,6 +2355,32 @@ test("standalone Chromium clears personal and shared views on expired session re
   await shared.locator("#secret").waitFor();
   assert.ok(await shared.locator("#revealed").textContent() === password);
 
+  const vaultAccessUrl = vaultOrigin + "/v1/shared-vaults/" + sharedVault.id;
+  const unavailable = route => route.abort("connectionfailed");
+  await shared.route(vaultAccessUrl, unavailable);
+  try {
+    assert.equal(await shared.evaluate(() => navigator.onLine), true);
+    assert.equal((await context.request.get(vaultOrigin + "/v1/session")).status(), 200);
+    await shared.clock.fastForward(15_000);
+    await shared.getByText("Shared vault locked because access could not be confirmed.", { exact: true }).waitFor();
+    assert.equal(await shared.locator("#unlocked").isVisible(), false);
+    assert.equal(await shared.locator("#revealed").textContent(), "");
+    assert.equal(await shared.getByRole("button", { name: "Shared expiry fixture", exact: true }).count(), 0);
+
+    await enterText(shared, shared.getByLabel("Shared vault unlock code", { exact: true }), sharedVault.code);
+    await activate(shared, shared.getByRole("button", { name: "Unlock shared vault", exact: true }));
+    await shared.getByText("Could not open this shared vault.", { exact: true }).waitFor();
+    assert.equal(await shared.locator("#unlocked").isVisible(), false);
+  } finally {
+    await shared.unroute(vaultAccessUrl, unavailable);
+  }
+  assert.equal(await shared.locator("#unlocked").isVisible(), false);
+  await openSharedVault(shared, sharedVault);
+  await activate(shared, shared.getByRole("button", { name: "Shared expiry fixture", exact: true }));
+  await activate(shared, shared.getByRole("button", { name: "Reveal password", exact: true }));
+  await shared.locator("#secret").waitFor();
+  assert.ok(await shared.locator("#revealed").textContent() === password);
+
   for (const [page, revealed] of [[personal, "#protected-fields"], [shared, "#revealed"]]) {
     await page.clock.setSystemTime(expires);
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
