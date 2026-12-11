@@ -433,10 +433,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("NVDA announced " + marker + ".");
   }
 
-  async function activatePopup(popup, selector, marker) {
+  async function activatePopup(popup, selector, marker, desktopKey) {
     if (!diagnostic.speech) return popup.click(selector);
-    await hear(marker, () => popup.tabTo(selector));
-    await popup.press("Enter", 13);
+    await hear(marker, () => desktopKey ? desktopTabTo(popup, desktopKey, selector) : popup.tabTo(selector));
+    if (desktopKey) await desktopKey("Enter");
+    else await popup.press("Enter", 13);
   }
 
   async function getEdgeDesktop() {
@@ -480,8 +481,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(popup);
     }
 
-    const approval = await openToolbar();
-    await activatePopup(approval, "#approval", "popup-origin-approval");
+    const approval = await openToolbar(desktopKey);
+    await activatePopup(approval, "#approval", "popup-origin-approval", desktopKey);
     await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
       "Keyboard approval did not select the exact origin");
     await closePopup(approval);
@@ -766,10 +767,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     if (diagnostic.capture) {
       const firstPassword = diagnostic.speech ? "nvda-fixture-original-password" : randomBytes(24).toString("base64url");
       await prepareCapture(firstPassword);
-      const unapproved = await openToolbar();
+      const desktopKey = diagnostic.speech ? (await getEdgeDesktop()).key : undefined;
+      const unapproved = await openToolbar(desktopKey);
       assert.equal(await unapproved.evaluate(() => document.querySelector("#confirmation").hidden), true);
       assert.equal(writes, 0, "An unapproved site must not attempt a write");
-      await activatePopup(unapproved, "#approval", "popup-origin-approval");
+      await activatePopup(unapproved, "#approval", "popup-origin-approval", desktopKey);
       await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
         "The native popup did not record exact-origin approval");
       await closePopup(unapproved);
