@@ -25,14 +25,16 @@ class PrivateDispatchTest(unittest.TestCase):
                     .replace(b"__DISPATCH_REPOSITORY_ID__", str(repository_id).encode())
                     .replace(b"__OPENPASS_CODE_SHA__", code_commit.encode()))
         self.repo = {"full_name": repository, "id": repository_id, "owner": {"id": 638385},
-                     "private": True, "visibility": "private"}
+                     "private": True, "visibility": "private", "archived": False, "default_branch": "main"}
         self.branch = {"protected": True, "commit": {"sha": dispatch_commit}}
         self.file = {"encoding": "base64", "type": "file", "content": b64encode(rendered).decode()}
         self.approval = {"type": "required_reviewers", "prevent_self_review": False,
                          "reviewers": [{"type": "User", "reviewer": {"id": dispatcher_id}}]}
-        self.environment = {"protection_rules": [self.approval], "deployment_branch_policy": {
-            "custom_branch_policies": True, "protected_branches": False,
-        }}
+        self.workflow = {"path": workflow, "state": "active"}
+        self.environment = {
+            "protection_rules": [self.approval], "can_admins_bypass": False,
+            "deployment_branch_policy": {"custom_branch_policies": True, "protected_branches": False},
+        }
         self.branches = {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
         self.variables = {"variables": [{"name": name} for name in (
             "OPENPASS_BROKER_ORIGIN", "OPENPASS_SIGNER_ORIGIN", "OPENPASS_ITEM_ID", "OPENPASS_ASSIGNMENT_ID",
@@ -45,6 +47,7 @@ class PrivateDispatchTest(unittest.TestCase):
             f"repos/{repository}": self.repo,
             f"repos/{repository}/branches/main": self.branch,
             f"repos/{repository}/contents/{workflow}?ref={dispatch_commit}": self.file,
+            f"repos/{repository}/actions/workflows/phase3-pilot.yml": self.workflow,
             env_path: self.environment,
             env_path + "/deployment-branch-policies": self.branches,
             env_path + "/variables?per_page=100": self.variables,
@@ -82,6 +85,30 @@ class PrivateDispatchTest(unittest.TestCase):
         ]:
             with self.subTest(pins=pins), self.assertRaisesRegex(Refusal, message):
                 self.check(**pins)
+
+    def test_rejects_archived_or_wrong_default_branch(self):
+        self.repo["archived"] = True
+        with self.assertRaisesRegex(Refusal, "active with main"):
+            self.check()
+        self.repo.update(archived=False, default_branch="other")
+        with self.assertRaisesRegex(Refusal, "active with main"):
+            self.check()
+
+    def test_rejects_unavailable_workflow(self):
+        self.workflow["state"] = "disabled_manually"
+        with self.assertRaisesRegex(Refusal, "pinned dispatch workflow as active"):
+            self.check()
+        self.workflow.update(state="active", path=".github/workflows/other.yml")
+        with self.assertRaisesRegex(Refusal, "pinned dispatch workflow as active"):
+            self.check()
+
+    def test_rejects_enabled_or_unconfirmed_admin_bypass(self):
+        self.environment["can_admins_bypass"] = True
+        with self.assertRaisesRegex(Refusal, "disable administrator bypass"):
+            self.check()
+        del self.environment["can_admins_bypass"]
+        with self.assertRaisesRegex(Refusal, "disable administrator bypass"):
+            self.check()
 
     def test_rejects_wrong_reviewer_and_impossible_self_review(self):
         with self.assertRaisesRegex(Refusal, "approved reviewer"):

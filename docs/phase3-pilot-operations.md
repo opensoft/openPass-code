@@ -18,8 +18,11 @@ python3 scripts/check-phase3-dispatch.py REPOSITORY REPOSITORY_ID DISPATCH_SHA C
 ```
 
 The command verifies the exact rendered workflow against the template in the
-pinned code revision. It checks protected `main`, the deployment branch and
-reviewer policy, required variable names, and the runner group's exact scope.
+pinned code revision. It checks that the private repository is active and
+defaults to protected `main`, that GitHub Actions reports the workflow as
+active, and that the deployment approval rule disallows administrator bypass.
+It also checks the reviewer, deployment branch, required variable names, and
+the runner group's exact scope.
 It issues only GitHub GET requests and prints no variable values. A passing
 readback covers GitHub configuration. Continue with the private target and
 runner qualification before any live dispatch.
