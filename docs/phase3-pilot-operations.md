@@ -81,6 +81,22 @@ A refused retry remains in the audit and does not count as an admission. The nar
 `operatingWindow`, a matching result covers the named request.
 Continue to use the separate target qualification and operator approvals before opening admissions.
 
+### Watch a protected projection for delivery and recovery
+
+Run the watch from the separate monitoring path. Use the consistent read-only broker snapshot for the approved
+request. Write the independently verified scope to the projection before starting. Include the approved
+`operatingWindow` for live closeout. Refresh only the custody reads by atomically replacing the projection.
+The first wait is the agreed delivery deadline, and the second is the total wait. Both are in milliseconds.
+
+```text
+node scripts/reconcile-phase3-audit.ts /absolute/protected/broker.sqlite /absolute/protected/custody-projection.json --watch 600000 900000
+```
+
+Retain the incomplete result at the delivery deadline as the gap alert. The watch exits 0 on reconciliation,
+including on its final poll. It exits 2 when evidence is still incomplete at the final poll and 1 when the files
+become unavailable, the expected scope changes, or the evidence conflicts. Retain the gap and recovery records
+and verify the collector's source-to-sink checkpoint separately.
+
 ## Back up, restore, and replay
 
 1. Preserve the independent protected revocation and disable record, including the last reconciled broker audit sequence. Reconcile in-flight uses and take a consistent SQLite backup to a newly created directory on protected storage. For example, with the host SQLite CLI installed and the broker database on its mounted disk:
