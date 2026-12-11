@@ -54,6 +54,16 @@ node scripts/reconcile-phase3-audit.ts /absolute/protected/broker.sqlite /absolu
 
 The checker emits only a status and, on refusal, a reason. Exit code 0 means one matching broker admission, successful terminal outcome, and successful exact-version read matched. The provider event must fall between the broker admission and terminal times. Exit code 2 means a required record is missing, including when audit delivery is incomplete. Exit code 1 means conflicting or invalid evidence. Run the checker against the withheld projection at the agreed alert deadline and retain the exit code 2 result. After delivery recovers, repeat the same query and retain the matching result and independently verified source-to-sink checkpoint. A matching result is evidence for one request. Continue to use the separate target qualification and operator approvals before opening admissions.
 
+### Watch a protected projection for delivery and recovery
+
+Run a bounded watch from the separate monitoring path. Use the consistent read-only snapshot for the approved request. Write the independently verified scope to the protected projection before starting, then refresh only its custody reads by atomically replacing the file. Use the first wait for the agreed delivery deadline and the second wait for the total rehearsal window, both in milliseconds.
+
+```text
+node scripts/reconcile-phase3-audit.ts /absolute/protected/broker.sqlite /absolute/protected/custody-projection.json --watch 600000 900000
+```
+
+The watch checks the same request through the delivery deadline. An incomplete result at that deadline is the alert. Capture that JSON line even if the next result succeeds. The watch exits 0 on reconciliation, including on its final poll. It exits 2 when the final poll still finds incomplete evidence, and 1 if the files become unavailable, the expected scope changes, or the evidence conflicts. Verify the collector's source-to-sink checkpoint separately and retain the gap and recovery records.
+
 ## Back up, restore, and replay
 
 1. Preserve the independent protected revocation and disable record, including the last reconciled broker audit sequence. Reconcile in-flight uses and take a consistent SQLite backup to a newly created directory on protected storage. For example, with the host SQLite CLI installed and the broker database on its mounted disk:
