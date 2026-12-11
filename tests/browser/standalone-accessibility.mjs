@@ -30,6 +30,20 @@ const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const browserSource = braveExecutable ? { executablePath: braveExecutable } : { channel: "chromium" };
 
+async function restoreLoopbackOnlineState(page) {
+  return page.evaluate(async () => {
+    if (navigator.onLine) return false;
+    // An isolated Windows guest can keep reporting offline after loopback traffic resumes.
+    const response = await fetch("/v1/session", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+    if (!response.ok && response.status !== 401 && response.status !== 403) {
+      throw new Error("The loopback vault did not respond to the reconnect fixture.");
+    }
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+    window.dispatchEvent(new Event("online"));
+    return true;
+  });
+}
+
 async function unlock(page, create = false, value = passphrase) {
   await enterText(page, page.locator("#passphrase"), value);
   if (create) await enterText(page, page.locator("#confirmation"), value);
@@ -789,6 +803,7 @@ test("standalone Chromium syncs offline items and recovers documents with confli
     await peer.getByRole("heading", { name: documentTitle, exact: true }).waitFor();
 
     await owner.context().setOffline(false);
+    await restoreLoopbackOnlineState(offline);
     await offline.locator("#offline-unlock").waitFor();
     await unlock(offline);
     const sync = offline.getByRole("button", { name: "Sync with online vault", exact: true });
@@ -2682,6 +2697,7 @@ test("standalone Chromium enforces the offline window and locks on directory sus
     });
 
     await reconnect.context.setOffline(false);
+    await restoreLoopbackOnlineState(reconnect.page);
     await reconnect.page.getByText("Sign in to the same vault to continue.", { exact: false }).waitFor();
     assert.equal(await reconnect.page.locator("#unlocked").isVisible(), false);
     const suspended = await readCachedVault(reconnect.page);
@@ -3543,10 +3559,10 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await offlineReply.settled();
     await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
     assert.equal(await continueInWallet.isVisible(), false);
-    await page.evaluate(() => {
-      Reflect.deleteProperty(navigator, "onLine");
-      window.dispatchEvent(new Event("online"));
-    });
+    await page.evaluate(() => Reflect.deleteProperty(navigator, "onLine"));
+    if (!await restoreLoopbackOnlineState(page)) {
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    }
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await continueInWallet.isVisible(), true);
 
