@@ -23,6 +23,8 @@ if ((Get-Process -Id $BrowserProcessId).ProcessName -ne 'msedge') {
 $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
 $all = [System.Windows.Automation.Condition]::TrueCondition
+$browserWindows = [System.Windows.Automation.PropertyCondition]::new(
+    $element::ProcessIdProperty, $BrowserProcessId)
 $buttons = [System.Windows.Automation.PropertyCondition]::new(
     $element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
 $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
@@ -47,6 +49,13 @@ function Get-PermissionWindows {
         [uint32]$windowProcess = 0
         [void][EdgePermissionWindow]::GetWindowThreadProcessId($handle, [ref]$windowProcess)
         if ($windowProcess -eq $BrowserProcessId) { $element::FromHandle($handle) }
+    }
+    # Edge can expose the permission bubble as a separate top-level UIA window
+    # while the toolbar or the browser still owns foreground focus.
+    foreach ($window in $element::RootElement.FindAll($scope::Children, $browserWindows)) {
+        if ($window.Current.ProcessId -ne $BrowserProcessId) { continue }
+        if ([IntPtr]$window.Current.NativeWindowHandle -in $handles) { continue }
+        $window
     }
 }
 
