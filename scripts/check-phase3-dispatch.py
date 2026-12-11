@@ -46,6 +46,8 @@ def verify(read, repository, repository_id, dispatch_commit, code_commit, review
             and repo["owner"]["id"] == OWNER_ID, "Dispatch repository identity differs from the approved pins.")
     require(repo["private"] is True and repo["visibility"] == "private",
             "Dispatch repository must have private visibility.")
+    require(repo.get("archived") is False and repo.get("default_branch") == "main",
+            "Dispatch repository must be active with main as its default branch.")
     branch = read(repo_path + "/branches/main")
     require(branch["protected"] is True and branch["commit"]["sha"] == dispatch_commit,
             "Protected main does not point to the approved dispatch commit.")
@@ -56,11 +58,17 @@ def verify(read, repository, repository_id, dispatch_commit, code_commit, review
     expected = render_workflow(template, repository, repository_id, code_commit)
     require(actual == expected, "Installed workflow bytes differ from the pinned and rendered template.")
 
+    workflow = read(f"{repo_path}/actions/workflows/{Path(WORKFLOW).name}")
+    require(workflow.get("path") == WORKFLOW and workflow.get("state") == "active",
+            "GitHub Actions does not report the pinned dispatch workflow as active.")
+
     env_path = f"{repo_path}/environments/{ENVIRONMENT}"
     environment = read(env_path)
     approvals = [rule for rule in environment["protection_rules"] if rule["type"] == "required_reviewers"]
     require(len(approvals) == 1 and [(r["type"], r["reviewer"]["id"]) for r in approvals[0]["reviewers"]]
             == [("User", reviewer_id)], "The environment does not require the approved reviewer.")
+    require(environment.get("can_admins_bypass") is False,
+            "The environment must explicitly disable administrator bypass of approval.")
     prevent_self_review = approvals[0]["prevent_self_review"]
     require(type(prevent_self_review) is bool and (reviewer_id != DISPATCHER_ID or not prevent_self_review),
             "The approved reviewer cannot approve the configured dispatcher's run.")
