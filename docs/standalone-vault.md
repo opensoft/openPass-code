@@ -515,6 +515,12 @@ For a local provider-backed acceptance run, set `OPENWALLET_FIXTURE_ROOT` to the
 pinned openWallet development code checkout and `OPENWALLET_FIXTURE_PYTHON` to its
 Python executable with provider test dependencies installed. Run
 `node --test --test-name-pattern "wallet-confirmed availability" tests/browser/standalone-accessibility.mjs`.
+Set `OPENWALLET_FIXTURE_RAW_EXPIRY=1` when qualifying a provider's lookup
+expiry. This mode passes through the provider's expiry unchanged and requires
+both provider fixture settings. Select `OPENWALLET_FIXTURE_LIFECYCLE` from
+`local`, `sync`, `share`, `transfer`, and `recover` to exercise a specific
+wallet lifecycle. Keep the raw-expiry receipt with the tested contract pin.
+
 The disposable provider registers a passkey and exercises the browser handoff.
 A test relying party verifies the assertion inside the fixture. openPass sees
 only the opaque reference and outcome, and the provider refuses use after

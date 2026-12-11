@@ -3298,6 +3298,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
   const calls = [];
   const walletValues = new Set();
   const handoffOutcomes = [];
+  const rawProviderExpiry = globalThis.process.env.OPENWALLET_FIXTURE_RAW_EXPIRY === "1";
   async function fixture(query) {
     if (!process) {
       if (query.fixture === "retire") {
@@ -3319,7 +3320,9 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     const result = JSON.parse(next.value);
     // Leave margin between the fixture and server clocks while keeping
     // the response more than 60 seconds ahead of the simulated browser.
-    if (typeof result.expiresAt === "number") result.expiresAt = Math.min(result.expiresAt, Date.now() + 55_000);
+    if (!rawProviderExpiry && typeof result.expiresAt === "number") {
+      result.expiresAt = Math.min(result.expiresAt, Date.now() + 55_000);
+    }
     return result;
   }
   try {
@@ -3330,6 +3333,8 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
       "Set both provider fixture environment variables when using openWallet");
     assert.ok(!OPENWALLET_FIXTURE_LIFECYCLE || OPENWALLET_FIXTURE_PYTHON,
       "A wallet lifecycle scenario requires the pinned openWallet fixture");
+    assert.ok(!rawProviderExpiry || OPENWALLET_FIXTURE_PYTHON,
+      "Raw expiry qualification requires a pinned openWallet provider");
     if (OPENWALLET_FIXTURE_PYTHON && OPENWALLET_FIXTURE_ROOT) {
       const { spawn } = await import("node:child_process");
       const { createInterface } = await import("node:readline");
