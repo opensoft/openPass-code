@@ -140,10 +140,37 @@ class NativePopup {
     await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   }
 
-  async tabTo(selector, { until } = {}) {
+  async waitForSpeechControl(selector, name, focused) {
+    // The popup DOM can be ready before the browser exposes the control to NVDA.
+    const { root } = await this.send("DOM.getDocument", { depth: 0 });
+    const { nodeId } = await this.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+    assert.ok(nodeId, "Missing popup control " + selector);
+    await waitFor(async () => {
+      const { nodes } = await this.send("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
+      const control = nodes.find(node => !node.ignored && node.name?.value === name);
+      return control?.properties?.some(prop => prop.name === (focused ? "focused" : "focusable") &&
+        prop.value?.value === true);
+    }, Boolean, "Edge accessibility tree did not report " + selector + (focused ? " focused" : " focusable"));
+  }
+
+  async tabForSpeech(selector, name) {
+    await this.waitForSpeechControl(selector, name, false);
+    await waitFor(() => this.evaluate(() => document.hasFocus()), Boolean, "The Edge popup must own keyboard focus");
+    // Search can already have focus when the picker opens. Keep its original announcement.
+    const current = await this.evaluate(target => document.hasFocus() &&
+      document.activeElement?.matches(target + ":focus-visible"), selector);
+    if (selector !== "#search-logins" || !current) await this.tabTo(selector, { paced: true });
+    await this.waitForSpeechControl(selector, name, true);
+    assert.ok(await this.evaluate(target => document.hasFocus() &&
+      document.activeElement?.matches(target + ":focus-visible"), selector),
+      "Expected visible keyboard focus on " + selector);
+  }
+
+  async tabTo(selector, { until, paced = false } = {}) {
     for (let attempt = 0; attempt < 16; attempt++) {
       if (until && await this.evaluate(target => document.querySelector(target)?.hidden === false, until)) return false;
       await this.press("Tab", 9);
+      if (paced) await delay(150);
       if (await this.evaluate(target => document.activeElement?.matches(target), selector)) return true;
     }
     assert.fail("Keyboard focus did not reach " + selector);
@@ -272,7 +299,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }, site.url()), Boolean, "Chrome did not activate the current fixture document");
     return exec("xdotool", ["key", "--clearmodifiers", "ctrl+shift+y"], options);
   }
-  async function openToolbar(edgeKey) {
+  // Use the disposable profile's registered shortcut for NVDA. Edge can
+  // dismiss a programmatically opened popup before keyboard focus settles.
+  const speechKey = diagnostic.speech ? (await getEdgeDesktop()).key : undefined;
+  async function openToolbar(edgeKey = speechKey) {
     const attempts = legacyChrome || installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (edgeKey) {
@@ -433,9 +463,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("NVDA announced " + marker + ".");
   }
 
-  async function activatePopup(popup, selector, marker) {
-    if (!diagnostic.speech) return popup.click(selector);
-    await hear(marker, () => popup.tabTo(selector));
+  async function focusApproval(popup) {
+    await hear("popup-origin-approval", () => popup.tabForSpeech("#approval", "Save prompts for this site"));
+  }
+
+  async function activateApproval(popup) {
+    if (!diagnostic.speech) return popup.click("#approval");
+    await focusApproval(popup);
     await popup.press("Enter", 13);
   }
 
@@ -463,7 +497,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
   async function verifyEdgeSpeech() {
     async function fill(popup) {
-      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
+      await hear("popup-confirm-fill", () => popup.tabForSpeech("#fill", "Autofill"));
       await hear("popup-filled", () => popup.press("Enter", 13)).catch(async error => {
         const open = (await popupTarget())?.targetId === popup.targetId;
         const state = open ? await popup.state().catch(() => null) : null;
@@ -479,7 +513,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
 
     const approval = await openToolbar();
-    await activatePopup(approval, "#approval", "popup-origin-approval");
+    await activateApproval(approval);
     await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
       "Keyboard approval did not select the exact origin");
     await closePopup(approval);
@@ -498,8 +532,6 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       assert.equal(command?.shortcut, "Alt+Shift+Y", "The temporary Edge profile must register the toolbar shortcut");
       await site.bringToFront();
       assert.equal(await popupTarget(), null, "The toolbar must start closed");
-      // Use the same native popup path as the permission speech check.
-      // The independent fallback scenario verifies the desktop shortcut.
       toolbar = await openToolbar();
       const available = await waitFor(() => toolbar.state(), state => state.choose || state.fill,
         "Toolbar picker action was unavailable");
@@ -507,7 +539,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         await toolbar.press("Enter", 13);
       }
       await waitFor(() => toolbar.state(), state => state.fill, "Toolbar did not open the picker");
-      await toolbar.tabTo("#search-logins");
+      await toolbar.tabForSpeech("#search-logins", "Search saved logins");
     });
     await fill(toolbar);
     diagnostic.log("Keyboard confirmation in the native toolbar popup filled revision 2 without submitting.");
@@ -539,7 +571,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   async function confirmCapture(popup, previousVersion) {
     if (diagnostic.speech) {
       const action = previousVersion === 0 ? "popup-confirm-save" : "popup-confirm-update";
-      await hear(action, () => popup.tabTo("#save"));
+      await hear(action, () => popup.tabForSpeech("#save", previousVersion === 0 ? "Save login" : "Update login"));
     } else if (diagnostic.keyboard) {
       await popup.tabTo("#save");
     }
@@ -652,7 +684,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
           value.vaultState === "Vault unlocked" && value.origin === loginOrigin && value.approvalAvailable,
           "The native toolbar must show the approval control for the fixture origin");
         assert.equal(state.approved, false);
-        if (diagnostic.speech) await hear("popup-origin-approval", () => popup.tabTo("#approval"));
+        if (diagnostic.speech) await focusApproval(popup);
         break;
       } catch (error) {
         if (attempt === 3 || !popupConnectionError(error)) throw error;
@@ -702,7 +734,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await assertUnfilled();
     const approved = await chooseFromToolbar();
     if (diagnostic.speech) {
-      await hear("popup-confirm-fill", () => approved.tabTo("#fill"));
+      await hear("popup-confirm-fill", () => approved.tabForSpeech("#fill", "Autofill"));
       await approved.press("Enter", 13);
     } else {
       await approved.click("#fill");
@@ -724,7 +756,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const retiring = await openToolbar();
     assert.equal((await retiring.state()).approved, true);
     const withdraw = async () => {
-      if (diagnostic.speech) return activatePopup(retiring, "#approval", "popup-origin-approval");
+      if (diagnostic.speech) return activateApproval(retiring);
       await retiring.tabTo("#approval");
       await retiring.press("Enter", 13);
     };
@@ -767,7 +799,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       const unapproved = await openToolbar();
       assert.equal(await unapproved.evaluate(() => document.querySelector("#confirmation").hidden), true);
       assert.equal(writes, 0, "An unapproved site must not attempt a write");
-      await activatePopup(unapproved, "#approval", "popup-origin-approval");
+      await activateApproval(unapproved);
       await waitFor(approvedOrigins, origins => origins.length === 1 && origins[0] === loginOrigin,
         "The native popup did not record exact-origin approval");
       await closePopup(unapproved);

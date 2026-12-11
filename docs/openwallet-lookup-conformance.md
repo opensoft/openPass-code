@@ -17,8 +17,11 @@ node tests/qualification/wallet-handoff-conformance.ts <schema-file> <sha256:sch
 The lookup runner replays responses through openPass's lookup validator. It
 checks that an unsupported capability receives no requests and that a vault
 with no provider reports lookup as unavailable. The handoff runner checks
-the release schema's reference fields and version, then replays reference
-parsing and bounded outcomes through openPass's handoff adapter.
+that the release schema declares and requires exactly four fields on an
+object. The provider and version must match the supported openWallet profile.
+The credential reference and origin must be strings. Optional identity fields
+and wildcard property names fail qualification. The runner then replays
+reference parsing and bounded outcomes through the openPass handoff adapter.
 
 Both runners verify artifact digests before parsing and use disposable
 responses. The openWallet provider acceptance verifies the actual account

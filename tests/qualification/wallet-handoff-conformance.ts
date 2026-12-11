@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { walletPreview } from "../../src/human-vault/wallet-passkeys.ts";
 import type { WalletPreview } from "../../src/human-vault/wallet-passkeys.ts";
 import { parseWalletReference, walletPreviewVersion } from "../../src/human-vault/web/wallet-reference.mjs";
-import { readPinnedWalletArtifact } from "./wallet-conformance-artifact.ts";
+import { readPinnedWalletArtifact, verifyWalletReferenceSchema } from "./wallet-conformance-artifact.ts";
 
 type ReferenceVector = { id: string; reference: unknown; consumerAccepts: boolean };
 type OutcomeVector = {
@@ -17,16 +17,7 @@ const [schemaPath, schemaDigest, fixturePath, fixtureDigest, ...extra] = process
 assert.ok(schemaPath && schemaDigest && fixturePath && fixtureDigest && extra.length === 0,
   "Usage: node tests/qualification/wallet-handoff-conformance.ts <schema-file> <sha256:schema> <fixture-file> <sha256:fixture>");
 
-const schema = readPinnedWalletArtifact(schemaPath, schemaDigest) as {
-  additionalProperties: boolean;
-  required: string[];
-  properties: { provider: { const: string }; version: { const: string } };
-};
-assert.equal(schema.additionalProperties, false, "Wallet reference schema must exclude additional fields");
-assert.deepEqual(new Set(schema.required), new Set(["provider", "version", "credentialRef", "origin"]),
-  "Unsupported wallet reference fields");
-assert.equal(schema.properties.provider.const, "openWallet", "Unsupported wallet provider");
-assert.equal(schema.properties.version.const, walletPreviewVersion, "Unsupported wallet reference version");
+verifyWalletReferenceSchema(readPinnedWalletArtifact(schemaPath, schemaDigest));
 
 const fixture = readPinnedWalletArtifact(fixturePath, fixtureDigest) as {
   fixtureVersion: number;
@@ -35,7 +26,7 @@ const fixture = readPinnedWalletArtifact(fixturePath, fixtureDigest) as {
   outcomeVectors: OutcomeVector[];
 };
 assert.equal(fixture.fixtureVersion, 1, "Unsupported wallet fixture format");
-assert.equal(fixture.referenceVersion, schema.properties.version.const, "Fixture version differs from the reference schema");
+assert.equal(fixture.referenceVersion, walletPreviewVersion, "Fixture version differs from the reference schema");
 assert.ok(fixture.referenceVectors.some(vector => vector.consumerAccepts)
   && fixture.referenceVectors.some(vector => !vector.consumerAccepts), "Expected allowed and denied reference vectors");
 assert.ok(fixture.outcomeVectors.some(vector => vector.disconnected)

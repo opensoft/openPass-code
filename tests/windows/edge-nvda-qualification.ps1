@@ -1,3 +1,9 @@
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('autofill', 'capture', 'permissions')]
+    [string]$Scenario
+)
+
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or !$env:RUNNER_TEMP) {
     throw 'Use a disposable Windows GitHub Actions desktop for this qualification.'
@@ -42,8 +48,21 @@ try {
         throw 'The NVDA marker probe failed to initialize.'
     }
     Write-Output 'Signed portable NVDA 2026.3.2 is running with the marker probe.'
-    node --test --test-name-pattern 'Edge NVDA' tests/browser/standalone-native-autofill.mjs
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $testName = switch ($Scenario) {
+        'autofill' { 'Edge NVDA announces keyboard approval and autofill' }
+        'capture' { 'Edge NVDA announces save and update confirmation and results' }
+        'permissions' { 'Edge NVDA announces the browser-owned permission choices' }
+    }
+    # A name filter matching zero tests can still return success from Node.
+    $pattern = '^' + [regex]::Escape($testName) + '$'
+    $report = @(node --test --test-reporter=tap --test-name-pattern $pattern tests/browser/standalone-native-autofill.mjs)
+    $result = $LASTEXITCODE
+    $report
+    if ($result) { exit $result }
+    if ($report -cnotcontains "ok 1 - $testName" -or $report -cnotcontains '# tests 1' -or
+        $report -cnotcontains '# pass 1') {
+        throw "The selected NVDA scenario did not run and pass exactly once: $Scenario"
+    }
 } finally {
     $process = Get-Process -Id $nvda.Id -ErrorAction SilentlyContinue
     if ($process.Path -eq $exe) { Stop-Process -Id $process.Id }

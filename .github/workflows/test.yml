@@ -184,11 +184,35 @@ jobs:
           OPENPASS_TEST_EDGE: "1"
         run: npm run test:chromium-native
 
+  # Closing a profile can leave the next Edge window without desktop focus.
+  # Start each speech scenario on a fresh Windows desktop and report every result.
+  edge-nvda:
+    name: openPass Edge NVDA (${{ matrix.scenario }})
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [autofill, capture, permissions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
       - name: Verify keyboard interaction and NVDA announcements in Microsoft Edge
-        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           OPENPASS_TEST_EDGE: "1"
-        run: ./tests/windows/edge-nvda-qualification.ps1
+          SCENARIO: ${{ matrix.scenario }}
+        run: ./tests/windows/edge-nvda-qualification.ps1 -Scenario $env:SCENARIO
 
   windows-desktop:
     name: openPass Windows desktop
