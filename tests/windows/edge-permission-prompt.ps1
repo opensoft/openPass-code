@@ -61,26 +61,42 @@ function Get-PermissionWindows {
 
 $allowed = @('Allow', 'Allow access', 'Allow extension')
 $denied = @('Cancel', "Don't allow", ('Don' + [char]0x2019 + 't allow'), 'Deny', 'Block')
+$seen = @{ Windows = 0; Buttons = 0; Allow = 0; Deny = 0; Extension = 0; Host = 0 }
 
 function Find-PermissionButton {
     $candidates = @()
     $windows = @(Get-PermissionWindows)
+    $seen.Windows = [Math]::Max($seen.Windows, $windows.Count)
+    $main = (Get-Process -Id $BrowserProcessId).MainWindowHandle
     foreach ($window in $windows) {
-        foreach ($button in $window.FindAll($scope::Descendants, $buttons)) {
+        $controls = $window.FindAll($scope::Descendants, $buttons)
+        $seen.Buttons = [Math]::Max($seen.Buttons, $controls.Count)
+        foreach ($button in $controls) {
             $buttonInfo = $button.Current
             if ($buttonInfo.IsOffscreen -or !$buttonInfo.IsEnabled) { continue }
+            if ($buttonInfo.Name -in $allowed) { $seen.Allow++ }
+            if ($buttonInfo.Name -in $denied) { $seen.Deny++ }
             if ($Decision -eq 'Allow' -and $buttonInfo.Name -notin $allowed) { continue }
             if ($Decision -eq 'Deny' -and $buttonInfo.Name -notin $denied) { continue }
 
             $parent = $walker.GetParent($button)
-            while ($null -ne $parent -and ![System.Windows.Automation.Automation]::Compare($parent, $window)) {
+            while ($null -ne $parent) {
+                $root = [System.Windows.Automation.Automation]::Compare($parent, $window)
+                # A detached dialog may own the prompt text and buttons directly.
+                # Never treat the whole browser frame or desktop as the prompt.
+                if ($parent.Current.ProcessId -ne $BrowserProcessId) { break }
+                if ($root -and ([IntPtr]$window.Current.NativeWindowHandle -eq $main -or
+                    $window.Current.NativeWindowHandle -eq 0)) { break }
                 $names = @($parent.Current.Name)
                 foreach ($child in $parent.FindAll($scope::Descendants, $all)) {
                     $names += $child.Current.Name
                 }
                 $description = $names -join ' '
-                if (($description -match '\bopenPass vault fill\b') -and
-                    ($description -match '(?<!\d)127\.0\.0\.2(?!\d)') -and
+                $extension = $description -match '\bopenPass vault fill\b'
+                $hostMatch = $description -match '(?<!\d)127\.0\.0\.2(?!\d)'
+                if ($extension) { $seen.Extension++ }
+                if ($hostMatch) { $seen.Host++ }
+                if ($extension -and $hostMatch -and
                     (@($names | Where-Object { $_ -in $allowed }).Count -gt 0) -and
                     (@($names | Where-Object { $_ -in $denied }).Count -gt 0)) {
                     $duplicate = @($candidates | Where-Object {
@@ -89,6 +105,7 @@ function Find-PermissionButton {
                     if (!$duplicate.Count) { $candidates += $button }
                     break
                 }
+                if ($root) { break }
                 $parent = $walker.GetParent($parent)
             }
         }
@@ -126,4 +143,5 @@ do {
     Start-Sleep -Milliseconds 150
 } while ([DateTime]::UtcNow -lt $deadline)
 
+Write-Output ('Edge prompt observations ' + ($seen | ConvertTo-Json -Compress))
 throw 'The expected browser-level permission prompt for openPass vault fill and 127.0.0.2 was not found.'
