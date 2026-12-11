@@ -58,6 +58,7 @@ From the independent Key Vault audit query, project the `SecretGet` records in t
   "readerClientId": "8483b268-9435-4ce4-b54a-af18adb0834f",
   "windowStart": "2026-12-08T18:00:00.000Z",
   "windowEnd": "2026-12-08T18:00:05.000Z",
+  "operatingWindow": { "start": "2026-12-08T18:00:00.000Z", "end": "2026-12-08T18:05:00.000Z" },
   "secretGets": [{
     "at": "2026-12-08T18:00:02.000Z",
     "callerClientId": "8483b268-9435-4ce4-b54a-af18adb0834f",
@@ -71,7 +72,14 @@ From the independent Key Vault audit query, project the `SecretGet` records in t
 node scripts/reconcile-phase3-audit.ts /absolute/protected/broker.sqlite /absolute/protected/custody-projection.json
 ```
 
-The checker emits only a status and, on refusal, a reason. Exit code 0 means one matching broker admission, successful terminal outcome, and successful exact-version read matched. The provider event must fall between the broker admission and terminal times. Exit code 2 means a required record is missing, including when audit delivery is incomplete. Exit code 1 means conflicting or invalid evidence. Run the checker against the withheld projection at the agreed alert deadline and retain the exit code 2 result. After delivery recovers, repeat the same query and retain the matching result and independently verified source-to-sink checkpoint. A matching result is evidence for one request. Continue to use the separate target qualification and operator approvals before opening admissions.
+The checker emits only a status and, on refusal, a reason. Exit code 0 means one matching broker admission, successful terminal outcome, and successful exact-version read matched. The provider event must fall between the broker admission and terminal times. Exit code 2 means a required record is missing, including when audit delivery is incomplete. Exit code 1 means conflicting or invalid evidence. Run the checker against the withheld projection at the agreed alert deadline and retain the exit code 2 result. After delivery recovers, repeat the same query and retain the matching result and independently verified source-to-sink checkpoint. For live closeout, include `operatingWindow` from the independently approved start and end times. Capture the
+whole dedicated broker database after admissions close and in-flight uses reconcile. The checker confirms that
+the named request is the only admission in that window, including admissions with failed or unresolved outcomes.
+The closeout requires `status: reconciled` and `singleAdmission: true` in the result.
+A refused retry remains in the audit and does not count as an admission. The narrower `windowStart` and
+`windowEnd` continue to bound the provider evidence for the named operation. For focused rehearsals that omit
+`operatingWindow`, a matching result covers the named request.
+Continue to use the separate target qualification and operator approvals before opening admissions.
 
 ## Back up, restore, and replay
 

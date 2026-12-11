@@ -42,8 +42,18 @@ function custodyRead(value: unknown) {
 
 function evidence(value: unknown) {
   const input = record(value);
+  const hasOperatingWindow = Object.hasOwn(input, "operatingWindow");
   exact(input, ["tenantId", "requestId", "itemId", "grantId", "holderRef", "vaultOrigin",
-    "readerClientId", "windowStart", "windowEnd", "secretGets"]);
+    "readerClientId", "windowStart", "windowEnd", "secretGets",
+    ...(hasOperatingWindow ? ["operatingWindow"] : [])]);
+  let operatingWindow;
+  if (hasOperatingWindow) {
+    const window = record(input.operatingWindow);
+    exact(window, ["start", "end"]);
+    const start = timestamp(window.start), end = timestamp(window.end);
+    if (start >= end) throw new TypeError("Invalid operating window");
+    operatingWindow = { start, end };
+  }
   const start = timestamp(input.windowStart);
   const end = timestamp(input.windowEnd);
   if (start >= end || !Array.isArray(input.secretGets)) throw new TypeError("Invalid evidence interval");
@@ -53,6 +63,7 @@ function evidence(value: unknown) {
     holder: checked(input.holderRef, ID_PATTERN), vault: checked(input.vaultOrigin, vaultOrigin),
     reader: checked(input.readerClientId, clientId).toLowerCase(), start, end,
     reads: input.secretGets.map(custodyRead),
+    operatingWindow,
   };
 }
 
@@ -83,8 +94,8 @@ export function reconcilePilotAudit(database: string, input: unknown) {
     if (use.state === "admitted") return missing("terminal-missing");
     if (use.state !== "succeeded") return conflict("unexpected-terminal-outcome");
     const events = db.prepare(
-      "SELECT item_id,grant_id,actor,version_id,outcome,occurred_at FROM audit"
-      + " WHERE tenant=? AND request_id=? AND action='use' ORDER BY seq LIMIT 3",
+      "SELECT seq,item_id,grant_id,actor,version_id,outcome,occurred_at FROM audit"
+      + " WHERE tenant=? AND request_id=? AND action='use' AND outcome<>'denied' ORDER BY seq LIMIT 3",
     ).all(expected.tenant, expected.request);
     const [admission, terminal] = events;
     if (events.length !== 2 || admission?.outcome !== "admitted" || terminal?.outcome !== "succeeded"
@@ -98,6 +109,19 @@ export function reconcilePilotAudit(database: string, input: unknown) {
       return conflict("broker-audit-window");
     }
 
+    const { operatingWindow } = expected;
+    if (operatingWindow) {
+      if (admittedAt < operatingWindow.start || admittedAt > operatingWindow.end) {
+        return conflict("admission-outside-operating-window");
+      }
+      const admissions = db.prepare(
+        "SELECT seq FROM audit WHERE action='use' AND outcome='admitted' AND occurred_at BETWEEN ? AND ? LIMIT 2",
+      ).all(new Date(operatingWindow.start).toISOString(), new Date(operatingWindow.end).toISOString());
+      if (admissions.length !== 1 || admissions[0]?.seq !== admission.seq) {
+        return conflict("unexpected-operating-window-admissions");
+      }
+    }
+
     const objectPath = "/secrets/" + checked(use.name, secretName).toLowerCase();
     const versionPath = objectPath + "/" + checked(use.backend_version, versionId).toLowerCase();
     const relevant = expected.reads.filter(read => read.origin === expected.vault
@@ -109,7 +133,7 @@ export function reconcilePilotAudit(database: string, input: unknown) {
         || !read.succeeded || read.at < admittedAt || read.at > terminalAt) {
       return conflict("custody-read-mismatch");
     }
-    return { status: "reconciled" } as const;
+    return { status: "reconciled", ...(operatingWindow && { singleAdmission: true }) } as const;
   } finally {
     db.close();
   }
