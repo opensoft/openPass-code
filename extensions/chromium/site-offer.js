@@ -4,6 +4,8 @@
   let hint;
   let hide;
   let nextSignal = 0;
+  let signalTimer;
+  let signalGeneration = 0;
   let unlocked = false;
   let field;
   let port;
@@ -122,6 +124,24 @@
     hide = setTimeout(removeHint, 9000);
   }
 
+  function clearSignalTimer() {
+    clearTimeout(signalTimer);
+    signalTimer = undefined;
+  }
+
+  function signalEdit() {
+    clearSignalTimer();
+    if (!pageActive) return;
+    nextSignal = Date.now() + 1000;
+    const generation = signalGeneration;
+    void chrome.runtime.sendMessage({ type: "login-edited" }).then(result => {
+      if (result === true && pageActive && generation === signalGeneration) {
+        clearSignalTimer();
+        showHint();
+      }
+    }, () => {});
+  }
+
   document.addEventListener("input", event => {
     if (!event.isTrusted || !(event.target instanceof HTMLInputElement)) return;
     const field = event.target;
@@ -132,15 +152,17 @@
       ? previous : { field, form: field.form, id: crypto.randomUUID() };
     edit.editedAt = Date.now();
     globalThis.openPassEditedLogin = edit;
-    if (Date.now() < nextSignal) return;
-    nextSignal = Date.now() + 1000;
-    void chrome.runtime.sendMessage({ type: "login-edited" }).then(result => {
-      if (result === true) showHint();
-    }, () => {});
+    const delay = nextSignal - Date.now();
+    if (delay <= 0) signalEdit();
+    else if (signalTimer === undefined) signalTimer = setTimeout(signalEdit, delay);
   }, { capture: true });
 
   chrome.runtime.onMessage.addListener(message => {
-    if (message?.type === "hide-login-offer") removeHint();
+    if (message?.type === "hide-login-offer") {
+      signalGeneration++;
+      clearSignalTimer();
+      removeHint();
+    }
     if (pageActive && message?.type === "login-picker-state") {
       unlocked = message.unlocked === true;
       showPicker();
@@ -148,6 +170,8 @@
   });
   window.addEventListener("pagehide", () => {
     pageActive = false;
+    signalGeneration++;
+    clearSignalTimer();
     changes.disconnect();
     clearTimeout(reconnect);
     clearTimeout(mutationRefresh);

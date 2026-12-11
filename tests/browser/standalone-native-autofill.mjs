@@ -98,13 +98,14 @@ class NativePopup {
     });
   }
 
-  async click(selector) {
+  async click(selector, { optional = false } = {}) {
     const point = await this.evaluate(target => {
       const element = document.querySelector(target);
       if (!element?.getClientRects().length || element.disabled) return null;
       const box = element.getBoundingClientRect();
       return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
     }, selector);
+    if (optional && !point) return;
     assert.ok(point, "Expected a visible, enabled action: " + selector);
     const click = { ...point, button: "left", clickCount: 1 };
     await this.send("Input.dispatchMouseEvent", { ...click, type: "mousePressed" });
@@ -179,7 +180,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const target = await waitFor(popupTarget, Boolean, "Chrome did not create a native popup target");
     assert.equal(context.pages().some(page => page.url() === popupUrl), false, "The popup is not a browser tab");
     const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: target.targetId, flatten: false });
-    return new NativePopup(devtools, target.targetId, sessionId);
+    const popup = new NativePopup(devtools, target.targetId, sessionId);
+    await waitFor(() => popup.evaluate(() => ({ viewport: innerWidth, content: document.documentElement?.scrollWidth })),
+      ({ viewport, content }) => viewport === 480 && content === viewport,
+      "The native popup must be 480 CSS pixels wide without horizontal overflow");
+    return popup;
   }
   async function invokeToolbar() {
     if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
@@ -235,7 +240,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     // A navigation can finish before the extension registers the new document.
     await inline.waitFor();
     const popup = await openToolbar();
-    await waitFor(() => popup.state(), state => state.choose, "Toolbar fallback action not available").catch(async error => {
+    const available = await waitFor(() => popup.state(), state => state.choose || state.fill,
+      "Toolbar fallback action not available").catch(async error => {
       const chromeContext = await worker.evaluate(async ({ expected, approvedOrigin, permission }) => {
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         const { loginPromptOrigins } = await chrome.storage.local.get("loginPromptOrigins");
@@ -252,7 +258,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       diagnostic.log(JSON.stringify({ popup: await popup.state(), chromeContext }));
       throw error;
     });
-    await popup.click("#choose");
+    // The picker may open on its own while the toolbar finishes loading.
+    if (!available.fill) await popup.click("#choose", { optional: true });
     await waitFor(() => popup.state(), state => state.fill, "Toolbar did not open an eligible picker");
     return popup;
   }
@@ -337,7 +344,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
     await closePopup(popup);
     diagnostic.log(legacyChrome ? "After a simulated popup rejection on Chrome 120, the native toolbar shortcut opened the picker." :
-      "Simulated browser rejection left the native toolbar Choose action usable.");
+      "Simulated browser rejection left the native toolbar picker usable.");
 
     await site.reload();
     popup = await chooseFromToolbar();
@@ -350,10 +357,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(popup);
     }
     await assertUnfilled();
-    await inline.waitFor();
-    popup = await openToolbar();
-    const replacement = await waitFor(() => popup.state(), state => state.choose, "New document did not offer fresh review");
-    assert.equal(replacement.picker, false);
+    popup = await chooseFromToolbar();
+    await assertUnfilled();
     await closePopup(popup);
     diagnostic.log("Same-origin navigation invalidated the selected login and left the new form blank.");
 

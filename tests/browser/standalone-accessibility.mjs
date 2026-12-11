@@ -258,7 +258,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     popup = await context.newPage();
     await popup.goto(popupUrl);
     await popup.locator("#state-label").getByText("Vault unlocked").waitFor();
-    await popup.getByText(loginOrigin, { exact: true }).waitFor();
+    await popup.locator("#origin").getByText(loginOrigin, { exact: true }).waitFor();
   }
 
   const account = "popup-fixture@example.test";
@@ -269,9 +269,16 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await page.locator("#secret").pressSequentially(value);
   };
   const button = name => popup.getByRole("button", { name, exact: true });
-  const review = () => button("Save or update login").click();
+  const confirmation = () => popup.locator("#confirmation");
   const status = value => popup.getByText(value, { exact: true }).waitFor();
+  let writes = 0;
+  const countItemWrite = request => {
+    const url = new URL(request.url());
+    if (url.origin === origin && /^\/v1\/vault\/[^/]+\/items(?:\/|$)/.test(url.pathname) &&
+        !["GET", "HEAD"].includes(request.method())) writes++;
+  };
 
+  context.on("request", countItemWrite);
   try {
     await unlock(vault);
     await openPopup();
@@ -279,7 +286,8 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "ON");
     await site.locator("#account").fill(account);
     await editPassword(site, secret);
-    assert.equal(await button("Save or update login").isVisible(), false);
+    assert.equal(await confirmation().isVisible(), false);
+    assert.equal(writes, 0);
 
     await activate(popup, popup.getByRole("switch", { name: "Save prompts for this site", checked: false }));
     await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).waitFor();
@@ -288,12 +296,16 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await openPopup();
     await popup.getByRole("switch", { name: "Save prompts for this site", checked: true }).waitFor();
     await editPassword(site, secret);
-    await button("Save or update login").waitFor();
-    await review();
+    await button("Save login").waitFor();
     await status("Account: " + account);
     assert.ok(!(await popup.locator("body").innerText()).includes(secret));
+    assert.equal(writes, 0, "Opening the save confirmation must not write an item");
+    await popup.close();
+    assert.equal(writes, 0, "Closing the confirmation must not write an item");
+    await openPopup();
     await button("Save login").click();
     await status("Login saved.");
+    assert.equal(writes, 1, "One Save confirmation must perform one write");
     await vault.getByRole("button", { name: "127.0.0.2", exact: true }).waitFor();
 
     await popup.close();
@@ -301,9 +313,11 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await site.reload();
     await site.locator("#account").fill(account);
     await editPassword(site, nextSecret);
-    await review();
+    await button("Update login").waitFor();
+    assert.equal(writes, 1, "Opening the update confirmation must not write another revision");
     await button("Update login").click();
     await status("Login updated.");
+    assert.equal(writes, 2, "One Update confirmation must write one revision");
     await vault.getByRole("button", { name: "Version history" }).click();
     await vault.getByText("Version 2 · current", { exact: true }).waitFor();
     assert.equal(await vault.getByRole("button", { name: "127.0.0.2", exact: true }).count(), 1);
@@ -316,14 +330,28 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await site.mouse.click(icon.x + icon.width / 2, icon.y + icon.height / 2);
     await popup.getByRole("heading", { name: "Fill a saved login" }).waitFor();
     assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), 1);
-    assert.deepEqual((await popup.locator("#fill-item option:not([disabled])").allTextContents()).sort(),
-      ["127.0.0.2 · " + account, "Keyboard fixture login · keyboard@example.test"]);
-    await popup.getByLabel("Saved login", { exact: true }).selectOption({ label: "127.0.0.2 · " + account });
-    await button("Fill selected login").click();
+    assert.deepEqual((await popup.locator("#fill-items .result-name").allTextContents()).sort(),
+      ["127.0.0.2", "Keyboard fixture login"]);
+    const search = popup.getByRole("searchbox");
+    await search.fill("Keyboard fixture login");
+    assert.deepEqual(await popup.locator("#fill-items .result-name").allTextContents(), ["Keyboard fixture login"]);
+    await tabTo(popup, popup.getByRole("radio", { name: /Keyboard fixture login/ }));
+    await popup.keyboard.press("Space");
+    await popup.locator("#detail-title").getByText("Keyboard fixture login", { exact: true }).waitFor();
+    await search.fill("no matching test login");
+    await status("No matching logins.");
+    assert.equal(await button("Autofill").isVisible(), false);
+    await search.fill(account);
+    assert.deepEqual(await popup.locator("#fill-items .result-account").allTextContents(), [account]);
+    await popup.locator("label.result").filter({ hasText: account }).click();
+    await popup.locator("#detail-username").getByText(account, { exact: true }).waitFor();
+    await popup.locator("#fill-origin").getByText(loginOrigin, { exact: true }).waitFor();
+    await button("Autofill").click();
     await status("Login filled.");
     assert.equal(await site.locator("#account").inputValue(), account);
     assert.ok(await site.locator("#secret").inputValue() === nextSecret);
-    assert.equal(await button("Save or update login").isVisible(), false, "an extension fill must not offer to recapture");
+    assert.equal(await confirmation().isVisible(), false, "an extension fill must not offer to recapture");
+    assert.equal(writes, 2, "Autofill must not write a vault item");
 
     await site.evaluate(() => {
       window.detachedLoginFixture = document.querySelector("form");
@@ -358,16 +386,20 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     }
     await useSite(site);
     await openPopup();
-    await button("Choose a saved login").waitFor();
+    await popup.getByRole("heading", { name: "Fill a saved login" }).or(button("Choose a saved login")).waitFor();
     await inline.waitFor();
+    await site.locator("#account").fill("lock-fixture@example.test");
+    await editPassword(site, secret);
+    await status("Account: lock-fixture@example.test");
     await button("Lock").click();
     await inline.waitFor({ state: "hidden" });
+    await confirmation().waitFor({ state: "hidden" });
+    assert.equal(writes, 2, "Locking a pending capture must not write an item");
     await unlock(vault);
 
     await site.reload();
     await site.locator("#account").fill("replacement-fixture@example.test");
     await editPassword(site, secret);
-    await review();
     await status("Account: replacement-fixture@example.test");
     await site.evaluate(() => {
       const previous = document.querySelector("#secret");
@@ -375,6 +407,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     });
     await button("Save login").click();
     await status("The form or vault changed. Return to the populated login page and start again.");
+    assert.equal(writes, 2, "Replacing the form must invalidate the write");
     const stored = await worker.evaluate(async () =>
       JSON.stringify([await chrome.storage.local.get(null), await chrome.storage.session.get(null)]));
     assert.ok(!stored.includes(secret) && !stored.includes(nextSecret) && !stored.includes(account));
@@ -386,7 +419,7 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
       await editPassword(sibling, secret);
       await popup.getByText(otherOrigin, { exact: true }).waitFor();
       await popup.getByRole("switch", { name: "Save prompts for this site", checked: false }).waitFor();
-      assert.equal(await button("Save or update login").isVisible(), false);
+      assert.equal(await confirmation().isVisible(), false);
     } finally {
       await sibling.close();
       await useSite(site);
@@ -416,8 +449,9 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await button("Lock").click();
     await status("Vault locked");
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
-    assert.equal(await button("Save or update login").isVisible(), false);
+    assert.equal(await confirmation().isVisible(), false);
   } finally {
+    context.off("request", countItemWrite);
     await popup?.close();
     await site.close();
   }
