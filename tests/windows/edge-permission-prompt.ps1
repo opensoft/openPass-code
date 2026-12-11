@@ -23,16 +23,40 @@ if ((Get-Process -Id $BrowserProcessId).ProcessName -ne 'msedge') {
 $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
 $all = [System.Windows.Automation.Condition]::TrueCondition
-$process = [System.Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty, $BrowserProcessId)
 $buttons = [System.Windows.Automation.PropertyCondition]::new(
     $element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class EdgePermissionWindow {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+}
+"@
+
+function Get-PermissionWindows {
+    $main = (Get-Process -Id $BrowserProcessId).MainWindowHandle
+    $foreground = [EdgePermissionWindow]::GetForegroundWindow()
+    [uint32]$owner = 0
+    [void][EdgePermissionWindow]::GetWindowThreadProcessId($foreground, [ref]$owner)
+    $handles = @($main)
+    if ($owner -eq $BrowserProcessId -and $foreground -ne $main) { $handles += $foreground }
+    foreach ($handle in $handles) {
+        if ($handle -eq [IntPtr]::Zero) { continue }
+        [uint32]$windowProcess = 0
+        [void][EdgePermissionWindow]::GetWindowThreadProcessId($handle, [ref]$windowProcess)
+        if ($windowProcess -eq $BrowserProcessId) { $element::FromHandle($handle) }
+    }
+}
+
 $allowed = @('Allow', 'Allow access', 'Allow extension')
 $denied = @('Cancel', "Don't allow", ('Don' + [char]0x2019 + 't allow'), 'Deny', 'Block')
 
 function Find-PermissionButton {
     $candidates = @()
-    foreach ($window in $element::RootElement.FindAll($scope::Children, $process)) {
+    $windows = @(Get-PermissionWindows)
+    foreach ($window in $windows) {
         foreach ($button in $window.FindAll($scope::Descendants, $buttons)) {
             $buttonInfo = $button.Current
             if ($buttonInfo.IsOffscreen -or !$buttonInfo.IsEnabled) { continue }
@@ -50,7 +74,10 @@ function Find-PermissionButton {
                     ($description -match '(?<!\d)127\.0\.0\.2(?!\d)') -and
                     (@($names | Where-Object { $_ -in $allowed }).Count -gt 0) -and
                     (@($names | Where-Object { $_ -in $denied }).Count -gt 0)) {
-                    $candidates += $button
+                    $duplicate = @($candidates | Where-Object {
+                        [System.Windows.Automation.Automation]::Compare($_, $button)
+                    })
+                    if (!$duplicate.Count) { $candidates += $button }
                     break
                 }
                 $parent = $walker.GetParent($parent)
