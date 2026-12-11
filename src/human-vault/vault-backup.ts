@@ -4,6 +4,8 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { rekeyIncidentVault } from "./incident-rekey.ts";
+import type { IncidentRestore } from "./incident-rekey.ts";
 import { walletPasskeyTables } from "./wallet-passkeys.ts";
 import { partnerTables } from "./partner-integrations.ts";
 import { browserHandoffTables } from "./browser-handoff.ts";
@@ -184,7 +186,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
   }
 }
 
-export function restoreVaultBackup(source: string, target: string, recipient: KeyObject, digest: string) {
+export function restoreVaultBackup(source: string, target: string, recipient: KeyObject, digest: string, incident?: IncidentRestore) {
   requireRecoveryKey(recipient, "private");
   requireBackupDigest(digest);
   return stage(target, async (snapshot, _artifact, destination) => {
@@ -192,18 +194,24 @@ export function restoreVaultBackup(source: string, target: string, recipient: Ke
     await unsealBackup(source, snapshot, recipient, digest);
     const db = new DatabaseSync(snapshot);
     let retired;
+    let rekey;
     const now = Date.now();
     try {
       db.exec("PRAGMA trusted_schema = OFF");
       checkStandalone(db);
       checkIntegrity(db);
       retired = retireSnapshotAccess(db, digest, now);
+      if (incident) {
+        rekey = await rekeyIncidentVault(db, incident, now);
+        // The staged file can still contain ciphertext from deleted or replaced rows.
+        db.exec("VACUUM");
+      }
       checkIntegrity(db);
     } finally {
       db.close();
     }
     await publish(snapshot, destination);
-    return { sha256: digest, restoredAt: new Date(now).toISOString(), hold: "pending", retired };
+    return { sha256: digest, restoredAt: new Date(now).toISOString(), hold: "pending", retired, ...(rekey && { rekey }) };
   });
 }
 

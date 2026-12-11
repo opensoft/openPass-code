@@ -330,6 +330,37 @@ export async function openItemSecret(key, vault, item, { version, envelope }, ty
   return secret;
 }
 
+async function reencrypt(key, replacement, { iv, data }, bind) {
+  const raw = new Uint8Array(await crypto.subtle.decrypt(cipher(bytes(iv), bind), key, bytes(data)));
+  const nextIv = crypto.getRandomValues(new Uint8Array(12));
+  try {
+    const ciphertext = await crypto.subtle.encrypt(cipher(nextIv, bind), replacement, raw);
+    return { iv: encoded(nextIv), data: encoded(ciphertext) };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export async function rekeyItem(key, replacement, vault, item, version, envelope) {
+  const { type } = await openItemSummary(key, vault, item, { version, envelope });
+  return {
+    summary: await reencrypt(key, replacement, envelope.summary, associatedData(vault, item, version, "login-summary")),
+    secret: await reencrypt(key, replacement, envelope.secret, associatedData(vault, item, version, type + "-secret")),
+  };
+}
+
+export function rekeyAttachment(key, replacement, vault, item, version, sealed) {
+  return reencrypt(key, replacement, sealed, associatedData(vault, item, version, "item-attachment"));
+}
+
+export function rekeyCollections(key, replacement, vault, version, sealed) {
+  return reencrypt(key, replacement, sealed, associatedData(vault, version, "collections"));
+}
+
+export function rekeyMigrationReceipt(key, replacement, vault, item, sealed) {
+  return reencrypt(key, replacement, sealed, associatedData(vault, item, "migration-receipt"));
+}
+
 
 function checkSharedLogin(record) {
   if (typeof record?.title !== "string" || !record.title.trim() || record.title.length > 120) {
