@@ -164,7 +164,7 @@ function lock() {
   byId("credential-health").open = false;
   clearEditor();
   byId("unlock-form").reset();
-  clearUnlockError();
+  clearUnlockFeedback();
   byId("passphrase-help").open = false;
   byId("vault-key-settings").open = false;
   byId("rotation-form").reset();
@@ -225,19 +225,33 @@ function configureUnlock() {
 
 
 const unlockFields = ["passphrase", "confirmation", "kit-passphrase", "recovery-code"];
+let unlockFeedbackField;
 
-function clearUnlockError() {
+function clearUnlockFeedback() {
   for (const id of unlockFields) byId(id).removeAttribute("aria-invalid");
+  if (!unlockFeedbackField) return;
+  const { field, description } = unlockFeedbackField;
+  if (description === null) field.removeAttribute("aria-describedby");
+  else field.setAttribute("aria-describedby", description);
+  unlockFeedbackField = undefined;
+}
+
+function focusUnlockFeedback(field) {
+  const description = field.getAttribute("aria-describedby");
+  unlockFeedbackField = { field, description };
+  field.setAttribute("aria-describedby", description ? description + " status" : "status");
+  field.focus();
 }
 
 function showUnlockError(id, message) {
+  clearUnlockFeedback();
   const field = byId(id);
   field.setAttribute("aria-invalid", "true");
-  field.focus();
   status(message);
+  focusUnlockFeedback(field);
 }
 
-for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockError);
+for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockFeedback);
 
 function closeForTravel() {
   if (travelClosed && !vault && !key) return;
@@ -943,7 +957,7 @@ byId("unlock-form").onsubmit = run(async active => {
   const passphrase = byId("passphrase").value;
   const confirmation = byId("confirmation").value;
   byId("unlock-form").reset();
-  clearUnlockError();
+  clearUnlockFeedback();
   vault = await api("/v1/vault");
   if (!active()) return;
   configureUnlock();
@@ -1263,7 +1277,8 @@ async function publishVaultRecovery(active, replacement) {
   if (active()) {
     vault = updated;
     configureUnlock();
-    lockWithMessage("Vault recovered. Unlock with your new passphrase.");
+    lockWithMessage("Vault recovered. Unlock with your new passphrase.", false);
+    focusUnlockFeedback(byId("passphrase"));
   }
 }
 

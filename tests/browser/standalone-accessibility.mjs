@@ -1140,10 +1140,35 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
     } finally {
       await recovery.continue();
     }
-    await fresh.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+    const recoveryMessage = "Vault recovered. Unlock with your new passphrase.";
+    await fresh.getByText(recoveryMessage, { exact: true }).waitFor();
+    const field = fresh.locator("#passphrase");
+    await assertFocus(field);
+    const passphraseDescription = async () => {
+      const devtools = await fresh.context().newCDPSession(fresh);
+      try {
+        const { root } = await devtools.send("DOM.getDocument");
+        const { nodeId } = await devtools.send("DOM.querySelector", { nodeId: root.nodeId, selector: "#passphrase" });
+        const { nodes } = await devtools.send("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
+        return nodes[0]?.description?.value;
+      } finally {
+        await devtools.detach();
+      }
+    };
+    const help = "Enter the vault passphrase you set when you created this vault.";
+    assert.equal(await passphraseDescription(), help + " " + recoveryMessage);
     assert.equal(await owner.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 401);
-    await expectOldPassphraseRefused(fresh);
-    await unlock(fresh, false, next);
+    await enterText(fresh, field, passphrase);
+    assert.equal(await passphraseDescription(), help);
+    await activate(fresh, fresh.locator("#unlock"));
+    await fresh.locator('#passphrase[aria-invalid="true"]').waitFor();
+    await assertFocus(field);
+    assert.equal(await passphraseDescription(), help + " Could not unlock the vault. Check your vault passphrase and try again.");
+    await enterText(fresh, field, next);
+    assert.equal(await passphraseDescription(), help);
+    assert.equal(await field.getAttribute("aria-invalid"), null);
+    await activate(fresh, fresh.locator("#unlock"));
+    await fresh.locator("#unlocked").waitFor();
     await activate(fresh, fresh.getByRole("button", { name: title, exact: true }));
     await activate(fresh, fresh.getByRole("button", { name: "Show password", exact: true }));
     const protectedFields = fresh.locator("#protected-fields");
