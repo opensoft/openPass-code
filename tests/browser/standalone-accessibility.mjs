@@ -3149,9 +3149,11 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     const selectedItem = await createStandaloneLogin("Lookup fixture", site + "/login");
     assert.notEqual(selectedItem, otherItem);
     const indicator = page.locator("#wallet-passkey-indicator");
+    const announcement = page.locator("#wallet-passkey-announcement");
     const section = page.locator("#wallet-passkey");
     async function assertWalletAnnouncement(text) {
       await indicator.getByText(text, { exact: true }).waitFor();
+      assert.equal(await announcement.textContent(), text);
       const accessibility = await accessibilityTree(page);
       const spokenText = accessibility.find(node => node.role?.value === "StaticText" && node.name?.value === text &&
         accessibility.some(region => region.nodeId === node.parentId && region.role?.value === "status" &&
@@ -3179,6 +3181,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await section.getByRole("button", { name: "Continue in openWallet" }).isVisible(), false);
     assert.deepEqual(calls, ["lookup", "confirm", "lookup"]);
+    await assertFocus(section.getByRole("button", { name: "Refresh passkey link" }));
 
     for (const [status, text] of [
       ["no-match", "No matching passkey in openWallet"],
@@ -3210,6 +3213,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     releaseHeld();
     await page.locator("#locked").waitFor();
     assert.equal(await indicator.isVisible(), false);
+    assert.equal(await announcement.textContent(), "");
     await unlock(page);
     await page.getByRole("button", { name: "Lookup fixture", exact: true }).click();
     await indicator.getByText("Passkey in openWallet").waitFor();
