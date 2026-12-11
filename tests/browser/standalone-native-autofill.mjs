@@ -638,7 +638,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function answerEdgePermission(decision) {
-    const { processId, key } = await getEdgeDesktop();
+    const { processId } = await getEdgeDesktop();
     const command = await worker.evaluate(async () =>
       (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action"));
     assert.equal(command?.shortcut, "Alt+Shift+Y", "The temporary Edge profile must register the toolbar shortcut");
@@ -649,16 +649,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await waitFor(() => site.evaluate(() => document.hasFocus() &&
         document.activeElement?.matches("#account")), Boolean, "The fixture login field must have desktop focus");
       assert.equal(await popupTarget(), null, "The toolbar must start closed");
-      await key("OpenToolbar");
       try {
-        popup = await attachPopup();
+        popup = await openToolbar();
         const state = await waitFor(() => popup.state(), value =>
           value.vaultState === "Vault unlocked" && value.origin === loginOrigin && value.approvalAvailable,
           "The native toolbar must show the approval control for the fixture origin");
         assert.equal(state.approved, false);
-        const focusApproval = () => desktopTabTo(popup, key, "#approval");
-        if (diagnostic.speech) await hear("popup-origin-approval", focusApproval);
-        else await focusApproval();
+        if (diagnostic.speech) await hear("popup-origin-approval", () => popup.tabTo("#approval"));
         break;
       } catch (error) {
         if (attempt === 3 || !popupConnectionError(error)) throw error;
@@ -678,10 +675,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     const [dialog, gesture] = await Promise.allSettled([
       exec("powershell.exe", args, { timeout: 25_000, windowsHide: true }),
-      key("Enter"),
+      diagnostic.speech ? popup.press("Enter", 13) : popup.click("#approval"),
     ]);
-    if (gesture.status === "rejected") throw gesture.reason;
     if (dialog.status === "rejected") throw dialog.reason;
+    // The native permission window can detach the popup before its gesture returns.
+    if (gesture.status === "rejected" &&
+        (!gesture.reason.message.includes("No session with given id") ||
+          (await popupTarget())?.targetId === popup.targetId)) throw gesture.reason;
     diagnostic.log(dialog.value.stdout.trim());
     await closePopup(popup);
   }
