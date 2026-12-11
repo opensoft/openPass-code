@@ -21,6 +21,7 @@ button:hover { background: #e7f0eb; }
 header :focus-visible { outline-color: #fff; }
 .skip-link { position: absolute; inset: .75rem auto auto .75rem; z-index: 1; padding: .7rem; background: #fff; color: #183e3a; }
 .skip-link:not(:focus) { clip-path: inset(50%); }
+#search-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 button, .primary, input, select, summary { min-height: 44px; }
 
 summary { padding-block: .65rem; cursor: pointer; }
