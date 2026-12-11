@@ -425,9 +425,28 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 
   async function verifyEdgeSpeech() {
-    async function fill(popup) {
-      await hear("popup-confirm-fill", () => popup.tabTo("#fill"));
-      await hear("popup-filled", () => popup.press("Enter", 13)).catch(async error => {
+    const { processInfo } = await browserSession.send("SystemInfo.getProcessInfo");
+    const browser = processInfo.find(process => process.type === "browser");
+    assert.ok(browser?.id, "Identify the disposable Edge browser process");
+    const keyScript = fileURLToPath(new URL("../windows/edge-toolbar-keys.ps1", import.meta.url));
+    const desktopKey = key => exec("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-STA", "-File", keyScript,
+      "-BrowserProcessId", String(browser.id), "-Action", key,
+    ], { timeout: 8000, windowsHide: true });
+
+    async function desktopTabTo(popup, selector) {
+      for (let step = 0; step <= 14; step++) {
+        assert.equal((await popupTarget())?.targetId, popup.targetId, "Edge dismissed the native toolbar");
+        if (await popup.evaluate(target => document.hasFocus() &&
+          document.activeElement?.matches(target) && document.activeElement.matches(":focus-visible"), selector)) return;
+        if (step < 14) await desktopKey("Tab");
+      }
+      assert.fail("Native desktop Tab did not reach " + selector);
+    }
+
+    async function fill(popup, desktop = false) {
+      await hear("popup-confirm-fill", () => desktop ? desktopTabTo(popup, "#fill") : popup.tabTo("#fill"));
+      await hear("popup-filled", () => desktop ? desktopKey("Enter") : popup.press("Enter", 13)).catch(async error => {
         const open = (await popupTarget())?.targetId === popup.targetId;
         const state = open ? await popup.state().catch(() => null) : null;
         const filled = await site.evaluate(({ account, password }) =>
@@ -456,16 +475,23 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await inline.waitFor();
     let toolbar;
     await hear("popup-search", async () => {
-      toolbar = await openToolbar();
+      const command = await worker.evaluate(async () =>
+        (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action"));
+      assert.equal(command?.shortcut, "Alt+Shift+Y", "The temporary Edge profile must register the toolbar shortcut");
+      await site.bringToFront();
+      assert.equal(await popupTarget(), null, "The toolbar must start closed");
+      // Edge gives the shortcut-opened popup keyboard focus in the desktop window.
+      await desktopKey("OpenToolbar");
+      toolbar = await attachPopup();
       const available = await waitFor(() => toolbar.state(), state => state.choose || state.fill,
         "Toolbar picker action was unavailable");
       if (!available.fill && await toolbar.tabTo("#choose", { until: "#picker" })) {
         await toolbar.press("Enter", 13);
       }
       await waitFor(() => toolbar.state(), state => state.fill, "Toolbar did not open the picker");
-      await toolbar.tabTo("#search-logins");
+      await desktopTabTo(toolbar, "#search-logins");
     });
-    await fill(toolbar);
+    await fill(toolbar, true);
     diagnostic.log("Keyboard confirmation in the native toolbar popup filled revision 2 without submitting.");
     assert.equal(writes, 0, "Autofill must not attempt a write");
   }
@@ -1007,6 +1033,7 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     // Scope the fixture's pre-granted Chrome permission to loopback; the popup still owns exact-origin approval.
     if (!nativePermission) manifest.host_permissions = sitePermission.origins;
     if (legacyChrome) manifest.commands._execute_action.suggested_key = { linux: "Ctrl+Shift+Y" };
+    if (installedEdge && speech) manifest.commands._execute_action.suggested_key = { windows: "Alt+Shift+Y" };
     await writeFile(manifestPath, JSON.stringify(manifest));
     const chromeExecutable = process.env.OPENPASS_TEST_CHROME_PATH;
     if (braveExecutable) assert.ok(!chromeExecutable && !installedEdge && !legacyChrome, "Select only one browser profile");
