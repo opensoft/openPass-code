@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -8,11 +8,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createVaultServer } from "../../../src/human-vault/server.ts";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
-import { createIdentityFixture } from "../../fixtures/identity.ts";
-import { reservePort } from "../../fixtures/oidc.ts";
-import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
+import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
+import { createDesktopVaultFixture } from "../../fixtures/desktop-vault.mjs";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
 
@@ -52,16 +50,7 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
     assert.equal(dirname(temp), tempRoot);
-    const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
-    const origin = "https://127.0.0.1:" + port;
-    const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
-    const vault = createVaultServer({
-      origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
-      accounts: [{ subject: keys.ids.operatorSubject, tenant: "windows-desktop" }],
-      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-    });
-    const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
-    const fixturePin = createHash("sha256").update(spki).digest("base64");
+    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("windows-desktop");
     const contexts = [];
     const unexpected = new Set();
     const fixtureOrigins = new Set([origin, issuer.issuer]);

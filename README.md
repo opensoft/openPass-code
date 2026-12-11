@@ -58,6 +58,8 @@ without openWallet. See [standalone vault setup](docs/standalone-vault.md) and
 [release assurance runbook](docs/release-assurance.md) to prepare evidence
 for an independent reviewer.
 
+On macOS, build and open the [standalone desktop app bundle](docs/macos-desktop.md).
+
 ## Standalone developer environments
 
 Use [the developer environment CLI](docs/developer-environments.md) to seal a
