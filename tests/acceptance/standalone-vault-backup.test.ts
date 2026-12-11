@@ -16,7 +16,7 @@ import { partnerPolicy } from "../../src/human-vault/partner-integrations.ts";
 import { directoryPolicy } from "../../src/human-vault/directory.ts";
 import { RestoreHoldError } from "../../src/human-vault/restore-hold.ts";
 import { createVaultServer } from "../../src/human-vault/server.ts";
-import { openHumanVault } from "../../src/human-vault/store.ts";
+import { openHumanVault, trashRetentionMs } from "../../src/human-vault/store.ts";
 import type { Envelope, ItemEnvelope, Revision, VaultKey, VaultRotation } from "../../src/human-vault/store.ts";
 import type { RecoveryKit } from "../../src/human-vault/recovery.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
@@ -607,4 +607,48 @@ test("standalone restore accepts a pre-family S12 archive", async t => {
   await releaseVaultRestore(target, digest);
   const restored = openHumanVault(target);
   restored.close();
+});
+
+test("incident restore removes purged attachment ciphertext from the staged file", async t => {
+  const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-incident-pages-"));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }));
+  const sourcePath = join(directory, "before.sqlite");
+  const archive = join(directory, "before.opb");
+  const heldPath = join(directory, "held.sqlite");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const owner = { issuer: "https://issuer.example.test", tenant: "pages-fixture", subject: "owner" };
+  const vault = randomUUID();
+  const item = randomUUID();
+  const previousPassphrase = randomBytes(24).toString("base64url");
+  const replacementPassphrase = randomBytes(24).toString("base64url");
+  const { key, ...wrap } = await cryptoClient.createKey(vault, previousPassphrase);
+  const envelope = await cryptoClient.sealLogin(key, vault, item, 1, {
+    title: "Expired test item", username: "fixture", website: "", password: "synthetic test data",
+  });
+  const attachment = await cryptoClient.sealAttachment(key, vault, item, 1, {
+    name: "fixture.bin", data: Uint8Array.from(randomBytes(32_768)),
+  });
+  const marker = Buffer.from(attachment.data, "base64url").subarray(1024, 1088);
+  let now = Date.now();
+  const source = openHumanVault(sourcePath, () => now);
+  try {
+    source.createVault(owner, vault, wrap, randomUUID());
+    source.put(owner, vault, item, 0, envelope, attachment, randomUUID());
+    source.put(owner, vault, item, 1, null, undefined, randomUUID());
+    now += trashRetentionMs + 1;
+    assert.equal(source.latest(owner, vault).some(row => row.id === item), false);
+  } finally {
+    source.close();
+  }
+
+  assert.equal((await readFile(sourcePath)).includes(marker), true, "The fixture must retain deleted bytes");
+  const { sha256: digest } = await createVaultBackup(sourcePath, archive, publicKey);
+  const receipt = await restoreVaultBackup(archive, heldPath, privateKey, digest,
+    { vault, previousPassphrase, replacementPassphrase });
+
+  assert.equal(receipt.hold, "pending");
+  assert.equal(receipt.rekey?.attachments, 0);
+  assert.equal((await readFile(heldPath)).includes(marker), false,
+    "The staged incident restore must exclude ciphertext from purged attachment pages");
+  assert.equal(sha256(await readFile(archive)), digest);
 });

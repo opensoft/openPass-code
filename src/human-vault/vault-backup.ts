@@ -210,7 +210,11 @@ export function restoreVaultBackup(source: string, target: string, recipient: Ke
       checkStandalone(db);
       checkIntegrity(db);
       retired = retireSnapshotAccess(db, digest, now);
-      if (incident) rekey = await rekeyIncidentVault(db, incident, now);
+      if (incident) {
+        rekey = await rekeyIncidentVault(db, incident, now);
+        // The staged file can still contain ciphertext from deleted or replaced rows.
+        db.exec("VACUUM");
+      }
       checkIntegrity(db);
     } finally {
       db.close();
