@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { Server } from "node:https";
+import { createServer, type Server } from "node:https";
 import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 import { partnerPolicy } from "../../src/human-vault/partner-integrations.ts";
 import { directoryPolicy } from "../../src/human-vault/directory.ts";
@@ -358,6 +358,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   const vault = randomUUID();
   const login = randomUUID();
   const note = randomUUID();
+  const recoveryCodes = randomUUID();
   const migration = randomUUID();
   const peerVault = randomUUID();
   const previousPassphrase = randomBytes(24).toString("base64url");
@@ -369,6 +370,35 @@ test("incident restore replaces the data key and can be backed up and restored a
     password: randomBytes(24).toString("base64url") };
   const secondPassword = randomBytes(24).toString("base64url");
   const noteContents = { note: "Retained encrypted note" };
+  const retiredCodes = [randomUUID(), randomUUID()];
+  const [verificationCode, retainedCode] = [randomUUID(), randomUUID()];
+  const recoveryCodesSummary = { title: "Synthetic service recovery codes", type: "recovery-codes" };
+  const originalCodes = { codes: retiredCodes.join("\n") };
+  const operatorToken = randomUUID();
+  let acceptedCodes = new Set<string>(retiredCodes);
+  const tls = await createOidcTls();
+  const relyingService = createServer(tls, (request, response) => {
+    const credential = request.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
+    if (request.method === "POST" && request.url === "/rotate" && credential === operatorToken) {
+      acceptedCodes = new Set([verificationCode, retainedCode]);
+      return response.writeHead(204).end();
+    }
+    if (request.method === "POST" && request.url === "/recover" && credential && acceptedCodes.delete(credential)) {
+      return response.writeHead(204).end();
+    }
+    response.writeHead(401).end();
+  });
+  t.after(() => closeHttpsServer(relyingService));
+  relyingService.listen(0, "127.0.0.1");
+  await once(relyingService, "listening");
+  const address = relyingService.address();
+  if (!address || typeof address === "string") throw new Error("Missing loopback service address");
+  const relyingOrigin = "https://127.0.0.1:" + address.port;
+  const relyingFetch = trustedLoopbackFetch(tls.cert, [relyingOrigin]);
+  const relyingRequest = (path: string, credential: string) => relyingFetch(relyingOrigin + path, {
+    method: "POST", headers: { authorization: "Bearer " + credential },
+  });
+  assert.equal((await relyingRequest("/recover", retiredCodes[0]!)).status, 204);
   const file = { name: "incident-fixture.txt", data: Uint8Array.from(randomBytes(27)) };
   const collections = [{ name: "Incident collection", query: "incident", tag: "", mode: "items" }];
   const fingerprint = randomBytes(32).toString("hex");
@@ -388,6 +418,10 @@ test("incident restore replaces the data key and can be backed up and restored a
     });
     source.put(owner, vault, note, 0, noteRecord, undefined, randomUUID());
     source.put(owner, vault, note, 1, null, undefined, randomUUID());
+    const recoveryRecord = await cryptoClient.sealItem(retiredKey, vault, recoveryCodes, 1, {
+      summary: recoveryCodesSummary, secret: originalCodes,
+    });
+    source.put(owner, vault, recoveryCodes, 0, recoveryRecord, undefined, randomUUID());
     const { marker } = source.readMigration(owner, vault, randomUUID());
     source.importMigration(owner, vault, marker, [{
       id: migration, envelope: await cryptoClient.sealLogin(retiredKey, vault, migration, 1, contents),
@@ -413,7 +447,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   await assert.rejects(stat(heldPath), { code: "ENOENT" });
   const receipt = await restoreVaultBackup(archive, heldPath, privateKey, digest, incident);
   assert.equal(receipt.hold, "pending");
-  assert.deepEqual(receipt.rekey, { vault, revisions: 4, attachments: 1, collections: 1, migrationReceipts: 1 });
+  assert.deepEqual(receipt.rekey, { vault, revisions: 5, attachments: 1, collections: 1, migrationReceipts: 1 });
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.equal(receipt.retired.offlineEnrollments, 1);
   assert.throws(() => openHumanVault(heldPath), RestoreHoldError);
@@ -469,6 +503,21 @@ test("incident restore replaces the data key and can be backed up and restored a
     await assert.rejects(cryptoClient.openMigrationReceipt(retiredKey, vault, migrationReceipt!));
     assert.deepEqual(restored.getVault(peer)?.key, peerWrap);
 
+    const [codesRevision] = restored.history(owner, vault, recoveryCodes);
+    const restoredCodes = await cryptoClient.openItemSecret(replacementKey, vault, recoveryCodes, codesRevision!, "recovery-codes");
+    assert.ok(restoredCodes.codes === originalCodes.codes);
+    await assert.rejects(cryptoClient.openItemSecret(retiredKey, vault, recoveryCodes, codesRevision!, "recovery-codes"));
+    assert.equal((await relyingRequest("/rotate", retiredCodes[1]!)).status, 401);
+    assert.equal((await relyingRequest("/rotate", operatorToken)).status, 204);
+    assert.equal((await relyingRequest("/recover", retiredCodes[1]!)).status, 401);
+    assert.equal((await relyingRequest("/recover", verificationCode)).status, 204);
+    assert.equal((await relyingRequest("/recover", verificationCode)).status, 401);
+
+    const updatedCodes = await cryptoClient.sealItem(replacementKey, vault, recoveryCodes, 2, {
+      summary: recoveryCodesSummary, secret: { codes: retainedCode },
+    });
+    restored.put(owner, vault, recoveryCodes, 1, updatedCodes, undefined, randomUUID());
+
     const nextKit = await cryptoClient.prepareRecoveryKit(vault, newWrap, replacementPassphrase);
     const { expectedGeneration, kit, signature } = nextKit.request;
     restored.updateRecoveryKit(owner, vault, expectedGeneration, kit, signature, randomUUID());
@@ -480,6 +529,12 @@ test("incident restore replaces the data key and can be backed up and restored a
       recovery.kitSignature, recovery.vaultSignature, randomUUID());
     const recoveredKey = await cryptoClient.unlockKey(vault, recovered, recoveryPassphrase);
     assert.ok(await cryptoClient.openPassword(recoveredKey, vault, login, current!) === secondPassword);
+    const [savedCodes] = restored.history(owner, vault, recoveryCodes);
+    assert.equal(savedCodes?.version, 2);
+    const recoveredCodes = await cryptoClient.openItemSecret(recoveredKey, vault, recoveryCodes, savedCodes!, "recovery-codes");
+    assert.ok(recoveredCodes.codes === retainedCode);
+    await assert.rejects(cryptoClient.openItemSecret(retiredKey, vault, recoveryCodes, savedCodes!, "recovery-codes"));
+    assert.equal((await relyingRequest("/recover", recoveredCodes.codes!)).status, 204);
   } finally {
     restored.close();
   }
