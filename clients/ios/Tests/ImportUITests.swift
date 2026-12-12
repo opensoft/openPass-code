@@ -47,21 +47,25 @@ final class ImportUITests: XCTestCase {
         let locations = app.staticTexts.matching(identifier: "On My iPhone")
         let browse = app.buttons.matching(identifier: "Browse")
         var navigation = [folders, locations, browse]
-        let deadline = Date().addingTimeInterval(20)
-        repeat {
+        // Each Files transition gets its own bounded wait. Opening Browse can
+        // consume the first wait on a cold simulator. Always inspect the new view.
+        var deadline = Date().addingTimeInterval(30)
+        while true {
             if let selected = file.allElementsBoundByIndex.first(where: { $0.isHittable }) {
                 selected.tap()
                 return
             }
+            if Date() >= deadline { break }
             for index in navigation.indices {
                 if let next = navigation[index].allElementsBoundByIndex.first(where: { $0.isHittable && !$0.isSelected }) {
                     next.tap()
                     navigation.remove(at: index)
+                    deadline = Date().addingTimeInterval(30)
                     break
                 }
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        } while Date() < deadline
+        }
         XCTFail("Files did not show the encrypted fixture. " + app.debugDescription)
     }
 
@@ -105,7 +109,7 @@ final class ImportUITests: XCTestCase {
         let expired = safari.webViews.staticTexts["Synthetic copy has reached its expiry"]
         XCTAssertTrue(expired.waitForExistence(timeout: 240), "The test copy never reached its planned expiry")
 
-        let confirmation = try openPassConfirmation(in: safari)
+        let confirmation = try openPassConfirmation(in: safari, retryDismissedPicker: true)
         confirmation.tap()
         confirmation.typeText(passphrase)
         safari.buttons["Fill password"].tap()
@@ -140,11 +144,27 @@ final class ImportUITests: XCTestCase {
     private func verifyBlankLogin(in safari: XCUIApplication) {
         let verifyBlank = safari.webViews.buttons["Check empty login"]
         XCTAssertTrue(verifyBlank.waitForExistence(timeout: 12), safari.debugDescription)
+        let blank = safari.webViews.staticTexts["Both synthetic login fields are empty"]
+        XCTAssertFalse(blank.exists, "A previous blank check must not satisfy a fresh request")
         verifyBlank.tap()
-        XCTAssertTrue(safari.webViews.staticTexts["Both synthetic login fields are empty"].waitForExistence(timeout: 8))
+        XCTAssertTrue(blank.waitForExistence(timeout: 8))
     }
 
-    private func openPassConfirmation(in safari: XCUIApplication) throws -> XCUIElement {
+    private func openPassConfirmation(in safari: XCUIApplication, retryDismissedPicker: Bool = false) throws -> XCUIElement {
+        try selectOpenPass(in: safari)
+        let confirmation = safari.secureTextFields["Transfer passphrase"]
+        // After waiting for expiry Safari can return to the form instead of
+        // opening the provider. Retry once, only before entering any secret.
+        if retryDismissedPicker && !confirmation.waitForExistence(timeout: 20) {
+            XCTAssertTrue(safari.webViews.buttons["Check empty login"].isHittable, safari.debugDescription)
+            verifyBlankLogin(in: safari)
+            try selectOpenPass(in: safari)
+        }
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 20), safari.debugDescription)
+        return confirmation
+    }
+
+    private func selectOpenPass(in safari: XCUIApplication) throws {
         let webPassword = safari.webViews.secureTextFields.matching(identifier: "QA password")
         let password = try XCTUnwrap(visible(webPassword, timeout: 15),
                                      "Safari did not display the test login. " + safari.debugDescription)
@@ -160,9 +180,6 @@ final class ImportUITests: XCTestCase {
         let providers = safari.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass"))
         let provider = try XCTUnwrap(visible(providers), "The Safari picker did not list openPass. " + safari.debugDescription)
         provider.tap()
-        let confirmation = safari.secureTextFields["Transfer passphrase"]
-        XCTAssertTrue(confirmation.waitForExistence(timeout: 12), safari.debugDescription)
-        return confirmation
     }
 
     private func enableOpenPassProvider() {

@@ -33,9 +33,14 @@ function form(port) {
           document.querySelector("#expiry-result").textContent = "Synthetic copy has reached its expiry";
         }, Math.max(0, expiry - Date.now() + 1000));
       }
+      // A check made before reopening the picker cannot prove the next request left the form blank.
+      const result = document.querySelector("#check-result");
+      document.querySelector("#password").addEventListener("focus", () => {
+        result.textContent = "";
+      });
       document.querySelector("#check-empty").addEventListener("click", () => {
         const blank = ["#username", "#password"].every(selector => document.querySelector(selector).value === "");
-        document.querySelector("#check-result").textContent = blank
+        result.textContent = blank
           ? "Both synthetic login fields are empty"
           : "Unexpected data in the synthetic login fields";
       });

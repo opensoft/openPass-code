@@ -10,7 +10,7 @@ export function unreachableWallet(origin) {
       capabilities: [lookupVersion],
       enrolled: () => true,
       async request(_actor, query) {
-        calls.push({ operation: query.operation, origin: query.origin, fields: Object.keys(query).sort() });
+        calls.push({ operation: query.operation, origin: query.origin, fields: new Set(Object.keys(query)) });
         throw new Error("Disposable wallet is offline");
       },
       async use() {
@@ -23,7 +23,7 @@ export function unreachableWallet(origin) {
       assert.ok(calls.length > observed, "Expected a fresh lookup for the selected item");
       for (const call of calls.slice(observed)) {
         assert.deepEqual(call, {
-          operation: "lookup", origin, fields: ["correlationId", "operation", "origin", "version"],
+          operation: "lookup", origin, fields: new Set(["correlationId", "operation", "origin", "version"]),
         });
       }
       observed = calls.length;
