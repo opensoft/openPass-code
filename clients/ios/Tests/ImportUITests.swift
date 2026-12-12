@@ -193,36 +193,46 @@ final class ImportUITests: XCTestCase {
             global.tap()
         }
 
-        let providers = settings.switches.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass"))
-        guard let provider = visible(providers) else {
-            XCTFail("iOS settings did not list the installed openPass provider. " + settings.debugDescription)
-            return
-        }
-        if (provider.value as? String) == "0" {
-            // iOS exposes the row and its actual switch separately in the accessibility tree.
-            let childSwitch = provider.descendants(matching: .switch).matching(
+        let providers = settings.switches.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "openPass AutoFill"))
+        let isOn = NSPredicate(format: "value == %@", "1")
+        // On a cold simulator Settings can ignore a tap while presenting the row.
+        // Resolve it again and retry only if the provider is still explicitly off.
+        for _ in 0..<2 {
+            guard let provider = visible(providers) else {
+                XCTFail("iOS settings did not list the installed openPass provider. " + settings.debugDescription)
+                return
+            }
+            if (provider.value as? String) == "1" { return }
+            guard !settings.alerts.firstMatch.exists, !settings.sheets.firstMatch.exists,
+                  (provider.value as? String) == "0" else { break }
+
+            // The outer switch represents the row. Only its child is the actual control.
+            let child = provider.descendants(matching: .switch).matching(
                 NSPredicate(format: "label == nil OR label == ''"))
-            guard let toggle = visible(childSwitch, timeout: 5) else {
+            guard let toggle = visible(child, timeout: 5) else {
                 XCTFail("iOS did not expose the openPass toggle inside its provider row. " + settings.debugDescription)
                 return
             }
-            toggle.tap()
+            if (provider.value as? String) == "0" { toggle.tap() }
+            let enabled = XCTNSPredicateExpectation(predicate: isOn, object: provider)
+            if XCTWaiter.wait(for: [enabled], timeout: 5) == .completed { return }
+            confirmOpenPassIfPrompted(in: settings)
+            let settled = XCTNSPredicateExpectation(predicate: isOn, object: provider)
+            if XCTWaiter.wait(for: [settled], timeout: 10) == .completed { return }
         }
-        let isOn = NSPredicate(format: "value == %@", "1")
-        if XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: isOn, object: provider)], timeout: 4) != .completed {
-            for prompt in [settings.alerts.firstMatch, settings.sheets.firstMatch] where prompt.exists {
-                let consent = prompt.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "openPass"))
-                let confirm = prompt.buttons.matching(NSPredicate(
-                    format: "label MATCHES[c] %@", "(Allow|Enable|Turn On|OK|Continue)( openPass AutoFill)?"))
-                if consent.firstMatch.exists, let action = visible(confirm, timeout: 3) {
-                    action.tap()
-                    break
-                }
+        XCTFail("Settings did not enable openPass AutoFill. " + settings.debugDescription)
+    }
+
+    private func confirmOpenPassIfPrompted(in settings: XCUIApplication) {
+        for prompt in [settings.alerts.firstMatch, settings.sheets.firstMatch] where prompt.exists {
+            let consent = prompt.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "openPass"))
+            let confirm = prompt.buttons.matching(NSPredicate(
+                format: "label MATCHES[c] %@", "(Allow|Enable|Turn On|OK|Continue)( openPass AutoFill)?"))
+            if consent.firstMatch.exists, let action = visible(confirm, timeout: 3) {
+                action.tap()
+                return
             }
         }
-        let enabled = XCTNSPredicateExpectation(predicate: isOn, object: provider)
-        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed,
-                       settings.debugDescription)
     }
 
     private func tapSettingsRow(_ title: String, in app: XCUIApplication) {
