@@ -5,24 +5,23 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
 import { exerciseDesktopVault } from "../../fixtures/desktop-app.mjs";
-import { createDesktopVaultFixture } from "../../fixtures/desktop-vault.mjs";
+import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const launcher = fileURLToPath(new URL("../../../desktop/linux/openpass-desktop.mjs", import.meta.url));
 const exec = promisify(execFile);
 
-test("Linux desktop launches the standalone vault with an isolated profile",
-  { skip: process.platform !== "linux", timeout: 90_000 }, async t => {
+testVaultRecovery("Linux desktop launches the standalone vault with an isolated profile",
+  { skip: process.platform !== "linux", timeout: 90_000 }, async (t, outage) => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-linux-desktop-"));
     assert.equal(dirname(temp), tempRoot);
 
-    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("linux-desktop");
+    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("linux-desktop", outage);
     const argsPath = join(temp, "browser-args");
     const env = {
       ...process.env,
@@ -56,7 +55,7 @@ test("Linux desktop launches the standalone vault with an isolated profile",
       vault.listen(port, "127.0.0.1");
       await once(vault, "listening");
       await exerciseDesktopVault(t, {
-        platform: "Linux", origin, argsPath,
+        platform: "Linux", origin, argsPath, outage,
         async startProfile(role) {
           const state = join(temp, role);
           await runLauncher(state);

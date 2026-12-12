@@ -27,6 +27,30 @@ It issues only GitHub GET requests and prints no variable values. A passing
 readback covers GitHub configuration. Continue with the private target and
 runner qualification before any live dispatch.
 
+### Compare the private target before dispatch
+
+The configuration check also reads GitHub's [OIDC subject settings](https://docs.github.com/en/rest/actions/oidc).
+It requires the [default immutable subject](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims)
+with the exact owner and repository IDs used by the pilot. An actual signed Actions identity still requires
+a protected run.
+
+For preflight, run the same command with `--target-stdin`. Pipe a protected JSON object from the
+operator's independent readback. Keep the values out of Git, shell arguments and CI logs.
+
+- `bindings` contains exactly `OPENPASS_BROKER_ORIGIN` and `OPENPASS_SIGNER_ORIGIN` from the
+  approved private services, and `OPENPASS_ITEM_ID` and `OPENPASS_ASSIGNMENT_ID` from the broker.
+  Check the running signer independently. Do not use the GitHub variables as the comparison source.
+- `grant_expires_at` is the assignment deadline from the broker. `token_expires_at` comes from the
+  issuance receipt for the exact active version. Supply UTC timestamps ending in `Z`. Never include
+  the token, grant assertion or App key.
+
+The preflight checks the same origin and identifier formats as the pilot client before comparing
+all four values. Each service needs a distinct canonical HTTPS origin with a private address in
+the 10.0.0.0/8 network and an explicit port. Both deadlines must extend past the full job
+timeout in the pinned workflow. Recheck before approval if dispatch waits in the queue.
+This check cannot detect an early revocation. Verify the current issuer and provider state independently
+and keep the approved window, readiness, operator and stop checks in force.
+
 ## Commission closed
 
 1. Pin the assembly, broker source, protected workflow and execution revisions. Prepare a private Linux broker with one process, an encrypted persistent data mount and a restart policy. Make the service depend on the mount so it cannot start against an empty fallback directory. Use a private route to its loopback TLS endpoint. Restrict the workload route to the separate pilot single-job runner. Keep it closed until the target is qualified.
@@ -34,6 +58,36 @@ runner qualification before any live dispatch.
 3. Provide protected runtime files on the broker. Set `OPENPASS_DB_PATH` to the absolute path on the mounted disk and `OPENPASS_CONFIG_FILE` to the protected broker JSON. Use the base [runtime fields](pilot-operations.md#configure-an-approved-runtime), with a dedicated `enrollmentSecretName`, GitHub upstream origin, and no `grantsFile`. Add a `pilot` object with `workflowSha`, `executionSha`, and `snapshotFeed` containing `origin`, `caFile`, `clientCertFile`, and `clientKeyFile`. Enroll the operator's exact OIDC subject, client audience and role. Use the environment, issuer, and audiences from `PILOT_TRUST` in `src/staging/profile.ts` and the exact immutable dispatch subject above. Use an empty `workloadJwks.keys` array so GitHub OIDC keys come from the fixed issuer.
 4. Start the issuer and signer with `OPENPASS_PILOT_SERVICE_CONFIG` and `node src/staging/service.ts serve`. Use the protected service JSON fields and binding files from the [service setup](pilot-operations.md#phase-2-private-qa-service-profile), with new pilot keys, CA, binding, and issuer database. Use the same immutable dispatch subject and the exact pilot workflow and execution revisions at both the broker and signer.
 5. On the approved private dispatch repository, configure the protected `openpass-phase3-pilot` GitHub environment, `main` branch policy, required reviewer, and the four `OPENPASS_*` variables from the workflow after readback. Restrict the pilot runner group to that repository and protected workflow. Provision the private CA at `/etc/openpass-pilot/runner-ca.pem`. Do not place a GitHub App key, installation token, operator credential or vault credential on the runner.
+
+## Replace an expired pilot fixture
+
+The pilot issuer issues one root grant per database. A fresh feed can still carry an expired
+assertion. Renewing the upstream token alone cannot extend the grant. The broker records the
+issuer revision and digest on durable storage. A second grant at revision 1 conflicts with the
+recorded grant, and revision 1 cannot supersede a recorded revocation at revision 2.
+
+1. Keep the workload route closed and the runner offline. Reconcile any outstanding reads.
+   Preserve the original broker and issuer databases, credential version identifiers, protected
+   logs and backup digests. Never reset the recorded revision or edit the grant in place.
+2. Revoke the local assignment and disable the item through the operator controls. If this is the
+   recovery drill, complete the [local stop and replay comparison](#check-the-independently-recorded-stop-against-the-replay) first,
+   while the signed feed is at revision 1. Record which evidence predates expiry. A denial caused
+   by expiry alone cannot prove that the stop blocked an otherwise eligible read.
+3. Revoke the old issuer grant and verify a signed revision 2 with no active grant. Only after
+   confirming the assignment is revoked and the item is disabled, verify that assigning the
+   retired reference to that same disabled item through the authenticated operator route is
+   refused. Keep workload ingress closed. Check for HTTP 403, an assignment denial with
+   `grant_invalid`, a persisted revision 2 with an empty digest and no new assignment. A 403
+   alone does not prove the broker observed the revocation. Reconcile zero new custody reads
+   and upstream requests. Independently verify provider retirement, including the exact old
+   secret version. Preserve the stopped state and all audit evidence.
+4. For the next approved fixture, repeat [closed commissioning](#commission-closed) with separate
+   protected storage paths, a fresh issuer signing key and pinned verifier, and fresh item,
+   grant and assignment bindings. Keep a single writer. Verify both directions of isolation
+   between the earlier and replacement feeds before enabling any workload route.
+5. Confirm the signer binding, record the replacement token's exact custody version and compare
+   all four dispatch settings against the independent readback. Recheck both expiry deadlines
+   before requesting approval. Keep the live run subject to security and window approval.
 
 ## Qualify readiness and audit delivery
 
@@ -114,6 +168,33 @@ and verify the collector's source-to-sink checkpoint separately.
 2. Block the workload route and stop the broker. Verify the backup digest and integrity. Restore into a fresh protected database path on the durable mount. Retain the prior database and its sidecars for incident evidence. Start the broker with operator access only, then replay every post-backup revoke or disable through the operator controls and reconcile current issuer state.
 3. Confirm the active opaque version maps to the expected enabled provider version. Reconcile all unconfirmed writes and interrupted admissions. Use the authoritative issuer state and provider records to resolve ambiguity. An admission marked unknown can have reached the upstream. Never rerun it as a new use without reconciling its recorded request ID.
 4. From a designated protected route, prove the revoked assignment is denied with zero custody reads and connector calls. Restore live workload routing only after the checks pass and the open pilot window is recorded.
+
+### Check the independently recorded stop against the replay
+
+Before revoking the issuer grant, take three consistent SQLite backups with the procedure above.
+Use the last active backup before the stop, a backup of the original stopped broker after all
+in-flight requests finish, and a backup of the restored broker after replay. Retain their SHA-256
+digests in the protected operations record as each backup is created. Keep each original and its
+SQLite sidecars intact. Run this comparison on standalone backup copies with absolute paths.
+
+```sh
+node scripts/verify-phase3-replay.ts \
+  "$ACTIVE_BACKUP" "$ACTIVE_SHA256" \
+  "$STOPPED_BACKUP" "$STOPPED_SHA256" \
+  "$REPLAYED_BACKUP" "$REPLAYED_SHA256"
+```
+
+Use this check for the single-assignment pilot with the issuer still at revision 1. The same operator
+must revoke the assignment and then disable the item on each broker. The verifier checks the backup
+history, exact version mapping, issuer watermark, terminal records and independent stop events.
+Each admission must name the assigned holder and the version active at that audit sequence.
+It must follow assignment and precede grant expiry and the stop. A previously admitted read can
+finish after rotation or the original stop. The restored broker must admit no new
+uses. Keep admissions closed if the verifier exits nonzero or any input is uncertain.
+
+The `stop-replayed` receipt covers the local broker records. Independently verify a fresh signed feed,
+the exact version at the provider, denied use with zero custody or upstream calls, and retirement at
+the issuer and provider. The receipt gives no permission to open the workload route.
 
 ## Rotate, stop, and close
 

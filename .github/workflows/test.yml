@@ -47,7 +47,7 @@ jobs:
 
       - name: Verify standalone vault and extension workflows in Brave
         if: ${{ !cancelled() && steps.brave.outcome == 'success' }}
-        run: node --test --test-name-pattern 'Chromium standalone vault supports accessible sign-in' tests/browser/standalone-accessibility.mjs
+        run: node --test --test-name-pattern 'Chromium standalone vault supports accessible sign-in|recovers a standalone web login' tests/browser/standalone-accessibility.mjs
 
   code-tests:
     name: openPass code tests
@@ -101,8 +101,13 @@ jobs:
           sudo install -d -m 0755 /run/sshd
           node --test tests/acceptance/standalone-ssh-session.test.ts
 
-      - name: Install Chromium for browser accessibility tests
-        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
+      - name: Install Chromium and Firefox for browser tests
+        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium firefox
+
+      - name: Test operator credential and grant changes in Chromium and Firefox
+        run: |
+          OPENPASS_TEST_OPERATOR_BROWSER=chromium node --test tests/browser/operator-lifecycle.mjs
+          OPENPASS_TEST_OPERATOR_BROWSER=firefox node --test tests/browser/operator-lifecycle.mjs
 
       - name: Test the Linux desktop launcher with the standalone vault
         run: |
@@ -187,7 +192,7 @@ jobs:
       - name: Verify wallet handoff and standalone fallback in Microsoft Edge
         env:
           OPENPASS_TEST_WALLET_BROWSER: msedge
-        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability" tests/browser/standalone-accessibility.mjs
+        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login" tests/browser/standalone-accessibility.mjs
 
       - name: Test offline access and shared vault controls in Microsoft Edge
         env:
@@ -263,7 +268,7 @@ jobs:
       - name: Verify wallet handoff and standalone fallback in Firefox
         env:
           OPENPASS_TEST_WALLET_BROWSER: firefox
-        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability" tests/browser/standalone-accessibility.mjs
+        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login" tests/browser/standalone-accessibility.mjs
 
       - name: Test offline access and shared vault controls in Firefox
         env:

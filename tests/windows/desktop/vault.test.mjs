@@ -11,7 +11,7 @@ import { chromium } from "playwright";
 import { prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
-import { createDesktopVaultFixture } from "../../fixtures/desktop-vault.mjs";
+import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
 
@@ -52,11 +52,11 @@ for (const throughLauncher of [false, true]) {
     ? "Published Windows executable supports standalone recovery and sign-out"
     : "Windows Edge app supports standalone vault workflows with the keyboard";
   const skip = process.platform !== "win32" || (throughLauncher && !desktopLauncher);
-  test(name, { skip, timeout: 55_000 }, async testCase => {
+  testVaultRecovery(name, { skip, timeout: 55_000 }, async (testCase, outage) => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
     assert.equal(dirname(temp), tempRoot);
-    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("windows-desktop");
+    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("windows-desktop", outage);
     const contexts = [];
     const unexpected = new Set();
     const fixtureOrigins = new Set([origin, issuer.issuer]);
@@ -116,10 +116,12 @@ for (const throughLauncher of [false, true]) {
       const details = page.getByRole("heading", { name: title, exact: true });
       await activate(page, page.getByRole("button", { name: "New item", exact: true }));
       await enterText(page, page.locator("#title"), title);
+      await enterText(page, page.locator("#item-field-website"), outage.website);
       const fixturePassword = randomBytes(24).toString("base64url");
       await enterText(page, page.getByLabel("Password", { exact: true }), fixturePassword);
       await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
       await assertFocus(details);
+      await outage.verifyLookup(page);
       await enterText(page, searchField(page), "item outside fixture");
       await expectLiveStatus(page, "No matching items.");
       await enterText(page, searchField(page), "windows desktop");
@@ -167,6 +169,7 @@ for (const throughLauncher of [false, true]) {
       await unlock(replacement, next);
       await activate(replacement, replacement.getByRole("button", { name: title, exact: true }));
       await assertFocus(replacement.getByRole("heading", { name: title, exact: true }));
+      await outage.verifyLookup(replacement);
       const passwordVisible = replacement.getByRole("button", { name: "Hide password", exact: true });
       await activate(replacement, replacement.getByRole("button", { name: "Show password", exact: true }));
       await passwordVisible.waitFor();

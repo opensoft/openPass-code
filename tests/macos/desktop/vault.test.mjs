@@ -5,25 +5,24 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
 import { exerciseDesktopVault } from "../../fixtures/desktop-app.mjs";
-import { createDesktopVaultFixture } from "../../fixtures/desktop-vault.mjs";
+import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const launcher = fileURLToPath(new URL("../../../dist/macos/openPass.app/Contents/MacOS/openPass", import.meta.url));
 const exec = promisify(execFile);
 const visibleWindowProbe = fileURLToPath(new URL("./visible-window.swift", import.meta.url));
 
-test("macOS desktop launches the standalone vault with an isolated profile",
-  { skip: process.platform !== "darwin", timeout: 90_000 }, async t => {
+testVaultRecovery("macOS desktop launches the standalone vault with an isolated profile",
+  { skip: process.platform !== "darwin", timeout: 90_000 }, async (t, outage) => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-macos-desktop-"));
     assert.equal(dirname(temp), tempRoot);
 
-    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("macos-desktop");
+    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("macos-desktop", outage);
     const argsPath = join(temp, "browser-args");
     const env = {
       ...process.env,
@@ -71,7 +70,7 @@ test("macOS desktop launches the standalone vault with an isolated profile",
       vault.listen(port, "127.0.0.1");
       await once(vault, "listening");
       await exerciseDesktopVault(t, {
-        platform: "macOS", origin, argsPath,
+        platform: "macOS", origin, argsPath, outage,
         async startProfile(role) {
           const state = join(temp, role);
           await runLauncher(state);

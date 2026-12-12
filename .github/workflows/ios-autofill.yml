@@ -8,8 +8,12 @@ permissions:
 
 jobs:
   ios-autofill:
-    name: iPhone password provider build and transfer tests
+    name: ${{ matrix.scenario == 'import' && 'iPhone password provider build and transfer tests' || format('iPhone password provider simulator ({0})', matrix.scenario) }}
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["import","safari","expiry"]' || '["import"]') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,21 +35,22 @@ jobs:
             CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- build-for-testing
           test -d "$RUNNER_TEMP/iphone-build/Build/Products/Debug-iphonesimulator/openPassAutoFill.app/PlugIns/PasswordProvider.appex"
 
-      - name: Verify native iPhone launch, encrypted import, and removal
+      - name: Verify the native iPhone simulator scenario
         run: |
           mkdir -p "$RUNNER_TEMP/iphone-sim-smoke"
           bash clients/ios/Tests/verify-simulator.sh "$RUNNER_TEMP/iphone-build" \
-            "$RUNNER_TEMP/iphone-login.json" "$RUNNER_TEMP/iphone-sim-smoke/launch.png"
+            "$RUNNER_TEMP/iphone-login.json" "$RUNNER_TEMP/iphone-sim-smoke/launch.png" '${{ matrix.scenario }}'
 
       - name: Upload the simulator launch screenshot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: iphone-autofill-simulator
+          name: ${{ matrix.scenario == 'import' && 'iphone-autofill-simulator' || format('iphone-autofill-simulator-{0}', matrix.scenario) }}
           path: ${{ runner.temp }}/iphone-sim-smoke/launch.png
           retention-days: 7
           if-no-files-found: error
 
       - name: Build the unsigned iPhone device app
+        if: matrix.scenario == 'import'
         run: |
           xcodebuild -project clients/ios/openPassAutoFill.xcodeproj -scheme openPassAutoFill \
             -configuration Release -destination 'generic/platform=iOS' \

@@ -14,10 +14,13 @@ import { chromium, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../fixtures/browser-accessibility.mjs";
+import { exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
+import { createDesktopVaultFixture, testVaultRecovery } from "../fixtures/desktop-vault.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 import { providerCredential, providerPasskeyAcr, providerPasskeyInteraction } from "../fixtures/provider-passkey.ts";
+import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 import { openFixtureKey } from "../fixtures/vault-key.ts";
 
 const origin = "https://127.0.0.1:8443";
@@ -1139,7 +1142,14 @@ async function submitRecovery(page, code, next) {
   await activate(page, page.getByRole("button", { name: "Recover vault", exact: true }));
 }
 
-test("standalone Chromium signs in with a provider-verified passkey and recovers the owner's vault", { timeout: 60_000 }, async () => {
+for (const disconnected of [false, true]) {
+  const scenario = disconnected ? "with an unreachable openWallet" : "without openWallet";
+  test("standalone Chromium signs in with a provider-verified passkey and recovers the owner's vault " + scenario,
+    { timeout: 60_000 }, () => verifyProviderRecovery(disconnected));
+}
+
+async function verifyProviderRecovery(disconnected) {
+  const outage = disconnected ? unreachableWallet("https://recovery.example") : undefined;
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const ownerCredential = providerCredential(identities.ids.operatorSubject);
@@ -1148,6 +1158,7 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
     providerPasskeyInteraction([ownerCredential.publicRecord, foreignCredential.publicRecord]));
   const directory = await mkdtemp(join(tmpdir(), "openpass-provider-passkey-"));
   const vault = createVaultServer({
+    walletLookup: outage?.adapter,
     dbPath: join(directory, "vault.sqlite"), tls, origin: vaultOrigin, jwks: identities.operatorJwks,
     oidc: { ...issuer, requiredAcrValues: [providerPasskeyAcr] }, oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     accounts: [
@@ -1194,9 +1205,11 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
     await unlock(owner, true);
     await activate(owner, owner.getByRole("button", { name: "New item", exact: true }));
     await enterText(owner, owner.locator("#title"), title);
+    if (outage) await enterText(owner, owner.locator("#item-field-website"), "https://recovery.example/login");
     await enterText(owner, owner.locator("#item-field-password"), password);
     await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
     await owner.getByRole("heading", { name: title, exact: true }).waitFor();
+    await outage?.verifyLookup(owner);
     const code = await saveEmergencyKit(owner, passphrase);
 
     const outsider = await signIn(foreignCredential);
@@ -1255,6 +1268,7 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
     await activate(fresh, fresh.locator("#unlock"));
     await fresh.locator("#unlocked").waitFor();
     await activate(fresh, fresh.getByRole("button", { name: title, exact: true }));
+    await outage?.verifyLookup(fresh);
     await activate(fresh, fresh.getByRole("button", { name: "Show password", exact: true }));
     const protectedFields = fresh.locator("#protected-fields");
     await protectedFields.waitFor();
@@ -1267,7 +1281,7 @@ test("standalone Chromium signs in with a provider-verified passkey and recovers
     await issuer.close();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}
 
 async function verifyEmergencyRecovery(page, passphrase) {
   const code = await activateEmergencyKit(page, passphrase);
@@ -3304,6 +3318,39 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
     await issuer.close();
   }
 });
+
+const recoveryClient = braveExecutable && walletBrowser === "chromium" ? "Brave" : browserNames.get(walletBrowser);
+testVaultRecovery(recoveryClient + " recovers a standalone web login",
+  { timeout: 60_000 }, async (t, outage) => {
+    const { origin, port, issuer, vault } = await createDesktopVaultFixture("web-recovery", outage);
+    let browser;
+    const unexpected = new Set();
+    const allowed = new Set([origin, issuer.issuer]);
+    try {
+      vault.listen(port, "127.0.0.1");
+      await once(vault, "listening");
+      browser = await launchTestBrowser(t, walletBrowser);
+      await exerciseClientRecovery(t, {
+        client: recoveryClient + " web vault", outage,
+        async launch() {
+          const context = await browser.newContext({ ignoreHTTPSErrors: true });
+          context.setDefaultTimeout(8000);
+          await context.route(url => !allowed.has(url.origin), route => {
+            unexpected.add(new URL(route.request().url()).origin);
+            return route.abort();
+          });
+          const page = await context.newPage();
+          await page.goto(origin + "/");
+          return page;
+        },
+      });
+      assert.deepEqual([...unexpected], [], "Recovery must stay on the standalone vault and identity provider");
+    } finally {
+      await browser?.close();
+      if (vault.listening) await closeHttpsServer(vault);
+      await issuer.close();
+    }
+  });
 
 test("standalone " + browserNames.get(walletBrowser) + " preserves legacy wallet handoff and password access with an unsupported lookup version",
   { timeout: 60_000 }, async t => {

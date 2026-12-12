@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { chromium, devices } from "playwright";
+import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
@@ -56,14 +57,18 @@ async function unlock(page, passphrase) {
   await page.locator("#unlocked").waitFor();
 }
 
-test("the standalone mobile web vault has install assets and protects the vault across backgrounding and recovery",
-  { timeout: 60_000 }, async testCase => {
+for (const disconnected of [false, true]) {
+  const scenario = disconnected ? "with an unreachable openWallet" : "without openWallet";
+  test("the standalone mobile web vault has install assets and protects the vault across backgrounding and recovery " +
+    scenario, { timeout: 60_000 }, async testCase => {
     const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
     const origin = "https://127.0.0.1:" + port;
     const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
     testCase.after(issuer.close);
     issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900 });
+    const outage = disconnected ? unreachableWallet("https://xn--bcher-kva.example") : undefined;
     const vault = createVaultServer({
+      walletLookup: outage?.adapter,
       origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
       accounts: [{ subject: keys.ids.operatorSubject, tenant: "mobile" }],
       iphoneAutoFill: true, androidAutoFill: true,
@@ -143,6 +148,7 @@ test("the standalone mobile web vault has install assets and protects the vault 
       await page.getByRole("button", { name: "Save item", exact: true }).tap();
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.tap();
+      await outage?.verifyLookup(page);
       const transferPassphrase = randomBytes(24).toString("base64url");
       await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
       await page.locator("#iphone-autofill-passphrase").fill(transferPassphrase);
@@ -357,8 +363,21 @@ test("the standalone mobile web vault has install assets and protects the vault 
       await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
       await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
       await unlock(replacement, next);
-      await replacement.getByRole("button", { name: title, exact: true }).waitFor();
+      const recovered = replacement.getByRole("button", { name: title, exact: true });
+      await recovered.waitFor();
+      const search = replacement.getByRole("searchbox", { name: "Search items" });
+      await search.fill("no such login");
+      await recovered.waitFor({ state: "hidden" });
+      await search.fill(title);
+      await recovered.tap();
+      await outage?.verifyLookup(replacement);
+      await replacement.getByRole("button", { name: "Show password", exact: true }).tap();
+      await replacement.locator("#protected-fields").getByText(password, { exact: true }).waitFor();
+      await simulateBackground(replacement);
+      await replacement.getByText("Vault locked in the background.", { exact: true }).waitFor();
+      assert.equal(await replacement.locator("#protected-fields dd").count(), 0);
     } finally {
       await session.detach();
     }
   });
+}

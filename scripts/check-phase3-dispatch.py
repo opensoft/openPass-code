@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+from datetime import datetime, timedelta, timezone
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -39,7 +41,76 @@ def render_workflow(template, repository, repository_id, code_commit):
     return template
 
 
-def verify(read, repository, repository_id, dispatch_commit, code_commit, reviewer_id, template):
+def verify_subject(read, repo_path, repository, repository_id):
+    oidc = read(repo_path + "/actions/oidc/customization/sub")
+    name = repository.split("/")[1]
+    prefix = f"repo:{OWNER}@{OWNER_ID}/{name}@{repository_id}"
+    require(oidc.get("use_default") is True and oidc.get("use_immutable_subject") is True
+            and oidc.get("sub_claim_prefix") == prefix,
+            "GitHub must report the default immutable pilot subject prefix.")
+
+
+def validate_target_format(bindings):
+    # Match the standalone workflow client's exact private origin and identifier grammar.
+    for key in ("OPENPASS_BROKER_ORIGIN", "OPENPASS_SIGNER_ORIGIN"):
+        match = re.fullmatch(r"https://(10(?:\.[0-9]{1,3}){3}):([1-9][0-9]{0,4})", bindings[key])
+        require(match and int(match[2]) <= 65535, "Expected a canonical private HTTPS origin.")
+        try:
+            ipaddress.IPv4Address(match[1])
+        except ipaddress.AddressValueError:
+            raise Refusal("Invalid private service address.") from None
+    require(bindings["OPENPASS_BROKER_ORIGIN"] != bindings["OPENPASS_SIGNER_ORIGIN"],
+            "The broker and signer require separate origins.")
+    for key in ("OPENPASS_ITEM_ID", "OPENPASS_ASSIGNMENT_ID"):
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", bindings[key]),
+                "Expected a valid pilot item and assignment.")
+
+
+def read_target(stream):
+    def unique_keys(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "Duplicate protected binding.")
+        return result
+    raw = stream.read(4097)
+    require(len(raw) <= 4096, "Protected bindings exceed the input limit.")
+    target = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(target, dict) and set(target) == {"bindings", "grant_expires_at", "token_expires_at"},
+            "Expected approved bindings and two independent expiry times.")
+    expected = target["bindings"]
+    require(isinstance(expected, dict) and set(expected) == REQUIRED_VARIABLES
+            and all(isinstance(v, str) and v and v.strip() == v for v in expected.values()),
+            "Expected four independently verified pilot bindings.")
+    validate_target_format(expected)
+    return target
+
+
+def verify_lifetime(target, template, now):
+    limits = re.findall(rb"(?m)^    timeout-minutes: ([1-9][0-9]{0,2})\r?$", template)
+    require(len(limits) == 1, "Could not identify the pilot job timeout from the pinned template.")
+    deadline = now + timedelta(minutes=int(limits[0]))
+    short = []
+    for field, label in (("grant_expires_at", "grant"), ("token_expires_at", "token")):
+        raw = target[field]
+        require(isinstance(raw, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", raw),
+            "Expected UTC expiry timestamps with a Z suffix.")
+        if datetime.fromisoformat(raw[:-1] + "+00:00") <= deadline:
+            short.append(label)
+    require(not short, "Insufficient lifetime for the pinned job timeout. Refresh the "
+            + " and ".join(short) + " before dispatch.")
+
+
+def verify_bindings(variables, expected):
+    selected = [v for v in variables["variables"] if v["name"] in REQUIRED_VARIABLES]
+    require({v["name"] for v in selected} == REQUIRED_VARIABLES,
+            "One or more required pilot environment variables are missing.")
+    require(len(selected) == len(REQUIRED_VARIABLES), "Duplicate pilot environment variable.")
+    if expected is not None:
+        require({v["name"]: v.get("value") for v in selected} == expected,
+                "Pilot settings differ from the independently verified target.")
+
+
+def verify(read, repository, repository_id, dispatch_commit, code_commit, reviewer_id, template, *, bindings=None):
     repo_path = "repos/" + repository
     repo = read(repo_path)
     require(repo["full_name"] == repository and repo["id"] == repository_id
@@ -48,6 +119,7 @@ def verify(read, repository, repository_id, dispatch_commit, code_commit, review
             "Dispatch repository must have private visibility.")
     require(repo.get("archived") is False and repo.get("default_branch") == "main",
             "Dispatch repository must be active with main as its default branch.")
+    verify_subject(read, repo_path, repository, repository_id)
     branch = read(repo_path + "/branches/main")
     require(branch["protected"] is True and branch["commit"]["sha"] == dispatch_commit,
             "Protected main does not point to the approved dispatch commit.")
@@ -78,9 +150,7 @@ def verify(read, repository, repository_id, dispatch_commit, code_commit, review
     branches = read(env_path + "/deployment-branch-policies")
     require(branches["total_count"] == 1 and [(r["type"], r["name"]) for r in branches["branch_policies"]]
             == [("branch", "main")], "Environment deployments are not restricted to main.")
-    variables = read(env_path + "/variables?per_page=100")
-    require(REQUIRED_VARIABLES <= {variable["name"] for variable in variables["variables"]},
-            "One or more required pilot environment variables are missing.")
+    verify_bindings(read(env_path + "/variables?per_page=100"), bindings)
 
     groups_path = f"orgs/{OWNER}/actions/runner-groups"
     pages = read(groups_path + "?per_page=100", paginate=True)
@@ -110,6 +180,8 @@ def main():
     parser.add_argument("dispatch_commit", help="Reviewed private workflow commit on main")
     parser.add_argument("code_commit", help="Code revision pinned by the approved openPass assembly")
     parser.add_argument("reviewer_id", type=int)
+    parser.add_argument("--target-stdin", action="store_true",
+                        help="Compare trusted bindings and check grant and token lifetime using protected JSON")
     args = parser.parse_args()
     try:
         require(re.fullmatch(r"opensoft/[A-Za-z0-9_.-]{1,100}", args.repository)
@@ -120,15 +192,22 @@ def main():
             ["git", "cat-file", "blob", args.code_commit + ":infra/phase3-pilot-workflow.yml"],
             cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10,
         )
+        target = read_target(sys.stdin) if args.target_stdin else None
         verify(github_read, args.repository, args.repository_id, args.dispatch_commit,
-               args.code_commit, args.reviewer_id, template)
+               args.code_commit, args.reviewer_id, template,
+               bindings=target["bindings"] if target else None)
+        if target:
+            verify_lifetime(target, template, datetime.now(timezone.utc))
     except Refusal as failure:
         print(f"Phase 3 dispatch verification failed. {failure}", file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print("Phase 3 dispatch verification failed. Git or GitHub readback was unavailable or invalid.", file=sys.stderr)
         return 1
-    print("Phase 3 private dispatch configuration verified.")
+    if args.target_stdin:
+        print("Phase 3 private dispatch configuration, target bindings and remaining lifetime verified.")
+    else:
+        print("Phase 3 private dispatch configuration verified. Configuration only. Bindings and expiry unchecked.")
     return 0
 
 
