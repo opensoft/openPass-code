@@ -120,7 +120,7 @@ final class ImportUITests: XCTestCase {
         let expired = safari.webViews.staticTexts["Synthetic copy has reached its expiry"]
         XCTAssertTrue(expired.waitForExistence(timeout: 240), "The test copy never reached its planned expiry")
 
-        let confirmation = try openPassConfirmation(in: safari, retryDismissedPicker: true)
+        let confirmation = try openPassConfirmation(in: safari)
         confirmation.tap()
         confirmation.typeText(passphrase)
         safari.buttons["Fill password"].tap()
@@ -160,17 +160,17 @@ final class ImportUITests: XCTestCase {
         XCTAssertTrue(blank.waitForExistence(timeout: 8))
     }
 
-    private func openPassConfirmation(in safari: XCUIApplication, retryDismissedPicker: Bool = false) throws -> XCUIElement {
+    private func openPassConfirmation(in safari: XCUIApplication) throws -> XCUIElement {
         try selectOpenPass(in: safari)
         let confirmation = safari.secureTextFields["Transfer passphrase"]
-        // After waiting for expiry Safari can return to the form instead of
-        // opening the provider. Retry once, only before entering any secret.
-        if retryDismissedPicker && !confirmation.waitForExistence(timeout: 20) {
+        // Safari may dismiss the picker before showing a provider, even for a
+        // fresh login. Retry once only on a blank form, before entering a secret.
+        if !confirmation.waitForExistence(timeout: 20) {
             XCTAssertTrue(safari.webViews.buttons["Check empty login"].isHittable, safari.debugDescription)
             verifyBlankLogin(in: safari)
             try selectOpenPass(in: safari)
+            XCTAssertTrue(confirmation.waitForExistence(timeout: 20), safari.debugDescription)
         }
-        XCTAssertTrue(confirmation.waitForExistence(timeout: 20), safari.debugDescription)
         return confirmation
     }
 
