@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { backup, DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import axe from "axe-core";
-import { chromium } from "playwright";
+import { chromium, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../fixtures/browser-accessibility.mjs";
@@ -3152,7 +3152,23 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
   }
 });
 
-test("standalone Chromium preserves legacy wallet handoff and password access with an unsupported lookup version", { timeout: 60_000 }, async () => {
+const walletBrowser = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
+const walletNames = new Map([["chromium", "Chromium"], ["msedge", "Edge"], ["firefox", "Firefox"]]);
+assert.ok(walletNames.has(walletBrowser), "Unsupported wallet browser");
+
+async function launchWalletBrowser(t) {
+  const browser = walletBrowser === "firefox"
+    ? await firefox.launch({ headless: true })
+    : await chromium.launch({
+      ...(walletBrowser === "msedge" ? { channel: "msedge" } : browserSource),
+      headless: true, args: ["--ignore-certificate-errors"],
+    });
+  t.diagnostic(walletNames.get(walletBrowser) + " " + browser.version());
+  return browser;
+}
+
+test("standalone " + walletNames.get(walletBrowser) + " preserves legacy wallet handoff and password access with an unsupported lookup version",
+  { timeout: 60_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
@@ -3197,7 +3213,7 @@ test("standalone Chromium preserves legacy wallet handoff and password access wi
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchWalletBrowser(t);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
@@ -3219,14 +3235,33 @@ test("standalone Chromium preserves legacy wallet handoff and password access wi
     const section = page.locator("#wallet-passkey");
     await section.getByText("Link an approved reference for " + site + ".").waitFor();
     assert.equal(calls.length, 0);
-    await enterText(page, page.getByLabel("Opaque wallet reference"), rejectedReference);
+    const referenceField = section.getByRole("textbox", { name: "Opaque wallet reference", exact: true });
+    await enterText(page, referenceField, rejectedReference);
     await activate(page, section.getByRole("button", { name: "Link passkey" }));
     await page.getByText("The wallet could not approve that link. Check the account and exact website origin.").waitFor();
-    await enterText(page, page.getByLabel("Opaque wallet reference"), reference);
+    await enterText(page, referenceField, reference);
     await activate(page, section.getByRole("button", { name: "Link passkey" }));
     await section.getByText("Passkey linked for " + site + ".").waitFor();
     await assertReflow(page);
-    await scan(page, "linked passkey controls");
+    const use = section.getByRole("button", { name: "Continue in openWallet" });
+    await use.waitFor();
+    assert.equal(browserLookupRequests, 0);
+    await scan(page, "newly linked passkey controls");
+    t.diagnostic("The newly linked controls passed the full axe scan before reload");
+    if (walletBrowser === "firefox") {
+      const beforeReload = calls.length;
+      await page.reload();
+      await unlock(page);
+      await activate(page, page.getByRole("button", { name: "Wallet fixture login" }));
+      await page.getByText("openWallet passkey", { exact: true }).click();
+      await section.getByText("Passkey linked for " + site + ".").waitFor();
+      await use.waitFor();
+      assert.equal(calls.length, beforeReload);
+      assert.equal(browserLookupRequests, 0);
+      await assertReflow(page);
+      await scan(page, "reopened passkey controls");
+      t.diagnostic("The link survived reload without a provider call and the reopened controls passed the full axe scan");
+    }
 
     const route = await page.evaluate(async () => {
       const { id } = await (await fetch("/v1/vault")).json();
@@ -3305,7 +3340,8 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
   }
 });
 
-test("standalone Chromium shows wallet-confirmed availability before linking and keeps passwords independent", { timeout: 70_000 }, async () => {
+test("standalone " + walletNames.get(walletBrowser) + " shows wallet-confirmed availability before linking and keeps passwords independent",
+  { timeout: 70_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const site = "https://login.example.test";
@@ -3424,7 +3460,7 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchWalletBrowser(t);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     await context.addInitScript(() => {
@@ -3463,13 +3499,25 @@ test("standalone Chromium shows wallet-confirmed availability before linking and
     async function assertWalletAnnouncement(text) {
       await indicator.getByText(text, { exact: true }).waitFor();
       assert.equal(await announcement.textContent(), text);
-      const accessibility = await accessibilityTree(page);
-      const spokenText = accessibility.find(node => node.role?.value === "StaticText" && node.name?.value === text &&
-        accessibility.some(region => region.nodeId === node.parentId && region.role?.value === "status" &&
-          region.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
-          region.properties?.some(property => property.name === "atomic" && property.value?.value === true)));
-      assert.ok(spokenText, "The wallet message must be in a polite atomic accessibility status region");
-      const labels = JSON.stringify(accessibility.map(({ name, value }) => [name?.value, value?.value]));
+      let labels;
+      if (walletBrowser === "firefox") {
+        // Firefox has no Chromium DevTools accessibility session. Inspect the
+        // live region and its exposed status text in the page's ARIA snapshot.
+        assert.equal(await announcement.getAttribute("aria-live"), "polite");
+        assert.equal(await announcement.getAttribute("aria-atomic"), "true");
+        const status = await announcement.ariaSnapshot();
+        assert.match(status, /^- status:/);
+        assert.ok(status.includes(text), "Firefox must expose the current wallet message");
+        labels = await page.locator("body").ariaSnapshot();
+      } else {
+        const accessibility = await accessibilityTree(page);
+        const spokenText = accessibility.find(node => node.role?.value === "StaticText" && node.name?.value === text &&
+          accessibility.some(region => region.nodeId === node.parentId && region.role?.value === "status" &&
+            region.properties?.some(property => property.name === "live" && property.value?.value === "polite") &&
+            region.properties?.some(property => property.name === "atomic" && property.value?.value === true)));
+        assert.ok(spokenText, "The wallet message must be in a polite atomic accessibility status region");
+        labels = JSON.stringify(accessibility.map(({ name, value }) => [name?.value, value?.value]));
+      }
       assert.ok(!labels.includes("must not surface") && [...walletValues].every(value => !labels.includes(value)),
         "Accessibility labels must omit wallet account metadata");
     }

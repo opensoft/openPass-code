@@ -521,6 +521,18 @@ both provider fixture settings. Select `OPENWALLET_FIXTURE_LIFECYCLE` from
 `local`, `sync`, `share`, `transfer`, and `recover` to exercise a specific
 wallet lifecycle. Keep the raw-expiry receipt with the tested contract pin.
 
+The wallet browser checks default to Chromium. Set
+`OPENPASS_TEST_WALLET_BROWSER` to `firefox` for Playwright Firefox or `msedge` for
+installed Edge. To exercise both unsupported lookup and connected handoff, run
+`node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability" tests/browser/standalone-accessibility.mjs`.
+
+All three clients scan the linked controls immediately. The test identifies
+the opaque reference field as a textbox by its exact accessible name. Firefox
+also checks the ARIA snapshot and the live region. It reloads and unlocks the
+vault, verifies that the link persists without a provider call or lookup, and
+scans the reopened controls. Edge and Chromium inspect the Chromium
+accessibility tree. Spoken output and signed extensions require separate checks.
+
 The disposable provider registers a passkey and exercises the browser handoff.
 A test relying party verifies the assertion inside the fixture. openPass sees
 only the opaque reference and outcome, and the provider refuses use after
