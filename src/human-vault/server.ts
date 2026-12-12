@@ -30,7 +30,7 @@ import { recoveryScope } from "./recovery-scope.ts";
 import type { VaultAccount } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
-import { isMemberRole } from "./shared-vaults.ts";
+import { isMemberRole, maxSharedItems } from "./shared-vaults.ts";
 import type { MemberRole } from "./shared-vaults.ts";
 import { itemLinkDurations, maxItemLinkCiphertext } from "./item-links.ts";
 
@@ -44,6 +44,8 @@ export interface VaultServerOptions {
   eventSubscribers?: readonly EventSubscriber[];
   browserHandoffGrants?: readonly BrowserHandoffGrant[];
   iphoneAutoFill?: boolean;
+  androidAutoFill?: boolean;
+  browserOfflineAccess?: boolean;
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
@@ -230,6 +232,7 @@ export function createVaultServer(options: VaultServerOptions) {
   const url = new URL(options.origin);
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
   const clock = options.clock ?? Date.now;
+  const browserOfflineAccess = options.browserOfflineAccess !== false;
   const passkeyLookup = createWalletLookup(options.walletLookup, clock);
   const sessions = new Map<string, Session>();
   const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
@@ -303,6 +306,7 @@ export function createVaultServer(options: VaultServerOptions) {
 
   try {
     db.partners.retireUnconfigured(partners.versions);
+    if (!browserOfflineAccess) db.retireOfflineDevices();
   } catch (error) {
     db.close();
     throw error;
@@ -512,13 +516,15 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "PUT") throw new Problem(400);
 
     audit.action = "write_version";
+    const offline = request.headers["x-openpass-write"] === "offline";
+    if (offline && !browserOfflineAccess) throw new Problem(403);
     const body = await readWrite(request, access, ["expectedVersion", "envelope"], maxItemWrite);
     const { expectedVersion } = body;
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion > maxItemVersion) throw new Problem(400);
     const { sealed, attachment } = itemContent(body.envelope);
 
-    const proof = request.headers["x-openpass-write"] === "offline" ? offlineDeviceProof(request) : undefined;
+    const proof = offline ? offlineDeviceProof(request) : undefined;
     const version = db.put(actor, vault, item, expectedVersion, sealed, attachment, audit.requestId, proof);
     return sendJson(response, 201, { version });
   }
@@ -897,6 +903,10 @@ export function createVaultServer(options: VaultServerOptions) {
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
+      if (!browserOfflineAccess) {
+        audit.action = "offline_access_disabled";
+        throw new Problem(403);
+      }
       return serveOfflineDevices(request, response, path, access, audit);
     }
     if (path === "/v1/recovery-requests" || path.startsWith("/v1/recovery-requests/")) {
@@ -910,14 +920,18 @@ export function createVaultServer(options: VaultServerOptions) {
     if (archive) return serveArchive(request, response, uuid(archive[1]), uuid(archive[2]), access, audit);
     const { actor, csrf, expires } = access.session;
     switch (request.method + " " + path) {
-      case "GET /v1/session":
+      case "GET /v1/session": {
+        const personalTransfer = regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
+          !configuredOrganization(actor);
         return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
-          ...(options.iphoneAutoFill && regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
-            !configuredOrganization(actor) && { iphoneAutoFillAvailable: true }),
+          ...(!browserOfflineAccess && { browserOfflineAccessDisabled: true }),
+          ...(personalTransfer && options.iphoneAutoFill && { iphoneAutoFillAvailable: true }),
+          ...(personalTransfer && options.androidAutoFill && { androidAutoFillAvailable: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),
           ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
           ...(handoffs.available(actor) && { browserHandoffAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
+      }
       case "GET /v1/browser-handoff":
         return sendJson(response, 200, handoffs.list(actor));
       case "POST /v1/browser-handoff": {
@@ -961,7 +975,7 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method === "GET" && path === "/v1/shared-vaults") {
       return sendJson(response, 200, db.shared.list(actor));
     }
-    const match = /^\/v1\/shared-vaults\/([^/]+)(?:\/(members|items)(?:\/([^/]+))?)?$/.exec(path);
+    const match = /^\/v1\/shared-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
     audit.sharedVault = vault;
@@ -1002,13 +1016,35 @@ export function createVaultServer(options: VaultServerOptions) {
         audit.action = "write_shared_item";
         const item = uuid(match[3]);
         audit.item = item;
-        const { expectedVersion, envelope: ciphertext } = await readWrite(request, access, ["expectedVersion", "envelope"], 49_152);
+        const { expectedVersion, envelope: ciphertext, keyGeneration: generation } =
+          await readWrite(request, access, ["expectedVersion", "envelope"], 49_152, ["keyGeneration"]);
         if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) ||
             expectedVersion < 0 || expectedVersion >= maxItemVersion) throw new Problem(400);
         const { sealed, attachment } = itemContent(ciphertext);
         if (!sealed || attachment) throw new Problem(400);
-        const version = db.shared.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit));
+        const version = db.shared.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit),
+          generation === undefined ? 1 : keyGeneration(generation));
         return sendJson(response, 201, { version });
+      }
+      case "PUT rotation": {
+        audit.action = "rotate_shared_vault_key";
+        if (db.shared.open(actor, vault).role !== "owner") throw new Problem(403);
+        const { expectedKeyGeneration, salt, wrapped, items } = await readWrite(request, access,
+          ["expectedKeyGeneration", "salt", "wrapped", "items"], maxSharedItems * 49_152 + 1024);
+        if (!Array.isArray(items) || items.length > maxSharedItems) throw new Problem(400);
+        const replacements = items.map(value => {
+          if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
+          const { id, version, envelope: ciphertext } = value as Record<string, unknown>;
+          if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > maxItemVersion) {
+            throw new Problem(400);
+          }
+          const { sealed, attachment } = itemContent(ciphertext);
+          if (!sealed || attachment) throw new Problem(400);
+          return { id: uuid(id), version, envelope: sealed };
+        });
+        const generation = db.shared.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
+          { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, replacements, sharedEvent(audit));
+        return sendJson(response, 200, { keyGeneration: generation });
       }
       default:
         throw new Problem(400);

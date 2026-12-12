@@ -25,6 +25,7 @@ function savedMetadata(value) {
 export function createWalletPasskeyControls({ api, run, current, vaultId, itemKey }) {
   const details = document.querySelector("#wallet-passkey");
   const indicator = document.querySelector("#wallet-passkey-indicator");
+  const announcement = document.querySelector("#wallet-passkey-announcement");
   const status = document.querySelector("#wallet-passkey-status");
   const form = document.querySelector("#wallet-passkey-form");
   const input = document.querySelector("#wallet-passkey-reference");
@@ -36,15 +37,19 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
   let state, expiry;
   let generation = 0;
 
+  function showAvailability(message) {
+    indicator.textContent = message;
+    announcement.textContent = message;
+  }
+
   function reset() {
     generation++;
     clearTimeout(expiry);
     state = undefined;
     details.hidden = true;
     details.open = false;
-    indicator.hidden = true;
     status.textContent = "";
-    indicator.textContent = "";
+    showAvailability("");
     form.reset();
     form.hidden = true;
     use.hidden = true;
@@ -84,14 +89,14 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     use.hidden = !supportedLink || !link.matchesItem || !(legacy ? available : lookup && lookupStatus === "available");
     confirm.hidden = !lookup || lookupStatus !== "selection-required" || Boolean(sealed);
     linkButton.hidden = !lookup || !link.binding || lookupStatus !== "available";
-    indicator.hidden = !origin || (!lookup && !sealed);
+    let message;
 
     if (savedForOtherOrigin) {
       status.textContent = link.changedRevision ? "The login changed. Clear its wallet match and check again."
         : "This link is unavailable for the saved website. You can remove it.";
-      indicator.textContent = linked ? "Linked passkey unavailable" : "";
+      message = linked ? "Linked passkey unavailable" : "";
     } else if (!lookup || lookupStatus === "unavailable") {
-      indicator.textContent = linked ? "Passkey linked · OpenWallet unavailable" : "OpenWallet unavailable";
+      message = linked ? "Passkey linked · OpenWallet unavailable" : "OpenWallet unavailable";
       if (!available) {
         status.textContent = linked ? "Passkey linked. OpenWallet handoff is unavailable." : "OpenWallet handoff is unavailable.";
       } else if (!origin) {
@@ -99,11 +104,12 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       } else {
         status.textContent = linked ? "Passkey linked for " + origin + "." : "Link an approved reference for " + origin + ".";
       }
-      if (legacy && available) indicator.textContent = "Passkey linked";
+      if (legacy && available) message = "Passkey linked";
     } else {
-      indicator.textContent = lookupMessages[lookupStatus] ?? "Checking openWallet…";
+      message = lookupMessages[lookupStatus] ?? "Checking openWallet…";
       status.textContent = "";
     }
+    showAvailability(origin && (lookup || sealed) ? message : "");
   }
 
   async function lookupRequest(link, operation, values = {}) {
@@ -118,7 +124,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     const request = ++generation;
     clearTimeout(expiry);
     state = undefined;
-    indicator.hidden = true;
+    showAvailability("");
     status.textContent = "";
     use.hidden = true;
     confirm.hidden = true;
@@ -161,7 +167,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       if (!active() || !valid(entry, request)) return;
       if (state) display(state, "unavailable");
       else {
-        indicator.textContent = "OpenWallet unavailable";
+        showAvailability("OpenWallet unavailable");
         status.textContent = "Unable to read the wallet passkey link.";
       }
     }
@@ -193,6 +199,7 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
       if (!link?.lookup || !valid(link.entry) || button.disabled) return;
       const request = generation;
       const active = () => valid(link.entry, request);
+      if (document.activeElement === button) refresh.focus();
       button.disabled = true;
       status.textContent = "";
       try {

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import { exact, record } from "../config/protected-file.ts";
-import type { SharedVaultRole } from "./shared-vaults.ts";
+import type { MemberRole, SharedVaultRole } from "./shared-vaults.ts";
 import type { Actor } from "./store.ts";
 
 export type OrganizationScope = { id: string; role: "administrator" | "member" };
@@ -49,6 +49,14 @@ export function initializeOrganizations(db: DatabaseSync) {
       request TEXT PRIMARY KEY, at INTEGER NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL, organization TEXT NOT NULL,
       actor TEXT NOT NULL, action TEXT NOT NULL, group_id TEXT NOT NULL, target TEXT, vault TEXT, access_limit TEXT
     ) STRICT;
+    CREATE TRIGGER IF NOT EXISTS organization_vault_member_removed AFTER DELETE ON vault_organization_members BEGIN
+      INSERT INTO shared_vault_key_state (vault, generation, rotation_required)
+      SELECT p.vault, 1, 1 FROM vault_organization_policies p
+      JOIN shared_vault_members m ON m.vault = p.vault AND m.subject = OLD.subject AND m.role <> 'guest'
+      WHERE p.issuer = OLD.issuer AND p.tenant = OLD.tenant AND p.organization = OLD.organization
+        AND p.group_id = OLD.group_id
+      ON CONFLICT (vault) DO UPDATE SET rotation_required = 1;
+    END;
   `);
 }
 
@@ -159,10 +167,20 @@ export function organizations(db: DatabaseSync, clock: () => number, scope: Orga
       const current = vaultPolicy(actor, vault);
       if (!selected || (current ? current.organization !== key[2] : selected.owner !== actor.subject)) throw new Problem(403);
       requireGroup(key, group);
+      const members = current?.group === group ? [] :
+        db.prepare("SELECT subject, role FROM shared_vault_members WHERE vault = ?").all(vault) as
+          { subject: string; role: MemberRole }[];
+      const previouslyAuthorized = members.filter(({ subject, role }) => effectiveRole({ ...actor, subject }, vault, role));
       db.prepare(`
         INSERT INTO vault_organization_policies VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (vault) DO UPDATE SET group_id = excluded.group_id, access_limit = excluded.access_limit
       `).run(vault, ...key, group, limit);
+      if (previouslyAuthorized.some(({ subject, role }) => !effectiveRole({ ...actor, subject }, vault, role))) {
+        db.prepare(`
+          INSERT INTO shared_vault_key_state (vault, generation, rotation_required) VALUES (?, 1, 1)
+          ON CONFLICT (vault) DO UPDATE SET rotation_required = 1
+        `).run(vault);
+      }
       audit(actor, key, request, "set_vault_policy", group, { vault, limit });
     });
   }

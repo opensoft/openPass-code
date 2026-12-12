@@ -9,6 +9,10 @@ export class OfflineRequestError extends Error {
   }
 }
 
+export class OfflineAccessDisabledError extends OfflineRequestError {
+  constructor() { super(403); }
+}
+
 export class TravelAccessError extends OfflineRequestError {
   constructor(policy) {
     super(423);
@@ -49,6 +53,7 @@ export async function checkConnection(snapshot) {
     if (error instanceof OfflineRequestError && error.status === null) return null;
     throw error;
   }
+  if (session.browserOfflineAccessDisabled === true) throw new OfflineAccessDisabledError();
   const travel = await readTravelPolicy();
   if (travel.restricted || travelExcludes(snapshot, travel)) throw new TravelAccessError(travel);
   return { csrf: session.csrf, travel, vault: await request("/v1/vault") };

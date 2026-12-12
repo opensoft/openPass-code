@@ -7,10 +7,17 @@ export async function assertFocus(locator) {
 }
 
 export async function tabTo(page, locator) {
-  // Each key press changes focus for the next observation.
+  // A hidden control (for example after unlink) can return focus to the
+  // document. Recheck after each key instead of assuming Tab will wrap.
+  const firefox = page.context().browser()?.browserType().name() === "firefox";
   for (let step = 0; step < 40; step++) {
-    if (await locator.evaluate(element => element === document.activeElement)) return;
-    await page.keyboard.press("Tab");
+    const direction = await locator.evaluate((target, reverse) => {
+      if (target === document.activeElement) return null;
+      const earlier = target.compareDocumentPosition(document.activeElement) & Node.DOCUMENT_POSITION_FOLLOWING;
+      return reverse && earlier ? "Shift+Tab" : "Tab";
+    }, firefox);
+    if (!direction) return;
+    await page.keyboard.press(direction);
   }
   assert.fail("Keyboard focus could not reach " + locator.toString());
 }

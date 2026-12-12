@@ -13,6 +13,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { createLocalJWKSet, decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { JWTPayload } from "jose";
+import { verifyPilotReplay } from "../../scripts/verify-phase3-replay.ts";
 import { createGitHubWorkloadVerifier, GITHUB_WORKLOAD_ISSUER } from "../../src/auth/github-workload.ts";
 import { createIdentityVerifier } from "../../src/auth/index.ts";
 import { createGitHubRepositoryConnector } from "../../src/connector/github-repository.ts";
@@ -532,6 +533,73 @@ test("Phase 3 pilot and Phase 2 QA workload, snapshot and wallet audiences are i
   assert.equal(await resolver(grantId, AbortSignal.timeout(2000)), null);
 });
 
+test("Phase 3 retires an expired fixture without resetting the issuer or the broker watermark", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-pilot-expiry-"));
+  const cleanup: Array<() => void> = [];
+  t.after(async () => {
+    for (const close of cleanup.reverse()) close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  let now = 1_800_000_000_000;
+  const clock = () => now;
+  const operator = await createIdentityFixture(clock);
+  const { tenantId, holderRef, walletRef, compositionId } = operator.ids;
+  function fixture(label: string) {
+    const key = fixtureSigningKey(label);
+    const binding = { tenantId, holderRef, walletRef, compositionId, issuedBy: "fixture-operator",
+      itemId: randomUUID(), grantId: randomUUID() };
+    const issuerPath = join(directory, label + "-issuer.db");
+    const brokerPath = join(directory, label + "-broker.db");
+    const issuer = openStagingIssuer(issuerPath, binding, key.key, clock, PILOT_TRUST);
+    cleanup.push(() => issuer.close());
+    const store = openStore(brokerPath, clock, STAGING_DESTINATION, STAGING_OPERATION);
+    cleanup.push(() => store.close());
+    const ids = { ...operator.ids, operatorJwks: operator.operatorJwks, workloadJwks: operator.workloadJwks,
+      walletJwks: operator.walletJwks, grantJwks: key.jwks, grantIssuer: PILOT_TRUST.grantIssuer,
+      brokerAudience: PILOT_TRUST.brokerAudience, environment: PILOT_TRUST.environment };
+    function verify(feed = issuer) {
+      const resolve = signedSnapshotResolver(store, ids, () => feed.snapshot(), clock, PILOT_TRUST);
+      return createIdentityVerifier(ids, resolve, clock, { operation: STAGING_OPERATION })
+        .verifyGrant(binding.grantId, binding.itemId, STAGING_DESTINATION);
+    }
+    return { binding, key, issuer, issuerPath, brokerPath, store, verify };
+  }
+
+  const first = fixture("initial");
+  first.issuer.issue(now + 60_000);
+  assert.equal((await first.verify()).sourceRevision, 1);
+  now += 60_000;
+  await assert.rejects(first.verify(), { reason: "grant_invalid" });
+  assert.throws(() => first.issuer.issue(now + 60_000), /already issued/);
+  const different = { ...first.binding, itemId: randomUUID(), grantId: randomUUID() };
+  assert.throws(() => openStagingIssuer(first.issuerPath, different, first.key.key, clock, PILOT_TRUST),
+    /different enrollment/);
+
+  // A second revision-1 feed under the old key cannot replace the earlier grant.
+  const conflicting = openStagingIssuer(join(directory, "conflicting.db"), different, first.key.key, clock, PILOT_TRUST);
+  cleanup.push(() => conflicting.close());
+  conflicting.issue(now + 60_000);
+  await assert.rejects(first.verify(conflicting), { reason: "grant_source_unavailable" });
+  first.issuer.revoke();
+  await assert.rejects(first.verify(), { reason: "grant_invalid" });
+  const watermark = "SELECT revision, digest FROM phase2_grant_watermark WHERE singleton=1";
+  const retired = first.store.prepare(watermark).get();
+  assert.deepEqual({ ...retired }, { revision: 2, digest: "" });
+  await assert.rejects(first.verify(conflicting), { reason: "grant_source_unavailable" });
+
+  const next = fixture("replacement");
+  next.issuer.issue(now + 60_000);
+  assert.equal((await next.verify()).issuerGrantId, next.binding.grantId);
+  await assert.rejects(next.verify(first.issuer), { reason: "grant_source_unavailable" });
+  await assert.rejects(first.verify(next.issuer), { reason: "grant_source_unavailable" });
+  assert.equal((await next.verify()).sourceRevision, 1);
+  const original = new DatabaseSync(first.brokerPath, { readOnly: true });
+  try { assert.deepEqual(original.prepare(watermark).get(), retired); } finally { original.close(); }
+  for (const account of [first, next]) {
+    assert.equal(account.store.prepare("SELECT count(*) AS n FROM uses").get()?.n, 0);
+  }
+});
+
 test("Phase 3 Metadata recovery drains an in-flight read and replays the stop before resuming", async t => {
   const directory = await mkdtemp(join(tmpdir(), "openpass-pilot-recovery-"));
   const servers: HttpsServer[] = [];
@@ -749,6 +817,87 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
       : "/v1/operator/items/" + row.item_id + "/disable";
     assert.equal((await post(path, {}, restored.headers)).status, 200);
   }
+
+  const baseline = { path: saved, sha256: digest };
+  async function seal(path: string, name: string) {
+    const copy = join(directory, name + ".sqlite");
+    const db = new DatabaseSync(path, { readOnly: true });
+    try { await backup(db, copy); } finally { db.close(); }
+    return { path: copy, sha256: await hashFile(copy) };
+  }
+  const stopped = await seal(dbPath, "stopped");
+  const replayed = await seal(restorePath, "replayed");
+  const receipt = verifyPilotReplay(baseline, stopped, replayed);
+  assert.deepEqual(receipt, { status: "stop-replayed", checkpoint: lastBackupSequence, revocations: 1, disables: 1 });
+  const cli = join(import.meta.dirname, "../../scripts/verify-phase3-replay.ts");
+  const args = [baseline, stopped, replayed].flatMap(sealed => [sealed.path, sealed.sha256]);
+  const result = await promisify(execFile)(process.execPath, ["--disable-warning=ExperimentalWarning", cli, ...args]);
+  assert.deepEqual(JSON.parse(result.stdout), receipt);
+  assert.equal(result.stderr, "");
+  assert.throws(() => verifyPilotReplay({ ...baseline, sha256: "0".repeat(64) }, stopped, replayed), /snapshot-seal/);
+  assert.throws(() => verifyPilotReplay(baseline, stopped, baseline), /stop-state/);
+  await assert.rejects(promisify(execFile)(process.execPath, ["--disable-warning=ExperimentalWarning", cli,
+    ...args.slice(0, 4), baseline.path, baseline.sha256]), {
+    code: 1, stdout: "", stderr: "Could not verify the protected pilot stop and replay. Keep admissions closed.\n",
+  });
+  assert.throws(() => verifyPilotReplay(baseline, stopped, stopped), /late-admission|independent-replay/);
+  async function altered(sql: string, source = replayed) {
+    const path = join(directory, randomUUID() + ".sqlite");
+    await copyFile(source.path, path);
+    const db = new DatabaseSync(path);
+    try { db.exec(sql); } finally { db.close(); }
+    return { path, sha256: await hashFile(path) };
+  }
+  const missed = await altered("UPDATE grants SET state='active'");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, missed), /stop-state/);
+  const wrong = await altered("UPDATE versions SET backend_version=lower(hex(randomblob(16))) WHERE state='active'");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, wrong), /custody-changed/);
+  const skipped = await altered("DROP TRIGGER audit_no_delete; DELETE FROM audit WHERE action='disable'");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, skipped), /stop-events/);
+  const stale = await altered("UPDATE phase2_grant_watermark SET observed_at=0");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, stale), /issuer-changed/);
+  const copied = await altered("DROP TRIGGER audit_no_update; UPDATE audit SET actor='other' WHERE action IN ('revoke','disable')");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, copied), /independent-replay/);
+  const unresolved = await altered("UPDATE uses SET state='unknown'");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, unresolved), /unresolved-use/);
+  const wrongUse = await altered("UPDATE uses SET state='failed'");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, wrongUse), /use-journal/);
+  // Both the use and its two journal entries agree. Only the original assignment
+  // and the sequence of successful version activations establish authority.
+  const lastRead = "(SELECT request_id FROM audit WHERE action='use' AND outcome='admitted' ORDER BY seq DESC LIMIT 1)";
+  const retiredVersion = "(SELECT id FROM versions WHERE state='retired' LIMIT 1)";
+  const misattributed = await altered(`
+    DROP TRIGGER audit_no_update;
+    UPDATE uses SET actor='different-holder' WHERE request_id=${lastRead};
+    UPDATE audit SET actor='different-holder' WHERE request_id=${lastRead};
+  `, stopped);
+  const retiredRead = await altered(`
+    DROP TRIGGER audit_no_update;
+    UPDATE uses SET version=${retiredVersion} WHERE request_id=${lastRead};
+    UPDATE audit SET version_id=${retiredVersion} WHERE request_id=${lastRead};
+  `, stopped);
+  assert.throws(() => verifyPilotReplay(baseline, retiredRead, replayed), /admission-version/);
+  assert.throws(() => verifyPilotReplay(baseline, misattributed, replayed), /admission-holder/);
+  const expiredRead = await altered(`
+    DROP TRIGGER audit_no_update;
+    UPDATE audit SET occurred_at=(SELECT expires_at FROM grants)
+      WHERE request_id=${lastRead} AND outcome='admitted';
+  `, stopped);
+  assert.throws(() => verifyPilotReplay(baseline, expiredRead, replayed), /admission-expiry/);
+  const missingRotation = await altered(`
+    DROP TRIGGER audit_no_update;
+    UPDATE audit SET outcome='failed' WHERE action='rotate' AND outcome='succeeded';
+  `);
+  assert.throws(() => verifyPilotReplay(baseline, stopped, missingRotation), /admission-version|activation-history/);
+  const notAssigned = await altered(`
+    DROP TRIGGER audit_no_update;
+    UPDATE audit SET outcome='failed' WHERE action='assign' AND outcome='succeeded';
+  `);
+  assert.throws(() => verifyPilotReplay(baseline, stopped, notAssigned), /admission-without-assignment/);
+  const lostPrefix = await altered("DROP TRIGGER audit_no_update; UPDATE audit SET event_id='other' WHERE seq=1");
+  assert.throws(() => verifyPilotReplay(baseline, stopped, lostPrefix), /audit-prefix/);
+  for (const file of [baseline, stopped, replayed]) assert.equal(await hashFile(file.path), file.sha256);
+
   assert.ok(decodeJwt(await issuer.snapshot()).active, "Upstream grant is still present during local replay verification");
   restored.allowQualificationProbe();
   const counts = [custody.readAttempts.length, upstreamCalls.length];
@@ -760,6 +909,22 @@ test("Phase 3 Metadata recovery drains an in-flight read and replays the stop be
 
   issuer.revoke();
   assert.equal(decodeJwt(await issuer.snapshot()).active, null);
+  // The operator path can observe the revoked feed while workload ingress stays closed.
+  const closed = await start(restorePath, false);
+  const retiredAssignment = await post(itemPath + "/grants", { issuer_grant_reference: grantId }, closed.headers);
+  assert.equal(retiredAssignment.status, 403);
+  assert.deepEqual(await use(), { status: 503, data: { code: "fixture_route_closed" } });
+  assert.deepEqual([custody.readAttempts.length, upstreamCalls.length], counts);
+  await closeHttpsServer(closed.server);
+  const retiredDb = new DatabaseSync(restorePath, { readOnly: true });
+  try {
+    const feed = retiredDb.prepare("SELECT revision,digest FROM phase2_grant_watermark WHERE singleton=1").get();
+    assert.deepEqual({ ...feed }, { revision: 2, digest: "" });
+    const latest = retiredDb.prepare("SELECT action,outcome,detail FROM audit ORDER BY seq DESC LIMIT 1").get();
+    assert.deepEqual({ ...latest }, { action: "assign", outcome: "denied", detail: "grant_invalid" });
+    assert.deepEqual(retiredDb.prepare("SELECT state FROM grants").all().map(row => row.state), ["revoked"]);
+    assert.deepEqual(retiredDb.prepare("SELECT state FROM items").all().map(row => row.state), ["disabled"]);
+  } finally { retiredDb.close(); }
   validTokens.delete(replacement);
   await assert.rejects(connector.read(replacement), { status: 502 });
 });

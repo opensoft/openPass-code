@@ -207,6 +207,9 @@ async function request(path, mutation) {
   const options = { credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store" };
   if (mutation) {
     options.method = "POST";
+    // Firefox can send a null Origin under the page's no-referrer policy.
+    // Limit this exception to same-origin writes and omit the path and query.
+    options.referrerPolicy = "strict-origin";
     options.headers = { "X-CSRF-Token": csrf };
     if (mutation.body) {
       options.headers["Content-Type"] = "application/json";

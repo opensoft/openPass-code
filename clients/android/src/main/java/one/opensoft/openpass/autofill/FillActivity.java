@@ -1,0 +1,108 @@
+package one.opensoft.openpass.autofill;
+
+import android.app.Activity;
+import android.app.assist.AssistStructure;
+import android.content.Intent;
+import android.os.Bundle;
+import android.view.autofill.AutofillManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.TextView;
+
+import org.json.JSONException;
+
+import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.util.Arrays;
+
+public final class FillActivity extends Activity {
+    private PasswordAutofillService.Request approval;
+    private TransferStore store;
+    private EditText passphrase;
+    private Button fill;
+    private TextView status;
+    private boolean checking;
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        setResult(RESULT_CANCELED);
+        approval = PasswordAutofillService.claim(getIntent().getData());
+        if (approval == null) {
+            finish();
+            return;
+        }
+
+        store = new TransferStore(this);
+        var structure = getIntent().getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE, AssistStructure.class);
+        if (!approval.form().equals(FillForm.inspect(structure, approval.copy().target().packageName())) || !stillApproved()) {
+            finish();
+            return;
+        }
+        var screen = new AutofillScreen(this, "Fill with openPass");
+        screen.text("Fill the saved username and password in " + approval.copy().target().packageName() + "?");
+        passphrase = screen.field("Transfer passphrase", 256, true);
+        fill = screen.button("Fill password", this::confirm);
+        screen.button("Cancel", this::finish);
+        status = screen.status();
+    }
+
+    private boolean stillApproved() {
+        TargetApp target = approval.copy().target();
+        return PasswordAutofillService.active(approval) && approval.copy().matches(store.available()) &&
+                target.equals(TargetApp.installed(getPackageManager(), target.packageName()));
+    }
+
+    private void confirm() {
+        if (checking || !hasWindowFocus()) return;
+        if (!stillApproved()) {
+            finish();
+            return;
+        }
+        checking = true;
+        fill.setEnabled(false);
+        status.setText("Checking transfer passphrase.");
+        char[] characters = AutofillScreen.takePassphrase(passphrase);
+
+        new Thread(() -> {
+            PasswordTransfer.Login login = null;
+            try {
+                var copy = approval.copy();
+                login = PasswordTransfer.open(copy.envelope(), characters, copy.target().packageName(),
+                        copy.target().signerSha256(), System.currentTimeMillis());
+            } catch (IOException | JSONException | GeneralSecurityException | IllegalArgumentException invalid) {
+                // Treat all invalid transfers as unavailable.
+            } finally {
+                Arrays.fill(characters, '\0');
+            }
+            PasswordTransfer.Login unlocked = login;
+            runOnUiThread(() -> completeFill(unlocked));
+        }, "openpass-fill").start();
+    }
+
+    private void completeFill(PasswordTransfer.Login login) {
+        if (isFinishing() || isDestroyed()) return;
+        checking = false;
+        if (!hasWindowFocus() || !stillApproved()) {
+            finish();
+        } else if (login == null) {
+            status.setText("Could not open the login. Check the transfer passphrase.");
+            fill.setEnabled(true);
+        } else if (System.currentTimeMillis() < login.expiresAt()) {
+            var dataset = PasswordAutofillService.fields(this, approval.form(), login).build();
+            setResult(RESULT_OK, new Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
+                    .putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT_EPHEMERAL_DATASET, true));
+            finish();
+        } else {
+            finish();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if (passphrase != null) passphrase.getText().clear();
+        PasswordAutofillService.discard(approval);
+        if (!isFinishing()) finish();
+        super.onStop();
+    }
+}

@@ -37,8 +37,9 @@ export async function oidcPilot({ clock = Date.now, fetchOverride }: {
     throw error;
   });
   const { operatorJwks, workloadJwks, grantJwks, walletJwks, ids } = identities;
+  const grants = new Map<string, string>();
   const identity = createIdentityVerifier({ ...ids, operatorJwks, workloadJwks, grantJwks, walletJwks,
-    operatorIssuer: issuer.issuer }, async () => null, clock);
+    operatorIssuer: issuer.issuer }, async reference => grants.get(reference) ?? null, clock);
   const custody = createCustodyFixture();
   const connector = createStatusConnector(upstream.origin, { ca: upstream.ca, timeoutMs: 750 });
   const trustedFetch = trustedLoopbackFetch(tls.cert, [issuer.issuer]);
@@ -123,6 +124,6 @@ export async function oidcPilot({ clock = Date.now, fetchOverride }: {
     await closeAuxiliary();
   }
 
-  return { app, origin, tls, identities, issuer, upstream, custody, secret, close, send, begin,
+  return { app, origin, tls, identities, issuer, upstream, custody, secret, grants, close, send, begin,
     authorize, roundTrip, finish, observedBodies, observedSafeHeaders };
 }

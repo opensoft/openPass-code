@@ -13,10 +13,12 @@
 		AA0000000000000000000015 = { isa = PBXBuildFile; fileRef = AA0000000000000000000003; };
 		AA0000000000000000000016 = { isa = PBXBuildFile; fileRef = AA0000000000000000000004; };
 		AA0000000000000000000017 = { isa = PBXBuildFile; fileRef = AA0000000000000000000006; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000051 = { isa = PBXBuildFile; fileRef = AA0000000000000000000052; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
 		AA0000000000000000000018 = { isa = PBXContainerItemProxy; containerPortal = AA0000000000000000000030; proxyType = 1; remoteGlobalIDString = AA0000000000000000000029; remoteInfo = PasswordProvider; };
+		AA0000000000000000000053 = { isa = PBXContainerItemProxy; containerPortal = AA0000000000000000000030; proxyType = 1; remoteGlobalIDString = AA0000000000000000000028; remoteInfo = openPassAutoFill; };
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -32,29 +34,34 @@
 		AA0000000000000000000006 = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = PasswordProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000007 = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Extension/Info.plist; sourceTree = "<group>"; };
 		AA0000000000000000000008 = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PasswordAutoFill.entitlements; sourceTree = "<group>"; };
+		AA0000000000000000000052 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/ImportUITests.swift; sourceTree = "<group>"; };
+		AA0000000000000000000054 = { isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = openPassAutoFillUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
-		AA0000000000000000000020 = { isa = PBXGroup; children = (AA0000000000000000000001, AA0000000000000000000002, AA0000000000000000000003, AA0000000000000000000004, AA0000000000000000000007, AA0000000000000000000008, AA0000000000000000000021,); sourceTree = "<group>"; };
-		AA0000000000000000000021 = { isa = PBXGroup; children = (AA0000000000000000000005, AA0000000000000000000006,); name = Products; sourceTree = "<group>"; };
+		AA0000000000000000000020 = { isa = PBXGroup; children = (AA0000000000000000000001, AA0000000000000000000002, AA0000000000000000000003, AA0000000000000000000004, AA0000000000000000000007, AA0000000000000000000008, AA0000000000000000000052, AA0000000000000000000021,); sourceTree = "<group>"; };
+		AA0000000000000000000021 = { isa = PBXGroup; children = (AA0000000000000000000005, AA0000000000000000000006, AA0000000000000000000054,); name = Products; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
 		AA0000000000000000000028 = { isa = PBXNativeTarget; buildConfigurationList = AA0000000000000000000034; buildPhases = (AA0000000000000000000022, AA0000000000000000000019,); buildRules = (); dependencies = (AA0000000000000000000024,); name = openPassAutoFill; productName = openPassAutoFill; productReference = AA0000000000000000000005; productType = "com.apple.product-type.application"; };
 		AA0000000000000000000029 = { isa = PBXNativeTarget; buildConfigurationList = AA0000000000000000000035; buildPhases = (AA0000000000000000000023,); buildRules = (); dependencies = (); name = PasswordProvider; productName = PasswordProvider; productReference = AA0000000000000000000006; productType = "com.apple.product-type.app-extension"; };
+		AA0000000000000000000055 = { isa = PBXNativeTarget; buildConfigurationList = AA0000000000000000000056; buildPhases = (AA0000000000000000000057,); buildRules = (); dependencies = (AA0000000000000000000058,); name = openPassAutoFillUITests; productName = openPassAutoFillUITests; productReference = AA0000000000000000000054; productType = "com.apple.product-type.bundle.ui-testing"; };
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		AA0000000000000000000030 = { isa = PBXProject; attributes = { BuildIndependentTargetsInParallel = YES; }; buildConfigurationList = AA0000000000000000000033; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = AA0000000000000000000020; productRefGroup = AA0000000000000000000021; projectDirPath = ""; projectRoot = ""; targets = (AA0000000000000000000028, AA0000000000000000000029,); };
+		AA0000000000000000000030 = { isa = PBXProject; attributes = { BuildIndependentTargetsInParallel = YES; TargetAttributes = { AA0000000000000000000055 = { TestTargetID = AA0000000000000000000028; }; }; }; buildConfigurationList = AA0000000000000000000033; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = AA0000000000000000000020; productRefGroup = AA0000000000000000000021; projectDirPath = ""; projectRoot = ""; targets = (AA0000000000000000000028, AA0000000000000000000029, AA0000000000000000000055,); };
 /* End PBXProject section */
 
 /* Begin PBXSourcesBuildPhase section */
 		AA0000000000000000000022 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000011, AA0000000000000000000013, AA0000000000000000000014,); runOnlyForDeploymentPostprocessing = 0; };
 		AA0000000000000000000023 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000012, AA0000000000000000000015, AA0000000000000000000016,); runOnlyForDeploymentPostprocessing = 0; };
+		AA0000000000000000000057 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AA0000000000000000000051,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
 		AA0000000000000000000024 = { isa = PBXTargetDependency; target = AA0000000000000000000029; targetProxy = AA0000000000000000000018; };
+		AA0000000000000000000058 = { isa = PBXTargetDependency; target = AA0000000000000000000028; targetProxy = AA0000000000000000000053; };
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -144,12 +151,24 @@
 			};
 			name = Release;
 		};
+		AA0000000000000000000059 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = one.opensoft.openpass.autofill.UITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = openPassAutoFill;
+			};
+			name = Debug;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
 		AA0000000000000000000033 = { isa = XCConfigurationList; buildConfigurations = (AA0000000000000000000041, AA0000000000000000000042,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		AA0000000000000000000034 = { isa = XCConfigurationList; buildConfigurations = (AA0000000000000000000043, AA0000000000000000000044,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		AA0000000000000000000035 = { isa = XCConfigurationList; buildConfigurations = (AA0000000000000000000045, AA0000000000000000000046,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		AA0000000000000000000056 = { isa = XCConfigurationList; buildConfigurations = (AA0000000000000000000059,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
 /* End XCConfigurationList section */
 	};
 	rootObject = AA0000000000000000000030;

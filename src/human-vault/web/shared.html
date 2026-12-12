@@ -65,6 +65,19 @@
         </form>
         <ul id="members" aria-label="Shared vault members"></ul>
       </details>
+      <p id="rotation-needed" hidden>Writes are paused until the owner rotates this shared vault’s key.</p>
+      <details id="rotation" hidden>
+        <summary>Rotate shared vault key</summary>
+        <form id="rotation-form">
+          <p>Save the replacement code before rotating. Share it separately with current members after rotation succeeds.</p>
+          <label>Replacement unlock code<input id="replacement-code" type="text" readonly autocomplete="off"></label>
+          <label><input id="replacement-saved" type="checkbox" required> I saved the replacement code</label>
+          <div class="actions">
+            <button id="generate-replacement" type="button">Generate replacement code</button>
+            <button id="rotate" class="primary" type="submit" disabled>Rotate key</button>
+          </div>
+        </form>
+      </details>
       <div class="workspace">
         <aside aria-label="Shared logins"><ul id="items"></ul></aside>
         <div id="content">

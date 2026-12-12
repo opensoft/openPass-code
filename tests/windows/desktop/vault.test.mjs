@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -8,16 +8,16 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createVaultServer } from "../../../src/human-vault/server.ts";
+import { prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
-import { createIdentityFixture } from "../../fixtures/identity.ts";
-import { reservePort } from "../../fixtures/oidc.ts";
-import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
+import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
+import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
 
 test("the published Windows launcher opens Edge for the selected HTTPS loopback origin",
   { skip: process.platform !== "win32" || !desktopLauncher, timeout: 20_000 }, async () => {
+    requireDisposableRunner();
     const sockets = new Set();
     const server = createServer(socket => {
       sockets.add(socket);
@@ -47,38 +47,38 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
     }
   });
 
-test("Windows Edge app supports standalone vault workflows with the keyboard",
-  { skip: process.platform !== "win32", timeout: 55_000 }, async testCase => {
+for (const throughLauncher of [false, true]) {
+  const name = throughLauncher
+    ? "Published Windows executable supports standalone recovery and sign-out"
+    : "Windows Edge app supports standalone vault workflows with the keyboard";
+  const skip = process.platform !== "win32" || (throughLauncher && !desktopLauncher);
+  testVaultRecovery(name, { skip, timeout: 55_000 }, async (testCase, outage) => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
     assert.equal(dirname(temp), tempRoot);
-    const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
-    const origin = "https://127.0.0.1:" + port;
-    const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
-    const vault = createVaultServer({
-      origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
-      accounts: [{ subject: keys.ids.operatorSubject, tenant: "windows-desktop" }],
-      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-    });
-    const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
-    const fixturePin = createHash("sha256").update(spki).digest("base64");
+    const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("windows-desktop", outage);
     const contexts = [];
     const unexpected = new Set();
     const fixtureOrigins = new Set([origin, issuer.issuer]);
-    async function openApp(profile) {
-      const context = await chromium.launchPersistentContext(join(temp, profile), {
-        channel: "msedge", headless: true, timeout: 12_000,
-        args: ["--no-first-run", "--app=" + origin + "/", "--ignore-certificate-errors-spki-list=" + fixturePin],
+    let launchApp;
+    async function instrument(profile) {
+      const context = await chromium.launchPersistentContext(profile, {
+        channel: "msedge", headless: !throughLauncher, timeout: 12_000,
+        args: ["--no-first-run", "--ignore-certificate-errors-spki-list=" + fixturePin,
+          ...(throughLauncher ? [] : ["--app=" + origin + "/"])],
       });
       contexts.push(context);
       context.setDefaultTimeout(8000);
-      await context.route("**/*", route => {
-        const target = new URL(route.request().url());
-        if (fixtureOrigins.has(target.origin)) return route.continue();
-        unexpected.add(target.origin);
+      // Keep the approved loopback redirects on Edge's native network path.
+      await context.route(url => !fixtureOrigins.has(url.origin), route => {
+        unexpected.add(new URL(route.request().url()).origin);
         return route.abort();
       });
-      const [window] = context.pages();
+      return context;
+    }
+
+    async function openApp(profile) {
+      const window = launchApp ? await launchApp() : (await instrument(join(temp, profile))).pages()[0];
       assert.ok(window, "Edge should open an app window");
       await window.waitForURL(origin + "/");
       await activate(window, window.getByRole("link", { name: "Sign in", exact: true }));
@@ -107,6 +107,7 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       vault.listen(port, "127.0.0.1");
       await once(vault, "listening");
       testCase.diagnostic("Vault listener is ready");
+      if (throughLauncher) launchApp = await prepareLauncher(testCase, desktopLauncher, origin, instrument);
       const page = await openApp("owner");
       testCase.diagnostic("Owner signed in through Edge app mode");
       const passphrase = randomBytes(24).toString("base64url");
@@ -115,10 +116,12 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       const details = page.getByRole("heading", { name: title, exact: true });
       await activate(page, page.getByRole("button", { name: "New item", exact: true }));
       await enterText(page, page.locator("#title"), title);
+      await enterText(page, page.locator("#item-field-website"), outage.website);
       const fixturePassword = randomBytes(24).toString("base64url");
       await enterText(page, page.getByLabel("Password", { exact: true }), fixturePassword);
       await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
       await assertFocus(details);
+      await outage.verifyLookup(page);
       await enterText(page, searchField(page), "item outside fixture");
       await expectLiveStatus(page, "No matching items.");
       await enterText(page, searchField(page), "windows desktop");
@@ -147,6 +150,7 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
 
       testCase.diagnostic("Emergency kit activated");
+      if (throughLauncher) await page.close();
       const replacement = await openApp("replacement");
       await activate(replacement, replacement.locator("#passphrase-help > summary").filter({ hasText: "Forgot your vault passphrase?" }));
       const recoveryForm = replacement.locator("#recovery-form");
@@ -165,11 +169,22 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await unlock(replacement, next);
       await activate(replacement, replacement.getByRole("button", { name: title, exact: true }));
       await assertFocus(replacement.getByRole("heading", { name: title, exact: true }));
+      await outage.verifyLookup(replacement);
       const passwordVisible = replacement.getByRole("button", { name: "Hide password", exact: true });
       await activate(replacement, replacement.getByRole("button", { name: "Show password", exact: true }));
       await passwordVisible.waitFor();
       assert.ok(await replacement.locator("#protected-fields dd").textContent() === fixturePassword,
         "Recovery must preserve the exact saved password");
+      await activate(replacement, replacement.getByRole("button", { name: "Sign out", exact: true }));
+      await expectLiveStatus(replacement, "Signed out of openPass.");
+      const signIn = replacement.getByRole("link", { name: "Sign in", exact: true });
+      await assertFocus(signIn);
+      assert.equal(await replacement.locator("#protected-fields dd").count(), 0);
+      assert.equal(await replacement.locator("#items button").count(), 0);
+      await replacement.reload();
+      await signIn.waitFor();
+      assert.equal(await replacement.locator("#unlocked").isVisible(), false);
+      testCase.diagnostic("Sign-out cleared the revealed password and persisted after reload");
       assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
     } finally {
       await Promise.all(contexts.map(context => context.close()));
@@ -178,3 +193,4 @@ test("Windows Edge app supports standalone vault workflows with the keyboard",
       await rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
     }
   });
+}
