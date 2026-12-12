@@ -80,6 +80,11 @@ An owner can manage roles, read logins, and save changes. Editors can create and
 
 Choose **Remove** beside a member to stop their online access and pause writes. Losing access through an organization group or directory suspension also pauses writes. An open shared vault rechecks membership every 15 seconds while idle, as well as before revealing or saving a password. When access ends or the key changes, the browser clears the working key and visible values.
 
+A shared vault locks on disconnect. If the browser misses the notification
+but changes its network status to offline, interacting with the open vault
+locks it before the next access check. This also clears any unsaved changes.
+Reconnect and enter the shared unlock code again to continue.
+
 With the vault unlocked, the owner opens **Rotate shared vault key**, generates a replacement code, and saves it securely before selecting **Rotate key**. Keep the previous code until the rotation is confirmed. openPass re-encrypts the current logins and resumes writes after it commits all replacements and the new key together. Share the replacement code through a trusted channel with current members only. The audit records the rotation outcome. A restored shared vault also requires rotation before writes resume. Treat copies and values retained under the previous key as potentially exposed.
 
 Shared vaults are online and cover current login revisions. Shared item history, scoped links, recovery, offline copies, autofill and native clients remain open. Personal vault workflows continue standalone and passkeys stay in openWallet.
@@ -244,6 +249,12 @@ In a Chromium browser profile you control, sign in to the online vault and open 
 Select a file up to 1 MiB to add or replace an attachment while editing an item. Leave the file field blank to retain its saved attachment. Remove an attachment in the online vault.
 
 Choose **Save local edit** to queue the encrypted update and its attachment. Reconnect, unlock the offline page, and choose **Sync with online vault**. Sync uses your normal authenticated session for the same vault. The server accepts the edit only for the expected revision and recognizes an exact retry of both the item and the attachment. A rejected revision stays under **Local edits** as a conflict. Choose **Keep as separate item** to sync the preserved edit and its attachment under a new item ID. The online item retains its own history.
+
+The offline view locks when the browser reports that it is online again.
+If the notification is missed after the vault observed the browser offline,
+the next vault action or the 30-second device check detects the transition.
+Unlock again before syncing. The lock preserves encrypted local edits and
+does not renew the offline deadline.
 
 ### Trusted browsers
 
@@ -520,6 +531,14 @@ expiry. This mode passes through the provider's expiry unchanged and requires
 both provider fixture settings. Select `OPENWALLET_FIXTURE_LIFECYCLE` from
 `local`, `sync`, `share`, `transfer`, and `recover` to exercise a specific
 wallet lifecycle. Keep the raw-expiry receipt with the tested contract pin.
+
+The standalone offline tests also run without any wallet adapter. Set
+`OPENPASS_TEST_OFFLINE_BROWSER` to `firefox`, `msedge` or `chromium` (default)
+and run `node --test --test-name-pattern "online-only policy suspends|syncs offline items|enforces the offline window|clears personal and shared views|applies organization policy changes" tests/browser/standalone-accessibility.mjs`.
+These tests cover missed disconnect and reconnect notifications, session
+expiry, shared vault permissions, directory suspension and conflicting
+attachments. They use disposable
+profiles, loopback services and a browser clock for the deadline checks.
 
 The wallet browser checks default to Chromium. Set
 `OPENPASS_TEST_WALLET_BROWSER` to `firefox` for Playwright Firefox or `msedge` for

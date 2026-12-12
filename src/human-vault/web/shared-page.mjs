@@ -18,6 +18,8 @@ let editing;
 let busy = false;
 let epoch = 0;
 let accessTimer;
+let observedOnline = false;
+const disconnected = "Shared vault locked while disconnected.";
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     signedOut("Your session ended. Sign in again.");
@@ -69,6 +71,7 @@ function lock() {
   autoLock.stop({ keepAccessDeadline: Boolean(session) });
   clearInterval(accessTimer);
   view = undefined;
+  observedOnline = false;
   selected = undefined;
   closeEditor();
   redact();
@@ -119,12 +122,26 @@ function handleFailure(error, fallback) {
   }
 }
 
+// Some browsers can miss the offline event. Detect a transition during a
+// shared operation even on a page that has not yet reached its next poll.
+// A private network can serve the vault without reporting internet access.
+function checkConnection() {
+  if (navigator.onLine) observedOnline = true;
+  else if (observedOnline) {
+    lockWithMessage(disconnected);
+    return false;
+  }
+  return true;
+}
+
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
     if (!session || busy || !autoLock.check()) return;
+    if (!view) observedOnline = navigator.onLine;
+    if (!checkConnection()) return;
     const started = epoch;
-    const active = () => started === epoch && autoLock.check();
+    const active = () => started === epoch && autoLock.check() && checkConnection();
     busy = true;
     status("");
     try {
@@ -178,7 +195,7 @@ async function recheck(current) {
     }
     return false;
   }
-  if (view !== current || !autoLock.check()) return false;
+  if (view !== current || !autoLock.check() || !checkConnection()) return false;
   if (current.keyGeneration !== generationBeforeRequest) return false;
   if (current.keyGeneration !== latest.keyGeneration) {
     lockWithMessage("The shared vault key changed. Unlock with the replacement code.");
@@ -192,7 +209,7 @@ async function recheck(current) {
 }
 
 function observeAccess() {
-  if (!busy && view) void recheck(view);
+  if (view && checkConnection() && !busy) void recheck(view);
 }
 
 async function loadItems(current, active) {
@@ -466,8 +483,17 @@ accessChanges.onmessage = event => {
   if (event.data === "sign-out") signedOut("Signed out of openPass.");
 };
 window.addEventListener("offline", () => {
-  if (view) lockWithMessage("Shared vault locked while disconnected.");
+  if (view || (busy && session)) lockWithMessage(disconnected);
 });
+function guardInteraction(event) {
+  if (view && !checkConnection()) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}
+for (const type of ["click", "keydown", "input", "submit"]) {
+  byId("unlocked").addEventListener(type, guardInteraction, { capture: true });
+}
 window.addEventListener("pagehide", lock);
 try {
   session = await api("/v1/session");

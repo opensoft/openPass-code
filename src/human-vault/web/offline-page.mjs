@@ -19,6 +19,7 @@ let selected;
 let epoch = 0;
 let busy = false;
 let deviceCheck;
+let wasOffline = false;
 const deviceCheckMs = 30_000;
 const expiredMessage = "Offline access has expired. Connect and sign in to renew it.";
 const autoLock = createVaultAutoLock(reason => {
@@ -44,6 +45,7 @@ function lock() {
   epoch++;
   key = undefined;
   profile = undefined;
+  wasOffline = false;
   clearInterval(deviceCheck);
   clearEditor();
   byId("offline-unlock").reset();
@@ -234,13 +236,26 @@ function startLocked(restoreFocus = false, lockMessage = "") {
     .finally(() => { if (active() && restoreFocus) focusLocked(); });
 }
 
+// An offline tab may miss the online event. Use the same lock path before
+// the next action or device check if the browser reports a transition.
+function checkLock() {
+  if (!autoLock.check()) return false;
+  if (!profile) return true;
+  if (!navigator.onLine) wasOffline = true;
+  else if (wasOffline) {
+    startLocked(true);
+    return false;
+  }
+  return true;
+}
+
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
-    if (busy || !autoLock.check()) return;
+    if (busy || !checkLock()) return;
     busy = true;
     const started = epoch;
-    const active = () => started === epoch && autoLock.check();
+    const active = () => started === epoch && checkLock();
     status("");
     try {
       await operation(active);
@@ -277,7 +292,7 @@ function itemField(field, value, canEdit, allowEmpty = false) {
 }
 
 function selectItem(entry, summary, draft, canEdit) {
-  if (busy || !key || !autoLock.check()) return;
+  if (busy || !key || !checkLock()) return;
   clearEditor();
   selected = { entry, summary, draft, canEdit };
   const login = summary.type === "login";
@@ -319,7 +334,7 @@ async function itemButton(row, draft, snapshot, vaultKey) {
 }
 
 async function checkOpenDevice() {
-  if (!profile || !autoLock.check() || !navigator.onLine) return;
+  if (!profile || !checkLock() || !navigator.onLine) return;
   const snapshot = profile;
   const opened = epoch;
   try {
@@ -349,6 +364,7 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   }
   key = vaultKey;
   profile = snapshot;
+  if (!navigator.onLine) wasOffline = true;
   const until = snapshot.checkedAt + offlineWindowMs;
   if (!autoLock.setAccessDeadline(until)) return;
   clearEditor();
@@ -623,6 +639,7 @@ changes.onmessage = event => {
     startLocked(!byId("unlocked").hidden);
   }
 };
+window.addEventListener("offline", () => { if (profile) wasOffline = true; });
 window.addEventListener("online", () => startLocked(!byId("unlocked").hidden));
 window.addEventListener("pagehide", lock);
 window.addEventListener("pageshow", event => { if (event.persisted) startLocked(); });

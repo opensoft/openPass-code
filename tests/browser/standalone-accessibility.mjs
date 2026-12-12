@@ -30,6 +30,23 @@ const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const browserSource = braveExecutable ? { executablePath: braveExecutable } : { channel: "chromium" };
 
+const browserNames = new Map([["chromium", "Chromium"], ["msedge", "Edge"], ["firefox", "Firefox"]]);
+const walletBrowser = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
+const offlineBrowser = process.env.OPENPASS_TEST_OFFLINE_BROWSER ?? "chromium";
+assert.ok(browserNames.has(walletBrowser), "Unsupported wallet browser");
+assert.ok(browserNames.has(offlineBrowser), "Unsupported offline browser");
+
+async function launchTestBrowser(t, engine) {
+  const browser = engine === "firefox"
+    ? await firefox.launch({ headless: true })
+    : await chromium.launch({
+      ...(engine === "msedge" ? { channel: "msedge" } : browserSource),
+      headless: true, args: ["--ignore-certificate-errors"],
+    });
+  t.diagnostic(browserNames.get(engine) + " " + browser.version());
+  return browser;
+}
+
 async function restoreLoopbackOnlineState(page) {
   return page.evaluate(async () => {
     if (navigator.onLine) return false;
@@ -566,7 +583,69 @@ async function verifyOfflineVault(context) {
 }
 
 
-test("online-only policy suspends browser copies and requires fresh offline enrollment", { timeout: 60_000 }, async () => {
+async function reconnectOfflinePage(page) {
+  await page.context().setOffline(false);
+  if (offlineBrowser === "firefox") {
+    // Playwright Firefox can restore networking without emitting "online".
+    // Exercise the real device check rather than injecting a reconnect event.
+    await page.waitForFunction(() => navigator.onLine);
+    await page.clock.fastForward(30_000);
+  } else {
+    await restoreLoopbackOnlineState(page);
+  }
+}
+
+async function verifyMissedReconnect(page, draft, snapshot) {
+  await page.addInitScript(() => {
+    window.addEventListener("online", event => event.stopImmediatePropagation(), { capture: true });
+  });
+  await page.clock.install();
+  await page.context().setOffline(true);
+  await page.reload();
+  assert.ok(await page.evaluate(async () => !navigator.onLine &&
+    await fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+  await unlock(page);
+  await draft.click();
+  await page.getByRole("button", { name: "Show password", exact: true }).click();
+  const revealed = page.getByLabel("Password", { exact: true });
+  assert.ok(await revealed.inputValue() === password, "The authorized offline edit kept its password");
+  await page.context().setOffline(false);
+  await page.waitForFunction(() => navigator.onLine);
+  assert.equal(await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 200);
+  assert.ok(await revealed.isVisible(), "The password is still visible before the periodic check");
+  await page.clock.fastForward(30_000);
+  await page.locator("#offline-unlock").waitFor();
+  assert.equal(await page.locator("#unlocked").isVisible(), false);
+  assert.equal(await revealed.count(), 0);
+  const after = await readCachedVault(page);
+  assert.deepEqual(after.drafts, snapshot.drafts);
+  assert.equal(after.checkedAt, snapshot.checkedAt, "Reconnection cannot extend the offline lease");
+  await unlock(page);
+  await draft.waitFor();
+
+  // With the notification still blocked, Sync must lock before it can write.
+  await page.context().setOffline(true);
+  await page.waitForFunction(() => !navigator.onLine);
+  await draft.click();
+  await page.context().setOffline(false);
+  await page.waitForFunction(() => navigator.onLine);
+  let attemptedWrites = 0;
+  const countWrite = request => { if (request.method() === "PUT") attemptedWrites++; };
+  page.on("request", countWrite);
+  try {
+    await page.getByRole("button", { name: "Sync with online vault", exact: true }).click();
+    await page.locator("#offline-unlock").waitFor();
+    assert.equal(attemptedWrites, 0);
+    assert.deepEqual((await readCachedVault(page)).drafts, snapshot.drafts);
+  } finally {
+    page.off("request", countWrite);
+  }
+  await unlock(page);
+  await draft.waitFor();
+}
+
+test("standalone " + browserNames.get(offlineBrowser) + " online-only policy suspends browser copies and requires fresh offline enrollment",
+  { timeout: 60_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const offlineUrl = vaultOrigin + "/offline/";
@@ -618,7 +697,7 @@ test("online-only policy suspends browser copies and requires fresh offline enro
 
   try {
     await start();
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchTestBrowser(t, offlineBrowser);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     context.setDefaultTimeout(8000);
     const owner = await context.newPage();
@@ -642,6 +721,7 @@ test("online-only policy suspends browser copies and requires fresh offline enro
     await draft.waitFor();
     const enrolled = await readCachedVault(offline);
     assert.equal(enrolled.drafts.length, 1);
+    await verifyMissedReconnect(offline, draft, enrolled);
 
     await start(false);
     await signIn(owner);
@@ -688,7 +768,8 @@ test("online-only policy suspends browser copies and requires fresh offline enro
   }
 });
 
-test("standalone Chromium syncs offline items and recovers documents with conflicting attachments", { timeout: 60_000 }, async () => {
+test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items and recovers documents with conflicting attachments",
+  { timeout: 60_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -713,7 +794,7 @@ test("standalone Chromium syncs offline items and recovers documents with confli
   try {
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchTestBrowser(t, offlineBrowser);
     async function signIn(create = false) {
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
       context.setDefaultTimeout(8000);
@@ -752,6 +833,7 @@ test("standalone Chromium syncs offline items and recovers documents with confli
     await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
     await unlock(offline);
     await offline.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    if (offlineBrowser === "firefox") await offline.clock.install();
     await owner.context().setOffline(true);
     await offline.reload();
     await unlock(offline);
@@ -806,8 +888,7 @@ test("standalone Chromium syncs offline items and recovers documents with confli
     await activate(peer, peer.getByRole("button", { name: "Save item", exact: true }));
     await peer.getByRole("heading", { name: documentTitle, exact: true }).waitFor();
 
-    await owner.context().setOffline(false);
-    await restoreLoopbackOnlineState(offline);
+    await reconnectOfflinePage(offline);
     await offline.locator("#offline-unlock").waitFor();
     await unlock(offline);
     const sync = offline.getByRole("button", { name: "Sync with online vault", exact: true });
@@ -2329,7 +2410,70 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
   }
 });
 
-test("standalone Chromium clears personal and shared views on expired session resume", { timeout: 45_000 }, async t => {
+async function verifyInterruptedUnlock(page, vault) {
+  // Deliver an offline signal during the owner's last successful request.
+  // The network has recovered by the time the delayed response is consumed.
+  const endpoint = new URL("/v1/shared-vaults/" + vault.id + "/members", page.url()).href;
+  await page.route(endpoint, async route => {
+    const reply = await route.fetch();
+    assert.equal(reply.status(), 200);
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await route.fulfill({ response: reply });
+  }, { times: 1 });
+  const arrived = page.waitForResponse(response => response.url() === endpoint && response.status() === 200);
+  await page.locator("#unlock-code").fill(vault.code);
+  await page.getByRole("button", { name: "Unlock shared vault", exact: true }).click();
+  await (await arrived).finished();
+  await page.getByText("Shared vault locked while disconnected.", { exact: true }).waitFor();
+  assert.equal(await page.locator("#unlocked").isVisible(), false);
+  assert.ok(!await page.locator("#unlock-code").inputValue());
+  const refresh = page.waitForResponse(response => response.url().endsWith("/v1/shared-vaults") && response.status() === 200);
+  await page.locator("#refresh").click();
+  await (await refresh).finished();
+  assert.equal(await page.locator("#unlocked").isVisible(), false);
+}
+
+// Suppress the offline notification in the shared page. Check actions before
+// the next scheduled access poll, both with a revealed login and mid-edit.
+async function verifySharedDisconnect(page, vault, revealSavedLogin) {
+  for (const editing of [false, true]) {
+    if (editing) {
+      await page.getByRole("button", { name: "Edit shared login", exact: true }).click();
+      await page.locator("#password").fill(randomBytes(24).toString("base64url"));
+    }
+    await page.context().setOffline(true);
+    try {
+      await page.waitForFunction(() => !navigator.onLine);
+      assert.ok(await page.evaluate(() => fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+      if (editing) {
+        assert.ok(await page.locator("#password").inputValue());
+        await page.keyboard.press("Tab");
+      } else {
+        assert.ok(await page.locator("#secret").isVisible());
+        await page.getByRole("button", { name: "Edit shared login", exact: true }).click();
+      }
+      assert.equal(await page.locator("#unlocked").isVisible(), false, "Offline interaction must lock the shared workspace");
+      await page.getByText("Shared vault locked while disconnected.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#revealed").textContent(), "");
+      assert.equal(await page.locator("#items").textContent(), "");
+      assert.equal(await page.locator("#title").inputValue(), "");
+      assert.ok(!await page.locator("#password").inputValue(), "No pending password may remain in the editor");
+      assert.equal(await page.locator("#item-form").isVisible(), false);
+      await page.locator("#unlock-code").fill(vault.code);
+      await page.getByRole("button", { name: "Unlock shared vault", exact: true }).click();
+      await page.getByText("Could not open this shared vault.", { exact: true }).waitFor();
+      assert.equal(await page.locator("#unlocked").isVisible(), false);
+      assert.ok(!await page.locator("#unlock-code").inputValue(), "The failed unlock must clear the shared code");
+    } finally {
+      await page.context().setOffline(false);
+    }
+    await page.waitForFunction(() => navigator.onLine);
+    await openSharedVault(page, vault);
+    await revealSavedLogin();
+  }
+}
+
+test("standalone " + browserNames.get(offlineBrowser) + " clears personal and shared views on expired session resume", { timeout: 45_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -2342,7 +2486,7 @@ test("standalone Chromium clears personal and shared views on expired session re
   vault.listen(port, "127.0.0.1");
   t.after(() => closeHttpsServer(vault));
   await once(vault, "listening");
-  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+  const browser = await launchTestBrowser(t, offlineBrowser);
   t.after(() => browser.close());
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   context.setDefaultTimeout(8000);
@@ -2372,18 +2516,29 @@ test("standalone Chromium clears personal and shared views on expired session re
   await personal.locator("#protected-fields dd").getByText(password, { exact: true }).waitFor();
 
   const shared = await context.newPage();
+  async function revealSavedLogin() {
+    await activate(shared, shared.getByRole("button", { name: "Shared expiry fixture", exact: true }));
+    await activate(shared, shared.getByRole("button", { name: "Reveal password", exact: true }));
+    await shared.locator("#secret").waitFor();
+    assert.ok(await shared.locator("#revealed").textContent() === password);
+  }
+  await shared.addInitScript(() => {
+    window.addEventListener("offline", event => {
+      if (!navigator.onLine) event.stopImmediatePropagation();
+    }, { capture: true });
+  });
   await shared.clock.install({ time: new Date(expires - 60_000) });
   await shared.goto(vaultOrigin + "/shared/");
   const sharedVault = await createSharedVault(shared);
+  await verifyInterruptedUnlock(shared, sharedVault);
   await openSharedVault(shared, sharedVault);
   await activate(shared, shared.getByRole("button", { name: "New shared login", exact: true }));
   await enterText(shared, shared.getByLabel("Title", { exact: true }), "Shared expiry fixture");
   await enterText(shared, shared.getByLabel("Password", { exact: true }), password);
   await activate(shared, shared.getByRole("button", { name: "Save shared login", exact: true }));
-  await activate(shared, shared.getByRole("button", { name: "Shared expiry fixture", exact: true }));
-  await activate(shared, shared.getByRole("button", { name: "Reveal password", exact: true }));
-  await shared.locator("#secret").waitFor();
-  assert.ok(await shared.locator("#revealed").textContent() === password);
+  await revealSavedLogin();
+
+  await verifySharedDisconnect(shared, sharedVault, revealSavedLogin);
 
   const vaultAccessUrl = vaultOrigin + "/v1/shared-vaults/" + sharedVault.id;
   const unavailable = route => route.abort("connectionfailed");
@@ -2406,10 +2561,7 @@ test("standalone Chromium clears personal and shared views on expired session re
   }
   assert.equal(await shared.locator("#unlocked").isVisible(), false);
   await openSharedVault(shared, sharedVault);
-  await activate(shared, shared.getByRole("button", { name: "Shared expiry fixture", exact: true }));
-  await activate(shared, shared.getByRole("button", { name: "Reveal password", exact: true }));
-  await shared.locator("#secret").waitFor();
-  assert.ok(await shared.locator("#revealed").textContent() === password);
+  await revealSavedLogin();
 
   for (const [page, revealed] of [[personal, "#protected-fields"], [shared, "#revealed"]]) {
     await page.clock.setSystemTime(expires);
@@ -2503,7 +2655,7 @@ test("standalone Chromium family invitations and organizer controls", { timeout:
   }
 });
 
-test("standalone Chromium applies organization policy changes to an open shared vault", { timeout: 60_000 }, async () => {
+test("standalone " + browserNames.get(offlineBrowser) + " applies organization policy changes to an open shared vault", { timeout: 60_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const policyOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, policyOrigin + "/auth/callback", identities);
@@ -2538,7 +2690,7 @@ test("standalone Chromium applies organization policy changes to an open shared 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchTestBrowser(t, offlineBrowser);
     const admin = await signIn("test-admin");
     await activate(admin, admin.getByRole("link", { name: "Shared vaults", exact: true }));
     const sharedVault = await createSharedVault(admin);
@@ -2553,13 +2705,13 @@ test("standalone Chromium applies organization policy changes to an open shared 
     await activate(admin, admin.getByRole("link", { name: "Personal vault", exact: true }));
     await activate(admin, admin.getByRole("link", { name: "Organization", exact: true }));
 
-    await enterText(admin, admin.getByLabel("Group ID"), "qa-readers");
+    await enterText(admin, admin.getByRole("textbox", { name: "Group ID", exact: true }), "qa-readers");
     await activate(admin, admin.getByRole("button", { name: "Create group" }));
     await admin.getByText("Group created.").waitFor();
-    await enterText(admin, admin.getByLabel("Configured account subject"), member);
+    await enterText(admin, admin.getByRole("textbox", { name: "Configured account subject", exact: true }), member);
     await activate(admin, admin.getByRole("button", { name: "Add member" }));
     await admin.getByText("Group member added.").waitFor();
-    await admin.getByLabel("Maximum access").selectOption("editor");
+    await admin.getByRole("combobox", { name: "Maximum access", exact: true }).selectOption("editor");
     await activate(admin, admin.getByRole("button", { name: "Save policy" }));
     await admin.getByText("Shared vault policy saved.").waitFor();
     await assertReflow(admin);
@@ -2575,7 +2727,7 @@ test("standalone Chromium applies organization policy changes to an open shared 
     await user.locator("#secret").waitFor();
     assert.equal(await user.locator("#revealed").textContent(), password);
 
-    await admin.getByLabel("Maximum access").selectOption("viewer");
+    await admin.getByRole("combobox", { name: "Maximum access", exact: true }).selectOption("viewer");
     const save = admin.waitForResponse(response => response.url().endsWith("/v1/organization/policy") && response.status() === 200);
     await activate(admin, admin.getByRole("button", { name: "Save policy" }));
     await save;
@@ -2688,7 +2840,8 @@ test("standalone Chromium opens the same vault through approved SSO and primary 
   }
 });
 
-test("standalone Chromium enforces the offline window and locks on directory suspension", { timeout: 60_000 }, async () => {
+test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline window and locks on directory suspension",
+  { timeout: 60_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const directoryOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, directoryOrigin + "/auth/callback", identities);
@@ -2744,12 +2897,13 @@ test("standalone Chromium enforces the offline window and locks on directory sus
     await once(vault, "listening");
     await reconcile(1, true);
     issuer.setClaims({ sub: subject });
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchTestBrowser(t, offlineBrowser);
     const reconnect = await enroll(true);
     const expiry = await enroll();
     const resumed = await enroll();
 
     await reconcile(2, false);
+    if (offlineBrowser === "firefox") await reconnect.page.clock.install();
     await reconnect.page.reload();
     await unlock(reconnect.page);
     await activate(reconnect.page, reconnect.page.getByRole("button", { name: "Directory offline fixture", exact: true }));
@@ -2788,8 +2942,7 @@ test("standalone Chromium enforces the offline window and locks on directory sus
       await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     });
 
-    await reconnect.context.setOffline(false);
-    await restoreLoopbackOnlineState(reconnect.page);
+    await reconnectOfflinePage(reconnect.page);
     await reconnect.page.getByText("Sign in to the same vault to continue.", { exact: false }).waitFor();
     assert.equal(await reconnect.page.locator("#unlocked").isVisible(), false);
     const suspended = await readCachedVault(reconnect.page);
@@ -3152,22 +3305,7 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
   }
 });
 
-const walletBrowser = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
-const walletNames = new Map([["chromium", "Chromium"], ["msedge", "Edge"], ["firefox", "Firefox"]]);
-assert.ok(walletNames.has(walletBrowser), "Unsupported wallet browser");
-
-async function launchWalletBrowser(t) {
-  const browser = walletBrowser === "firefox"
-    ? await firefox.launch({ headless: true })
-    : await chromium.launch({
-      ...(walletBrowser === "msedge" ? { channel: "msedge" } : browserSource),
-      headless: true, args: ["--ignore-certificate-errors"],
-    });
-  t.diagnostic(walletNames.get(walletBrowser) + " " + browser.version());
-  return browser;
-}
-
-test("standalone " + walletNames.get(walletBrowser) + " preserves legacy wallet handoff and password access with an unsupported lookup version",
+test("standalone " + browserNames.get(walletBrowser) + " preserves legacy wallet handoff and password access with an unsupported lookup version",
   { timeout: 60_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
@@ -3213,7 +3351,7 @@ test("standalone " + walletNames.get(walletBrowser) + " preserves legacy wallet 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await launchWalletBrowser(t);
+    browser = await launchTestBrowser(t, walletBrowser);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
@@ -3340,7 +3478,7 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
   }
 });
 
-test("standalone " + walletNames.get(walletBrowser) + " shows wallet-confirmed availability before linking and keeps passwords independent",
+test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed availability before linking and keeps passwords independent",
   { timeout: 70_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
@@ -3460,7 +3598,7 @@ test("standalone " + walletNames.get(walletBrowser) + " shows wallet-confirmed a
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await launchWalletBrowser(t);
+    browser = await launchTestBrowser(t, walletBrowser);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     await context.addInitScript(() => {
