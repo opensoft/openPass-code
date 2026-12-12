@@ -10,8 +10,9 @@ export type IncidentRestore = { vault: string; previousPassphrase: string; repla
 
 export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRestore, now: number) {
   const { vault, previousPassphrase, replacementPassphrase } = request;
-  if (replacementPassphrase.length < 16 || replacementPassphrase === previousPassphrase) {
-    throw new BackupFormatError("Choose a different vault passphrase of at least 16 characters.");
+  if (replacementPassphrase.length < 16 || replacementPassphrase.length > 256 ||
+      replacementPassphrase === previousPassphrase) {
+    throw new BackupFormatError("Choose a different vault passphrase of 16 to 256 characters.");
   }
   const url = new URL("./web/crypto.mjs", import.meta.url);
   const crypto = await import(url.href) as {

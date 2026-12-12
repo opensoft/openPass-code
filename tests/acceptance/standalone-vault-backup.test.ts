@@ -363,7 +363,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   const migration = randomUUID();
   const peerVault = randomUUID();
   const previousPassphrase = randomBytes(24).toString("base64url");
-  const replacementPassphrase = randomBytes(24).toString("base64url");
+  const replacementPassphrase = randomBytes(24).toString("base64url").padEnd(256, "x");
   const { key: retiredKey, ...wrap } = await cryptoClient.createKey(vault, previousPassphrase);
   const signer = await cryptoClient.enrollVaultRotation(retiredKey, vault);
   const { key: _peerKey, ...peerWrap } = await cryptoClient.createKey(peerVault, previousPassphrase);
@@ -467,6 +467,14 @@ test("incident restore replaces the data key and can be backed up and restored a
     ...incident, previousPassphrase: "Incorrect fixture passphrase",
   }), /previous passphrase could not unlock/);
   await assert.rejects(stat(heldPath), { code: "ENOENT" });
+  // Both browser unlock forms cap the passphrase at 256 UTF-16 code units.
+  for (const invalid of [replacementPassphrase + "x", "x".repeat(15), previousPassphrase]) {
+    await assert.rejects(restoreVaultBackup(archive, heldPath, privateKey, digest, {
+      ...incident, replacementPassphrase: invalid,
+    }), /different vault passphrase of 16 to 256 characters/);
+    await assert.rejects(stat(heldPath), { code: "ENOENT" });
+  }
+  assert.equal(sha256(await readFile(archive)), digest);
   const receipt = await restoreVaultBackup(archive, heldPath, privateKey, digest, incident);
   assert.equal(receipt.hold, "pending");
   assert.deepEqual(receipt.rekey, { vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1 });
