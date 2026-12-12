@@ -1395,6 +1395,7 @@ async function verifyTravel(issuer, now) {
     await offline.route(vaultRoute, route => route.abort("internetdisconnected"));
     await activate(offline, offline.locator("#sync"));
     await offline.getByText(/The previous offline copy was removed/).waitFor();
+    await peer.getByText(/The previous offline copy was removed/).waitFor();
     await peer.locator("#locked").waitFor();
     assert.equal(await peer.locator("#password").count(), 0);
     assert.equal(await readCachedVault(offline), undefined);

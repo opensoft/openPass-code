@@ -22,10 +22,12 @@ export function verifyWalletReferenceSchema(schema: unknown) {
   const fields = ["credentialRef", "origin", "provider", "version"];
   assert.ok(Array.isArray(schema.required) && schema.required.every(key => typeof key === "string"),
     "Expected a list of required wallet reference fields");
-  assert.deepEqual([...schema.required].sort(), fields, "Unsupported required wallet reference fields");
+  const hasExactFields = (keys: readonly string[]) =>
+    keys.length === fields.length && fields.every(field => keys.includes(field));
+  assert.ok(hasExactFields(schema.required), "Unsupported required wallet reference fields");
   const { properties, patternProperties } = schema;
   assert.ok(record(properties), "Expected wallet reference property definitions");
-  assert.deepEqual(Object.keys(properties).sort(), fields, "Unsupported declared wallet reference fields");
+  assert.ok(hasExactFields(Object.keys(properties)), "Unsupported declared wallet reference fields");
   assert.ok(patternProperties === undefined || (record(patternProperties) && !Object.keys(patternProperties).length),
     "Wallet reference schema must not allow fields by pattern");
 

@@ -112,7 +112,8 @@ async function showRestricted(active, known, announce = true) {
 }
 
 async function lockForTravel(policy, announce = true) {
-  if (announce && travelExcludes(profile, policy)) {
+  const excluded = travelExcludes(profile, policy);
+  if (announce && excluded) {
     broadcastTravel(policy);
     announce = false;
   }
@@ -123,7 +124,9 @@ async function lockForTravel(policy, announce = true) {
     if (policy?.restricted || !policy) await showRestricted(active, policy, announce);
     else {
       const removed = await discardTravelCopy(policy, announce);
-      if (active()) startLocked(true, removed ? "The previous offline copy was removed. Enroll again to enable offline access." : "");
+      // Another tab may have purged our snapshot first. Do not prompt over a replacement.
+      const copyGone = removed || (excluded && !(await readOffline()));
+      if (active()) startLocked(true, copyGone ? "The previous offline copy was removed. Enroll again to enable offline access." : "");
     }
   } catch {
     if (active()) status("Vault locked. Offline browser storage could not be checked.");

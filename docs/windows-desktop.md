@@ -52,6 +52,15 @@ npm ci
 node --test tests/windows/desktop/vault.test.mjs
 ```
 
+The default test uses separate temporary Edge profiles. It verifies keyboard
+sign-in, saving and finding a login, locking, recovery, exact password
+readback and sign-out across reload. With the published executable set in
+`OPENPASS_TEST_DESKTOP_LAUNCHER`, the Windows job also checks TLS startup
+and runs the workflow through two windows opened by the executable. That
+test uses a fresh per-origin profile and clears session cookies before
+the second launch. It runs only on a disposable GitHub-hosted Windows
+runner or in Windows Sandbox. The TLS pin applies only to the fixture.
+
 The launcher has no native autofill service, Windows Hello unlock, or mobile
 client. Existing web autofill uses the separate browser extension workflow.
 Signed installation and end-to-end Windows desktop qualification are tracked

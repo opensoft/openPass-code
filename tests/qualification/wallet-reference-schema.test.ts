@@ -34,7 +34,7 @@ test("wallet qualification requires exactly four declared and required propertie
   const missing = { provider, version, credentialRef };
   assert.throws(() => verifyWalletReferenceSchema({ ...schema, type: "array" }), /object schema/);
   assert.throws(() => verifyWalletReferenceSchema({ ...schema, properties: missing }), /declared wallet/);
-  for (const required of [Object.keys(missing), [...schema.required, "origin"]]) {
+  for (const required of [Object.keys(missing), [...schema.required, "origin"], [...Object.keys(missing), "version"]]) {
     assert.throws(() => verifyWalletReferenceSchema({ ...schema, required }), /required wallet/);
   }
 });
