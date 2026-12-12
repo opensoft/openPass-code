@@ -11,7 +11,6 @@ final class ImportUITests: XCTestCase {
     func testImportAnEncryptedLogin() {
         let app = XCUIApplication()
         app.launch()
-        app.buttons["Choose encrypted login"].tap()
         chooseFixture(in: app)
 
         let protectedField = app.secureTextFields["Transfer passphrase"]
@@ -39,6 +38,18 @@ final class ImportUITests: XCTestCase {
     }
 
     private func chooseFixture(in app: XCUIApplication, named name: String? = nil) {
+        let choose = app.buttons["Choose encrypted login"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 15), app.debugDescription)
+        choose.tap()
+        // A cold launch can leave the import screen unchanged after the tap.
+        // Never tap again over Files or after a file has already been selected.
+        let cancel = app.buttons["Cancel"]
+        if !cancel.waitForExistence(timeout: 10),
+           !app.secureTextFields["Transfer passphrase"].exists,
+           choose.exists, choose.isHittable, !cancel.exists {
+            choose.tap()
+        }
+
         let file = app.cells.matching(
             NSPredicate(format: "label BEGINSWITH %@", name ?? fixtureName))
         // Files may resume in the fixture folder, at the local root, or in Recents.
@@ -121,7 +132,6 @@ final class ImportUITests: XCTestCase {
     private func startSafariWithImportedLogin() -> XCUIApplication {
         let app = XCUIApplication()
         app.launch()
-        app.buttons["Choose encrypted login"].tap()
         chooseFixture(in: app, named: "openpass-qa-safari")
         let transferField = app.secureTextFields["Transfer passphrase"]
         XCTAssertTrue(transferField.waitForExistence(timeout: 8))
