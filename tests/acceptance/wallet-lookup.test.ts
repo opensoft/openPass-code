@@ -43,3 +43,34 @@ test("passkey lookup verifies enrolment, correlation, validity and write scope",
   now = permit.until;
   assert.equal(lookup.permitted(scope, "approved binding", permit.until, permit.proof), false);
 });
+
+test("wallet lookup requires the exact capability in a list before consulting the provider", async () => {
+  let enrollments = 0;
+  let requests = 0;
+  const provider: WalletLookup = {
+    capabilities: ["another-feature", lookupVersion],
+    enrolled: () => { enrollments++; return true; },
+    async request(_, query) {
+      requests++;
+      return { version: query.version, correlationId: query.correlationId, status: "locked" };
+    },
+    async use() { return "unavailable"; },
+  };
+  const input = { origin, operation: "lookup" } as const;
+  const future = lookupVersion + "0";
+  // A JavaScript adapter can return a scalar, whose includes() checks substrings.
+  const invalid: unknown[] = [future, lookupVersion, [future], [], null, [lookupVersion, 1]];
+  for (const capabilities of invalid) {
+    const adapter = { ...provider, capabilities: capabilities as readonly string[] };
+    const lookup = createWalletLookup(adapter, () => 0);
+    assert.equal(lookup.enabled(actor), false);
+    assert.equal((await lookup.request({}, actor, input)).status, "unavailable");
+  }
+  assert.equal(enrollments, 0);
+  assert.equal(requests, 0);
+
+  const supported = createWalletLookup(provider, () => 0);
+  assert.equal((await supported.request({}, actor, input)).status, "locked");
+  assert.equal(enrollments, 1);
+  assert.equal(requests, 1);
+});

@@ -64,7 +64,10 @@ export function createWalletLookup(provider: WalletLookup | undefined, clock: ()
 
   function enabled(actor: Actor) {
     try {
-      return provider?.capabilities.includes(lookupVersion) === true && provider.enrolled({ ...actor }) === true;
+      if (!provider) return false;
+      const { capabilities } = provider;
+      return Array.isArray(capabilities) && capabilities.every(value => typeof value === "string")
+        && capabilities.includes(lookupVersion) && provider.enrolled({ ...actor }) === true;
     } catch { return false; }
   }
 

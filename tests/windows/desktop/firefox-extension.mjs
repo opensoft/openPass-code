@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { buildFirefoxExtension } from "../../../scripts/build-firefox-extension.mjs";
 import { createVaultServer } from "../../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../../fixtures/identity.ts";
+import { unreachableWallet } from "../../fixtures/unreachable-wallet.mjs";
 import { reservePort } from "../../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../../fixtures/oidc-issuer.ts";
 
@@ -207,13 +208,6 @@ try {
   const xpi = await packageAddon();
   const [tls, keys] = await Promise.all([createOidcTls(), createIdentityFixture()]);
   issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
-  vault = createVaultServer({
-    origin, dbPath: ":memory:", tls, oidc: issuer, jwks: keys.operatorJwks,
-    accounts: [{ subject: keys.ids.operatorSubject, tenant: "firefox-extension-fixture" }],
-    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-  });
-  vault.listen(8443, "127.0.0.1");
-  await once(vault, "listening");
   let siteSubmissions = 0;
   const renderLogin = (request, response) => {
     if (request.method === "POST") siteSubmissions++;
@@ -232,6 +226,17 @@ try {
   await Promise.all([once(site, "listening"), once(neighboringSite, "listening")]);
   const siteUrl = "https://localhost:" + site.address().port + "/login";
   const neighboringUrl = "https://localhost:" + neighboringSite.address().port + "/login";
+
+  const outage = process.env.OPENPASS_TEST_FIREFOX_WALLET_OFFLINE === "1"
+    ? unreachableWallet(new URL(siteUrl).origin) : undefined;
+  vault = createVaultServer({
+    origin, dbPath: ":memory:", tls, oidc: issuer, jwks: keys.operatorJwks,
+    accounts: [{ subject: keys.ids.operatorSubject, tenant: "firefox-extension-fixture" }],
+    walletLookup: outage?.adapter,
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+  });
+  vault.listen(8443, "127.0.0.1");
+  await once(vault, "listening");
 
   const driverPath = process.env.OPENPASS_TEST_GECKODRIVER ??
     (process.env.GECKOWEBDRIVER ? join(process.env.GECKOWEBDRIVER, "geckodriver.exe") : "geckodriver");
@@ -313,6 +318,34 @@ try {
   await closeToolbarPopup();
   console.log("PASS Firefox native popup explicitly saved and updated the synthetic login");
 
+  if (outage) {
+    await wd("POST", "/window", { handle: vaultTab });
+    await click("#items button");
+    await waitFor("offline wallet indicator", () => execute(
+      "return document.querySelector('#wallet-passkey-indicator')?.textContent.trim() === 'OpenWallet unavailable';",
+    ));
+    outage.assertLookup();
+    await wd("POST", "/window", { handle: siteTab });
+    await navigate(siteUrl + "?form=lock");
+    await waitForApprovedForm();
+    await openToolbarPopup();
+    await popupClick("#choose", { unless: "#picker" });
+    await popupSemantics("#fill", "button", "Autofill");
+    await popupKeyboardActivate("#lock");
+    await popupText("#state-label", "Vault locked");
+    assert.equal(await popupEvaluate("return ['#picker','#fill','#choose'].some(selector => " +
+      "document.querySelector(selector)?.getClientRects().length);"), false);
+    await closeToolbarPopup();
+    await wd("POST", "/window", { handle: vaultTab });
+    await type("#passphrase", passphrase);
+    await click("#unlock");
+    await element("#search");
+    await wd("POST", "/window", { handle: siteTab });
+    assert.ok(await execute("return !document.querySelector('#username').value && !document.querySelector('#password').value;"),
+      "Unlock must leave both fields empty");
+    console.log("PASS Firefox toolbar lock cleared the picker and standalone unlock left the form blank");
+  }
+
   await navigate(siteUrl + "?form=changed");
   await waitForApprovedForm();
   await openToolbarPopup();
@@ -367,6 +400,10 @@ try {
     "Removing approval must leave the form empty");
   console.log("PASS Firefox refused the neighboring origin and removed the fill option after approval withdrawal");
 
+  if (outage) {
+    outage.assertNoFurtherRequests();
+    console.log("PASS Firefox observed only origin lookups and used no wallet request for unlock or fill");
+  }
   assert.equal(siteSubmissions, 0, "Keyboard fill must leave submission to the user");
   await wd("POST", "/window", { handle: vaultTab });
   const revisions = await wd("POST", "/execute/async", { args: [], script:

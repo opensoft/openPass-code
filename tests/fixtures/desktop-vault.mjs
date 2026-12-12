@@ -9,7 +9,10 @@ import { unreachableWallet } from "./unreachable-wallet.mjs";
 import { createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "./oidc-issuer.ts";
 
 export function testVaultRecovery(name, options, run) {
-  const origin = "https://desktop.example";
+  testWithWalletUnavailable(name, "https://desktop.example", options, run);
+}
+
+export function testWithWalletUnavailable(name, origin, options, run) {
   for (const enrolled of [false, true]) {
     const mode = enrolled ? "with an enrolled wallet offline" : "without openWallet";
     test(name + " " + mode, options, t => {

@@ -15,7 +15,7 @@ import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../fixtures/browser-accessibility.mjs";
 import { exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
-import { createDesktopVaultFixture, testVaultRecovery } from "../fixtures/desktop-vault.mjs";
+import { createDesktopVaultFixture, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
@@ -33,11 +33,13 @@ const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const browserSource = braveExecutable ? { executablePath: braveExecutable } : { channel: "chromium" };
 
-const browserNames = new Map([["chromium", "Chromium"], ["msedge", "Edge"], ["firefox", "Firefox"]]);
+const chromiumClient = braveExecutable ? "Brave" : "Chromium";
+const browserNames = new Map([["chromium", chromiumClient], ["msedge", "Edge"], ["firefox", "Firefox"]]);
 const walletBrowser = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
 const offlineBrowser = process.env.OPENPASS_TEST_OFFLINE_BROWSER ?? "chromium";
 assert.ok(browserNames.has(walletBrowser), "Unsupported wallet browser");
 assert.ok(browserNames.has(offlineBrowser), "Unsupported offline browser");
+const walletClient = browserNames.get(walletBrowser);
 
 async function launchTestBrowser(t, engine) {
   const browser = engine === "firefox"
@@ -647,8 +649,16 @@ async function verifyMissedReconnect(page, draft, snapshot) {
   await draft.waitFor();
 }
 
-test("standalone " + browserNames.get(offlineBrowser) + " online-only policy suspends browser copies and requires fresh offline enrollment",
-  { timeout: 60_000 }, async t => {
+for (const disconnected of [false, true]) {
+  const scenario = disconnected ? "with an unreachable openWallet" : "without openWallet";
+  test("standalone " + browserNames.get(offlineBrowser) +
+    " online-only policy suspends browser copies and requires fresh offline enrollment " + scenario,
+    { timeout: 60_000 }, t => verifyOfflinePolicy(t, disconnected));
+}
+
+async function verifyOfflinePolicy(t, disconnected) {
+  const site = "https://offline.example";
+  const outage = disconnected ? unreachableWallet(site) : undefined;
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const offlineUrl = vaultOrigin + "/offline/";
@@ -664,6 +674,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " online-only policy sus
     vault = createVaultServer({
       dbPath: join(directory, "vault.sqlite"), tls, origin: vaultOrigin, oidc: issuer, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]), browserOfflineAccess,
+      walletLookup: outage?.adapter,
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "online-only-fixture" }],
     });
     vault.listen(port, "127.0.0.1");
@@ -708,15 +719,21 @@ test("standalone " + browserNames.get(offlineBrowser) + " online-only policy sus
     await unlock(owner, true);
     await owner.getByRole("button", { name: "New item", exact: true }).click();
     await owner.locator("#title").fill(fixtureTitle);
+    await owner.locator("#item-field-website").fill(site + "/login");
     await owner.locator("#item-field-password").fill(password);
     await owner.getByRole("button", { name: "Save item", exact: true }).click();
     await owner.getByRole("heading", { name: fixtureTitle, exact: true }).waitFor();
 
+    await outage?.verifyLookup(owner);
     const offline = await context.newPage();
     await offline.goto(offlineUrl);
     await offline.getByRole("button", { name: "Enable offline access", exact: true }).waitFor();
     await unlock(offline);
     await offline.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    await context.setOffline(true);
+    await offline.reload();
+    await offline.waitForFunction(() => !navigator.onLine);
+    await unlock(offline);
     await offline.getByRole("button", { name: fixtureTitle, exact: true }).click();
     await offline.locator("#title").fill(draftTitle);
     await offline.getByRole("button", { name: "Save local edit", exact: true }).click();
@@ -761,15 +778,40 @@ test("standalone " + browserNames.get(offlineBrowser) + " online-only policy sus
     await offline.reload();
     await offline.getByRole("button", { name: "Enroll this browser again", exact: true }).waitFor();
     await unlock(offline);
-    assert.notEqual((await readCachedVault(offline)).device.id, enrolled.device.id);
+    const { device } = await readCachedVault(offline);
+    assert.notEqual(device.id, enrolled.device.id);
+    assert.ok(device.proof && device.proof !== enrolled.device.proof, "Re-enrollment must replace the device proof");
     await draft.waitFor();
+
+    // Compare the server-side proof in memory. Never print the header, even on failure.
+    const writes = [];
+    vault.on("request", request => {
+      if (request.method === "PUT") writes.push({
+        offline: request.headers["x-openpass-write"] === "offline",
+        current: request.headers["x-openpass-device"] === device.proof,
+      });
+    });
+    await offline.getByRole("button", { name: "Sync with online vault", exact: true }).click();
+    await offline.getByText("Synced with the online vault.", { exact: true }).waitFor();
+    assert.deepEqual(writes, [{ offline: true, current: true }]);
+    const synced = await readCachedVault(offline);
+    assert.equal(synced.drafts.length, 0);
+    assert.deepEqual(synced.rows.map(row => [row.id, row.version]), [[enrolled.drafts[0].id, 2]]);
+
+    await unlock(owner);
+    await owner.getByRole("button", { name: draftTitle, exact: true }).click();
+    await outage?.verifyLookup(owner);
+    await owner.getByRole("button", { name: "Show password", exact: true }).click();
+    await owner.getByRole("button", { name: "Hide password", exact: true }).waitFor();
+    assert.ok(await owner.locator("#protected-fields dd").textContent() === password,
+      "Sync must preserve the original password");
   } finally {
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
   }
-});
+}
 
 test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items and recovers documents with conflicting attachments",
   { timeout: 60_000 }, async t => {
@@ -1144,7 +1186,7 @@ async function submitRecovery(page, code, next) {
 
 for (const disconnected of [false, true]) {
   const scenario = disconnected ? "with an unreachable openWallet" : "without openWallet";
-  test("standalone Chromium signs in with a provider-verified passkey and recovers the owner's vault " + scenario,
+  test("standalone " + chromiumClient + " signs in with a provider-verified passkey and recovers the owner's vault " + scenario,
     { timeout: 60_000 }, () => verifyProviderRecovery(disconnected));
 }
 
@@ -2168,14 +2210,24 @@ async function assertMigrationReport(page, expected, count) {
 }
 
 
-async function verifyMigration(issuer, now, dbPath) {
-  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+testWithWalletUnavailable(walletClient + " migrates standalone records", "https://example.test",
+  { timeout: 60_000 }, verifyMigration);
+
+async function verifyMigration(t, outage) {
+  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const origin = "https://127.0.0.1:" + port;
+  const directory = await mkdtemp(join(tmpdir(), "openpass-migration-"));
+  const dbPath = join(directory, "vault.sqlite");
+  const now = Math.floor(Date.now() / 1000);
+  let issuer, vaultServer, browser, firstRequest;
+  const transport = [];
+  const unexpected = new Set();
   const password = randomBytes(24).toString("base64url");
   const x = randomBytes(20).toString("base64url");
   const csvSecret = 'fixture,"name"\r\n' + x;
   const anchor = "Migration fixture login";
   const changed = "Migration fixture edited";
-  const copied = { summary: { type: "login", title: anchor, username: "fixture@example.test", website: "https://example.test",
+  const copied = { summary: { type: "login", title: anchor, username: "fixture@example.test", website: outage.website,
     passwordExpiresOn: "2030-12-31", tags: ["fixture", "migration"], favorite: true }, secret: { password } };
   const note = { summary: { type: "secure-note", title: "Migration note" }, secret: { note: "Synthetic note " + x } };
   const otp = { summary: { type: "one-time-code", title: "Migration OTP" },
@@ -2201,7 +2253,18 @@ async function verifyMigration(issuer, now, dbPath) {
     issuer.setClaims({ sub: subject, acr: providerAcr, auth_time: now, exp: now + 1200 });
     const context = await browser.newContext({ ignoreHTTPSErrors: true, acceptDownloads: true });
     context.setDefaultTimeout(8500);
+    const allowed = new Set([origin, issuer.issuer]);
+    await context.route(url => !allowed.has(url.origin), route => {
+      unexpected.add(new URL(route.request().url()).origin);
+      return route.abort();
+    });
     const page = await context.newPage();
+    page.on("request", request => {
+      if (!new URL(request.url()).pathname.endsWith("/migration")) return;
+      const payload = request.postData();
+      if (request.method() === "POST" && firstRequest === undefined) firstRequest = payload;
+      if (payload) transport.push(payload);
+    });
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await unlock(page, true);
@@ -2210,7 +2273,13 @@ async function verifyMigration(issuer, now, dbPath) {
 
   async function importFile(page, bytes, name = "fixture.json") {
     await openMigrationPanel(page);
-    await page.getByLabel("Import file", { exact: true }).setInputFiles({
+    // Mixing getByLabel with the full axe scan crashed Playwright Firefox 159.
+    // Check the native labels directly, keeping both inputs and the scan covered.
+    for (const [id, label] of [["import-file", "Import file"], ["export-passphrase", "Verify vault passphrase"]]) {
+      const labels = await page.locator("#" + id).evaluate(input => Array.from(input.labels, node => node.textContent.trim()));
+      assert.deepEqual(labels, [label]);
+    }
+    await page.locator("#import-file").setInputFiles({
       name, mimeType: name.endsWith(".csv") ? "text/csv" : "application/json", buffer: bytes,
     });
     await activate(page, page.getByRole("button", { name: "Import vault records", exact: true }));
@@ -2218,7 +2287,7 @@ async function verifyMigration(issuer, now, dbPath) {
 
   async function exportFile(page) {
     await openMigrationPanel(page);
-    await enterText(page, page.getByLabel("Verify vault passphrase", { exact: true }), passphrase);
+    await enterText(page, page.locator("#export-passphrase"), passphrase);
     const pending = page.waitForEvent("download");
     await activate(page, page.getByRole("button", { name: "Download plaintext JSON", exact: true }));
     const file = await pending;
@@ -2226,19 +2295,26 @@ async function verifyMigration(issuer, now, dbPath) {
     return JSON.parse(await readFile(await file.path(), "utf8"));
   }
 
+  async function checkImportedLogin(page, name) {
+    await activate(page, page.getByRole("button", { name, exact: true }));
+    await page.getByRole("heading", { name, exact: true }).waitFor();
+    await outage.verifyLookup(page);
+  }
+
   try {
+    issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
+    vaultServer = createVaultServer({
+      dbPath, tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
+      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]), walletLookup: outage.adapter,
+      accounts: [{ subject: "migration-owner", tenant: "synthetic-migration" },
+        { subject: "migration-receiver", tenant: "synthetic-migration" }],
+    });
+    vaultServer.listen(port, "127.0.0.1");
+    await once(vaultServer, "listening");
+    browser = await launchTestBrowser(t, walletBrowser);
     const owner = await openVault("migration-owner");
     const { id: vault } = await owner.evaluate(async () => (await fetch("/v1/vault")).json());
     const route = "/v1/vault/" + vault + "/migration";
-    const transport = [];
-    let firstRequest;
-    owner.on("request", request => {
-      if (new URL(request.url()).pathname.endsWith("/migration")) {
-        const payload = request.postData();
-        if (request.method() === "POST" && firstRequest === undefined) firstRequest = payload;
-        if (payload) transport.push(payload);
-      }
-    });
     const mixed = jsonFile([copied, note, otp, skipped, { summary: { type: "document", title: "Excluded file" },
       secret: { notes: "" } }, { summary: { type: "login", title: "Invalid" }, secret: {} }, copied, archived]);
     await importFile(owner, mixed);
@@ -2280,7 +2356,7 @@ async function verifyMigration(issuer, now, dbPath) {
     }, { route, payload: firstRequest });
     assert.equal(stale, 409);
 
-    await activate(owner, owner.getByRole("button", { name: anchor, exact: true }));
+    await checkImportedLogin(owner, anchor);
     await activate(owner, owner.getByRole("button", { name: "Edit", exact: true }));
     await enterText(owner, owner.locator("#title"), changed);
     await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
@@ -2296,7 +2372,7 @@ async function verifyMigration(issuer, now, dbPath) {
     let downloads = 0;
     owner.on("download", () => downloads++);
     await openMigrationPanel(owner);
-    await enterText(owner, owner.getByLabel("Verify vault passphrase", { exact: true }), "wrong-test-passphrase");
+    await enterText(owner, owner.locator("#export-passphrase"), "wrong-test-passphrase");
     await activate(owner, owner.getByRole("button", { name: "Download plaintext JSON", exact: true }));
     await owner.getByText("Could not verify the vault passphrase.", { exact: true }).waitFor();
     assert.equal(downloads, 0);
@@ -2314,16 +2390,19 @@ async function verifyMigration(issuer, now, dbPath) {
     assert.equal(denied, 403);
     await importFile(receiver, Buffer.from(JSON.stringify(exported)));
     await assertMigrationReport(receiver, "5 of 5 records imported.", 5);
+    await checkImportedLogin(receiver, changed);
     const roundTrip = await exportFile(receiver);
     assert.deepEqual(order(roundTrip.items), order(exported.items));
 
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      const receipts = db.prepare("SELECT sealed FROM migration_receipts WHERE vault = ?").all(vault);
-      assert.equal(receipts.length, 6);
+      const receipts = db.prepare("SELECT vault, sealed FROM migration_receipts").all();
+      assert.equal(receipts.filter(row => row.vault === vault).length, 6);
+      assert.equal(receipts.filter(row => row.vault !== vault).length, 5);
       const audit = db.prepare("SELECT action, status FROM vault_audit WHERE subject = 'migration-owner'").all();
       assert.ok(audit.some(row => row.action === "import_migration" && row.status === 409));
-      const stored = JSON.stringify([receipts, db.prepare("SELECT envelope FROM revisions WHERE vault = ?").all(vault), audit]);
+      const stored = JSON.stringify([receipts, db.prepare("SELECT envelope FROM revisions").all(), audit]);
+      assert.deepEqual([...unexpected], [], "Migration must stay on the vault and identity provider");
       for (const secret of [passphrase, password, x, skipped.secret.privateKey, "synthetic-passkey-csv"]) {
         assert.equal(stored.includes(secret), false);
         assert.ok(transport.every(payload => !payload.includes(secret)));
@@ -2334,14 +2413,17 @@ async function verifyMigration(issuer, now, dbPath) {
 
     await activate(owner, owner.getByRole("button", { name: "Lock vault", exact: true }));
     assert.equal(await owner.getByRole("list", { name: "Migration outcomes", includeHidden: true }).getByRole("listitem", { includeHidden: true }).count(), 0);
-    assert.equal(await owner.getByLabel("Verify vault passphrase", { exact: true }).inputValue(), "");
+    assert.equal(await owner.locator("#export-passphrase").inputValue(), "");
   } finally {
-    await browser.close();
+    await browser?.close();
+    if (vaultServer?.listening) await closeHttpsServer(vaultServer);
+    await issuer?.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
 
-test("Chromium standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
+test(chromiumClient + " standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
   assert.equal(dirname(resolve(directory)), tempRoot);
@@ -2363,8 +2445,6 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
       clock: () => testClock ?? Date.now(),
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" },
-        { subject: "migration-owner", tenant: "synthetic-migration" },
-        { subject: "migration-receiver", tenant: "synthetic-migration" },
         { subject: "item-link-owner", tenant: "synthetic-item-links" },
         { subject: "item-link-recipient", tenant: "synthetic-item-links" },
         { subject: "item-link-other", tenant: "synthetic-item-links" },
@@ -2413,7 +2493,6 @@ test("Chromium standalone vault supports accessible sign-in, lock, and item work
     await verifyCredentialHealth(issuer, now);
     await verifySharedVaults(issuer, now, join(directory, "vault.sqlite"));
     await verifyItemLinks(issuer, now, join(directory, "vault.sqlite"), value => { testClock = value; });
-    await verifyMigration(issuer, now, join(directory, "vault.sqlite"));
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);
@@ -2595,7 +2674,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
   assert.equal(await locked.locator("#locked").isVisible(), false);
 });
 
-test("standalone Chromium family invitations and organizer controls", { timeout: 60_000 }, async () => {
+test("standalone " + chromiumClient + " family invitations and organizer controls", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const familyOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, familyOrigin + "/auth/callback", identities);
@@ -2780,7 +2859,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
   }
 });
 
-test("standalone Chromium opens the same vault through approved SSO and primary fallback", { timeout: 60_000 }, async () => {
+test("standalone " + chromiumClient + " opens the same vault through approved SSO and primary fallback", { timeout: 60_000 }, async () => {
   const [port, tls, originalKeys, workKeys] = await Promise.all([
     reservePort(), createOidcTls(), createIdentityFixture(), createIdentityFixture(),
   ]);
@@ -2973,7 +3052,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline w
   }
 });
 
-test("standalone Chromium links a family benefit and keeps the personal vault after work offboarding", { timeout: 60_000 }, async () => {
+test("standalone " + chromiumClient + " links a family benefit and keeps the personal vault after work offboarding", { timeout: 60_000 }, async () => {
   const [port, tls, personalKeys, workKeys] = await Promise.all([
     reservePort(), createOidcTls(), createIdentityFixture(), createIdentityFixture(),
   ]);
@@ -3075,7 +3154,7 @@ test("standalone Chromium links a family benefit and keeps the personal vault af
   }
 });
 
-test("standalone Chromium gets onboarding and routes support without submitting vault data", { timeout: 60_000 }, async () => {
+test("standalone " + chromiumClient + " gets onboarding and routes support without submitting vault data", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -3158,7 +3237,7 @@ test("standalone Chromium gets onboarding and routes support without submitting 
   }
 });
 
-test("standalone Chromium opens an eligible agent sign-in page only after current owner approval", { timeout: 60_000 }, async () => {
+test("standalone " + chromiumClient + " opens an eligible agent sign-in page only after current owner approval", { timeout: 60_000 }, async () => {
   let now = Date.now();
   const clock = () => now;
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture(clock)]);
@@ -3268,7 +3347,7 @@ test("standalone Chromium opens an eligible agent sign-in page only after curren
   }
 });
 
-test("standalone Chromium administrator approves and revokes a partner", { timeout: 60_000 }, async () => {
+test("standalone " + chromiumClient + " administrator approves and revokes a partner", { timeout: 60_000 }, async () => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -3319,8 +3398,7 @@ test("standalone Chromium administrator approves and revokes a partner", { timeo
   }
 });
 
-const recoveryClient = braveExecutable && walletBrowser === "chromium" ? "Brave" : browserNames.get(walletBrowser);
-testVaultRecovery(recoveryClient + " recovers a standalone web login",
+testVaultRecovery(walletClient + " recovers a standalone web login",
   { timeout: 60_000 }, async (t, outage) => {
     const { origin, port, issuer, vault } = await createDesktopVaultFixture("web-recovery", outage);
     let browser;
@@ -3331,7 +3409,7 @@ testVaultRecovery(recoveryClient + " recovers a standalone web login",
       await once(vault, "listening");
       browser = await launchTestBrowser(t, walletBrowser);
       await exerciseClientRecovery(t, {
-        client: recoveryClient + " web vault", outage,
+        client: walletClient + " web vault", outage,
         async launch() {
           const context = await browser.newContext({ ignoreHTTPSErrors: true });
           context.setDefaultTimeout(8000);
@@ -3352,8 +3430,15 @@ testVaultRecovery(recoveryClient + " recovers a standalone web login",
     }
   });
 
-test("standalone " + browserNames.get(walletBrowser) + " preserves legacy wallet handoff and password access with an unsupported lookup version",
-  { timeout: 60_000 }, async t => {
+for (const [scenario, capabilities] of [
+  ["an unsupported lookup version", ["passkey-lookup.future"]],
+  ["a malformed scalar capability", "passkey-lookup.v10"],
+]) {
+  test("standalone " + browserNames.get(walletBrowser) + " preserves legacy wallet handoff and password access with " + scenario,
+    { timeout: 60_000 }, t => verifyLookupFallback(t, capabilities));
+}
+
+async function verifyLookupFallback(t, capabilities) {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
@@ -3376,8 +3461,8 @@ test("standalone " + browserNames.get(walletBrowser) + " preserves legacy wallet
       oidcFetch: trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]),
       accounts: [{ tenant, subject }, { tenant: "another-tenant", subject: "other-holder" }],
       walletLookup: {
-        capabilities: ["passkey-lookup.future"],
-        enrolled: actor => actor.subject === subject,
+        capabilities,
+        enrolled() { unsupportedProviderCalls++; return true; },
         async request() {
           unsupportedProviderCalls++;
           return null;
@@ -3523,7 +3608,7 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
     await issuer.close();
     await rm(temp, { recursive: true, force: true });
   }
-});
+}
 
 test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed availability before linking and keeps passwords independent",
   { timeout: 70_000 }, async t => {

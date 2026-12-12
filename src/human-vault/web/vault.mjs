@@ -34,8 +34,7 @@ let editing;
 let epoch = 0;
 let busy = false;
 let sessionExpires;
-let iphoneAutoFillAvailable = false;
-let androidAutoFillAvailable = false;
+const autoFillAllowed = { iphone: false, android: false };
 let extensionUnlock;
 let stopTotp;
 let checkout;
@@ -600,8 +599,8 @@ function select(entry, { focus = false } = {}) {
   byId("restore-item").hidden = Boolean(summary && !entry.archived);
   itemLinkControls.show(entry);
   walletPasskeyControls.show(entry);
-  byId("iphone-autofill").hidden = !iphoneAutoFillAvailable || !iphoneAutoFillOrigin(entry);
-  byId("android-autofill").hidden = !androidAutoFillAvailable || !transferableLogin(entry);
+  byId("iphone-autofill").hidden = !autoFillAllowed.iphone || !iphoneAutoFillOrigin(entry);
+  byId("android-autofill").hidden = !autoFillAllowed.android || !transferableLogin(entry);
   renderCheckout();
   renderList();
   if (focus) byId("item-title").focus();
@@ -692,6 +691,13 @@ async function sealRevisionAttachment(active, id, version, source) {
   }
 }
 
+function autoFillPermissions(session) {
+  return {
+    iphone: session.iphoneAutoFillAvailable === true,
+    android: session.androidAutoFillAvailable === true,
+  };
+}
+
 function transferableLogin(entry) {
   return entry?.summary?.type === "login" && !entry.archived && Boolean(entry.envelope);
 }
@@ -709,72 +715,25 @@ function iphoneAutoFillOrigin(entry) {
   }
 }
 
-byId("iphone-autofill-form").onsubmit = run(async active => {
-  const entry = selected;
-  const origin = iphoneAutoFillOrigin(entry);
-  const input = byId("iphone-autofill-passphrase");
-  const passphrase = input.value;
-  input.value = "";
-  if (!key || !origin || !iphoneAutoFillAvailable) return;
-  const session = await api("/v1/session");
-  if (!active() || selected !== entry) return;
-  if (session.csrf !== csrf) {
-    signedOut();
-    return;
-  }
-  iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
-  if (!iphoneAutoFillAvailable) {
-    byId("iphone-autofill").hidden = true;
-    status("This account cannot create iPhone AutoFill copies.");
-    return;
-  }
-  const rows = await api(itemPath());
-  if (!active() || selected !== entry) return;
-  const current = rows.find(row => row.id === entry.id);
-  if (!current?.envelope || current.archived || current.version !== entry.version) {
-    status("This login changed. Refresh the vault and select the active login again.");
-    return;
-  }
-  const { password } = await openItemSecret(key, vault.id, entry.id, current, "login");
-  if (!active() || selected !== entry) return;
-  if (!password) {
-    status("This login needs a saved password before you can use it with iPhone AutoFill.");
-    return;
-  }
-  const copy = await createIPhoneAutoFillCopy(passphrase, { origin, username: entry.summary.username, password });
-  if (!active() || selected !== entry || document.hidden) return;
-  downloadFile(JSON.stringify(copy), "application/json", "openpass-iphone-autofill.json");
-  status("Encrypted login downloaded. Import it in the openPass iPhone app.");
-}, "Could not download the encrypted login.");
-
-byId("android-autofill-form").onsubmit = run(async active => {
-  const entry = selected;
+async function exportAutoFill(active, entry, platform, encrypt) {
   const available = () => active() && selected === entry && !document.hidden;
-  const packageName = byId("android-autofill-package").value.trim();
-  const signerSha256 = byId("android-autofill-signer").value.trim().replaceAll(":", "").toLowerCase();
-  const input = byId("android-autofill-passphrase");
-  const passphrase = input.value;
-  input.value = "";
-  if (!key || !androidAutoFillAvailable || !transferableLogin(entry) || !available()) return;
-  if (!isAndroidAutoFillTarget(packageName, signerSha256)) {
-    status("Enter a valid Android package name and SHA-256 signing certificate fingerprint.");
-    return;
-  }
+  const iphone = platform === "iphone";
+  const label = iphone ? "iPhone AutoFill" : "Android Autofill";
+  if (!available()) return;
 
   async function currentRevision() {
     const session = await api("/v1/session");
     if (!available()) return;
     if (session.csrf !== csrf) {
-      signedOut();
+      sessionEnded();
       return;
     }
-    androidAutoFillAvailable = session.androidAutoFillAvailable === true;
-    if (!androidAutoFillAvailable) {
-      byId("android-autofill").hidden = true;
-      status("This account cannot create Android Autofill copies.");
+    autoFillAllowed[platform] = autoFillPermissions(session)[platform];
+    if (!autoFillAllowed[platform]) {
+      byId(platform + "-autofill").hidden = true;
+      status("This account cannot create " + label + " copies.");
       return;
     }
-
     const rows = await api(itemPath());
     if (!available()) return;
     const current = rows.find(row => row.id === entry.id);
@@ -790,17 +749,44 @@ byId("android-autofill-form").onsubmit = run(async active => {
   const { password } = await openItemSecret(key, vault.id, entry.id, current, "login");
   if (!available()) return;
   if (!password) {
-    status("This login needs a saved password before you can use it with Android Autofill.");
+    status("This login needs a saved password before you can use it with " + label + ".");
     return;
   }
-  const copy = await createAndroidAutoFillCopy(passphrase, {
-    packageName, signerSha256, revision: current.version, username: entry.summary.username ?? "", password,
-  });
+  const copy = await encrypt(password);
+  // Encryption can outlive the session, export permission or selected revision.
   if (!available()) return;
   const confirmed = await currentRevision();
   if (!confirmed || !available()) return;
-  downloadFile(JSON.stringify(copy), "application/json", "openpass-android-autofill.json");
-  status("Encrypted login downloaded. Import it in the openPass Android app.");
+  downloadFile(JSON.stringify(copy), "application/json", "openpass-" + platform + "-autofill.json");
+  status("Encrypted login downloaded. Import it in the openPass " + (iphone ? "iPhone" : "Android") + " app.");
+}
+
+byId("iphone-autofill-form").onsubmit = run(async active => {
+  const entry = selected;
+  const origin = iphoneAutoFillOrigin(entry);
+  const input = byId("iphone-autofill-passphrase");
+  const passphrase = input.value;
+  input.value = "";
+  if (!key || !origin || !autoFillAllowed.iphone) return;
+  await exportAutoFill(active, entry, "iphone", password =>
+    createIPhoneAutoFillCopy(passphrase, { origin, username: entry.summary.username, password }));
+}, "Could not download the encrypted login.");
+
+byId("android-autofill-form").onsubmit = run(async active => {
+  const entry = selected;
+  const packageName = byId("android-autofill-package").value.trim();
+  const signerSha256 = byId("android-autofill-signer").value.trim().replaceAll(":", "").toLowerCase();
+  const input = byId("android-autofill-passphrase");
+  const passphrase = input.value;
+  input.value = "";
+  if (!key || !autoFillAllowed.android || !transferableLogin(entry) || !active() || document.hidden) return;
+  if (!isAndroidAutoFillTarget(packageName, signerSha256)) {
+    status("Enter a valid Android package name and SHA-256 signing certificate fingerprint.");
+    return;
+  }
+  await exportAutoFill(active, entry, "android", password => createAndroidAutoFillCopy(passphrase, {
+    packageName, signerSha256, revision: entry.version, username: entry.summary.username ?? "", password,
+  }));
 }, "Could not download the encrypted Android login.");
 
 async function downloadRevisionAttachment(active, id, version) {
@@ -1723,8 +1709,7 @@ try {
     csrf = session.csrf;
     sessionExpires = session.expires;
     if (session.browserOfflineAccessDisabled === true) await disableOfflineUnlock().catch(() => {});
-    iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
-    androidAutoFillAvailable = session.androidAutoFillAvailable === true;
+    Object.assign(autoFillAllowed, autoFillPermissions(session));
     byId("family-link").hidden = !session.familyAvailable;
     byId("browser-handoff-link").hidden = !session.browserHandoffAvailable;
     byId("family-benefit-link").hidden = !session.familyBenefitAvailable;
