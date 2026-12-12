@@ -1,7 +1,8 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
-  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy } from "./crypto.mjs";
+  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy,
+  createAndroidAutoFillCopy, isAndroidAutoFillTarget } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
 import { createItemControl, downloadFile } from "./item-controls.mjs";
@@ -34,6 +35,7 @@ let epoch = 0;
 let busy = false;
 let sessionExpires;
 let iphoneAutoFillAvailable = false;
+let androidAutoFillAvailable = false;
 let extensionUnlock;
 let stopTotp;
 let checkout;
@@ -124,6 +126,9 @@ function concealDetail() {
   byId("iphone-autofill-form").reset();
   byId("iphone-autofill").open = false;
   byId("iphone-autofill").hidden = true;
+  byId("android-autofill-form").reset();
+  byId("android-autofill").open = false;
+  byId("android-autofill").hidden = true;
   itemLinkControls.reset();
   walletPasskeyControls.reset();
   hideProtected();
@@ -146,6 +151,8 @@ function clearEditor() {
 }
 
 function lock() {
+  clearTimeout(searchAnnouncementTimer);
+  byId("search-announcement").textContent = "";
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
@@ -159,7 +166,7 @@ function lock() {
   byId("credential-health").open = false;
   clearEditor();
   byId("unlock-form").reset();
-  clearUnlockError();
+  clearUnlockFeedback();
   byId("passphrase-help").open = false;
   byId("vault-key-settings").open = false;
   byId("rotation-form").reset();
@@ -220,19 +227,33 @@ function configureUnlock() {
 
 
 const unlockFields = ["passphrase", "confirmation", "kit-passphrase", "recovery-code"];
+let unlockFeedbackField;
 
-function clearUnlockError() {
+function clearUnlockFeedback() {
   for (const id of unlockFields) byId(id).removeAttribute("aria-invalid");
+  if (!unlockFeedbackField) return;
+  const { field, description } = unlockFeedbackField;
+  if (description === null) field.removeAttribute("aria-describedby");
+  else field.setAttribute("aria-describedby", description);
+  unlockFeedbackField = undefined;
+}
+
+function focusUnlockFeedback(field) {
+  const description = field.getAttribute("aria-describedby");
+  unlockFeedbackField = { field, description };
+  field.setAttribute("aria-describedby", description ? description + " status" : "status");
+  field.focus();
 }
 
 function showUnlockError(id, message) {
+  clearUnlockFeedback();
   const field = byId(id);
   field.setAttribute("aria-invalid", "true");
-  field.focus();
   status(message);
+  focusUnlockFeedback(field);
 }
 
-for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockError);
+for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockFeedback);
 
 function closeForTravel() {
   if (travelClosed && !vault && !key) return;
@@ -407,6 +428,8 @@ async function saveCollections(active, next, selectedName) {
   renderCollections(selectedName);
 }
 
+let searchAnnouncementTimer;
+
 function renderList() {
   const filters = currentFilters();
   if (selected?.archived && filters.mode !== "archive" && !editing) {
@@ -433,6 +456,15 @@ function renderList() {
   const suffix = matching.length === 1 ? "" : "s";
   const message = matching.length ? matching.length + " matching item" + suffix + "." : "No matching items.";
   if (count.textContent !== message) count.textContent = message;
+
+  const announcement = byId("search-announcement");
+  clearTimeout(searchAnnouncementTimer);
+  if (announcement.textContent !== message) {
+    // Wait for the user's input to settle before announcing the updated count.
+    searchAnnouncementTimer = setTimeout(() => {
+      if (key && !byId("unlocked").hidden) announcement.textContent = message;
+    }, 300);
+  }
 }
 
 async function readEntries(active) {
@@ -569,6 +601,7 @@ function select(entry, { focus = false } = {}) {
   itemLinkControls.show(entry);
   walletPasskeyControls.show(entry);
   byId("iphone-autofill").hidden = !iphoneAutoFillAvailable || !iphoneAutoFillOrigin(entry);
+  byId("android-autofill").hidden = !androidAutoFillAvailable || !transferableLogin(entry);
   renderCheckout();
   renderList();
   if (focus) byId("item-title").focus();
@@ -659,8 +692,12 @@ async function sealRevisionAttachment(active, id, version, source) {
   }
 }
 
+function transferableLogin(entry) {
+  return entry?.summary?.type === "login" && !entry.archived && Boolean(entry.envelope);
+}
+
 function iphoneAutoFillOrigin(entry) {
-  if (entry?.archived || entry?.summary?.type !== "login" || !entry.envelope) return;
+  if (!transferableLogin(entry)) return;
   try {
     const url = new URL(entry.summary.website);
     const labels = url.hostname.split(".");
@@ -709,6 +746,62 @@ byId("iphone-autofill-form").onsubmit = run(async active => {
   downloadFile(JSON.stringify(copy), "application/json", "openpass-iphone-autofill.json");
   status("Encrypted login downloaded. Import it in the openPass iPhone app.");
 }, "Could not download the encrypted login.");
+
+byId("android-autofill-form").onsubmit = run(async active => {
+  const entry = selected;
+  const available = () => active() && selected === entry && !document.hidden;
+  const packageName = byId("android-autofill-package").value.trim();
+  const signerSha256 = byId("android-autofill-signer").value.trim().replaceAll(":", "").toLowerCase();
+  const input = byId("android-autofill-passphrase");
+  const passphrase = input.value;
+  input.value = "";
+  if (!key || !androidAutoFillAvailable || !transferableLogin(entry) || !available()) return;
+  if (!isAndroidAutoFillTarget(packageName, signerSha256)) {
+    status("Enter a valid Android package name and SHA-256 signing certificate fingerprint.");
+    return;
+  }
+
+  async function currentRevision() {
+    const session = await api("/v1/session");
+    if (!available()) return;
+    if (session.csrf !== csrf) {
+      signedOut();
+      return;
+    }
+    androidAutoFillAvailable = session.androidAutoFillAvailable === true;
+    if (!androidAutoFillAvailable) {
+      byId("android-autofill").hidden = true;
+      status("This account cannot create Android Autofill copies.");
+      return;
+    }
+
+    const rows = await api(itemPath());
+    if (!available()) return;
+    const current = rows.find(row => row.id === entry.id);
+    if (!current?.envelope || current.archived || current.version !== entry.version) {
+      status("This login changed. Refresh the vault and select the active login again.");
+      return;
+    }
+    return current;
+  }
+
+  const current = await currentRevision();
+  if (!current || !available()) return;
+  const { password } = await openItemSecret(key, vault.id, entry.id, current, "login");
+  if (!available()) return;
+  if (!password) {
+    status("This login needs a saved password before you can use it with Android Autofill.");
+    return;
+  }
+  const copy = await createAndroidAutoFillCopy(passphrase, {
+    packageName, signerSha256, revision: current.version, username: entry.summary.username ?? "", password,
+  });
+  if (!available()) return;
+  const confirmed = await currentRevision();
+  if (!confirmed || !available()) return;
+  downloadFile(JSON.stringify(copy), "application/json", "openpass-android-autofill.json");
+  status("Encrypted login downloaded. Import it in the openPass Android app.");
+}, "Could not download the encrypted Android login.");
 
 async function downloadRevisionAttachment(active, id, version) {
   const file = await readRevisionAttachment(active, id, version);
@@ -877,7 +970,7 @@ byId("unlock-form").onsubmit = run(async active => {
   const passphrase = byId("passphrase").value;
   const confirmation = byId("confirmation").value;
   byId("unlock-form").reset();
-  clearUnlockError();
+  clearUnlockFeedback();
   vault = await api("/v1/vault");
   if (!active()) return;
   configureUnlock();
@@ -1197,7 +1290,8 @@ async function publishVaultRecovery(active, replacement) {
   if (active()) {
     vault = updated;
     configureUnlock();
-    lockWithMessage("Vault recovered. Unlock with your new passphrase.");
+    lockWithMessage("Vault recovered. Unlock with your new passphrase.", false);
+    focusUnlockFeedback(byId("passphrase"));
   }
 }
 
@@ -1628,7 +1722,9 @@ try {
   } else {
     csrf = session.csrf;
     sessionExpires = session.expires;
+    if (session.browserOfflineAccessDisabled === true) await disableOfflineUnlock().catch(() => {});
     iphoneAutoFillAvailable = session.iphoneAutoFillAvailable === true;
+    androidAutoFillAvailable = session.androidAutoFillAvailable === true;
     byId("family-link").hidden = !session.familyAvailable;
     byId("browser-handoff-link").hidden = !session.browserHandoffAvailable;
     byId("family-benefit-link").hidden = !session.familyBenefitAvailable;

@@ -29,6 +29,8 @@
   </header>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
+    <output id="wallet-passkey-announcement" aria-live="polite" aria-atomic="true"></output>
+    <p id="search-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
     <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a></section>
     <details id="travel-settings" hidden>
       <summary>Travel settings</summary>
@@ -183,7 +185,7 @@
               </div>
             </form>
           </details>
-          <output id="empty-results" aria-atomic="true"></output>
+          <p id="empty-results"></p>
           <ul id="items"></ul>
         </aside>
         <div id="content">
@@ -204,7 +206,7 @@
               <button id="checkout-update" type="button" hidden>Update login from page</button>
             </div>
             <ul id="history" aria-label="Versions" hidden></ul>
-            <p><output id="wallet-passkey-indicator" aria-atomic="true" hidden></output></p>
+            <p><span id="wallet-passkey-indicator"></span></p>
             <details id="wallet-passkey" hidden>
               <summary>openWallet passkey</summary>
               <p><output id="wallet-passkey-status" aria-atomic="true"></output></p>
@@ -226,6 +228,22 @@
                   <input id="iphone-autofill-passphrase" type="password" minlength="16" maxlength="256" autocomplete="new-password" required>
                 </label>
                 <button type="submit">Download encrypted login</button>
+              </form>
+            </details>
+            <details id="android-autofill" hidden>
+              <summary>Android Password Autofill</summary>
+              <form id="android-autofill-form">
+                <p>Use the package name and SHA-256 signing certificate fingerprint of the Android app you intend to fill. The copy expires in one hour. Changes in your vault do not revoke an existing copy.</p>
+                <label>Android app package name
+                  <input id="android-autofill-package" maxlength="255" autocomplete="off" spellcheck="false" required>
+                </label>
+                <label>App signing certificate SHA-256
+                  <input id="android-autofill-signer" maxlength="95" autocomplete="off" spellcheck="false" required>
+                </label>
+                <label>New Android transfer passphrase
+                  <input id="android-autofill-passphrase" type="password" minlength="16" maxlength="256" autocomplete="new-password" required>
+                </label>
+                <button type="submit">Download Android encrypted login</button>
               </form>
             </details>
             <details id="item-links" hidden>

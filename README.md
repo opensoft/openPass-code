@@ -54,9 +54,11 @@ Run `npm run vault` with a disposable HTTPS identity provider and a separate
 SQLite database. The first development slice supports a personal vault for
 encrypted login records, search, reveal, edit, trash, and version restore
 without openWallet. See [standalone vault setup](docs/standalone-vault.md) and
-[onboarding and support](docs/standalone-support.md). On Windows, build and open the [standalone desktop client](docs/windows-desktop.md). For the Home Screen web app, see [mobile vault setup](docs/mobile-vault.md). Use the
+[onboarding and support](docs/standalone-support.md). Open the standalone desktop vault on [Windows](docs/windows-desktop.md) or [Linux](docs/linux-desktop.md). For the Home Screen web app, see [mobile vault setup](docs/mobile-vault.md). Use the
 [release assurance runbook](docs/release-assurance.md) to prepare evidence
 for an independent reviewer.
+
+On macOS, build and open the [standalone desktop app bundle](docs/macos-desktop.md).
 
 ## Standalone developer environments
 

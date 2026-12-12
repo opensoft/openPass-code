@@ -5,7 +5,8 @@ import { itemTypes } from "./item-types.mjs";
 import { canUnlockOffline, installOfflineShell, offlineExclusive, offlineWindowMs,
   purgeTravelCopy, readOffline, removeOffline, saveOffline, suspendOfflineUnlock, travelExcludes } from "./offline-cache.mjs";
 import { checkConnection, checkOfflineDevice, draftVersion, enrollOfflineDevice, listOfflineDevices,
-  OfflineRequestError, readOfflineRows, readTravelPolicy, removeOfflineDevice, sealDraft, synchronizeDrafts,
+  OfflineAccessDisabledError, OfflineRequestError, readOfflineRows, readTravelPolicy, removeOfflineDevice, sealDraft,
+  synchronizeDrafts,
 } from "./offline-sync.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 
@@ -18,6 +19,7 @@ let selected;
 let epoch = 0;
 let busy = false;
 let deviceCheck;
+let wasOffline = false;
 const deviceCheckMs = 30_000;
 const expiredMessage = "Offline access has expired. Connect and sign in to renew it.";
 const autoLock = createVaultAutoLock(reason => {
@@ -43,6 +45,7 @@ function lock() {
   epoch++;
   key = undefined;
   profile = undefined;
+  wasOffline = false;
   clearInterval(deviceCheck);
   clearEditor();
   byId("offline-unlock").reset();
@@ -111,7 +114,8 @@ async function showRestricted(active, known, announce = true) {
 }
 
 async function lockForTravel(policy, announce = true) {
-  if (announce && travelExcludes(profile, policy)) {
+  const excluded = travelExcludes(profile, policy);
+  if (announce && excluded) {
     broadcastTravel(policy);
     announce = false;
   }
@@ -122,7 +126,9 @@ async function lockForTravel(policy, announce = true) {
     if (policy?.restricted || !policy) await showRestricted(active, policy, announce);
     else {
       const removed = await discardTravelCopy(policy, announce);
-      if (active()) startLocked(true, removed ? "The previous offline copy was removed. Enroll again to enable offline access." : "");
+      // Another tab may have purged our snapshot first. Do not prompt over a replacement.
+      const copyGone = removed || (excluded && !(await readOffline()));
+      if (active()) startLocked(true, copyGone ? "The previous offline copy was removed. Enroll again to enable offline access." : "");
     }
   } catch {
     if (active()) status("Vault locked. Offline browser storage could not be checked.");
@@ -205,6 +211,10 @@ async function configureLocked(active, lockMessage) {
     }
     if (cached && signInRequired(error)) await suspendOffline();
     if (!active()) return;
+    if (error instanceof OfflineAccessDisabledError) {
+      status("Offline access is disabled for this deployment. Open the online vault to continue.");
+      return;
+    }
     byId("sign-in-link").hidden = !signInRequired(error);
     const message = signInRequired(error) ? "Sign in to the same vault to continue." : "The vault service could not be checked.";
     status(lockMessage ? lockMessage + " " + message : message);
@@ -226,13 +236,26 @@ function startLocked(restoreFocus = false, lockMessage = "") {
     .finally(() => { if (active() && restoreFocus) focusLocked(); });
 }
 
+// An offline tab may miss the online event. Use the same lock path before
+// the next action or device check if the browser reports a transition.
+function checkLock() {
+  if (!autoLock.check()) return false;
+  if (!profile) return true;
+  if (!navigator.onLine) wasOffline = true;
+  else if (wasOffline) {
+    startLocked(true);
+    return false;
+  }
+  return true;
+}
+
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
-    if (busy || !autoLock.check()) return;
+    if (busy || !checkLock()) return;
     busy = true;
     const started = epoch;
-    const active = () => started === epoch && autoLock.check();
+    const active = () => started === epoch && checkLock();
     status("");
     try {
       await operation(active);
@@ -269,7 +292,7 @@ function itemField(field, value, canEdit, allowEmpty = false) {
 }
 
 function selectItem(entry, summary, draft, canEdit) {
-  if (busy || !key || !autoLock.check()) return;
+  if (busy || !key || !checkLock()) return;
   clearEditor();
   selected = { entry, summary, draft, canEdit };
   const login = summary.type === "login";
@@ -311,7 +334,7 @@ async function itemButton(row, draft, snapshot, vaultKey) {
 }
 
 async function checkOpenDevice() {
-  if (!profile || !autoLock.check() || !navigator.onLine) return;
+  if (!profile || !checkLock() || !navigator.onLine) return;
   const snapshot = profile;
   const opened = epoch;
   try {
@@ -341,6 +364,7 @@ async function showUnlocked(active, snapshot, vaultKey, focusId) {
   }
   key = vaultKey;
   profile = snapshot;
+  if (!navigator.onLine) wasOffline = true;
   const until = snapshot.checkedAt + offlineWindowMs;
   if (!autoLock.setAccessDeadline(until)) return;
   clearEditor();
@@ -615,6 +639,7 @@ changes.onmessage = event => {
     startLocked(!byId("unlocked").hidden);
   }
 };
+window.addEventListener("offline", () => { if (profile) wasOffline = true; });
 window.addEventListener("online", () => startLocked(!byId("unlocked").hidden));
 window.addEventListener("pagehide", lock);
 window.addEventListener("pageshow", event => { if (event.persisted) startLocked(); });

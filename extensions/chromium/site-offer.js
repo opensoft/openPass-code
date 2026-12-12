@@ -1,9 +1,12 @@
 (() => {
+  const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   if (window !== window.top || globalThis.openPassOfferInstalled) return;
   globalThis.openPassOfferInstalled = true;
   let hint;
   let hide;
   let nextSignal = 0;
+  let signalTimer;
+  let signalGeneration = 0;
   let unlocked = false;
   let field;
   let port;
@@ -45,7 +48,7 @@
   const size = new ResizeObserver(showPicker);
   button.addEventListener("click", event => {
     if (!event.isTrusted) return;
-    void chrome.runtime.sendMessage({ type: "choose-login-inline" }).then(opened => {
+    void extensionApi.runtime.sendMessage({ type: "choose-login-inline" }).then(opened => {
       if (opened !== true) showHint("Open the openPass toolbar popup and choose a saved login there.");
     }, () => {});
   });
@@ -57,7 +60,7 @@
     if (!port) {
       clearTimeout(reconnect);
       try {
-        port = chrome.runtime.connect({ name: "openpass-picker" });
+        port = extensionApi.runtime.connect({ name: "openpass-picker" });
       } catch {
         return;
       }
@@ -122,6 +125,24 @@
     hide = setTimeout(removeHint, 9000);
   }
 
+  function clearSignalTimer() {
+    clearTimeout(signalTimer);
+    signalTimer = undefined;
+  }
+
+  function signalEdit() {
+    clearSignalTimer();
+    if (!pageActive) return;
+    nextSignal = Date.now() + 1000;
+    const generation = signalGeneration;
+    void extensionApi.runtime.sendMessage({ type: "login-edited" }).then(result => {
+      if (result === true && pageActive && generation === signalGeneration) {
+        clearSignalTimer();
+        showHint();
+      }
+    }, () => {});
+  }
+
   document.addEventListener("input", event => {
     if (!event.isTrusted || !(event.target instanceof HTMLInputElement)) return;
     const field = event.target;
@@ -132,15 +153,17 @@
       ? previous : { field, form: field.form, id: crypto.randomUUID() };
     edit.editedAt = Date.now();
     globalThis.openPassEditedLogin = edit;
-    if (Date.now() < nextSignal) return;
-    nextSignal = Date.now() + 1000;
-    void chrome.runtime.sendMessage({ type: "login-edited" }).then(result => {
-      if (result === true) showHint();
-    }, () => {});
+    const delay = nextSignal - Date.now();
+    if (delay <= 0) signalEdit();
+    else if (signalTimer === undefined) signalTimer = setTimeout(signalEdit, delay);
   }, { capture: true });
 
-  chrome.runtime.onMessage.addListener(message => {
-    if (message?.type === "hide-login-offer") removeHint();
+  extensionApi.runtime.onMessage.addListener(message => {
+    if (message?.type === "hide-login-offer") {
+      signalGeneration++;
+      clearSignalTimer();
+      removeHint();
+    }
     if (pageActive && message?.type === "login-picker-state") {
       unlocked = message.unlocked === true;
       showPicker();
@@ -148,6 +171,8 @@
   });
   window.addEventListener("pagehide", () => {
     pageActive = false;
+    signalGeneration++;
+    clearSignalTimer();
     changes.disconnect();
     clearTimeout(reconnect);
     clearTimeout(mutationRefresh);

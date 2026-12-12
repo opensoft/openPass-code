@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { createHash, X509Certificate } from "node:crypto";
+import { test } from "node:test";
+import { createVaultServer } from "../../src/human-vault/server.ts";
+import { activate } from "./browser-accessibility.mjs";
+import { createIdentityFixture } from "./identity.ts";
+import { reservePort } from "./oidc.ts";
+import { unreachableWallet } from "./unreachable-wallet.mjs";
+import { createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "./oidc-issuer.ts";
+
+export function testVaultRecovery(name, options, run) {
+  const origin = "https://desktop.example";
+  for (const enrolled of [false, true]) {
+    const mode = enrolled ? "with an enrolled wallet offline" : "without openWallet";
+    test(name + " " + mode, options, t => {
+      const offline = enrolled ? unreachableWallet(origin) : undefined;
+      return run(t, {
+        adapter: offline?.adapter,
+        website: origin + "/login",
+        async verifyLookup(page) {
+          if (offline) {
+            await offline.verifyLookup(page);
+          } else {
+            const section = page.locator("#wallet-passkey");
+            const summary = section.locator("summary");
+            await activate(page, summary);
+            await section.getByText("OpenWallet handoff is unavailable.", { exact: true }).waitFor();
+            assert.equal(await page.locator("#wallet-passkey-indicator").textContent(), "");
+            await activate(page, summary);
+          }
+          for (const action of ["use", "confirm", "link", "form"]) {
+            assert.equal(await page.locator("#wallet-passkey-" + action).evaluate(button => button.hidden), true);
+          }
+        },
+      });
+    });
+  }
+}
+
+export async function createDesktopVaultFixture(tenant, outage) {
+  const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+  const origin = "https://127.0.0.1:" + port;
+  const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
+  const vault = createVaultServer({
+    origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
+    walletLookup: outage.adapter,
+    accounts: [{ subject: keys.ids.operatorSubject, tenant }],
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+  });
+  const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
+  const fixturePin = createHash("sha256").update(spki).digest("base64");
+  return { origin, port, issuer, vault, fixturePin };
+}

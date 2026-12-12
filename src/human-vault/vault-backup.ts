@@ -4,6 +4,8 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { rekeyIncidentVault } from "./incident-rekey.ts";
+import type { IncidentRestore } from "./incident-rekey.ts";
 import { walletPasskeyTables } from "./wallet-passkeys.ts";
 import { partnerTables } from "./partner-integrations.ts";
 import { browserHandoffTables } from "./browser-handoff.ts";
@@ -12,6 +14,7 @@ import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
 import { organizationTables } from "./organizations.ts";
 import { familyTables } from "./families.ts";
+import { initializeSharedVaultKeyState, sharedVaultKeyTables } from "./shared-vaults.ts";
 
 const dbSidecars = ["-wal", "-shm", "-journal"];
 const standaloneTables = [
@@ -25,7 +28,8 @@ function checkStandalone(db: DatabaseSync) {
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables, browserHandoffTables, partnerTables, walletPasskeyTables].map(feature => {
+  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
+    browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);
@@ -138,7 +142,14 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ) STRICT;
     `);
     const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
+    initializeSharedVaultKeyState(db);
     const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
+    // A snapshot may contain a key that was distributed or retired after it was taken.
+    db.prepare(`
+      INSERT INTO shared_vault_key_state (vault, generation, rotation_required)
+      SELECT id, ?, 1 FROM shared_vaults WHERE true
+      ON CONFLICT (vault) DO UPDATE SET generation = excluded.generation, rotation_required = 1
+    `).run(randomInt(2 ** 47, 2 ** 48));
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
     const walletPasskeyLinks = hasTable.get("vault_wallet_passkeys")
       ? db.prepare("DELETE FROM vault_wallet_passkeys WHERE sealed IS NOT NULL").run().changes : 0;
@@ -184,7 +195,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
   }
 }
 
-export function restoreVaultBackup(source: string, target: string, recipient: KeyObject, digest: string) {
+export function restoreVaultBackup(source: string, target: string, recipient: KeyObject, digest: string, incident?: IncidentRestore) {
   requireRecoveryKey(recipient, "private");
   requireBackupDigest(digest);
   return stage(target, async (snapshot, _artifact, destination) => {
@@ -192,18 +203,24 @@ export function restoreVaultBackup(source: string, target: string, recipient: Ke
     await unsealBackup(source, snapshot, recipient, digest);
     const db = new DatabaseSync(snapshot);
     let retired;
+    let rekey;
     const now = Date.now();
     try {
       db.exec("PRAGMA trusted_schema = OFF");
       checkStandalone(db);
       checkIntegrity(db);
       retired = retireSnapshotAccess(db, digest, now);
+      if (incident) {
+        rekey = await rekeyIncidentVault(db, incident, now);
+        // The staged file can still contain ciphertext from deleted or replaced rows.
+        db.exec("VACUUM");
+      }
       checkIntegrity(db);
     } finally {
       db.close();
     }
     await publish(snapshot, destination);
-    return { sha256: digest, restoredAt: new Date(now).toISOString(), hold: "pending", retired };
+    return { sha256: digest, restoredAt: new Date(now).toISOString(), hold: "pending", retired, ...(rekey && { rekey }) };
   });
 }
 

@@ -42,11 +42,17 @@ specific identifier. The extension does not publish automatic suggestions or
 retain the transfer passphrase. The containing app and extension share the
 ciphertext in an iOS data-protected directory excluded from device backup.
 
-The hosted macOS job builds the unsigned iOS simulator app and verifies
-interoperability between the browser export and Swift importer. It also
-builds an unsigned Release app and embedded provider for arm64 iPhone
-hardware. System picker registration, signed app group access, and Safari fill
-require physical acceptance.
+The hosted macOS job builds the simulator app, checks browser export against
+Swift import, tests encrypted import and removal, and builds the unsigned
+arm64 iPhone app and provider. Starting the **Test** workflow manually adds
+two disposable iPhone simulators. One checks Safari fill and verifies that
+a wrong transfer passphrase or a different port leaves both fields empty.
+The other waits for the imported copy to expire and checks refusal and
+empty fields. Each Safari job uses a synthetic login and trusts its local
+TLS fixture only in its own simulator. These tests require no signing secrets.
+
+Signed device acceptance still covers registration, access to the shared
+app group, Safari fill and refusal, and VoiceOver on a physical iPhone.
 
 ## Prepare an Ad Hoc build for physical acceptance
 

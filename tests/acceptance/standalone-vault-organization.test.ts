@@ -80,8 +80,14 @@ test("organization restrictions cap direct grants and apply to existing sessions
   const group = "qa-readers";
   const payload = (subject: string, active = true) => ({ group, subject, active });
   const policy = { vault: id, group, limit: "viewer" };
-  const encoded = (size: number) => Buffer.alloc(size).toString("base64url");
+  const encoded = (size: number, byte = 0) => Buffer.alloc(size, byte).toString("base64url");
   const wrap = { salt: encoded(16), wrapped: { iv: encoded(12), data: encoded(48) } };
+  const replacement = (expectedKeyGeneration: number, items: object[]) => ({
+    expectedKeyGeneration, items, salt: encoded(16, expectedKeyGeneration),
+    wrapped: { iv: encoded(12, expectedKeyGeneration), data: encoded(48, expectedKeyGeneration) },
+  });
+  const rotationPath = vault + "/rotation";
+  const open = () => owner.request<{ rotationRequired: boolean; keyGeneration: number }>(vault, 200);
 
   await owner.request(vault, 201, "PUT", wrap);
   await owner.request(shared + "/" + legacy, 201, "PUT", wrap);
@@ -110,6 +116,8 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await owner.request(organization + "/policy", 200, "PUT", policy);
   await owner.request(vault + "/members", 403, "PUT", { subject: "other-org", role: "editor" });
   for (const actor of [member, foreignOrg, guest]) await actor.request(vault, 403);
+  assert.equal((await open()).rotationRequired, true);
+  await owner.request(rotationPath, 200, "PUT", replacement(1, []));
 
   await admin.request(organization + "/membership", 200, "PUT", payload("admin"));
   await admin.request(vault, 403);
@@ -120,18 +128,38 @@ test("organization restrictions cap direct grants and apply to existing sessions
   assert.equal((await member.request<{ role: string }>(vault, 200)).role, "viewer");
   assert.ok((await member.request<{ id: string; role: string }[]>(shared, 200)).some((row) => row.id === id && row.role === "viewer"));
   const sealed = { iv: encoded(12), data: encoded(32) };
-  const write = { expectedVersion: 0, envelope: { summary: sealed, secret: sealed } };
+  const write = { expectedVersion: 0, keyGeneration: 2, envelope: { summary: sealed, secret: sealed } };
   await member.request(item, 403, "PUT", write);
   await admin.request(organization + "/policy", 200, "PUT", { ...policy, limit: "editor" });
   assert.equal((await member.request<{ role: string }>(vault, 200)).role, "editor");
   assert.equal((await viewer.request<{ role: string }>(vault, 200)).role, "viewer");
   await member.request(item, 201, "PUT", write);
+  const secondItem = vault + "/items/" + randomUUID();
+  await member.request(secondItem, 201, "PUT", write);
   await admin.request(organization + "/membership", 200, "PUT", payload("member", false));
   await member.request(vault, 403);
   await member.request(vault + "/items", 403);
   await member.request(item, 403, "PUT", { ...write, expectedVersion: 1 });
   assert.deepEqual(await member.request(shared, 200), [{ id: legacy, role: "editor" }]);
   assert.equal((await owner.request<{ role: string }>(vault, 200)).role, "owner");
+  assert.equal((await open()).rotationRequired, true);
+  await owner.request(item, 409, "PUT", { ...write, expectedVersion: 1 });
+  await viewer.request(rotationPath, 403, "PUT", replacement(2, []));
+  await owner.request(rotationPath, 409, "PUT", replacement(2, []));
+  const previousItems = await owner.request<{ id: string; version: number; envelope: typeof write.envelope }[]>(
+    vault + "/items", 200);
+  const ciphertext = { iv: encoded(12, 9), data: encoded(32, 9) };
+  const updates = previousItems.map(row => ({ ...row, envelope: { summary: ciphertext, secret: ciphertext } }));
+  await owner.request(rotationPath, 409, "PUT", replacement(2, [updates[0]!, { ...updates[1]!, version: 2 }]));
+  assert.deepEqual(await owner.request(vault + "/items", 200), previousItems);
+  assert.equal((await open()).rotationRequired, true);
+  assert.deepEqual(await owner.request(rotationPath, 200, "PUT", replacement(2, updates)), { keyGeneration: 3 });
+  assert.equal((await open()).rotationRequired, false);
+  assert.deepEqual(await owner.request(vault + "/items", 200), updates);
+  await member.request(vault, 403);
+  await owner.request(item, 409, "PUT", { ...write, expectedVersion: 1 });
+  await owner.request(item, 409, "PUT", { expectedVersion: 1, envelope: write.envelope });
+  await owner.request(item, 201, "PUT", { ...write, expectedVersion: 1, keyGeneration: 3 });
 
   const audit = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -147,4 +175,9 @@ test("organization restrictions cap direct grants and apply to existing sessions
   } finally {
     audit.close();
   }
+  const emptyGroup = "qa-empty";
+  await admin.request(organization + "/group", 201, "POST", { group: emptyGroup });
+  await admin.request(organization + "/policy", 200, "PUT", { ...policy, group: emptyGroup });
+  await viewer.request(vault, 403);
+  assert.equal((await open()).rotationRequired, true);
 });

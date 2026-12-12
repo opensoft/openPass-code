@@ -8,38 +8,64 @@
   <script type="module" src="popup.mjs"></script>
 </head>
 <body>
-  <header>
-    <h1>openPass</h1>
-    <p id="vault-state" role="status" data-state="locked"><span id="lock-icon" aria-hidden="true">🔒</span> <span id="state-label">Checking vault…</span></p>
-  </header>
-  <div class="actions">
-    <button id="start" hidden>Sign in</button>
-    <button id="lock" hidden>Lock</button>
-    <button id="vault">Open vault</button>
-  </div>
-  <section id="site" hidden aria-labelledby="site-label">
-    <h2 id="site-label">Current site</h2>
-    <p id="origin"></p>
-    <button id="approval" role="switch" aria-label="Save prompts for this site" aria-checked="false" aria-describedby="origin">
-      Save prompts <span id="approval-state" aria-hidden="true">Off</span>
-    </button>
-    <button id="choose" hidden>Choose a saved login</button>
-    <button id="manual">Open form tools in vault</button>
-    <button id="review" class="primary" hidden>Save or update login</button>
-  </section>
-  <section id="picker" hidden aria-labelledby="picker-label">
-    <h2 id="picker-label">Fill a saved login</h2>
-    <p id="fill-origin"></p>
-    <p id="no-items" hidden>No saved logins for this site.</p>
-    <label id="fill-item-label" for="fill-item">Saved login</label>
-    <select id="fill-item"></select>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>openPass</h1>
+        <p id="vault-state" role="status" data-state="locked">
+          <span id="lock-icon" aria-hidden="true">🔒</span> <span id="state-label">Checking vault…</span>
+        </p>
+      </div>
+    </div>
     <div class="actions">
-      <button id="fill" class="primary">Fill selected login</button>
-      <button id="cancel-fill">Close picker</button>
+      <button id="start" class="primary" hidden>Sign in</button>
+      <button id="lock" hidden>Lock</button>
+      <button id="vault">Open vault</button>
+    </div>
+  </header>
+  <section id="site" class="site" hidden aria-labelledby="site-label">
+    <div class="site-id">
+      <h2 id="site-label">Current site</h2>
+      <p id="origin"></p>
+    </div>
+    <div class="actions">
+      <button id="approval" role="switch" aria-label="Save prompts for this site" aria-checked="false" aria-describedby="origin">
+        Save prompts <span id="approval-state" aria-hidden="true">Off</span>
+      </button>
+      <button id="choose" hidden>Choose a saved login</button>
     </div>
   </section>
-  <section id="confirmation" hidden aria-labelledby="confirmation-label">
-    <h2 id="confirmation-label">Confirm login</h2>
+  <section id="picker" class="picker" hidden aria-labelledby="picker-label">
+    <div class="picker-header">
+      <input id="search-logins" type="search" aria-label="Search saved logins" placeholder="Search saved logins" autocomplete="off">
+      <button id="cancel-fill" class="quiet">Close picker</button>
+    </div>
+    <div class="picker-grid">
+      <div class="results">
+        <h2 id="picker-label">Fill a saved login</h2>
+        <p id="no-items" class="hint" hidden>No saved logins for this site.</p>
+        <div id="fill-items" role="radiogroup" aria-labelledby="picker-label"></div>
+      </div>
+      <div class="details">
+        <p id="choose-hint" class="hint">Select a login to see its details.</p>
+        <div id="login-details" hidden>
+          <div class="detail-top">
+            <span id="detail-mark" class="login-mark" aria-hidden="true"></span>
+            <h3 id="detail-title"></h3>
+          </div>
+          <dl>
+            <div><dt>Username</dt><dd id="detail-username"></dd></div>
+            <div><dt>Website</dt><dd id="fill-origin"></dd></div>
+            <div><dt>Password</dt><dd>Filled directly into the page</dd></div>
+          </dl>
+          <button id="fill" class="primary" disabled>Autofill</button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="confirmation" class="confirmation" hidden aria-labelledby="confirmation-label">
+    <h2 id="confirmation-label" tabindex="-1">Save this login</h2>
     <p id="review-origin"></p>
     <p id="account"></p>
     <label id="update-label" hidden>Save to
@@ -50,6 +76,9 @@
       <button id="cancel">Cancel</button>
     </div>
   </section>
-  <p id="feedback" role="status"></p>
+  <footer id="site-tools" hidden>
+    <button id="manual" class="quiet" hidden>Open form tools in vault</button>
+  </footer>
+  <div id="feedback" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></div>
 </body>
 </html>

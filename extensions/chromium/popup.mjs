@@ -1,10 +1,16 @@
+const firefox = Boolean(globalThis.browser?.runtime?.getBrowserInfo);
+const extensionApi = firefox ? globalThis.browser : globalThis.chrome;
 const $ = id => document.getElementById(id);
-const port = chrome.runtime.connect({ name: "openpass-popup" });
+const port = extensionApi.runtime.connect({ name: "openpass-popup" });
 const pending = new Map();
+let windowId;
 let view;
 let review;
 let picker;
+let selectedId;
+let firstView = true;
 let fetchingPicker = false;
+let refreshing = false;
 let busy = false;
 
 function call(type, fields = {}) {
@@ -19,7 +25,7 @@ function call(type, fields = {}) {
       if (message?.error) reject(new Error(message.error));
       else resolve(message);
     });
-    port.postMessage({ id, type, ...fields });
+    port.postMessage({ id, type, ...fields, windowId });
   });
 }
 
@@ -38,15 +44,16 @@ function render(next) {
   $("start").textContent = next.state === "signedOut" ? "Sign in" : "Unlock";
   $("lock").hidden = next.state !== "unlocked";
   $("site").hidden = !next.origin;
+  $("manual").hidden = !next.formTools;
+  $("site-tools").hidden = !next.origin;
   $("origin").textContent = next.origin ?? "";
   $("approval").setAttribute("aria-checked", String(Boolean(next.approved)));
   $("approval-state").textContent = next.approved ? "On" : "Off";
-  $("review").hidden = !next.offer || Boolean(review);
-  $("choose").hidden = !next.canFill || Boolean(picker);
-  if (picker && (!next.canFill || next.origin !== picker.origin)) clearPicker();
+  if (picker && (!next.pickerOpen || !next.canFill || next.origin !== picker.origin)) clearPicker();
+  $("choose").hidden = !next.canFill || next.offer || Boolean(picker);
   if (review && (!next.offer || next.origin !== review.origin)) {
     clearReview();
-    $("feedback").textContent = "The form or vault changed. Start again from the login page.";
+    showStatus("The form or vault changed. Start again from the login page.");
   }
 }
 
@@ -67,7 +74,6 @@ function clearReview() {
 
 function showReview(result) {
   review = result;
-  $("review").hidden = true;
   $("review-origin").textContent = result.origin;
   $("account").textContent = result.username ? "Account: " + result.username : "No username on this form";
   for (const item of result.items) $("item").add(new Option(item.title + " · " + item.username, item.id));
@@ -75,71 +81,173 @@ function showReview(result) {
   $("update-label").hidden = !result.items.length;
   updateAction();
   $("confirmation").hidden = false;
-  $("save").focus();
 }
 
 function updateAction() {
   $("save").textContent = $("item").value ? "Update login" : "Save login";
+  $("save").disabled = busy || !review;
 }
 
 function clearPicker() {
   picker = undefined;
+  selectedId = undefined;
+  $("search-logins").value = "";
+  $("fill-items").replaceChildren();
+  renderDetails();
   $("picker").hidden = true;
-  $("fill-item").replaceChildren();
 }
 
-async function showPicker() {
+function initial(title) {
+  return [...title.trim()][0]?.toUpperCase() ?? "•";
+}
+
+function renderDetails() {
+  const item = picker?.items.find(candidate => candidate.id === selectedId);
+  $("login-details").hidden = !item;
+  $("choose-hint").hidden = Boolean(item);
+  $("fill").disabled = busy || !item;
+  $("detail-mark").textContent = item ? initial(item.title) : "";
+  $("detail-title").textContent = item?.title ?? "";
+  $("detail-username").textContent = item ? item.username || "No username saved" : "";
+  $("fill-origin").textContent = item ? picker.origin : "";
+}
+
+function loginOption(item) {
+  const label = document.createElement("label");
+  label.className = "result";
+  const radio = document.createElement("input");
+  radio.type = "radio";
+  radio.name = "saved-login";
+  radio.value = item.id;
+  radio.checked = selectedId === item.id;
+  radio.onchange = () => {
+    selectedId = item.id;
+    renderDetails();
+  };
+  const mark = document.createElement("span");
+  mark.className = "login-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = initial(item.title);
+  const summary = document.createElement("span");
+  const title = document.createElement("span");
+  title.className = "result-name";
+  title.textContent = item.title;
+  const account = document.createElement("span");
+  account.className = "result-account";
+  account.textContent = item.username;
+  summary.append(title, account);
+  label.append(radio, mark, summary);
+  return label;
+}
+
+function renderResults() {
+  const query = $("search-logins").value.trim().toLowerCase();
+  const items = picker.items.filter(item =>
+    item.title.toLowerCase().includes(query) || (item.username ?? "").toLowerCase().includes(query));
+  if (!items.some(item => item.id === selectedId)) selectedId = undefined;
+  $("fill-items").replaceChildren(...items.map(loginOption));
+  $("no-items").hidden = items.length > 0;
+  $("no-items").textContent = query ? "No matching logins." : "No saved logins for this site.";
+  renderDetails();
+}
+
+async function showPicker(explicit = false) {
   if (fetchingPicker) return;
   fetchingPicker = true;
   try {
-    picker = await call("picker");
+    picker = { ...await call("picker"), explicit };
     clearReview();
     $("choose").hidden = true;
-    $("fill-origin").textContent = picker.origin;
-    const options = picker.items.map(item => new Option(
-      item.username ? item.title + " · " + item.username : item.title, item.id));
-    const placeholder = new Option("Choose a login", "", false, options.length > 1);
-    placeholder.disabled = true;
-    $("fill-item").replaceChildren(...(options.length > 1 ? [placeholder, ...options] : options));
-    $("fill-item-label").hidden = !options.length;
-    $("fill-item").hidden = !options.length;
-    $("fill").hidden = !options.length;
-    $("fill").disabled = options.length !== 1;
-    $("no-items").hidden = Boolean(options.length);
+    selectedId = picker.items.length === 1 ? picker.items[0].id : undefined;
+    $("search-logins").value = "";
+    renderResults();
     $("picker").hidden = false;
-    $(options.length ? "fill-item" : "cancel-fill").focus();
+    // Let keyboard users enter Firefox’s newly opened toolbar panel first.
+    if (explicit || !firefox) $("search-logins").focus();
   } finally {
     fetchingPicker = false;
   }
 }
 
 async function refresh() {
-  const next = await call("view");
-  render(next);
-  if (next.inlineFill && !picker) {
-    try { await showPicker(); }
-    catch (error) { $("feedback").textContent = error.message; }
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    windowId ??= (await extensionApi.windows.getCurrent()).id;
+    const next = await call("view");
+    render(next);
+    const openOnFirstView = firstView && next.canFill;
+    firstView = false;
+    try {
+      if (next.inlineFill && !picker && !review) {
+        await showPicker(true);
+      } else if (next.offer && !review && !picker?.explicit) {
+        const focusWasInPicker = $("picker").contains(document.activeElement);
+        if (picker) {
+          clearPicker();
+          await call("cancel-fill");
+        }
+        showReview(await call("review"));
+        if (focusWasInPicker) $("confirmation-label").focus();
+      } else if (openOnFirstView && !picker && !review) {
+        await showPicker();
+      }
+    } catch (error) {
+      showStatus(error.message);
+    }
+  } finally {
+    refreshing = false;
   }
 }
 
-function act(id, operation) {
+function setBusy(next) {
+  busy = next;
+  for (const button of document.querySelectorAll("button:not(#fill, #save)")) button.disabled = busy;
+  $("fill").disabled = busy || !selectedId;
+  $("save").disabled = busy || !review;
+}
+
+function showStatus(message) {
+  const feedback = $("feedback");
+  feedback.setAttribute("aria-live", "polite");
+  feedback.textContent = message;
+}
+
+function showActionResult(feedback, message) {
+  if (document.activeElement !== feedback) {
+    showStatus(message);
+    return;
+  }
+  // The confirmation control disappeared. Keep focus on the completed result.
+  feedback.setAttribute("aria-live", "off");
+  const result = document.createElement("h2");
+  result.tabIndex = -1;
+  result.textContent = message;
+  feedback.replaceChildren(result);
+  result.focus();
+}
+
+function act(id, operation, pendingStatus = "") {
   $(id).onclick = async event => {
     if (!event.isTrusted || busy) return;
-    busy = true;
-    $(id).disabled = true;
-    $("feedback").textContent = "";
-    try { await operation(); }
-    catch (error) { $("feedback").textContent = error.message; }
+    const feedback = $("feedback");
+    showStatus(pendingStatus);
+    // Keep keyboard focus in the popup while the selected action is hidden.
+    if (pendingStatus) feedback.focus();
+    setBusy(true);
+    try {
+      const message = await operation();
+      if (pendingStatus && message) showActionResult(feedback, message);
+    } catch (error) { showStatus(error.message); }
     finally {
-      $(id).disabled = false;
       try { await refresh(); } catch { render({ state: "unknown" }); }
-      busy = false;
+      setBusy(false);
     }
   };
 }
 
 $("item").onchange = updateAction;
-$("fill-item").onchange = () => { $("fill").disabled = !$("fill-item").value; };
+$("search-logins").oninput = () => { if (picker) renderResults(); };
 act("start", () => call("open", { signIn: view?.state === "signedOut" }));
 act("vault", () => call("open"));
 act("lock", async () => {
@@ -156,45 +264,41 @@ act("approval", async () => {
   }
 
   const id = crypto.randomUUID();
-  const started = chrome.runtime.sendMessage({ type: "begin-site-approval", origin, id });
-  // Request access in the click handler. The worker completes approval even if Chrome closes this popup.
-  const permission = chrome.permissions.request({ origins: [pattern] });
+  const started = extensionApi.runtime.sendMessage({ type: "begin-site-approval", origin, id, windowId });
+  // Request access in the click handler. The worker completes approval even if the browser closes this popup.
+  const permission = extensionApi.permissions.request({ origins: [pattern] });
   const [result, granted] = await Promise.all([started, permission.catch(() => false)]);
   if (!granted) {
-    await chrome.runtime.sendMessage({ type: "cancel-site-approval", id });
-    $("feedback").textContent = "Chrome site access was not granted.";
+    await extensionApi.runtime.sendMessage({ type: "cancel-site-approval", id });
+    showStatus("Browser site access was not granted.");
     return;
   }
   if (!result || result.error) throw new Error(result?.error ?? "Could not enable save prompts for this site.");
 });
 act("manual", async () => {
   await call("manual");
-  $("feedback").textContent = "Continue in the vault tab. If the form expires, return here to start again.";
+  showStatus("Continue in the vault tab. If the form expires, return here to start again.");
 });
-act("choose", showPicker);
+act("choose", () => showPicker(true));
 act("cancel-fill", async () => { clearPicker(); await call("cancel-fill"); });
 act("fill", async () => {
-  const item = $("fill-item").value;
+  const item = selectedId;
+  if (!item) return;
   clearPicker();
   await call("fill", { item });
-  $("feedback").textContent = "Login filled.";
-  $("feedback").tabIndex = -1;
-  $("feedback").focus();
-});
-act("review", async () => {
-  clearPicker();
-  await call("cancel-fill");
-  showReview(await call("review"));
-});
-act("cancel", async () => { clearReview(); await call("dismiss"); $("feedback").textContent = "Login dismissed."; });
+  return "Login filled.";
+}, "Filling login…");
+act("cancel", async () => { clearReview(); await call("dismiss"); showStatus("Login dismissed."); });
 act("save", async () => {
   const id = $("item").value;
-  clearReview();
-  await call("save", { item: id });
-  $("feedback").textContent = id ? "Login updated." : "Login saved.";
-  $("feedback").tabIndex = -1;
-  $("feedback").focus();
-});
+  // Keep the popup layout steady until the confirmed write returns.
+  try {
+    await call("save", { item: id });
+    return id ? "Login updated." : "Login saved.";
+  } finally {
+    clearReview();
+  }
+}, "Saving login…");
 
 void refresh().catch(() => render({ state: "unknown" }));
 setInterval(() => {

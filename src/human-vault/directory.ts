@@ -134,8 +134,9 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
     db.prepare(`
       DELETE FROM vault_organization_members WHERE issuer = ? AND tenant = ? AND organization = ? AND subject = ?
       AND group_id IN (SELECT value FROM json_each(?))
-    `).run(issuer, tenant, scope.organization, subject, managed);
-    const insert = db.prepare("INSERT INTO vault_organization_members VALUES (?, ?, ?, ?, ?)");
+      AND group_id NOT IN (SELECT value FROM json_each(?))
+    `).run(issuer, tenant, scope.organization, subject, managed, JSON.stringify(groups));
+    const insert = db.prepare("INSERT OR IGNORE INTO vault_organization_members VALUES (?, ?, ?, ?, ?)");
     for (const group of groups) insert.run(issuer, tenant, scope.organization, group, subject);
   }
 
@@ -152,6 +153,11 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
         SELECT id FROM shared_vaults WHERE issuer = ? AND tenant = ?
       )
     `).run(subject, issuer, tenant);
+    db.prepare(`
+      INSERT INTO shared_vault_key_state (vault, generation, rotation_required)
+      SELECT id, 1, 1 FROM shared_vaults WHERE issuer = ? AND tenant = ? AND owner = ?
+      ON CONFLICT (vault) DO UPDATE SET rotation_required = 1
+    `).run(issuer, tenant, subject);
     db.prepare("DELETE FROM vault_family_members WHERE issuer = ? AND tenant = ? AND subject = ?")
       .run(issuer, tenant, subject);
     db.prepare(`

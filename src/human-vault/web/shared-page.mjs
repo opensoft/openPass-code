@@ -9,6 +9,7 @@ const vaultPath = id => basePath + "/" + encodeURIComponent(id);
 const accessChanges = new BroadcastChannel("openpass-offline-vault");
 const recheckMs = 15_000;
 const canEdit = role => role === "owner" || role === "editor";
+const canWrite = current => canEdit(current.role) && !current.rotationRequired;
 
 let session;
 let view;
@@ -17,6 +18,8 @@ let editing;
 let busy = false;
 let epoch = 0;
 let accessTimer;
+let observedOnline = false;
+const disconnected = "Shared vault locked while disconnected.";
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     signedOut("Your session ended. Sign in again.");
@@ -57,11 +60,18 @@ function closeEditor() {
   byId("item-form").hidden = true;
 }
 
+function resetRotation() {
+  byId("rotation-form").reset();
+  byId("rotate").disabled = true;
+  byId("rotation").open = false;
+}
+
 function lock() {
   epoch++;
   autoLock.stop({ keepAccessDeadline: Boolean(session) });
   clearInterval(accessTimer);
   view = undefined;
+  observedOnline = false;
   selected = undefined;
   closeEditor();
   redact();
@@ -69,6 +79,9 @@ function lock() {
   byId("members").replaceChildren();
   byId("member-form").reset();
   byId("membership").open = false;
+  resetRotation();
+  byId("rotation").hidden = true;
+  byId("rotation-needed").hidden = true;
   byId("detail").hidden = true;
   for (const id of ["item-title", "username", "website", "vault-title"]) byId(id).textContent = "";
   byId("unlock-form").reset();
@@ -109,12 +122,26 @@ function handleFailure(error, fallback) {
   }
 }
 
+// Some browsers can miss the offline event. Detect a transition during a
+// shared operation even on a page that has not yet reached its next poll.
+// A private network can serve the vault without reporting internet access.
+function checkConnection() {
+  if (navigator.onLine) observedOnline = true;
+  else if (observedOnline) {
+    lockWithMessage(disconnected);
+    return false;
+  }
+  return true;
+}
+
 function run(operation, failure) {
   return async event => {
     event?.preventDefault();
     if (!session || busy || !autoLock.check()) return;
+    if (!view) observedOnline = navigator.onLine;
+    if (!checkConnection()) return;
     const started = epoch;
-    const active = () => started === epoch && autoLock.check();
+    const active = () => started === epoch && autoLock.check() && checkConnection();
     busy = true;
     status("");
     try {
@@ -148,29 +175,41 @@ function renderRole(role) {
     byId("member-form").reset();
     byId("members").replaceChildren();
   }
-  byId("new-login").hidden = !canEdit(role);
-  byId("edit").hidden = !canEdit(role);
-  if (!canEdit(role)) closeEditor();
+  byId("rotation-needed").hidden = !view.rotationRequired;
+  byId("rotation").hidden = role !== "owner" || !view.rotationRequired;
+  if (byId("rotation").hidden) resetRotation();
+  byId("new-login").hidden = !canWrite(view);
+  byId("edit").hidden = !canWrite(view);
+  if (!canWrite(view)) closeEditor();
 }
 
 async function recheck(current) {
+  const generationBeforeRequest = current.keyGeneration;
   let latest;
   try {
     latest = await api(vaultPath(current.id));
   } catch (error) {
-    if (view === current) {
+    if (view === current && current.keyGeneration === generationBeforeRequest) {
       if (error instanceof RequestError && error.code === 401) signedOut("Your session ended. Sign in again.");
       else lockWithMessage("Shared vault locked because access could not be confirmed.");
     }
     return false;
   }
-  if (view !== current || !autoLock.check()) return false;
-  if (current.role !== latest.role) renderRole(latest.role);
+  if (view !== current || !autoLock.check() || !checkConnection()) return false;
+  if (current.keyGeneration !== generationBeforeRequest) return false;
+  if (current.keyGeneration !== latest.keyGeneration) {
+    lockWithMessage("The shared vault key changed. Unlock with the replacement code.");
+    return false;
+  }
+  if (current.role !== latest.role || current.rotationRequired !== latest.rotationRequired) {
+    current.rotationRequired = latest.rotationRequired;
+    renderRole(latest.role);
+  }
   return true;
 }
 
 function observeAccess() {
-  if (!busy && view) void recheck(view);
+  if (view && checkConnection() && !busy) void recheck(view);
 }
 
 async function loadItems(current, active) {
@@ -233,7 +272,7 @@ async function loadMembers(current, active) {
 async function setMember(current, subject, role, active) {
   if (!await recheck(current) || !active() || current.role !== "owner") return;
   await api(vaultPath(current.id) + "/members", "PUT", { subject, role });
-  if (!active()) return;
+  if (!active() || !await recheck(current)) return;
   byId("member-form").reset();
   await loadMembers(current, active);
   if (active()) status(role === null ? "Member access removed." : "Member role saved.");
@@ -241,11 +280,16 @@ async function setMember(current, subject, role, active) {
 
 byId("refresh").onclick = run(async active => refreshVaults(active), "Could not refresh the vault list.");
 
+function generateUnlockCode() {
+  const material = crypto.getRandomValues(new Uint8Array(32));
+  const code = btoa(String.fromCharCode(...material)).replaceAll("+", "-").replaceAll("/", "_").replace(/=$/, "");
+  material.fill(0);
+  return code;
+}
+
 byId("generate").onclick = () => {
   if (!session || session.sharedGuest || busy) return;
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  byId("new-code").value = btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=$/, "");
-  bytes.fill(0);
+  byId("new-code").value = generateUnlockCode();
   byId("new-code").focus();
   byId("new-code").select();
   byId("create").disabled = false;
@@ -321,7 +365,7 @@ byId("reveal").onclick = run(async active => {
 }, "Could not reveal this password.");
 
 function openEditor(item) {
-  if (!view || busy || !canEdit(view.role) || !autoLock.check()) return;
+  if (!view || busy || !canWrite(view) || !autoLock.check()) return;
   redact();
   closeEditor();
   byId("detail").hidden = true;
@@ -347,7 +391,7 @@ byId("cancel").onclick = () => {
 byId("item-form").onsubmit = run(async active => {
   const current = view;
   const item = editing;
-  if (!current || !await recheck(current) || !active() || !canEdit(current.role)) return;
+  if (!current || !await recheck(current) || !active() || !canWrite(current)) return;
   const title = byId("title").value.trim();
   if (!title) return status("Enter a title for the shared login.");
   const id = item?.id ?? crypto.randomUUID();
@@ -359,7 +403,7 @@ byId("item-form").onsubmit = run(async active => {
   const summary = { type: "login", title, username: byId("input-username").value.trim(), website: byId("input-website").value.trim() };
   const envelope = await sealItem(current.key, current.id, id, expectedVersion + 1, { summary, secret });
   if (!active()) return;
-  await api(vaultPath(current.id) + "/items/" + id, "PUT", { expectedVersion, envelope });
+  await api(vaultPath(current.id) + "/items/" + id, "PUT", { expectedVersion, keyGeneration: current.keyGeneration, envelope });
   if (!active()) return;
   const items = await loadItems(current, active);
   if (active()) {
@@ -367,6 +411,51 @@ byId("item-form").onsubmit = run(async active => {
     status("Shared login saved.");
   }
 }, "Could not save the shared login.");
+
+byId("generate-replacement").onclick = () => {
+  if (busy || view?.role !== "owner" || !view.rotationRequired || !autoLock.check()) return;
+  const code = byId("replacement-code");
+  code.value = generateUnlockCode();
+  byId("replacement-saved").checked = false;
+  byId("rotate").disabled = true;
+  code.focus();
+  code.select();
+};
+
+byId("replacement-saved").onchange = event => {
+  byId("rotate").disabled = !event.target.checked || !byId("replacement-code").value;
+};
+
+byId("rotation-form").onsubmit = run(async active => {
+  const current = view;
+  const code = byId("replacement-code").value;
+  if (!current || !code || !byId("replacement-saved").checked || !await recheck(current) ||
+      !active() || current.role !== "owner" || !current.rotationRequired) return;
+
+  const { key, salt, wrapped } = await createKey(current.id, code);
+  if (!active()) return;
+  const existing = await loadItems(current, active);
+  if (!active()) return;
+  const items = [];
+  for (const { id, version, envelope, summary } of existing) {
+    const secret = await openItemSecret(current.key, current.id, id, { version, envelope }, summary.type);
+    const replacement = await sealItem(key, current.id, id, version, { summary, secret });
+    if (!active()) return;
+    items.push({ id, version, envelope: replacement });
+  }
+  const { keyGeneration } = await api(vaultPath(current.id) + "/rotation", "PUT", {
+    expectedKeyGeneration: current.keyGeneration, salt, wrapped, items,
+  });
+  if (!active()) return;
+  current.key = key;
+  current.keyGeneration = keyGeneration;
+  current.rotationRequired = false;
+  renderRole(current.role);
+  const summaries = new Map(existing.map(item => [item.id, item.summary]));
+  paintItems(items.map(item => ({ ...item, summary: summaries.get(item.id) })));
+  byId("vault-title").focus();
+  status("Shared vault key rotated. Share the saved replacement code with current members.");
+}, "Could not confirm key rotation. Refresh to check whether the vault now requires the replacement code.");
 
 byId("member-form").onsubmit = run(async active => {
   if (!view) return;
@@ -394,8 +483,17 @@ accessChanges.onmessage = event => {
   if (event.data === "sign-out") signedOut("Signed out of openPass.");
 };
 window.addEventListener("offline", () => {
-  if (view) lockWithMessage("Shared vault locked while disconnected.");
+  if (view || (busy && session)) lockWithMessage(disconnected);
 });
+function guardInteraction(event) {
+  if (view && !checkConnection()) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}
+for (const type of ["click", "keydown", "input", "submit"]) {
+  byId("unlocked").addEventListener(type, guardInteraction, { capture: true });
+}
 window.addEventListener("pagehide", lock);
 try {
   session = await api("/v1/session");
