@@ -39,11 +39,11 @@ public final class FillActivity extends Activity {
             finish();
             return;
         }
-        var screen = new AutofillScreen(this, "Fill with openPass");
-        screen.text("Fill the saved username and password in " + approval.copy().target().packageName() + "?");
-        passphrase = screen.field("Transfer passphrase", 256, true);
-        fill = screen.button("Fill password", this::confirm);
-        screen.button("Cancel", this::finish);
+        var screen = new AutofillScreen(this, getString(R.string.fill_title));
+        screen.text(getString(R.string.confirm_fill, approval.copy().target().packageName()));
+        passphrase = screen.field(getString(R.string.transfer_passphrase), 256, true);
+        fill = screen.button(getString(R.string.fill_password), this::confirm);
+        screen.button(getString(R.string.cancel), this::finish);
         status = screen.status();
     }
 
@@ -61,7 +61,7 @@ public final class FillActivity extends Activity {
         }
         checking = true;
         fill.setEnabled(false);
-        status.setText("Checking transfer passphrase.");
+        status.setText(R.string.checking_passphrase);
         char[] characters = AutofillScreen.takePassphrase(passphrase);
 
         new Thread(() -> {
@@ -86,7 +86,7 @@ public final class FillActivity extends Activity {
         if (!hasWindowFocus() || !stillApproved()) {
             finish();
         } else if (login == null) {
-            status.setText("Could not open the login. Check the transfer passphrase.");
+            status.setText(R.string.open_failed);
             fill.setEnabled(true);
         } else if (System.currentTimeMillis() < login.expiresAt()) {
             var dataset = PasswordAutofillService.fields(this, approval.form(), login).build();

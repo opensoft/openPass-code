@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">openPass Autofill</string>
+    <string name="import_help">Choose an encrypted login from your standalone vault. Import it for the app named in the transfer.</string>
+    <string name="package_label">Android app package</string>
+    <string name="show_fingerprint">Show signing fingerprint</string>
+    <string name="choose_login">Choose encrypted login</string>
+    <string name="transfer_passphrase">Transfer passphrase</string>
+    <string name="import_login">Import login</string>
+    <string name="remove_login">Remove imported login</string>
+    <string name="fill_title">Fill with openPass</string>
+    <string name="fill_password">Fill password</string>
+    <string name="cancel">Cancel</string>
+    <string name="removed">Imported login removed.</string>
+    <string name="remove_failed">Could not remove the imported login.</string>
+    <string name="unsupported_app">Enter the package name of a supported installed app.</string>
+    <string name="file_selected">File selected. Enter its transfer passphrase.</string>
+    <string name="checking_login">Checking encrypted login.</string>
+    <string name="import_failed">Could not import. Check the app, transfer passphrase, and expiry.</string>
+    <string name="imported">Encrypted login imported.</string>
+    <string name="store_failed">Could not store the encrypted login.</string>
+    <string name="checking_passphrase">Checking transfer passphrase.</string>
+    <string name="open_failed">Could not open the login. Check the transfer passphrase.</string>
+    <string name="signing_certificate">SHA-256 signing certificate\n%1$s</string>
+    <string name="no_login">No active imported login.</string>
+    <string name="saved_for">Imported login for %1$s</string>
+    <string name="confirm_fill">Fill the saved username and password in %1$s?</string>
+</resources>

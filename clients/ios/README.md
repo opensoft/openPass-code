@@ -42,10 +42,12 @@ specific identifier. The extension does not publish automatic suggestions or
 retain the transfer passphrase. The containing app and extension share the
 ciphertext in an iOS data-protected directory excluded from device backup.
 
-The hosted macOS job builds the simulator app, checks browser export against
-Swift import, tests encrypted import and removal, and builds the unsigned
-arm64 iPhone app and provider. Starting the **Test** workflow manually adds
-two disposable iPhone simulators. One checks Safari fill and verifies that
+To run Apple checks, start the **Test** workflow manually with
+`include_apple` enabled. Pull requests, pushes and default manual runs
+skip these checks. The opted-in macOS job builds the simulator app, checks
+browser export against Swift import, tests encrypted import and removal,
+and builds the unsigned arm64 iPhone app and provider. The workflow also
+runs two disposable iPhone simulators. One checks Safari fill and verifies that
 a wrong transfer passphrase or a different port leaves both fields empty.
 The other waits for the imported copy to expire and checks refusal and
 empty fields. Each Safari job uses a synthetic login and trusts its local
@@ -56,7 +58,7 @@ app group, Safari fill and refusal, and VoiceOver on a physical iPhone.
 
 ## Test browser downloads with the Swift importer
 
-The manual Test workflow builds the Swift transfer test executable on each
+With `include_apple` enabled, the workflow builds the Swift test tool on each
 disposable Safari runner. It runs the mobile vault in Playwright WebKit
 with iPhone 16 emulation, with openWallet absent and with an enrolled
 wallet unavailable. Each run selects a synthetic login, downloads its

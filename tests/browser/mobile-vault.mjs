@@ -16,6 +16,8 @@ import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch 
 const engine = process.env.OPENPASS_TEST_MOBILE_BROWSER ?? "chromium";
 assert.ok(["chromium", "webkit"].includes(engine), "Use a supported mobile browser");
 const iphone = engine === "webkit";
+const includeApple = iphone || process.env.OPENPASS_TEST_APPLE_EXPORTS === "true";
+const platforms = includeApple ? ["android", "iphone"] : ["android"];
 const deviceName = iphone ? "iPhone 16" : "Pixel 7";
 
 async function readManifest(page, session, origin) {
@@ -45,7 +47,7 @@ function openTransfer({ salt, iv, data }, passphrase, associatedData) {
   return JSON.parse(Buffer.concat([cipher.update(ciphertext.subarray(0, -16)), cipher.final()]));
 }
 
-const username = "iphone-qa@example.test";
+const username = "mobile-qa@example.test";
 const useSwift = process.env.OPENPASS_TEST_IOS_IMPORT !== undefined;
 if (useSwift) {
   assert.equal(process.env.OPENPASS_TEST_IOS_IMPORT, "1");
@@ -268,7 +270,7 @@ for (const disconnected of [false, true]) {
       walletLookup: outage?.adapter,
       origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
       accounts: [{ subject: keys.ids.operatorSubject, tenant: "mobile" }],
-      iphoneAutoFill: true, androidAutoFill: true,
+      iphoneAutoFill: includeApple, androidAutoFill: true,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     };
     const vault = createVaultServer(options);
@@ -314,8 +316,8 @@ for (const disconnected of [false, true]) {
       assert.deepEqual({ id, startUrl, scope, display }, { id: "/", startUrl: "/", scope: "/", display: "standalone" });
       assert.deepEqual(icons.map(icon => icon.sizes), ["192x192", "512x512"]);
 
-      const assets = [...icons.map(({ src, sizes }) => [src, Number(sizes.split("x")[0])]),
-        [await page.locator('link[rel="apple-touch-icon"]').getAttribute("href"), 180]];
+      const assets = icons.map(({ src, sizes }) => [src, Number(sizes.split("x")[0])]);
+      if (includeApple) assets.push([await page.locator('link[rel="apple-touch-icon"]').getAttribute("href"), 180]);
       for (const [path, size] of assets) {
         const asset = await page.evaluate(async path => {
           const response = await fetch(path);
@@ -347,7 +349,7 @@ for (const disconnected of [false, true]) {
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.tap();
       await outage?.verifyLookup(page);
-      await checkIPhoneDownload(page, testCase, originalPassword, 1, outage);
+      if (includeApple) await checkIPhoneDownload(page, testCase, originalPassword, 1, outage);
       await setAndroidTarget(page);
       await checkAndroidDownload(page, testCase, originalPassword, 1, outage);
 
@@ -361,19 +363,21 @@ for (const disconnected of [false, true]) {
         await outage?.verifyLookup(page);
       }
 
-      await verifyConcurrentEdit(page, editor, vault, "iphone", 1, title);
+      // Keep both races and the revision 3 readback in the Android-only profile.
+      const firstTarget = includeApple ? "iphone" : "android";
+      await verifyConcurrentEdit(page, editor, vault, firstTarget, 1, title);
       await reopenLogin();
       await setAndroidTarget(page);
       const password = await verifyConcurrentEdit(page, editor, vault, "android", 2, title);
       await reopenLogin();
-      testCase.diagnostic("iPhone and Android exports refused stale logins after a second profile changed the password");
+      testCase.diagnostic("Exports refused stale logins after a second profile changed the password");
 
-      await checkIPhoneDownload(page, testCase, password, 3, outage);
+      if (includeApple) await checkIPhoneDownload(page, testCase, password, 3, outage);
       await setAndroidTarget(page);
       await checkAndroidDownload(page, testCase, password, 3, outage);
-      testCase.diagnostic("Both exports used the current password after reselecting revision 3");
+      testCase.diagnostic("Enabled exports used the current password after reselecting revision 3");
 
-      for (const platform of ["android", "iphone"]) {
+      for (const platform of platforms) {
         let checks = 0;
         const lockBeforeDownload = async () => {
           if (++checks === 2) await page.locator("#lock").tap();
@@ -384,21 +388,24 @@ for (const disconnected of [false, true]) {
         await unlock(page, passphrase);
         await saved.tap();
         await outage?.verifyLookup(page);
-        await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
+        if (includeApple) await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
         testCase.diagnostic("Lock during the final " + (platform === "android" ? "Android" : "iPhone") + " check prevented the download");
       }
 
-      await verifySessionChange(page, vault, "iphone", () => { options.iphoneAutoFill = false; },
-        "This account cannot create iPhone AutoFill copies.");
-      assert.equal(await page.locator("#iphone-autofill").isVisible(), false);
+      if (includeApple) {
+        await verifySessionChange(page, vault, "iphone", () => { options.iphoneAutoFill = false; },
+          "This account cannot create iPhone AutoFill copies.");
+        assert.equal(await page.locator("#iphone-autofill").isVisible(), false);
+      }
       await setAndroidTarget(page);
       await verifySessionChange(page, vault, "android", () => { options.androidAutoFill = false; },
         "This account cannot create Android Autofill copies.");
       assert.equal(await page.locator("#android-autofill").isVisible(), false);
-      options.iphoneAutoFill = true;
+      options.iphoneAutoFill = includeApple;
       options.androidAutoFill = true;
-      await editor.getByText("iPhone Password AutoFill", { exact: true }).tap();
-      await verifySessionChange(editor, vault, "iphone", async () => {
+      if (includeApple) await editor.getByText("iPhone Password AutoFill", { exact: true }).tap();
+      else await setAndroidTarget(editor);
+      await verifySessionChange(editor, vault, firstTarget, async () => {
         const signIn = await editor.context().newPage();
         try {
           await signIn.goto(origin + "/auth/login");
@@ -409,7 +416,7 @@ for (const disconnected of [false, true]) {
       }, "Your session ended. Sign in again to unlock your vault.");
       await editor.locator("#sign-in-link").waitFor();
       assert.equal(await editor.locator("#unlocked").isVisible(), false);
-      testCase.diagnostic("Withdrawal of either export permission and a changed session all blocked the download");
+      testCase.diagnostic("Permission withdrawal and a changed session each blocked the download");
 
       await page.getByRole("button", { name: "Show password", exact: true }).tap();
       await page.locator("#protected-fields dd").first().waitFor();

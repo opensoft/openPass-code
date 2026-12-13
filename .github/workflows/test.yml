@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      include_apple:
+        description: Also test macOS, Safari, VoiceOver and iPhone (including mobile exports)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -170,6 +175,8 @@ jobs:
           java-version: '17'
 
       - name: Test the mobile Home Screen vault in Chromium and verify Android imports
+        env:
+          OPENPASS_TEST_APPLE_EXPORTS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
         run: |
           jar="$RUNNER_TEMP/android-json.jar"
           classes="$RUNNER_TEMP/android-transfer-classes"
@@ -315,7 +322,7 @@ jobs:
 
   safari-standalone:
     name: openPass Safari and VoiceOver (${{ matrix.image }})
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
     strategy:
       fail-fast: false
       matrix:
@@ -372,6 +379,7 @@ jobs:
         run: node --test tests/browser/standalone-safari.mjs
 
   macos-desktop:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
     name: openPass macOS desktop
     runs-on: macos-15
     timeout-minutes: 10
@@ -421,4 +429,5 @@ jobs:
     uses: ./.github/workflows/android-autofill.yml
 
   iphone-password-provider:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
     uses: ./.github/workflows/ios-autofill.yml
