@@ -126,6 +126,7 @@ const assetTypes = {
   "/assets/travel-controls.mjs": ["travel-controls.mjs", "text/javascript"],
   "/assets/managed-recovery.mjs": ["managed-recovery.mjs", "text/javascript"],
   "/assets/vault-lock.mjs": ["vault-lock.mjs", "text/javascript"],
+  "/assets/vault-sign-out.mjs": ["vault-sign-out.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
   "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],

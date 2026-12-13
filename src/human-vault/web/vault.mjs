@@ -14,6 +14,7 @@ import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from
 
 import { purgeTravelCopy, suspendOfflineUnlock, travelPolicyFromDenial } from "./offline-cache.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
+import { installSignOut } from "./vault-sign-out.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
 import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
@@ -93,7 +94,7 @@ async function api(path, { method = "GET", payload, timeoutMs = 15_000 } = {}) {
   const headers = {};
   if (method !== "GET") headers["x-csrf-token"] = csrf;
   if (payload !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
+  const response = await fetch(path, { method, headers, keepalive: path === "/v1/sign-out", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
     body: payload === undefined ? undefined : JSON.stringify(payload) });
 
   if (response.status === 401 || (response.status === 403 && ["/v1/session", "/v1/vault"].includes(path))) {
@@ -829,20 +830,12 @@ function lockWithMessage(message, restoreFocus = true) {
 }
 
 byId("lock").onclick = () => lockWithMessage("Vault locked.");
-byId("sign-out").onclick = async () => {
-  const request = api("/v1/sign-out", { method: "POST" });
-  signedOut();
-  byId("sign-in-link").focus();
-  vaultChanges?.postMessage("sign-out");
-  const results = await Promise.allSettled([request, disableOfflineUnlock()]);
-  if (results[1].status === "rejected") {
-    status("The vault is locked. Offline browser storage could not be checked.");
-  } else if (results[0].status === "rejected") {
-    status("The vault is locked. The server did not confirm sign-out.");
-  } else {
-    status("Signed out of openPass.");
-  }
-};
+installSignOut({
+  channel: vaultChanges,
+  request: () => api("/v1/sign-out", { method: "POST" }),
+  clear: signedOut,
+  signedIn: () => Boolean(csrf),
+});
 window.addEventListener("pagehide", lock);
 window.addEventListener("online", observeTravel);
 window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
@@ -991,14 +984,7 @@ byId("unlock-form").onsubmit = run(async active => {
 
 
 vaultChanges?.addEventListener("message", event => {
-  if (event.data === "sign-out") {
-    const hadSession = Boolean(csrf);
-    signedOut();
-    if (hadSession) {
-      byId("sign-in-link").focus();
-      status("Signed out of openPass.");
-    }
-  } else if (event.data?.type === "travel") {
+  if (event.data?.type === "travel") {
     if (event.data.vaultId === vault?.id) closeForTravel();
     observeTravel();
   } else if (event.data === "rotation" && key) {

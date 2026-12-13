@@ -40,17 +40,22 @@ export function testWithWalletUnavailable(name, origin, options, run) {
   }
 }
 
-export async function createDesktopVaultFixture(tenant, outage) {
+export async function createVaultTestHost(tenant, outage) {
   const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
-  const vault = createVaultServer({
-    origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
+  const openVault = path => createVaultServer({
+    origin, tls, dbPath: path, oidc: issuer, jwks: keys.operatorJwks,
     walletLookup: outage.adapter,
     accounts: [{ subject: keys.ids.operatorSubject, tenant }],
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
   });
   const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
   const fixturePin = createHash("sha256").update(spki).digest("base64");
-  return { origin, port, issuer, vault, fixturePin };
+  return { origin, port, issuer, fixturePin, openVault };
+}
+
+export async function createDesktopVaultFixture(tenant, outage) {
+  const { openVault, ...host } = await createVaultTestHost(tenant, outage);
+  return { ...host, vault: openVault(":memory:") };
 }

@@ -54,6 +54,30 @@ TLS fixture only in its own simulator. These tests require no signing secrets.
 Signed device acceptance still covers registration, access to the shared
 app group, Safari fill and refusal, and VoiceOver on a physical iPhone.
 
+## Test browser downloads with the Swift importer
+
+The manual Test workflow builds the Swift transfer test executable on each
+disposable Safari runner. It runs the mobile vault in Playwright WebKit
+with iPhone 16 emulation, with openWallet absent and with an enrolled
+wallet unavailable. Each run selects a synthetic login, downloads its
+encrypted copy, changes the password in another profile, checks stale
+export refusal, and exports the refreshed selection.
+
+The Swift test reads those exact downloads. The harness sends synthetic
+expectations through standard input. The importer checks the exact site,
+username, password and one-hour lifetime. It must refuse a different
+transfer passphrase, modified ciphertext and an expired copy. The
+revision numbers in the test describe the selected vault item. The iPhone
+copy format has no revision field. Keep the existing non-default port
+fixture and simulator tests as separate checks.
+
+For a browser-only rehearsal, install the locked dependencies and
+Playwright WebKit, set `OPENPASS_TEST_MOBILE_BROWSER=webkit`, and run
+`node --test tests/browser/mobile-vault.mjs` from the code repository.
+Leave `OPENPASS_TEST_IOS_IMPORT` unset. The test simulates the Home Screen
+signal, background events and elapsed time. Signed installation, app
+group access, system AutoFill and VoiceOver need a physical device.
+
 ## Prepare an Ad Hoc build for physical acceptance
 
 1. On the signing Mac, check out the code revision from the assembly being

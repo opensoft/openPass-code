@@ -18,27 +18,39 @@ public final class TransferTests {
 
     public static void main(String[] arguments) throws Exception {
         byte[] file = Files.readAllBytes(Path.of(arguments[0]));
-        long now = Long.parseLong(arguments[1]);
-        var login = open(file, PASSPHRASE, TARGET, SIGNER, now);
-        check(login.username().equals(USERNAME) && login.password().equals(PASSWORD), "login field round-trip");
-        check(login.revision() == 2 && login.expiresAt() == now + 3_600_000, "revision and expiry round-trip");
+        if (arguments[1].equals("--browser")) {
+            // Synthetic expectations arrive over stdin, never in the command line or the download.
+            var expected = new JSONObject(new String(System.in.readAllBytes(), StandardCharsets.UTF_8));
+            verify(file, expected.getLong("issuedAt"), expected.getString("passphrase"),
+                    expected.getString("username"), expected.getString("password"), expected.getLong("revision"));
+        } else {
+            verify(file, Long.parseLong(arguments[1]), PASSPHRASE, USERNAME, PASSWORD, 2);
+        }
+    }
+
+    private static void verify(byte[] file, long now, String passphrase, String username, String password,
+                               long revision) throws Exception {
+        var login = open(file, passphrase, TARGET, SIGNER, now);
+        check(login.username().equals(username) && login.password().equals(password), "login field round-trip");
+        check(login.revision() == revision && login.expiresAt() == now + 3_600_000, "revision and expiry round-trip");
 
         rejects(() -> open(file, "incorrect-synthetic-passphrase", TARGET, SIGNER, now), "wrong passphrase");
-        rejects(() -> open(file, PASSPHRASE, TARGET + ".other", SIGNER, now), "wrong package");
-        rejects(() -> open(file, PASSPHRASE, TARGET, "32".repeat(32), now), "wrong signer");
-        rejects(() -> open(file, PASSPHRASE, TARGET, SIGNER, now - 1), "future issue time");
-        rejects(() -> open(file, PASSPHRASE, TARGET, SIGNER, login.expiresAt()), "expired copy");
+        rejects(() -> open(file, passphrase, TARGET + ".other", SIGNER, now), "wrong package");
+        rejects(() -> open(file, passphrase, TARGET, "32".repeat(32), now), "wrong signer");
+        rejects(() -> open(file, passphrase, TARGET, SIGNER, now - 1), "future issue time");
+        rejects(() -> open(file, passphrase, TARGET, SIGNER, login.expiresAt()), "expired copy");
 
         JSONObject envelope = new JSONObject(new String(file, StandardCharsets.UTF_8));
         byte[] sealed = Base64.getUrlDecoder().decode(envelope.getString("data"));
         sealed[0] ^= 1;
         envelope.put("data", Base64.getUrlEncoder().withoutPadding().encodeToString(sealed));
         byte[] tampered = envelope.toString().getBytes(StandardCharsets.UTF_8);
-        rejects(() -> open(tampered, PASSPHRASE, TARGET, SIGNER, now), "tampered copy");
+        rejects(() -> open(tampered, passphrase, TARGET, SIGNER, now), "tampered copy");
+        envelope = new JSONObject(new String(file, StandardCharsets.UTF_8));
         envelope.put("format", "openpass-ios-password-autofill-v1");
         byte[] substituted = envelope.toString().getBytes(StandardCharsets.UTF_8);
-        rejects(() -> open(substituted, PASSPHRASE, TARGET, SIGNER, now), "different format");
-        rejects(() -> open(new byte[16_385], PASSPHRASE, TARGET, SIGNER, now), "oversized copy");
+        rejects(() -> open(substituted, passphrase, TARGET, SIGNER, now), "different format");
+        rejects(() -> open(new byte[16_385], passphrase, TARGET, SIGNER, now), "oversized copy");
         System.out.println("Android transfer: two round-trip checks and eight refusal checks passed.");
     }
 

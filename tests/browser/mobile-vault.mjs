@@ -1,16 +1,40 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createDecipheriv, createHash, pbkdf2Sync, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { chromium, devices } from "playwright";
+import { chromium, devices, webkit } from "playwright";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+
+const engine = process.env.OPENPASS_TEST_MOBILE_BROWSER ?? "chromium";
+assert.ok(["chromium", "webkit"].includes(engine), "Use a supported mobile browser");
+const iphone = engine === "webkit";
+const deviceName = iphone ? "iPhone 16" : "Pixel 7";
+
+async function readManifest(page, session, origin) {
+  if (session) {
+    const manifest = await session.send("Page.getAppManifest");
+    assert.equal(manifest.url, origin + "/vault.webmanifest");
+    assert.deepEqual(manifest.errors, []);
+    assert.deepEqual((await session.send("Page.getInstallabilityErrors")).installabilityErrors, []);
+    return JSON.parse(manifest.data);
+  }
+  // WebKit has no Chrome DevTools installability check. Inspect the linked assets only.
+  assert.equal(await page.locator('link[rel="manifest"]').getAttribute("href"), "/vault.webmanifest");
+  assert.equal(await page.locator('link[rel="apple-touch-icon"]').getAttribute("sizes"), "180x180");
+  return page.evaluate(async () => {
+    const response = await fetch(document.querySelector('link[rel="manifest"]').href);
+    if (!response.ok) throw new Error("Mobile manifest unavailable");
+    return response.json();
+  });
+}
 
 function openTransfer({ salt, iv, data }, passphrase, associatedData) {
   const key = pbkdf2Sync(passphrase, Buffer.from(salt, "base64url"), 600_000, 32, "sha256");
@@ -19,6 +43,92 @@ function openTransfer({ salt, iv, data }, passphrase, associatedData) {
   cipher.setAAD(Buffer.from(associatedData));
   cipher.setAuthTag(ciphertext.subarray(-16));
   return JSON.parse(Buffer.concat([cipher.update(ciphertext.subarray(0, -16)), cipher.final()]));
+}
+
+const username = "iphone-qa@example.test";
+const useSwift = process.env.OPENPASS_TEST_IOS_IMPORT !== undefined;
+if (useSwift) {
+  assert.equal(process.env.OPENPASS_TEST_IOS_IMPORT, "1");
+  assert.ok(iphone && process.platform === "darwin" && process.env.RUNNER_TEMP,
+    "The Swift importer requires WebKit and the macOS test executable");
+}
+
+async function downloadCopy(page, platform, password, binding) {
+  const passphrase = "café-" + randomBytes(24).toString("base64url");
+  const input = page.locator("#" + platform + "-autofill-passphrase");
+  await input.fill(passphrase);
+  const ready = page.waitForEvent("download");
+  const name = platform === "iphone" ? "Download encrypted login" : "Download Android encrypted login";
+  await page.getByRole("button", { name, exact: true }).tap();
+  const download = await ready;
+  assert.equal(download.suggestedFilename(), "openpass-" + platform + "-autofill.json");
+  const file = await download.path();
+  const contents = await readFile(file, "utf8");
+  for (const value of [password, passphrase, username, ...binding]) assert.equal(contents.includes(value), false);
+  assert.equal(await input.inputValue(), "");
+  const envelope = JSON.parse(contents);
+  assert.deepEqual(Object.keys(envelope).sort(), ["data", "format", "iv", "salt"]);
+  return { passphrase, file, envelope };
+}
+
+function runImporter(command, args, file, expected, revision) {
+  const result = spawnSync(command, [...args, file, "--browser"], {
+    input: JSON.stringify(expected), encoding: "utf8", timeout: 15_000, windowsHide: true,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, "Native importer rejected the download for revision " + revision);
+  return result.stdout.trim();
+}
+
+async function checkIPhoneDownload(page, testCase, password, revision, outage) {
+  const origin = "https://xn--bcher-kva.example";
+  await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
+  const { passphrase, file, envelope } = await downloadCopy(page, "iphone", password, ["xn--bcher-kva.example"]);
+  assert.equal(envelope.format, "openpass-ios-password-autofill-v1");
+  const { password: imported, issuedAt, ...fields } = openTransfer(envelope, passphrase, envelope.format);
+  assert.ok(Math.abs(issuedAt - Date.now()) < 10_000);
+  assert.ok(imported === password, "iPhone transfer must contain the selected password");
+  assert.deepEqual(fields, { origin, username, expiresAt: issuedAt + 3_600_000 });
+  outage?.assertNoFurtherRequests();
+  testCase.diagnostic("Verified iPhone export for the selected login at revision " + revision);
+
+  // Only the macOS job builds the importer. Feed it the original file and keep test values off the command line.
+  if (useSwift) {
+    const command = join(process.env.RUNNER_TEMP, "ios-transfer-tests");
+    const output = runImporter(command, [], file, { issuedAt, passphrase, username, password, origin }, revision);
+    assert.ok(output === "Verified browser export and three refusal cases");
+    testCase.diagnostic("Swift importer verified iPhone download and refusal checks at revision " + revision);
+  }
+}
+
+const packageName = "one.opensoft.openpass.fixture";
+const signerSha256 = "31".repeat(32);
+
+async function setAndroidTarget(page) {
+  await page.getByText("Android Password Autofill", { exact: true }).tap();
+  await page.getByLabel("Android app package name").fill(packageName);
+  await page.getByLabel("App signing certificate SHA-256").fill(signerSha256.match(/../g).join(":"));
+}
+
+async function checkAndroidDownload(page, testCase, password, revision, outage) {
+  const { passphrase, file, envelope } = await downloadCopy(page, "android", password, [packageName, signerSha256]);
+  assert.equal(envelope.format, "openpass-android-password-autofill-v1");
+  const binding = [envelope.format, packageName, signerSha256].join("\n");
+  const { password: imported, issuedAt, ...fields } = openTransfer(envelope, passphrase, binding);
+  assert.ok(Math.abs(issuedAt - Date.now()) < 10_000);
+  assert.ok(imported === password, "Android transfer must contain the selected password");
+  assert.deepEqual(fields, { packageName, signerSha256, revision, username, expiresAt: issuedAt + 3_600_000 });
+  assert.throws(() => openTransfer(envelope, passphrase, binding.replace(packageName, packageName + ".other")));
+  outage?.assertNoFurtherRequests();
+
+  // Hosted checks run the app's importer against these same bytes, without reconstructing a fixture.
+  const classpath = process.env.OPENPASS_TEST_ANDROID_CLASSPATH;
+  if (classpath !== undefined) {
+    const args = ["-cp", classpath, "one.opensoft.openpass.autofill.TransferTests"];
+    const output = runImporter("java", args, file, { issuedAt, passphrase, username, password, revision }, revision);
+    assert.ok(output.includes("two round-trip checks and eight refusal checks passed"));
+    testCase.diagnostic("Java importer verified Android download and refusal checks at revision " + revision);
+  }
 }
 
 async function setBackground(page, hidden) {
@@ -34,8 +144,14 @@ async function simulateBackground(page) {
   await setBackground(page, false);
 }
 
-// Model the installed Android app with touch support and a fine primary pointer.
 async function useInstalledDisplayMode(page) {
+  if (iphone) {
+    // Exercise the iOS Home Screen signal independently of the display-mode media query.
+    await page.evaluate(() => { Object.defineProperty(navigator, "standalone", { configurable: true, value: true }); });
+    assert.equal(await page.evaluate(() => navigator.standalone && !matchMedia("(display-mode: standalone)").matches), true);
+    return;
+  }
+  // Model the installed Android app with touch support and a fine primary pointer.
   await page.evaluate(() => {
     const matchMedia = window.matchMedia.bind(window);
     window.matchMedia = query => {
@@ -57,77 +173,91 @@ async function unlock(page, passphrase) {
   await page.locator("#unlocked").waitFor();
 }
 
-async function readFixtureResponse(request, fetchVault) {
-  const cookie = await request.headerValue("cookie");
-  const response = await fetchVault(request.url(), { headers: { cookie } });
-  assert.equal(response.status, 200);
-  return response.json();
+// Hold the test server's original response while the other profile acts.
+// The browser sends its own request. The test never copies authentication headers.
+function pauseResponses(vault, path, beforeSend) {
+  const failure = Promise.withResolvers();
+  async function waitForChange(request, response, body) {
+    assert.equal(response.statusCode, 200);
+    await beforeSend(request.url, body);
+  }
+  const intercept = (request, response) => {
+    if (request.headers["x-openpass-test-page"] !== "export" || request.method !== "GET" || !path.test(request.url)) return;
+    const end = response.end.bind(response);
+    response.end = (...args) => {
+      void waitForChange(request, response, args[0]).catch(failure.reject).finally(() => end(...args));
+      return response;
+    };
+  };
+  vault.prependListener("request", intercept);
+  return { failed: failure.promise, stop: () => vault.off("request", intercept) };
 }
 
-async function expectBlockedExport(page, platform, path, handler, message) {
+async function expectBlockedExport(page, platform, vault, path, handler, message) {
   const input = page.locator("#" + platform + "-autofill-passphrase");
   await input.fill(randomBytes(24).toString("base64url"));
   const downloads = [];
   const remember = download => downloads.push(download.suggestedFilename());
-  await page.route(path, handler);
+  // Exclude the other profile's list refresh and the extra tab used for sign-in.
+  await page.setExtraHTTPHeaders({ "x-openpass-test-page": "export" });
+  const gate = pauseResponses(vault, path, handler);
   page.on("download", remember);
   try {
-    await page.locator("#" + platform + "-autofill-form button").tap();
-    await page.waitForFunction(expected => {
-      const text = document.querySelector("#status").textContent;
-      return text === expected || text.startsWith("Encrypted login downloaded");
-    }, message);
+    const submit = async () => {
+      await page.locator("#" + platform + "-autofill-form button").tap();
+      await page.waitForFunction(expected => {
+        const text = document.querySelector("#status").textContent;
+        return text === expected || text.startsWith("Encrypted login downloaded");
+      }, message);
+    };
+    await Promise.race([gate.failed, submit()]);
     assert.equal(await page.locator("#status").textContent(), message);
     assert.deepEqual(downloads, []);
     assert.equal(await input.inputValue(), "");
   } finally {
     page.off("download", remember);
-    await page.unroute(path, handler);
+    gate.stop();
+    await page.setExtraHTTPHeaders({});
   }
 }
 
-async function verifyConcurrentEdit(page, editor, fetchVault, platform, previousVersion, title) {
+async function verifyConcurrentEdit(page, editor, vault, platform, previousVersion, title) {
   await editor.getByRole("button", { name: title, exact: true }).tap();
   await editor.getByRole("button", { name: "Edit", exact: true }).tap();
   const password = randomBytes(24).toString("base64url");
   await editor.locator("#item-field-password").fill(password);
   const reads = [];
   // Keep the first snapshot in flight until a second signed-in profile commits the new password.
-  const holdFirstRead = async route => {
-    const request = route.request();
-    const rows = await readFixtureResponse(request, fetchVault);
+  const holdFirstRead = async (path, body) => {
+    const rows = JSON.parse(body);
     reads.push(rows[0].version);
     if (reads.length === 1) {
-      const write = editor.waitForResponse(r => r.request().method() === "PUT" && r.url().startsWith(request.url() + "/"));
+      const write = editor.waitForResponse(r => r.request().method() === "PUT" && new URL(r.url()).pathname.startsWith(path + "/"));
       await editor.getByRole("button", { name: "Save item", exact: true }).tap();
       const response = await write;
       assert.equal(response.status(), 201);
       assert.equal((await response.json()).version, previousVersion + 1);
     }
-    await route.fulfill({ status: 200, json: rows });
   };
-  await expectBlockedExport(page, platform, /\/v1\/vault\/[^/]+\/items$/u, holdFirstRead,
+  await expectBlockedExport(page, platform, vault, /\/v1\/vault\/[^/]+\/items$/u, holdFirstRead,
     "This login changed. Refresh the vault and select the active login again.");
   assert.deepEqual(reads, [previousVersion, previousVersion + 1]);
   return password;
 }
 
-async function verifySessionChange(page, fetchVault, platform, change, message) {
+async function verifySessionChange(page, vault, platform, change, message) {
   let reads = 0;
-  const holdFirstSession = async route => {
-    if (++reads !== 1) return route.continue();
-    const snapshot = await readFixtureResponse(route.request(), fetchVault);
-    await change();
-    await route.fulfill({ status: 200, json: snapshot });
+  const holdFirstSession = async () => {
+    if (++reads === 1) await change();
   };
-  await expectBlockedExport(page, platform, "**/v1/session", holdFirstSession, message);
+  await expectBlockedExport(page, platform, vault, /^\/v1\/session$/u, holdFirstSession, message);
   assert.equal(reads, 2);
 }
 
 for (const disconnected of [false, true]) {
   const scenario = disconnected ? "with an unreachable openWallet" : "without openWallet";
   test("the standalone mobile web vault has install assets and protects the vault across backgrounding and recovery " +
-    scenario, { timeout: 60_000 }, async testCase => {
+    scenario + " in " + deviceName + " emulation", { timeout: iphone ? 150_000 : 60_000 }, async testCase => {
     const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
     const origin = "https://127.0.0.1:" + port;
     const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -161,10 +291,14 @@ for (const disconnected of [false, true]) {
     });
 
     async function openMobile(profile) {
-      const context = await chromium.launchPersistentContext(join(profiles, profile), {
-        ...devices["Pixel 7"], channel: "chromium", headless: true,
-        args: ["--ignore-certificate-errors-spki-list=" + fixturePin],
+      const browser = iphone ? webkit : chromium;
+      const settings = iphone ? { ignoreHTTPSErrors: true } : {
+        channel: "chromium", args: ["--ignore-certificate-errors-spki-list=" + fixturePin],
+      };
+      const context = await browser.launchPersistentContext(join(profiles, profile), {
+        ...devices[deviceName], ...settings, headless: true,
       });
+      if (profile === "owner") testCase.diagnostic(engine + " " + context.browser().version() + " with " + deviceName + " emulation");
       contexts.push(context);
       context.setDefaultTimeout(8000);
       const page = context.pages()[0] ?? await context.newPage();
@@ -174,13 +308,9 @@ for (const disconnected of [false, true]) {
     }
 
     const { page, context } = await openMobile("owner");
-    const session = await context.newCDPSession(page);
+    const session = iphone ? undefined : await context.newCDPSession(page);
     try {
-      const manifest = await session.send("Page.getAppManifest");
-      assert.equal(manifest.url, origin + "/vault.webmanifest");
-      assert.deepEqual(manifest.errors, []);
-      assert.deepEqual((await session.send("Page.getInstallabilityErrors")).installabilityErrors, []);
-      const { id, start_url: startUrl, scope, display, icons } = JSON.parse(manifest.data);
+      const { id, start_url: startUrl, scope, display, icons } = await readManifest(page, session, origin);
       assert.deepEqual({ id, startUrl, scope, display }, { id: "/", startUrl: "/", scope: "/", display: "standalone" });
       assert.deepEqual(icons.map(icon => icon.sizes), ["192x192", "512x512"]);
 
@@ -210,68 +340,20 @@ for (const disconnected of [false, true]) {
       const title = "Mobile vault fixture";
       const originalPassword = randomBytes(24).toString("base64url");
       await page.locator("#title").fill(title);
-      await page.locator("#item-field-username").fill("iphone-qa@example.test");
+      await page.locator("#item-field-username").fill(username);
       await page.locator("#item-field-website").fill("https://bücher.example/session");
       await page.locator("#item-field-password").fill(originalPassword);
       await page.getByRole("button", { name: "Save item", exact: true }).tap();
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.tap();
       await outage?.verifyLookup(page);
-      const transferPassphrase = randomBytes(24).toString("base64url");
-      await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
-      await page.locator("#iphone-autofill-passphrase").fill(transferPassphrase);
-      const autofillDownload = page.waitForEvent("download");
-      await page.getByRole("button", { name: "Download encrypted login" }).tap();
-      const copy = await autofillDownload;
-      assert.equal(copy.suggestedFilename(), "openpass-iphone-autofill.json");
-      const contents = await readFile(await copy.path(), "utf8");
-      for (const secret of [originalPassword, transferPassphrase, "iphone-qa@example.test", "xn--bcher-kva.example"]) {
-        assert.equal(contents.includes(secret), false);
-      }
-      const envelope = JSON.parse(contents);
-      assert.equal(envelope.format, "openpass-ios-password-autofill-v1");
-      const decoded = openTransfer(envelope, transferPassphrase, envelope.format);
-      assert.deepEqual(decoded, {
-        origin: "https://xn--bcher-kva.example", username: "iphone-qa@example.test", password: originalPassword,
-        issuedAt: decoded.issuedAt, expiresAt: decoded.issuedAt + 3_600_000,
-      });
-      assert.ok(Math.abs(decoded.issuedAt - Date.now()) < 10_000);
-      assert.equal(await page.locator("#iphone-autofill-passphrase").inputValue(), "");
-
-      const packageName = "one.opensoft.openpass.fixture";
-      const signerSha256 = "31".repeat(32);
-      const androidPassphrase = randomBytes(24).toString("base64url");
-      async function setAndroidTarget() {
-        await page.getByText("Android Password Autofill", { exact: true }).tap();
-        await page.getByLabel("Android app package name").fill(packageName);
-        await page.getByLabel("App signing certificate SHA-256").fill(signerSha256.match(/../g).join(":"));
-      }
-      await setAndroidTarget();
-      await page.getByLabel("New Android transfer passphrase").fill(androidPassphrase);
-      const androidDownload = page.waitForEvent("download");
-      const downloadAndroid = page.getByRole("button", { name: "Download Android encrypted login" });
-      await downloadAndroid.tap();
-      const androidCopy = await androidDownload;
-      assert.equal(androidCopy.suggestedFilename(), "openpass-android-autofill.json");
-      const androidContents = await readFile(await androidCopy.path(), "utf8");
-      for (const value of [originalPassword, androidPassphrase, "iphone-qa@example.test", packageName, signerSha256]) {
-        assert.equal(androidContents.includes(value), false);
-      }
-      const androidEnvelope = JSON.parse(androidContents);
-      assert.equal(androidEnvelope.format, "openpass-android-password-autofill-v1");
-      const androidBinding = [androidEnvelope.format, packageName, signerSha256].join("\n");
-      const androidLogin = openTransfer(androidEnvelope, androidPassphrase, androidBinding);
-      assert.deepEqual(androidLogin, {
-        packageName, signerSha256, revision: 1, username: "iphone-qa@example.test", password: originalPassword,
-        issuedAt: androidLogin.issuedAt, expiresAt: androidLogin.issuedAt + 3_600_000,
-      });
-      assert.throws(() => openTransfer(androidEnvelope, androidPassphrase, androidBinding.replace(packageName, packageName + ".other")));
-      assert.equal(await page.getByLabel("New Android transfer passphrase").inputValue(), "");
+      await checkIPhoneDownload(page, testCase, originalPassword, 1, outage);
+      await setAndroidTarget(page);
+      await checkAndroidDownload(page, testCase, originalPassword, 1, outage);
 
       const { page: editor } = await openMobile("editor");
       await editor.getByRole("link", { name: "Sign in", exact: true }).tap();
       await unlock(editor, passphrase);
-      const fetchVault = trustedLoopbackFetch(tls.cert, [origin]);
       async function reopenLogin() {
         await page.locator("#lock").tap();
         await unlock(page, passphrase);
@@ -279,46 +361,44 @@ for (const disconnected of [false, true]) {
         await outage?.verifyLookup(page);
       }
 
-      await verifyConcurrentEdit(page, editor, fetchVault, "iphone", 1, title);
+      await verifyConcurrentEdit(page, editor, vault, "iphone", 1, title);
       await reopenLogin();
-      await setAndroidTarget();
-      const password = await verifyConcurrentEdit(page, editor, fetchVault, "android", 2, title);
+      await setAndroidTarget(page);
+      const password = await verifyConcurrentEdit(page, editor, vault, "android", 2, title);
       await reopenLogin();
       testCase.diagnostic("iPhone and Android exports refused stale logins after a second profile changed the password");
 
-      await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
-      await page.locator("#iphone-autofill-passphrase").fill(transferPassphrase);
-      const retry = page.waitForEvent("download");
-      await page.getByRole("button", { name: "Download encrypted login" }).tap();
-      const latest = JSON.parse(await readFile(await (await retry).path(), "utf8"));
-      assert.ok(openTransfer(latest, transferPassphrase, envelope.format).password === password);
-      testCase.diagnostic("Reselecting the current login exported the updated password");
+      await checkIPhoneDownload(page, testCase, password, 3, outage);
+      await setAndroidTarget(page);
+      await checkAndroidDownload(page, testCase, password, 3, outage);
+      testCase.diagnostic("Both exports used the current password after reselecting revision 3");
 
-      let checks = 0;
-      const lockBeforeDownload = async route => {
-        if (++checks === 2) await page.locator("#lock").tap();
-        await route.continue();
-      };
-      await expectBlockedExport(page, "iphone", "**/v1/session", lockBeforeDownload, "Vault locked.");
-      assert.equal(checks, 2);
-      await page.locator("#passphrase").waitFor();
-      await unlock(page, passphrase);
-      await saved.tap();
-      await outage?.verifyLookup(page);
-      await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
-      testCase.diagnostic("Locking during the final iPhone export check prevented the download");
+      for (const platform of ["android", "iphone"]) {
+        let checks = 0;
+        const lockBeforeDownload = async () => {
+          if (++checks === 2) await page.locator("#lock").tap();
+        };
+        await expectBlockedExport(page, platform, vault, /^\/v1\/session$/u, lockBeforeDownload, "Vault locked.");
+        assert.equal(checks, 2);
+        await page.locator("#passphrase").waitFor();
+        await unlock(page, passphrase);
+        await saved.tap();
+        await outage?.verifyLookup(page);
+        await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
+        testCase.diagnostic("Lock during the final " + (platform === "android" ? "Android" : "iPhone") + " check prevented the download");
+      }
 
-      await verifySessionChange(page, fetchVault, "iphone", () => { options.iphoneAutoFill = false; },
+      await verifySessionChange(page, vault, "iphone", () => { options.iphoneAutoFill = false; },
         "This account cannot create iPhone AutoFill copies.");
       assert.equal(await page.locator("#iphone-autofill").isVisible(), false);
-      await setAndroidTarget();
-      await verifySessionChange(page, fetchVault, "android", () => { options.androidAutoFill = false; },
+      await setAndroidTarget(page);
+      await verifySessionChange(page, vault, "android", () => { options.androidAutoFill = false; },
         "This account cannot create Android Autofill copies.");
       assert.equal(await page.locator("#android-autofill").isVisible(), false);
       options.iphoneAutoFill = true;
       options.androidAutoFill = true;
       await editor.getByText("iPhone Password AutoFill", { exact: true }).tap();
-      await verifySessionChange(editor, fetchVault, "iphone", async () => {
+      await verifySessionChange(editor, vault, "iphone", async () => {
         const signIn = await editor.context().newPage();
         try {
           await signIn.goto(origin + "/auth/login");
@@ -332,7 +412,8 @@ for (const disconnected of [false, true]) {
       testCase.diagnostic("Withdrawal of either export permission and a changed session all blocked the download");
 
       await page.getByRole("button", { name: "Show password", exact: true }).tap();
-      assert.equal(await page.locator("#protected-fields").getByText(password, { exact: true }).isVisible(), true);
+      await page.locator("#protected-fields dd").first().waitFor();
+      assert.ok((await page.locator("#protected-fields dd").allTextContents()).includes(password), "Wrong refreshed password");
 
       await simulateBackground(page);
       assert.equal(await saved.isVisible(), true, "ordinary browser tab should retain its existing idle lock policy");
@@ -390,7 +471,7 @@ for (const disconnected of [false, true]) {
       await page.getByRole("button", { name: "Download emergency kit" }).tap();
       const kit = await downloading;
       const text = await readFile(await kit.path(), "utf8");
-      assert.match(text, /^Recovery code: OP1-[A-Za-z0-9_-]{43}$/m);
+      assert.ok(/^Recovery code: OP1-[A-Za-z0-9_-]{43}$/m.test(text), "Invalid synthetic kit download");
       assert.equal(await savedCopy.isEnabled(), true);
       assert.equal(await activateKit.isEnabled(), false);
       await savedCopy.check();
@@ -400,7 +481,7 @@ for (const disconnected of [false, true]) {
       await generateKit();
       await page.getByRole("button", { name: "View recovery code", exact: true }).tap();
       const code = await page.locator("#kit-code").inputValue();
-      assert.match(code, /^OP1-[A-Za-z0-9_-]{43}$/);
+      assert.ok(/^OP1-[A-Za-z0-9_-]{43}$/.test(code), "Invalid kit display");
       assert.equal(await savedCopy.isEnabled(), true);
       assert.equal(await activateKit.isEnabled(), false);
       const storedKit = () => page.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation"));
@@ -457,13 +538,14 @@ for (const disconnected of [false, true]) {
       await setBackground(replacement, false);
       assert.equal(await replacement.locator("#locked").isVisible(), true);
       assert.equal(await replacement.locator("#unlocked").isVisible(), false);
-      assert.deepEqual(await readRecoveryFields(), values);
+      const restored = await readRecoveryFields();
+      assert.ok(values.every((value, index) => restored[index] === value), "Recovery fields changed before the deadline");
 
       await setBackground(replacement, true);
       await replacement.clock.setSystemTime(await replacement.evaluate(() => Date.now() + 60_000));
       await setBackground(replacement, false);
       assert.equal(await replacement.locator("#passphrase-help").evaluate(details => details.open), false);
-      assert.deepEqual(await readRecoveryFields(), ["", "", ""]);
+      assert.ok((await readRecoveryFields()).every(field => field === ""), "Recovery fields retained past the deadline");
 
       await forgot.tap();
       await fillRecoveryFields();
@@ -479,12 +561,13 @@ for (const disconnected of [false, true]) {
       await recovered.tap();
       await outage?.verifyLookup(replacement);
       await replacement.getByRole("button", { name: "Show password", exact: true }).tap();
-      await replacement.locator("#protected-fields").getByText(password, { exact: true }).waitFor();
+      await replacement.locator("#protected-fields dd").first().waitFor();
+      assert.ok((await replacement.locator("#protected-fields dd").allTextContents()).includes(password), "Wrong recovered password");
       await simulateBackground(replacement);
       await replacement.getByText("Vault locked in the background.", { exact: true }).waitFor();
       assert.equal(await replacement.locator("#protected-fields dd").count(), 0);
     } finally {
-      await session.detach();
+      await session?.detach();
     }
   });
 }
