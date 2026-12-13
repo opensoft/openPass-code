@@ -9,7 +9,22 @@ import { closeHttpsServer } from "../fixtures/oidc-issuer.ts";
 const engine = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
 assert.ok(["chromium", "msedge", "firefox", "webkit"].includes(engine));
 
-async function openVaults(context, origin) {
+async function signOutFixture(t) {
+  const { origin, port, issuer, vault } = await createDesktopVaultFixture("sign-out", {});
+  t.after(issuer.close);
+  vault.listen(port, "127.0.0.1");
+  await once(vault, "listening");
+  t.after(() => closeHttpsServer(vault));
+  const browsers = { chromium, msedge: chromium, firefox, webkit };
+  const browser = await browsers[engine].launch(browsers[engine] === chromium ? { channel: engine } : {});
+  t.after(() => browser.close());
+  t.diagnostic(engine + " " + browser.version());
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  context.setDefaultTimeout(8000);
+  return { context, origin };
+}
+
+async function openPersonal(context, origin) {
   const personal = await context.newPage();
   await personal.goto(origin);
   await personal.locator("#sign-in-link").click();
@@ -19,6 +34,11 @@ async function openVaults(context, origin) {
   await personal.locator("#unlock").click();
   await personal.locator("#unlocked").waitFor();
 
+  return personal;
+}
+
+async function openVaults(context, origin) {
+  const personal = await openPersonal(context, origin);
   const shared = await context.newPage();
   await shared.goto(origin + "/shared/");
   await shared.locator("#creation > summary").click();
@@ -39,17 +59,7 @@ for (const initiator of ["personal", "shared"]) {
     test(engine + " clears both vaults during " + initiator + " sign-out and shows the " + outcome + " result", {
       timeout: 45_000,
     }, async t => {
-      const { origin, port, issuer, vault } = await createDesktopVaultFixture("sign-out", {});
-      t.after(issuer.close);
-      vault.listen(port, "127.0.0.1");
-      await once(vault, "listening");
-      t.after(() => closeHttpsServer(vault));
-      const browsers = { chromium, msedge: chromium, firefox, webkit };
-      const browser = await browsers[engine].launch(browsers[engine] === chromium ? { channel: engine } : {});
-      t.after(() => browser.close());
-      t.diagnostic(engine + " " + browser.version());
-      const context = await browser.newContext({ ignoreHTTPSErrors: true });
-      context.setDefaultTimeout(8000);
+      const { context, origin } = await signOutFixture(t);
       if (outcome === "interrupted") await context.clock.install();
       const pages = await openVaults(context, origin);
       const page = pages[initiator];
@@ -136,6 +146,60 @@ for (const initiator of ["personal", "shared"]) {
           assert.equal(await view.locator("#locked").isVisible(), false);
         }));
       }
+    });
+  }
+}
+
+async function holdRequest(page, path) {
+  const pending = Promise.withResolvers();
+  await page.route(path, route => pending.resolve(route), { times: 1 });
+  return pending;
+}
+
+async function assertSignOutState(page, finished) {
+  const message = finished ? "Signed out of openPass." : "Signing out of openPass.";
+  await page.getByText(message, { exact: true }).waitFor();
+  assert.equal(await page.locator("#sign-in-link").isVisible(), finished);
+  for (const id of ["sign-out", "locked", "unlocked"]) {
+    assert.equal(await page.locator("#" + id).isVisible(), false, id + " visible during sign-out");
+  }
+}
+
+for (const [view, path] of [
+  ["personal", "/v1/session"], ["personal", "/v1/travel"], ["personal", "/v1/vault"],
+  ["personal", "/v1/recovery-requests"], ["shared", "/v1/session"], ["shared", "/v1/shared-vaults"],
+]) {
+  for (const timing of ["during", "after"]) {
+    test(engine + " ignores " + view + " " + path + " received " + timing + " sign-out", {
+      timeout: 45_000,
+    }, async t => {
+      const { context, origin } = await signOutFixture(t);
+      const owner = await openPersonal(context, origin);
+      const peer = await context.newPage();
+      const opening = await holdRequest(peer, origin + path);
+      await peer.goto(view === "shared" ? origin + "/shared/" : origin, { waitUntil: "commit" });
+      const read = await opening.promise;
+      // Capture the real signed-in response and delay only its delivery to the opening tab.
+      const response = await read.fetch();
+      assert.equal(response.status(), 200);
+      const signingOut = await holdRequest(owner, origin + "/v1/sign-out");
+      await owner.bringToFront();
+      await owner.locator("#sign-out").click();
+      const post = await signingOut.promise;
+      await assertSignOutState(peer, false);
+      const finish = async () => {
+        await post.continue();
+        await assertSignOutState(owner, true);
+        await assertSignOutState(peer, true);
+      };
+      if (timing === "after") await finish();
+      await read.fulfill({ response });
+      // Waiting for the module also waits for its top-level session initialization.
+      const modulePath = view === "shared" ? "/assets/shared-page.mjs" : "/assets/vault.mjs";
+      await peer.evaluate(async path => { await import(path); }, modulePath);
+      await assertSignOutState(peer, timing === "after");
+      if (timing === "during") await finish();
+      assert.equal((await peer.request.get(origin + "/v1/session")).status(), 401);
     });
   }
 }

@@ -9,10 +9,12 @@ const messages = {
 
 export function installSignOut({ channel, request, clear, signedIn }) {
   const byId = id => document.getElementById(id);
+  let opening = true;
   let pending;
   let timeout;
 
   function begin(id) {
+    opening = false;
     pending = id;
     clear();
     byId("sign-in").hidden = true;
@@ -34,11 +36,12 @@ export function installSignOut({ channel, request, clear, signedIn }) {
   channel?.addEventListener("message", ({ data }) => {
     if (data?.type === "sign-out-result") {
       finish(data.id, data.result);
-    } else if (signedIn() && !pending) {
+    } else if ((opening || signedIn()) && !pending) {
       if (data?.type === "sign-out-start" && typeof data.id === "string" && data.id) {
         begin(data.id);
       } else if (data === "sign-out") {
         // Older tabs only announce that sign-out started.
+        opening = false;
         clear();
         byId("status").textContent = "Vault locked following a sign-out request in another tab.";
         byId("sign-in-link").focus();
@@ -62,5 +65,16 @@ export function installSignOut({ channel, request, clear, signedIn }) {
     else if (remote.status === "rejected") result = "remote";
     finish(id, result);
     channel?.postMessage({ type: "sign-out-result", id, result });
+  };
+
+  // A sign-out in another tab can invalidate any stage of initial session loading.
+  return async function openSession(load, failed) {
+    try {
+      await load(() => opening);
+    } catch (error) {
+      if (opening) failed(error);
+    } finally {
+      opening = false;
+    }
   };
 }

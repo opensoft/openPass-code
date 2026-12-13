@@ -379,11 +379,21 @@ test("incident restore replaces the data key and can be backed up and restored a
   const retiredApiToken = randomUUID();
   const replacementApiToken = randomUUID();
   const apiSummary = { title: "Synthetic metadata API token", type: "secure-note" };
+  const loginHeader = (password: string) => "Basic " + Buffer.from(contents.username + ":" + password).toString("base64");
+  let acceptedPassword = secondPassword;
   let acceptedApiToken = retiredApiToken;
   let acceptedCodes = new Set<string>(retiredCodes);
   const tls = await createOidcTls();
   const relyingService = createServer(tls, (request, response) => {
     const credential = request.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
+    if (request.method === "POST" && request.url === "/session") {
+      const authorized = request.headers.authorization === loginHeader(acceptedPassword);
+      return response.writeHead(authorized ? 204 : 401).end();
+    }
+    if (request.method === "POST" && request.url === "/rotate-password" && credential === operatorToken) {
+      acceptedPassword = randomBytes(24).toString("base64url");
+      return response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" }).end(acceptedPassword);
+    }
     if (request.method === "GET" && request.url === "/metadata" && credential === acceptedApiToken) {
       return response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ name: "fixture" }));
     }
@@ -413,6 +423,11 @@ test("incident restore replaces the data key and can be backed up and restored a
   const metadataRequest = (token: string) => relyingFetch(relyingOrigin + "/metadata", {
     headers: { authorization: "Bearer " + token },
   });
+  const signIn = async (password: string) => (await relyingFetch(relyingOrigin + "/session", {
+    method: "POST", headers: { authorization: loginHeader(password) },
+  })).status;
+  assert.equal(await signIn(secondPassword), 204);
+  assert.equal(await signIn(contents.password), 401);
   const originalMetadata = await metadataRequest(retiredApiToken);
   assert.equal(originalMetadata.status, 200);
   assert.deepEqual(await originalMetadata.json(), { name: "fixture" });
@@ -564,6 +579,20 @@ test("incident restore replaces the data key and can be backed up and restored a
     const { expectedGeneration, kit, signature } = nextKit.request;
     restored.updateRecoveryKit(owner, vault, expectedGeneration, kit, signature, randomUUID());
     const enrolled = restored.getVault(owner)!.key;
+    // The data-key change alone has no effect on credentials held by the service.
+    const exposedPassword = await cryptoClient.openPassword(replacementKey, vault, login, current!);
+    assert.equal(await signIn(exposedPassword), 204);
+    assert.equal((await relyingRequest("/rotate-password", exposedPassword)).status, 401);
+    const change = await relyingRequest("/rotate-password", operatorToken);
+    assert.equal(change.status, 200);
+    const newPassword = await change.text();
+    assert.ok(newPassword.length > 0 && newPassword !== exposedPassword);
+    assert.equal(await signIn(exposedPassword), 401, "Old service password still works");
+    const nextLogin = await cryptoClient.sealLogin(replacementKey, vault, login, 3, { ...contents, password: newPassword });
+    restored.setArchive(owner, vault, login, 2, false, randomUUID());
+    assert.equal(restored.put(owner, vault, login, 2, nextLogin, undefined, randomUUID()), 3);
+    restored.setArchive(owner, vault, login, 3, true, randomUUID());
+
     const recoveryPassphrase = randomBytes(24).toString("base64url");
     await assert.rejects(cryptoClient.prepareVaultRecovery(vault, enrolled, previousKitCode, recoveryPassphrase));
     const recovery = await cryptoClient.prepareVaultRecovery(vault, enrolled, nextKit.code, recoveryPassphrase);
@@ -571,6 +600,18 @@ test("incident restore replaces the data key and can be backed up and restored a
       recovery.kitSignature, recovery.vaultSignature, randomUUID());
     const recoveredKey = await cryptoClient.unlockKey(vault, recovered, recoveryPassphrase);
     assert.ok(await cryptoClient.openPassword(recoveredKey, vault, login, current!) === secondPassword);
+    const [latestLogin, olderLogin, firstLogin] = restored.history(owner, vault, login);
+    assert.deepEqual([latestLogin?.version, olderLogin?.version, firstLogin?.version], [3, 2, 1]);
+    assert.equal(restored.latest(owner, vault).find(row => row.id === login)?.archived, true);
+    const savedPassword = await cryptoClient.openPassword(recoveredKey, vault, login, latestLogin!);
+    assert.ok(savedPassword === newPassword, "Recovery did not preserve the rotated password");
+    await assert.rejects(cryptoClient.openPassword(retiredKey, vault, login, latestLogin!));
+    assert.equal(await signIn(savedPassword), 204);
+    for (const row of [olderLogin!, firstLogin!]) {
+      assert.equal(await signIn(await cryptoClient.openPassword(recoveredKey, vault, login, row)), 401);
+    }
+    const savedAttachment = restored.readAttachment(owner, vault, login, 1);
+    assert.deepEqual(await cryptoClient.openAttachment(recoveredKey, vault, login, 1, savedAttachment), file);
     const [savedCodes] = restored.history(owner, vault, recoveryCodes);
     assert.equal(savedCodes?.version, 2);
     const recoveredCodes = await cryptoClient.openItemSecret(recoveredKey, vault, recoveryCodes, savedCodes!, "recovery-codes");

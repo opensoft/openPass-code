@@ -465,7 +465,7 @@ byId("member-form").onsubmit = run(async active => {
 }, "Could not update this member.");
 
 byId("lock").onclick = () => lockWithMessage("Shared vault locked.");
-installSignOut({
+const openSession = installSignOut({
   channel: accessChanges,
   request: () => api("/v1/sign-out", "POST"),
   clear: () => signedOut(""),
@@ -484,15 +484,17 @@ for (const type of ["click", "keydown", "input", "submit"]) {
   byId("unlocked").addEventListener(type, guardInteraction, { capture: true });
 }
 window.addEventListener("pagehide", lock);
-try {
-  session = await api("/v1/session");
+await openSession(async active => {
+  const initial = await api("/v1/session");
+  if (!active()) return;
+  session = initial;
   byId("personal").hidden = Boolean(session.sharedGuest);
   byId("creation").hidden = Boolean(session.sharedGuest);
   byId("sign-out").hidden = false;
   lock();
   if (autoLock.setAccessDeadline(session.expires)) await refreshVaults(() => Boolean(session));
-} catch (error) {
+}, error => {
   if (error instanceof RequestError && error.code === 401) signedOut("");
   else if (session) handleFailure(error, "Could not load shared vaults.");
   else signedOut("Could not check the current session.");
-}
+});
