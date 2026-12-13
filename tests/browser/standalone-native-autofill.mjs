@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
+import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
@@ -181,7 +182,7 @@ class NativePopup {
   }
 }
 
-async function unlockVault(page, passphrase = randomBytes(24).toString("base64url")) {
+async function unlockVault(page, passphrase) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
   await page.locator("#passphrase").fill(passphrase);
@@ -222,6 +223,13 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   let allowConfirmedWrite = false;
   const isItemWrite = request => {
     const url = new URL(request.url());
+    // The lookup endpoint also accepts "save". Exempt only the read request for this fixture.
+    if (diagnostic.outage && request.method() === "POST" && url.origin === vaultOrigin &&
+        /^\/v1\/vault\/[^/]+\/items\/[^/]+\/wallet-passkey\/lookup$/.test(url.pathname)) {
+      const body = request.postDataJSON();
+      return body?.operation !== "lookup" || body.origin !== loginOrigin || body.revision !== null ||
+        ![1, 2].includes(body.itemVersion) || Object.keys(body).length !== 4;
+    }
     return url.origin === vaultOrigin && /\/items(?:\/|$)/.test(url.pathname) &&
       !["GET", "HEAD"].includes(request.method());
   };
@@ -662,8 +670,26 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await saved.waitFor();
     assert.equal(await saved.count(), 1, "The update must not create a duplicate item");
     await saved.click();
+    await diagnostic.outage?.verifyLookup(vaultPage);
     await readLoginRevisions(vaultPage);
     diagnostic.log("Closing and cancelling attempted zero writes; Save created revision 1 and Update wrote revision 2 to the same item.");
+  }
+
+  async function lockAndReopenPicker(picker) {
+    await picker.click("#lock");
+    const locked = await waitFor(() => picker.state(), state => state.vaultState === "Vault locked",
+      "Toolbar lock did not reach the vault");
+    assert.equal(locked.picker || locked.choose || locked.fill, false, "Lock must clear the active picker");
+    await assertUnfilled();
+    await closePopup(picker);
+    await vaultPage.bringToFront();
+    await vaultPage.locator("#passphrase").fill(diagnostic.passphrase);
+    await vaultPage.locator("#unlock").click();
+    await vaultPage.locator("#unlocked").waitFor();
+    await site.bringToFront();
+    await assertUnfilled();
+    diagnostic.log("Toolbar lock cleared the picker. Standalone unlock left the login form blank.");
+    return chooseFromToolbar();
   }
 
   async function answerEdgePermission(decision) {
@@ -815,7 +841,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       }
       await site.reload();
       await assertUnfilled();
-      const saved = await chooseFromToolbar();
+      const picker = await chooseFromToolbar();
+      const saved = diagnostic.outage ? await lockAndReopenPicker(picker) : picker;
       await saved.click("#fill");
       await expectFilled(saved);
       await closePopup(saved);
@@ -1029,7 +1056,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   }
 }
 
-async function runNativePopup(t, { capture = false, keyboard = false, nativePermission = false, speech = false } = {}) {
+async function runNativePopup(t, {
+  capture = false, keyboard = false, nativePermission = false, speech = false, walletOffline = false,
+} = {}) {
   if (speech) assert.ok(await countSpeechMarker("ready"), "NVDA marker probe did not initialize");
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
   let issuer;
@@ -1041,14 +1070,6 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     const tls = await createOidcTls();
     const identities = await createIdentityFixture();
     issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
-    vault = createVaultServer({
-      dbPath: join(directory, "vault.sqlite"), origin: vaultOrigin, tls, oidc: issuer,
-      jwks: identities.operatorJwks, oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-      accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-native-autofill" }],
-    });
-    vault.listen(8443, "127.0.0.1");
-    await once(vault, "listening");
-
     const createLoginSite = () => createServer(tls, (request, response) => {
       assert.equal(request.method, "GET", "The fixture form must never submit");
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(loginForm);
@@ -1057,6 +1078,16 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     site.listen(0, "127.0.0.2");
     await once(site, "listening");
     const loginOrigin = "https://127.0.0.2:" + site.address().port;
+    const outage = walletOffline ? unreachableWallet(loginOrigin) : undefined;
+    vault = createVaultServer({
+      dbPath: join(directory, "vault.sqlite"), origin: vaultOrigin, tls, oidc: issuer,
+      walletLookup: outage?.adapter,
+      jwks: identities.operatorJwks, oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+      accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-native-autofill" }],
+    });
+    vault.listen(8443, "127.0.0.1");
+    await once(vault, "listening");
+
     let neighboringOrigin;
     if (nativePermission) {
       neighbor = createLoginSite();
@@ -1158,15 +1189,21 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
     if (installedEdge) assert.match(product, /^Edg\/\d+\./);
     t.diagnostic(product + ", unpacked extension " + manifest.version);
     const currentSecret = speech ? "nvda-fixture-protected-password" : randomBytes(24).toString("base64url");
-    await unlockVault(page, speech ? "nvda-fixture-vault-passphrase" : undefined);
+    const passphrase = speech ? "nvda-fixture-vault-passphrase" : randomBytes(24).toString("base64url");
+    await unlockVault(page, passphrase);
     if (braveExecutable) {
       assert.equal(await page.evaluate(() => navigator.brave?.isBrave()), true, "Use the pinned Brave build");
       t.diagnostic("Verified Brave on the standalone vault origin.");
     }
     const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, log: value => t.diagnostic(value),
+      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, outage, passphrase,
+      log: value => t.diagnostic(value),
     });
+    if (outage) {
+      outage.assertNoFurtherRequests();
+      t.diagnostic("The offline provider received only origin lookups. Unlock and autofill made no wallet request.");
+    }
     if (speech) {
       assert.equal(await countSpeechMarker("protected-value"), 0, "NVDA queued a complete protected fixture value");
     }
@@ -1182,6 +1219,14 @@ async function runNativePopup(t, { capture = false, keyboard = false, nativePerm
 
 test("Chromium native popup, toolbar fallback, and autofill invalidation", { timeout: 120_000 },
   t => runNativePopup(t));
+if (!legacyChrome) {
+  test("Native popup saves, updates, locks and fills with an enrolled wallet offline", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true, walletOffline: true }));
+}
+if (!legacyChrome && !installedEdge && !braveExecutable) {
+  test("Chromium native save and update require confirmation and fill without openWallet", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true }));
+}
 if (braveExecutable) {
   test("Brave native save and update each accept one keyboard confirmation", { timeout: 120_000 },
     t => runNativePopup(t, { capture: true, keyboard: true }));

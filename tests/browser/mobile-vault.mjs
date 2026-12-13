@@ -57,6 +57,73 @@ async function unlock(page, passphrase) {
   await page.locator("#unlocked").waitFor();
 }
 
+async function readFixtureResponse(request, fetchVault) {
+  const cookie = await request.headerValue("cookie");
+  const response = await fetchVault(request.url(), { headers: { cookie } });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function expectBlockedExport(page, platform, path, handler, message) {
+  const input = page.locator("#" + platform + "-autofill-passphrase");
+  await input.fill(randomBytes(24).toString("base64url"));
+  const downloads = [];
+  const remember = download => downloads.push(download.suggestedFilename());
+  await page.route(path, handler);
+  page.on("download", remember);
+  try {
+    await page.locator("#" + platform + "-autofill-form button").tap();
+    await page.waitForFunction(expected => {
+      const text = document.querySelector("#status").textContent;
+      return text === expected || text.startsWith("Encrypted login downloaded");
+    }, message);
+    assert.equal(await page.locator("#status").textContent(), message);
+    assert.deepEqual(downloads, []);
+    assert.equal(await input.inputValue(), "");
+  } finally {
+    page.off("download", remember);
+    await page.unroute(path, handler);
+  }
+}
+
+async function verifyConcurrentEdit(page, editor, fetchVault, platform, previousVersion, title) {
+  await editor.getByRole("button", { name: title, exact: true }).tap();
+  await editor.getByRole("button", { name: "Edit", exact: true }).tap();
+  const password = randomBytes(24).toString("base64url");
+  await editor.locator("#item-field-password").fill(password);
+  const reads = [];
+  // Keep the first snapshot in flight until a second signed-in profile commits the new password.
+  const holdFirstRead = async route => {
+    const request = route.request();
+    const rows = await readFixtureResponse(request, fetchVault);
+    reads.push(rows[0].version);
+    if (reads.length === 1) {
+      const write = editor.waitForResponse(r => r.request().method() === "PUT" && r.url().startsWith(request.url() + "/"));
+      await editor.getByRole("button", { name: "Save item", exact: true }).tap();
+      const response = await write;
+      assert.equal(response.status(), 201);
+      assert.equal((await response.json()).version, previousVersion + 1);
+    }
+    await route.fulfill({ status: 200, json: rows });
+  };
+  await expectBlockedExport(page, platform, /\/v1\/vault\/[^/]+\/items$/u, holdFirstRead,
+    "This login changed. Refresh the vault and select the active login again.");
+  assert.deepEqual(reads, [previousVersion, previousVersion + 1]);
+  return password;
+}
+
+async function verifySessionChange(page, fetchVault, platform, change, message) {
+  let reads = 0;
+  const holdFirstSession = async route => {
+    if (++reads !== 1) return route.continue();
+    const snapshot = await readFixtureResponse(route.request(), fetchVault);
+    await change();
+    await route.fulfill({ status: 200, json: snapshot });
+  };
+  await expectBlockedExport(page, platform, "**/v1/session", holdFirstSession, message);
+  assert.equal(reads, 2);
+}
+
 for (const disconnected of [false, true]) {
   const scenario = disconnected ? "with an unreachable openWallet" : "without openWallet";
   test("the standalone mobile web vault has install assets and protects the vault across backgrounding and recovery " +
@@ -67,13 +134,14 @@ for (const disconnected of [false, true]) {
     testCase.after(issuer.close);
     issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900 });
     const outage = disconnected ? unreachableWallet("https://xn--bcher-kva.example") : undefined;
-    const vault = createVaultServer({
+    const options = {
       walletLookup: outage?.adapter,
       origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
       accounts: [{ subject: keys.ids.operatorSubject, tenant: "mobile" }],
       iphoneAutoFill: true, androidAutoFill: true,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-    });
+    };
+    const vault = createVaultServer(options);
     vault.listen(port, "127.0.0.1");
     testCase.after(() => closeHttpsServer(vault));
     await once(vault, "listening");
@@ -140,11 +208,11 @@ for (const disconnected of [false, true]) {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
       await page.getByRole("button", { name: "New item", exact: true }).tap();
       const title = "Mobile vault fixture";
-      const password = randomBytes(24).toString("base64url");
+      const originalPassword = randomBytes(24).toString("base64url");
       await page.locator("#title").fill(title);
       await page.locator("#item-field-username").fill("iphone-qa@example.test");
       await page.locator("#item-field-website").fill("https://bücher.example/session");
-      await page.locator("#item-field-password").fill(password);
+      await page.locator("#item-field-password").fill(originalPassword);
       await page.getByRole("button", { name: "Save item", exact: true }).tap();
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.tap();
@@ -157,14 +225,14 @@ for (const disconnected of [false, true]) {
       const copy = await autofillDownload;
       assert.equal(copy.suggestedFilename(), "openpass-iphone-autofill.json");
       const contents = await readFile(await copy.path(), "utf8");
-      for (const secret of [password, transferPassphrase, "iphone-qa@example.test", "xn--bcher-kva.example"]) {
+      for (const secret of [originalPassword, transferPassphrase, "iphone-qa@example.test", "xn--bcher-kva.example"]) {
         assert.equal(contents.includes(secret), false);
       }
       const envelope = JSON.parse(contents);
       assert.equal(envelope.format, "openpass-ios-password-autofill-v1");
       const decoded = openTransfer(envelope, transferPassphrase, envelope.format);
       assert.deepEqual(decoded, {
-        origin: "https://xn--bcher-kva.example", username: "iphone-qa@example.test", password,
+        origin: "https://xn--bcher-kva.example", username: "iphone-qa@example.test", password: originalPassword,
         issuedAt: decoded.issuedAt, expiresAt: decoded.issuedAt + 3_600_000,
       });
       assert.ok(Math.abs(decoded.issuedAt - Date.now()) < 10_000);
@@ -173,9 +241,12 @@ for (const disconnected of [false, true]) {
       const packageName = "one.opensoft.openpass.fixture";
       const signerSha256 = "31".repeat(32);
       const androidPassphrase = randomBytes(24).toString("base64url");
-      await page.getByText("Android Password Autofill", { exact: true }).tap();
-      await page.getByLabel("Android app package name").fill(packageName);
-      await page.getByLabel("App signing certificate SHA-256").fill(signerSha256.match(/../g).join(":"));
+      async function setAndroidTarget() {
+        await page.getByText("Android Password Autofill", { exact: true }).tap();
+        await page.getByLabel("Android app package name").fill(packageName);
+        await page.getByLabel("App signing certificate SHA-256").fill(signerSha256.match(/../g).join(":"));
+      }
+      await setAndroidTarget();
       await page.getByLabel("New Android transfer passphrase").fill(androidPassphrase);
       const androidDownload = page.waitForEvent("download");
       const downloadAndroid = page.getByRole("button", { name: "Download Android encrypted login" });
@@ -183,7 +254,7 @@ for (const disconnected of [false, true]) {
       const androidCopy = await androidDownload;
       assert.equal(androidCopy.suggestedFilename(), "openpass-android-autofill.json");
       const androidContents = await readFile(await androidCopy.path(), "utf8");
-      for (const value of [password, androidPassphrase, "iphone-qa@example.test", packageName, signerSha256]) {
+      for (const value of [originalPassword, androidPassphrase, "iphone-qa@example.test", packageName, signerSha256]) {
         assert.equal(androidContents.includes(value), false);
       }
       const androidEnvelope = JSON.parse(androidContents);
@@ -191,38 +262,74 @@ for (const disconnected of [false, true]) {
       const androidBinding = [androidEnvelope.format, packageName, signerSha256].join("\n");
       const androidLogin = openTransfer(androidEnvelope, androidPassphrase, androidBinding);
       assert.deepEqual(androidLogin, {
-        packageName, signerSha256, revision: 1, username: "iphone-qa@example.test", password,
+        packageName, signerSha256, revision: 1, username: "iphone-qa@example.test", password: originalPassword,
         issuedAt: androidLogin.issuedAt, expiresAt: androidLogin.issuedAt + 3_600_000,
       });
       assert.throws(() => openTransfer(androidEnvelope, androidPassphrase, androidBinding.replace(packageName, packageName + ".other")));
       assert.equal(await page.getByLabel("New Android transfer passphrase").inputValue(), "");
 
-      const itemList = /\/v1\/vault\/[^/]+\/items$/u;
-      let listReads = 0;
+      const { page: editor } = await openMobile("editor");
+      await editor.getByRole("link", { name: "Sign in", exact: true }).tap();
+      await unlock(editor, passphrase);
       const fetchVault = trustedLoopbackFetch(tls.cert, [origin]);
-      const changeRevision = async route => {
-        if (++listReads !== 2) return route.continue();
-        const request = route.request();
-        const cookie = await request.headerValue("cookie");
-        const response = await fetchVault(request.url(), { headers: { cookie } });
-        assert.equal(response.status, 200);
-        const rows = await response.json();
-        await route.fulfill({ status: 200, json: rows.map(row => ({ ...row, version: row.version + 1 })) });
-      };
-      const unexpectedDownloads = [];
-      const rememberDownload = download => unexpectedDownloads.push(download.suggestedFilename());
-      await page.route(itemList, changeRevision);
-      page.on("download", rememberDownload);
-      try {
-        await page.getByLabel("New Android transfer passphrase").fill(androidPassphrase);
-        await downloadAndroid.tap();
-        await page.getByText("This login changed. Refresh the vault and select the active login again.", { exact: true }).waitFor();
-        assert.equal(listReads, 2);
-        assert.deepEqual(unexpectedDownloads, []);
-      } finally {
-        page.off("download", rememberDownload);
-        await page.unroute(itemList, changeRevision);
+      async function reopenLogin() {
+        await page.locator("#lock").tap();
+        await unlock(page, passphrase);
+        await saved.tap();
+        await outage?.verifyLookup(page);
       }
+
+      await verifyConcurrentEdit(page, editor, fetchVault, "iphone", 1, title);
+      await reopenLogin();
+      await setAndroidTarget();
+      const password = await verifyConcurrentEdit(page, editor, fetchVault, "android", 2, title);
+      await reopenLogin();
+      testCase.diagnostic("iPhone and Android exports refused stale logins after a second profile changed the password");
+
+      await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
+      await page.locator("#iphone-autofill-passphrase").fill(transferPassphrase);
+      const retry = page.waitForEvent("download");
+      await page.getByRole("button", { name: "Download encrypted login" }).tap();
+      const latest = JSON.parse(await readFile(await (await retry).path(), "utf8"));
+      assert.ok(openTransfer(latest, transferPassphrase, envelope.format).password === password);
+      testCase.diagnostic("Reselecting the current login exported the updated password");
+
+      let checks = 0;
+      const lockBeforeDownload = async route => {
+        if (++checks === 2) await page.locator("#lock").tap();
+        await route.continue();
+      };
+      await expectBlockedExport(page, "iphone", "**/v1/session", lockBeforeDownload, "Vault locked.");
+      assert.equal(checks, 2);
+      await page.locator("#passphrase").waitFor();
+      await unlock(page, passphrase);
+      await saved.tap();
+      await outage?.verifyLookup(page);
+      await page.getByText("iPhone Password AutoFill", { exact: true }).tap();
+      testCase.diagnostic("Locking during the final iPhone export check prevented the download");
+
+      await verifySessionChange(page, fetchVault, "iphone", () => { options.iphoneAutoFill = false; },
+        "This account cannot create iPhone AutoFill copies.");
+      assert.equal(await page.locator("#iphone-autofill").isVisible(), false);
+      await setAndroidTarget();
+      await verifySessionChange(page, fetchVault, "android", () => { options.androidAutoFill = false; },
+        "This account cannot create Android Autofill copies.");
+      assert.equal(await page.locator("#android-autofill").isVisible(), false);
+      options.iphoneAutoFill = true;
+      options.androidAutoFill = true;
+      await editor.getByText("iPhone Password AutoFill", { exact: true }).tap();
+      await verifySessionChange(editor, fetchVault, "iphone", async () => {
+        const signIn = await editor.context().newPage();
+        try {
+          await signIn.goto(origin + "/auth/login");
+          await signIn.locator("#passphrase").waitFor();
+        } finally {
+          await signIn.close();
+        }
+      }, "Your session ended. Sign in again to unlock your vault.");
+      await editor.locator("#sign-in-link").waitFor();
+      assert.equal(await editor.locator("#unlocked").isVisible(), false);
+      testCase.diagnostic("Withdrawal of either export permission and a changed session all blocked the download");
 
       await page.getByRole("button", { name: "Show password", exact: true }).tap();
       assert.equal(await page.locator("#protected-fields").getByText(password, { exact: true }).isVisible(), true);

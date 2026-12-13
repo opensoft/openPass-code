@@ -5,7 +5,17 @@ import { lookupVersion } from "../../src/human-vault/wallet-lookup.ts";
 export function unreachableWallet(origin) {
   const calls = [];
   let observed = 0;
+  function assertLookup() {
+    assert.ok(calls.length > observed, "Expected a fresh lookup for the selected item");
+    for (const call of calls.slice(observed)) {
+      assert.deepEqual(call, {
+        operation: "lookup", origin, fields: new Set(["correlationId", "operation", "origin", "version"]),
+      });
+    }
+    observed = calls.length;
+  }
   return {
+    assertLookup,
     adapter: {
       capabilities: [lookupVersion],
       enrolled: () => true,
@@ -18,15 +28,13 @@ export function unreachableWallet(origin) {
         throw new Error("Unexpected wallet handoff");
       },
     },
+    assertNoFurtherRequests() {
+      assert.ok(observed > 0, "First verify the unavailable lookup");
+      assert.equal(calls.length, observed, "Standalone operations must not depend on a new wallet request");
+    },
     async verifyLookup(page) {
       await page.locator("#wallet-passkey-indicator").getByText("OpenWallet unavailable", { exact: true }).waitFor();
-      assert.ok(calls.length > observed, "Expected a fresh lookup for the selected item");
-      for (const call of calls.slice(observed)) {
-        assert.deepEqual(call, {
-          operation: "lookup", origin, fields: new Set(["correlationId", "operation", "origin", "version"]),
-        });
-      }
-      observed = calls.length;
+      assertLookup();
     },
   };
 }
