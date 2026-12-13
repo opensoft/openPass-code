@@ -77,6 +77,16 @@ function html(response: ServerResponse, status: number, title: string, body: str
     + title + '</h1>' + body + '</main></body></html>');
 }
 
+function showSignInFailure(response: ServerResponse, status: 401 | 503, selectProvider: boolean) {
+  const retry = selectProvider ? "Choose a sign-in provider" : "Try signing in again";
+  let message = "Start a new sign-in with an approved account.";
+  if (selectProvider) message = "Try again or use another provider approved for your account.";
+  else if (status === 503) message = "The sign-in service is temporarily unavailable. Try again in a moment.";
+  html(response, status, "Could not sign in",
+    '<p>' + message + '</p><p><a href="/auth/login">' + retry + '</a></p>'
+    + '<p><a href="/help/#sign-in">Get help with sign-in</a></p>');
+}
+
 function labelText(label: string) {
   return label.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -158,10 +168,12 @@ export function createVaultSignIn(options: {
     try {
       await finish.finish(request, response, new URLSearchParams(target.slice(path.length + 1)));
     } catch (error) {
-      if (!selectProvider || !(error instanceof Problem) || (error.status !== 401 && error.status !== 503)) throw error;
-      html(response, error.status, "Could not sign in",
-        '<p>Try again or use another provider approved for your account.</p><p><a href="/auth/login">Choose a sign-in provider</a></p>'
-        + '<p><a href="/help/#sign-in">Get help with sign-in</a></p>');
+      if (!(error instanceof Problem) || (error.status !== 401 && error.status !== 503)) throw error;
+      const navigation = request.headers["sec-fetch-mode"] === "navigate" &&
+        request.headers["sec-fetch-dest"] === "document";
+      if (!selectProvider && !navigation) throw error;
+
+      showSignInFailure(response, error.status, selectProvider);
     }
     return true;
   }
