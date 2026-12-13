@@ -55,3 +55,32 @@ Use the [emergency kit](standalone-vault.md#set-up-and-use-an-emergency-kit) for
 3. Create a fresh encrypted backup from the held database and record its digest. Restore that archive to a separate verification path and release that copy only for an isolated service. With the reconciled owner account, check a retained login version, attachment, and collection using the replacement passphrase. Verify the old passphrase is rejected and the old emergency kit and offline devices are retired. Use the [incident-restore acceptance test](../tests/acceptance/standalone-vault-backup.test.ts) for the synthetic check that the previous data key also fails to decrypt the re-encrypted records.
 4. On the approved replacement service, activate a new emergency kit with the owner. Save the kit outside openPass and verify the activation. Rotate affected passwords, API credentials, and recovery codes at each relying service. Save replacements in the new vault and verify each relying service rejects the retired credential before reopening access.
 5. Record the source and replacement backup digests, the targeted vault, the verified recovery and relying-service results, the old-copy retention decision, and the cutover approval in the protected incident record. Treat prior backups, cached ciphertext, and copied plaintext as exposed material within the incident scope.
+
+## Rehearse owner verification after a data-key change
+
+From the code repository root, install the locked dependencies and the
+Playwright Chromium build used by the test workflow. Run
+`node --test tests/browser/incident-restore.mjs`. To use installed Edge or
+Playwright Firefox, set `OPENPASS_TEST_WALLET_BROWSER` to `msedge` or
+`firefox` for that command.
+
+The [browser test](../tests/browser/incident-restore.mjs) uses temporary
+databases, a loopback provider and synthetic accounts. It runs once without
+openWallet and once with an enrolled adapter offline. It checks three
+separate browser profiles.
+
+1. The owner saves a collection, two versions of a login with distinct
+   attachments and an emergency kit. The test rotates the data key during
+   restore, backs up the held database and restores the new backup to a
+   separate verification path.
+2. The owner clears the personal travel hold on the verification copy.
+   The previous passphrase fails and the old kit is gone. With the
+   replacement passphrase the owner opens the saved collection, checks
+   the current login and file, then restores the first version as a new
+   revision and checks that file too. The owner activates a fresh kit.
+3. After service restart, the owner recovers using the new kit and verifies
+   the restored login, attachment and version number again.
+
+The fixture calls the backup library directly. The attended terminal procedure,
+external account rotation and approval to reopen a deployed service remain
+operator responsibilities.

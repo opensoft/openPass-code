@@ -44,6 +44,15 @@ With the option set, openPass requests the configured `acr_values` and a `max_ag
 
 The online and offline vault views lock after five minutes without keyboard, pointer, or input activity. This clears the working key and visible sensitive fields. Unlock with the vault passphrase again. The online session still has its original absolute expiry. **Sign out** closes the current online session, clears open vault tabs in the same browser profile, and suspends its offline unlock while keeping encrypted drafts. Other profiles have independent sessions. A disconnected browser can only learn about a remote session change on reconnect.
 
+When you choose **Sign out** in a personal or shared vault, both views lock
+immediately. Wait for **Signed out of openPass** before leaving the browser.
+That message confirms the service response and the offline storage check.
+If either check fails, the vault stays locked and the page explains which
+step failed. If the initiating tab closes before it can report the result,
+the other tab offers sign-in again after 20 seconds and says that sign-out
+could not be confirmed. On a shared computer, reconnect, sign in again
+and repeat sign-out until you see confirmation.
+
 ## What vault storage can see
 
 The browser creates a random AES-256 vault key. It wraps the key using AES-GCM with a key derived from the vault passphrase and a unique salt. The browser imports the working key as non-extractable. The item title, type, fields, tags, favorites, collection contents, attachment filenames, and attachment bytes are encrypted before upload. Authentication binds each ciphertext to its vault, record, revision, and field group as applicable. The configured identity provider handles sign-in, while the vault passphrase unlocks the encrypted records.
@@ -556,3 +565,21 @@ The disposable provider registers a passkey and exercises the browser handoff.
 A test relying party verifies the assertion inside the fixture. openPass sees
 only the opaque reference and outcome, and the provider refuses use after
 retirement even if the prior lookup is still shown in the browser.
+
+
+## Verify sign-out and standalone browser recovery
+
+Run `node --test tests/browser/vault-sign-out.mjs` with
+`OPENPASS_TEST_WALLET_BROWSER` set to `chromium`, `msedge`, `firefox` or
+`webkit`. Each run uses a disposable account and two tabs. It checks a
+delayed response, a service error and a tab closing before the result is
+known, from each vault.
+
+For a local rehearsal, install the Playwright WebKit browser and set
+`OPENPASS_TEST_SAFARI=webkit` before running
+`node --test tests/browser/standalone-safari.mjs`. The test covers recovery
+in a new profile, offline conflicts and removing a trusted browser. It runs
+with no wallet and again with an enrolled but unreachable wallet.
+The manually dispatched Test workflow also exercises installed Safari and
+checks three VoiceOver announcements on disposable hosted Macs. Record
+those results separately from the Playwright rehearsal.

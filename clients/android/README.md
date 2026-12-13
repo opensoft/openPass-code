@@ -43,3 +43,22 @@ The synthetic target in `Tests/fixture` reports only whether both form values
 match its fixture. Its case outcomes can be used without logging credential
 values. The Java tests in `Tests` assess interoperability with the browser
 export and verify rejection of invalid transfers.
+
+## Test the browser download with the Java importer
+
+The Linux code job compiles the app's unchanged PasswordTransfer class and
+the test harness with JDK 17. The checksum-pinned Android JSON library is
+only on the test classpath. It is never packaged into the app. The job
+runs the fixed revision 2 fixture, then sets
+`OPENPASS_TEST_ANDROID_CLASSPATH` to the compiled classes and the JSON jar
+for `node --test tests/browser/mobile-vault.mjs`. Follow the mobile step
+in [the workflow](../../.github/workflows/test.yml) to reproduce it.
+
+The Java test reads the encrypted Chromium downloads at revisions 1 and 3
+and compares them with the expected synthetic values supplied through
+standard input. Between downloads a second profile changes the login.
+The test requires the stale export to fail and the next download to use
+the current password. It repeats with no wallet and with an unreachable
+wallet. The browser-only command still works without the classpath.
+A physical device is needed to qualify the Android file chooser, Autofill
+service and system picker on that device.

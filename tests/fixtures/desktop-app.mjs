@@ -46,6 +46,32 @@ export async function exerciseDesktopVault(t, { platform, origin, argsPath, star
   }
 }
 
+export async function activateEmergencyKit(page, passphrase) {
+  await page.locator("#kit-settings > summary").click();
+  await page.locator("#kit-form").getByLabel("Current vault passphrase", { exact: true }).fill(passphrase);
+  await page.getByRole("button", { name: "Generate emergency kit" }).click();
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download emergency kit" }).click();
+  const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(
+    await readFile(await (await downloading).path(), "utf8"),
+  )?.[1];
+  assert.ok(code);
+  await page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }).check();
+  await page.getByRole("button", { name: "Activate saved kit" }).click();
+  await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
+  return code;
+}
+
+export async function recoverWithKit(page, code, newPassphrase) {
+  await page.locator("#passphrase-help > summary").click();
+  const recovery = page.locator("#recovery-form");
+  await recovery.getByLabel("Emergency kit code", { exact: true }).fill(code);
+  await recovery.getByLabel("New vault passphrase", { exact: true }).fill(newPassphrase);
+  await recovery.getByLabel("Repeat new vault passphrase", { exact: true }).fill(newPassphrase);
+  await page.getByRole("button", { name: "Recover vault", exact: true }).click();
+  await page.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+}
+
 export async function exerciseClientRecovery(t, { client, launch, outage }) {
   const page = await launch("owner");
   const signIn = window => window.getByRole("link", { name: "Sign in", exact: true }).click();
@@ -82,28 +108,10 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   await login(page).waitFor();
   t.diagnostic("The " + client + " signed in, saved and found the login, locked, and unlocked independently");
 
-  await page.locator("#kit-settings > summary").click();
-  await page.locator("#kit-form").getByLabel("Current vault passphrase", { exact: true }).fill(passphrase);
-  await page.getByRole("button", { name: "Generate emergency kit" }).click();
-  const downloading = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download emergency kit" }).click();
-  const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(
-    await readFile(await (await downloading).path(), "utf8"),
-  )?.[1];
-  assert.ok(code);
-  await page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }).check();
-  await page.getByRole("button", { name: "Activate saved kit" }).click();
-  await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
-
+  const code = await activateEmergencyKit(page, passphrase);
   const replacement = await launch("replacement");
   await signIn(replacement);
-  await replacement.locator("#passphrase-help > summary").click();
-  const recovery = replacement.locator("#recovery-form");
-  await recovery.getByLabel("Emergency kit code", { exact: true }).fill(code);
-  await recovery.getByLabel("New vault passphrase", { exact: true }).fill(newPassphrase);
-  await recovery.getByLabel("Repeat new vault passphrase", { exact: true }).fill(newPassphrase);
-  await replacement.getByRole("button", { name: "Recover vault", exact: true }).click();
-  await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+  await recoverWithKit(replacement, code, newPassphrase);
   await unlock(replacement, passphrase);
   await replacement.getByText("Could not unlock the vault. Check your vault passphrase and try again.", { exact: true }).waitFor();
   await unlock(replacement, newPassphrase);

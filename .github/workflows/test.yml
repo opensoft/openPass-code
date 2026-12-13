@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      include_apple:
+        description: Also test macOS, Safari, VoiceOver and iPhone (including mobile exports)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -161,8 +166,33 @@ jobs:
       - name: Test standalone vault accessibility in Chromium
         run: npm run test:a11y
 
-      - name: Test the mobile Home Screen vault in Chromium
-        run: node --test tests/browser/mobile-vault.mjs
+      - name: Verify incident recovery and sign-out in Chromium
+        run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Test the mobile Home Screen vault in Chromium and verify Android imports
+        env:
+          OPENPASS_TEST_APPLE_EXPORTS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
+        run: |
+          jar="$RUNNER_TEMP/android-json.jar"
+          classes="$RUNNER_TEMP/android-transfer-classes"
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
+            'https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar' \
+            --output "$jar"
+          printf '%s  %s\n' 'dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79' "$jar" | sha256sum --check
+          mkdir "$classes"
+          javac -encoding UTF-8 --release 17 -cp "$jar" -d "$classes" \
+            clients/android/src/main/java/one/opensoft/openpass/autofill/PasswordTransfer.java \
+            clients/android/Tests/TransferTests.java
+          export OPENPASS_TEST_ANDROID_CLASSPATH="$classes:$jar"
+          node clients/android/Tests/export-fixture.mjs 1701000000000 > "$RUNNER_TEMP/android-login.json"
+          java -cp "$OPENPASS_TEST_ANDROID_CLASSPATH" one.opensoft.openpass.autofill.TransferTests \
+            "$RUNNER_TEMP/android-login.json" 1701000000000
+          node --test tests/browser/mobile-vault.mjs
 
       - name: Run configured synthetic pilot
         run: node tests/qualification/run-pilot.ts
@@ -193,6 +223,11 @@ jobs:
         env:
           OPENPASS_TEST_WALLET_BROWSER: msedge
         run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login|migrates standalone records|gets onboarding" tests/browser/standalone-accessibility.mjs
+
+      - name: Verify incident recovery and sign-out in Microsoft Edge
+        env:
+          OPENPASS_TEST_WALLET_BROWSER: msedge
+        run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
 
       - name: Test offline access and shared vault controls in Microsoft Edge
         env:
@@ -275,12 +310,76 @@ jobs:
           OPENPASS_TEST_WALLET_BROWSER: firefox
         run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login|migrates standalone records|gets onboarding" tests/browser/standalone-accessibility.mjs
 
+      - name: Verify incident recovery and sign-out in Firefox
+        env:
+          OPENPASS_TEST_WALLET_BROWSER: firefox
+        run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
+
       - name: Test offline access and shared vault controls in Firefox
         env:
           OPENPASS_TEST_OFFLINE_BROWSER: firefox
         run: node --test --test-name-pattern "online-only policy suspends|syncs offline items|enforces the offline window|clears personal and shared views|applies organization policy changes" tests/browser/standalone-accessibility.mjs
 
+  safari-standalone:
+    name: openPass Safari and VoiceOver (${{ matrix.image }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-15, macos-26]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Prepare the disposable Safari runner and WebKit companion
+        id: prepare
+        env:
+          OPENPASS_TEST_RUNNER: ${{ runner.environment }}
+        run: |
+          test "$OPENPASS_TEST_RUNNER" = github-hosted
+          npm ci --ignore-scripts
+          node node_modules/playwright/cli.js install webkit
+          sudo -n /usr/bin/safaridriver --enable
+          sudo -n /sbin/ifconfig lo0 alias 127.0.0.2 up
+
+      - name: Verify personal and shared sign-out in WebKit
+        env:
+          OPENPASS_TEST_WALLET_BROWSER: webkit
+        run: node --test tests/browser/vault-sign-out.mjs
+
+      - name: Verify WebKit mobile vault downloads with the iPhone Swift importer
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          OPENPASS_TEST_MOBILE_BROWSER: webkit
+          OPENPASS_TEST_IOS_IMPORT: "1"
+        run: |
+          xcrun swiftc clients/ios/Shared/Transfer.swift clients/ios/Tests/TransferTests.swift -o "$RUNNER_TEMP/ios-transfer-tests"
+          node --test tests/browser/mobile-vault.mjs
+
+      - name: Test installed Safari with no wallet and with an unreachable wallet
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          OPENPASS_TEST_RUNNER: ${{ runner.environment }}
+          OPENPASS_TEST_SAFARI: safari
+        run: node --test tests/browser/standalone-safari.mjs
+
+      - name: Verify sign-in, empty results and lock announcements in installed Safari
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          OPENPASS_TEST_RUNNER: ${{ runner.environment }}
+          OPENPASS_TEST_SAFARI: voiceover
+        run: node --test tests/browser/standalone-safari.mjs
+
   macos-desktop:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
     name: openPass macOS desktop
     runs-on: macos-15
     timeout-minutes: 10
@@ -330,4 +429,5 @@ jobs:
     uses: ./.github/workflows/android-autofill.yml
 
   iphone-password-provider:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_apple }}
     uses: ./.github/workflows/ios-autofill.yml

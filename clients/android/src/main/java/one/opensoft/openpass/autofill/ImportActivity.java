@@ -31,18 +31,18 @@ public final class ImportActivity extends Activity {
     public void onCreate(Bundle state) {
         super.onCreate(state);
         store = new TransferStore(this);
-        var screen = new AutofillScreen(this, "openPass Autofill");
+        var screen = new AutofillScreen(this, getString(R.string.app_name));
         saved = screen.text("");
-        screen.text("Choose an encrypted login from your standalone vault. Import it for the app named in the transfer.");
-        packageName = screen.field("Android app package", 255, false);
-        screen.button("Show signing fingerprint", this::showFingerprint);
-        choose = screen.button("Choose encrypted login", this::chooseFile);
-        passphrase = screen.field("Transfer passphrase", 256, true);
-        importCopy = screen.button("Import login", this::importLogin);
-        remove = screen.button("Remove imported login", () -> {
+        screen.text(getString(R.string.import_help));
+        packageName = screen.field(getString(R.string.package_label), 255, false);
+        screen.button(getString(R.string.show_fingerprint), this::showFingerprint);
+        choose = screen.button(getString(R.string.choose_login), this::chooseFile);
+        passphrase = screen.field(getString(R.string.transfer_passphrase), 256, true);
+        importCopy = screen.button(getString(R.string.import_login), this::importLogin);
+        remove = screen.button(getString(R.string.remove_login), () -> {
             if (importing) return;
             PasswordAutofillService.invalidate();
-            status.setText(store.remove() ? "Imported login removed." : "Could not remove the imported login.");
+            status.setText(store.remove() ? R.string.removed : R.string.remove_failed);
             showSaved();
         });
         status = screen.status();
@@ -52,18 +52,19 @@ public final class ImportActivity extends Activity {
 
     private void showFingerprint() {
         TargetApp target = selectedApp();
-        if (target != null) status.setText("SHA-256 signing certificate\n" + target.signerSha256());
+        if (target != null) status.setText(getString(R.string.signing_certificate, target.signerSha256()));
     }
 
     private TargetApp selectedApp() {
         TargetApp target = TargetApp.installed(getPackageManager(), packageName.getText().toString().trim());
-        if (target == null) status.setText("Enter the package name of a supported installed app.");
+        if (target == null) status.setText(R.string.unsupported_app);
         return target;
     }
 
     private void showSaved() {
         var copy = store.available();
-        saved.setText(copy == null ? "No active imported login." : "Imported login for " + copy.target().packageName());
+        saved.setText(copy == null ? getString(R.string.no_login)
+                : getString(R.string.saved_for, copy.target().packageName()));
     }
 
     private void updateButtons() {
@@ -84,7 +85,7 @@ public final class ImportActivity extends Activity {
         if (request != CHOOSE_TRANSFER || result != RESULT_OK || data == null || data.getData() == null ||
                 !"content".equals(data.getData().getScheme())) return;
         transfer = data.getData();
-        status.setText("File selected. Enter its transfer passphrase.");
+        status.setText(R.string.file_selected);
         updateButtons();
     }
 
@@ -96,7 +97,7 @@ public final class ImportActivity extends Activity {
         Uri selectedFile = transfer;
         importing = true;
         updateButtons();
-        status.setText("Checking encrypted login.");
+        status.setText(R.string.checking_login);
 
         new Thread(() -> {
             TransferStore.Copy copy = null;
@@ -120,17 +121,17 @@ public final class ImportActivity extends Activity {
         importing = false;
         if (copy == null || System.currentTimeMillis() >= copy.expiresAt() ||
                 !copy.target().equals(TargetApp.installed(getPackageManager(), copy.target().packageName()))) {
-            status.setText("Could not import. Check the app, transfer passphrase, and expiry.");
+            status.setText(R.string.import_failed);
         } else {
             try {
                 store.save(copy);
                 PasswordAutofillService.invalidate();
                 if (!copy.matches(store.available())) throw new IOException("Transfer storage readback failed");
                 transfer = null;
-                status.setText("Encrypted login imported.");
+                status.setText(R.string.imported);
                 showSaved();
             } catch (IOException failure) {
-                status.setText("Could not store the encrypted login.");
+                status.setText(R.string.store_failed);
             }
         }
         updateButtons();

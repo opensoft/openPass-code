@@ -1,6 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
-import { suspendOfflineUnlock } from "./offline-cache.mjs";
+import { installSignOut } from "./vault-sign-out.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -41,7 +41,7 @@ class RequestError extends Error {
 async function api(path, method = "GET", payload) {
   const headers = payload === undefined ? {} : { "Content-Type": "application/json" };
   if (method !== "GET") headers["X-CSRF-Token"] = session?.csrf;
-  const response = await fetch(path, { method, headers, cache: "no-store", redirect: "error",
+  const response = await fetch(path, { method, headers, keepalive: path === "/v1/sign-out", cache: "no-store", redirect: "error",
     signal: AbortSignal.timeout(5000), body: payload === undefined ? undefined : JSON.stringify(payload) });
   if (!response.ok) throw new RequestError(response.status);
   return response.json();
@@ -465,23 +465,12 @@ byId("member-form").onsubmit = run(async active => {
 }, "Could not update this member.");
 
 byId("lock").onclick = () => lockWithMessage("Shared vault locked.");
-byId("sign-out").onclick = async () => {
-  const request = api("/v1/sign-out", "POST");
-  signedOut("");
-  byId("sign-in-link").focus();
-  accessChanges.postMessage("sign-out");
-  const [remote, local] = await Promise.allSettled([request, suspendOfflineUnlock()]);
-  if (local.status === "rejected") {
-    status("The vault is locked. Offline browser storage could not be checked.");
-  } else {
-    if (local.value) accessChanges.postMessage("lock");
-    status(remote.status === "fulfilled" ? "Signed out of openPass."
-      : "The vault is locked. The server did not confirm sign-out.");
-  }
-};
-accessChanges.onmessage = event => {
-  if (event.data === "sign-out") signedOut("Signed out of openPass.");
-};
+const openSession = installSignOut({
+  channel: accessChanges,
+  request: () => api("/v1/sign-out", "POST"),
+  clear: () => signedOut(""),
+  signedIn: () => Boolean(session),
+});
 window.addEventListener("offline", () => {
   if (view || (busy && session)) lockWithMessage(disconnected);
 });
@@ -495,15 +484,17 @@ for (const type of ["click", "keydown", "input", "submit"]) {
   byId("unlocked").addEventListener(type, guardInteraction, { capture: true });
 }
 window.addEventListener("pagehide", lock);
-try {
-  session = await api("/v1/session");
+await openSession(async active => {
+  const initial = await api("/v1/session");
+  if (!active()) return;
+  session = initial;
   byId("personal").hidden = Boolean(session.sharedGuest);
   byId("creation").hidden = Boolean(session.sharedGuest);
   byId("sign-out").hidden = false;
   lock();
   if (autoLock.setAccessDeadline(session.expires)) await refreshVaults(() => Boolean(session));
-} catch (error) {
+}, error => {
   if (error instanceof RequestError && error.code === 401) signedOut("");
   else if (session) handleFailure(error, "Could not load shared vaults.");
   else signedOut("Could not check the current session.");
-}
+});
