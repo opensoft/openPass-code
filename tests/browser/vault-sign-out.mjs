@@ -66,10 +66,16 @@ for (const initiator of ["personal", "shared"]) {
       if (outcome.endsWith("failure")) {
         // Exercise an unavailable offline store on this disposable page only.
         await page.evaluate(() => {
-          const request = navigator.locks.request.bind(navigator.locks);
-          navigator.locks.request = (name, ...args) => name === "openpass-offline-v1"
-            ? Promise.reject(new Error("Offline storage unavailable"))
-            : request(name, ...args);
+          // Keep a strong reference to the patched WebKit wrapper until the page closes.
+          const locks = navigator.locks;
+          const request = locks.request.bind(locks);
+          const fault = { locks, triggered: false };
+          window.offlineFault = fault;
+          locks.request = (name, ...args) => {
+            if (name !== "openpass-offline-v1") return request(name, ...args);
+            fault.triggered = true;
+            return Promise.reject(new Error("Offline storage unavailable"));
+          };
         });
       }
       const release = Promise.withResolvers();
@@ -106,6 +112,10 @@ for (const initiator of ["personal", "shared"]) {
         assert.equal(await peer.locator("#status").textContent(), "The vault is locked. Sign-out could not be confirmed.");
         assert.equal(await peer.locator("#unlocked").isVisible(), false);
         return;
+      }
+      if (outcome.endsWith("failure")) {
+        assert.equal(await page.evaluate(() => window.offlineFault.triggered), true,
+          "The simulated offline storage failure must reach the sign-out handler");
       }
       const message = {
         confirmed: "Signed out of openPass.",

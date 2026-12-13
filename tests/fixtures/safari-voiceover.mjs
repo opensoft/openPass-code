@@ -8,6 +8,21 @@ import { waitFor, requireHostedMac } from "./safari-driver.mjs";
 
 const runSystem = promisify(execFile);
 
+async function canReadVoiceOver() {
+  const command = 'tell application "VoiceOver" to return length of (content of last phrase as text)';
+  try {
+    const { stdout } = await runSystem("/usr/bin/osascript", ["-e", command], { timeout: 7000, maxBuffer: 8192 });
+    return /^\d+$/.test(stdout.trim());
+  } catch (error) {
+    const code = String(error.stderr ?? "").match(/\((-\d+)\)\s*$/)?.[1];
+    if (code === "-1743" || code === "-1708") {
+      throw new Error("VoiceOver AppleScript permission is unavailable on this hosted runner (" + code + ").");
+    }
+    if (error.killed) return false;
+    throw new Error("VoiceOver could not return a phrase through AppleScript.");
+  }
+}
+
 export async function voiceOver(t) {
   requireHostedMac();
   let startedVoiceOver = false;
@@ -36,23 +51,8 @@ export async function voiceOver(t) {
         throw new Error("VoiceOver could not be activated through AppleScript.");
       }
       return canReadVoiceOver();
-    }, 20_000);
+    }, 60_000);
     console.log("PASS VoiceOver is running and can report its last phrase");
-  }
-
-  async function canReadVoiceOver() {
-    const command = 'tell application "VoiceOver" to return length of (content of last phrase as text)';
-    try {
-      const { stdout } = await runSystem("/usr/bin/osascript", ["-e", command], { timeout: 7000, maxBuffer: 8192 });
-      return /^\d+$/.test(stdout.trim());
-    } catch (error) {
-      const code = String(error.stderr ?? "").match(/\((-\d+)\)\s*$/)?.[1];
-      if (code === "-1743" || code === "-1708") {
-        throw new Error("VoiceOver AppleScript permission is unavailable on this hosted runner (" + code + ").");
-      }
-      if (error.killed) return false;
-      throw new Error("VoiceOver could not return a phrase through AppleScript.");
-    }
   }
 
   const watchVoiceOver = [

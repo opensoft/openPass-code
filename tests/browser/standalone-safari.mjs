@@ -219,7 +219,7 @@ async function editOffline(ui, fixture, passphrase, record, draft, first) {
 
 async function verifyStoredDraft(ui, draft, suspended = false) {
   const sealed = await ui.evaluate(async ({ title, password, suspended }) => {
-    const { readOffline } = await import("/assets/offline-cache.mjs");
+    const { readOffline } = await import(new URL("/assets/offline-cache.mjs", location.origin).href);
     const cached = await readOffline();
     const serialized = JSON.stringify(cached);
     return cached?.drafts.length === 1 && !serialized.includes(title) && !serialized.includes(password) &&

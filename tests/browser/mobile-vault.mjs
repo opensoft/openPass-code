@@ -67,7 +67,7 @@ async function downloadCopy(page, platform, password, binding) {
   for (const value of [password, passphrase, username, ...binding]) assert.equal(contents.includes(value), false);
   assert.equal(await input.inputValue(), "");
   const envelope = JSON.parse(contents);
-  assert.deepEqual(Object.keys(envelope).sort(), ["data", "format", "iv", "salt"]);
+  assert.deepEqual(new Set(Object.keys(envelope)), new Set(["data", "format", "iv", "salt"]));
   return { passphrase, file, envelope };
 }
 
