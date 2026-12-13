@@ -192,7 +192,7 @@ jobs:
       - name: Verify wallet handoff and standalone fallback in Microsoft Edge
         env:
           OPENPASS_TEST_WALLET_BROWSER: msedge
-        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login|migrates standalone records" tests/browser/standalone-accessibility.mjs
+        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login|migrates standalone records|gets onboarding" tests/browser/standalone-accessibility.mjs
 
       - name: Test offline access and shared vault controls in Microsoft Edge
         env:
@@ -273,7 +273,7 @@ jobs:
       - name: Verify wallet handoff and standalone fallback in Firefox
         env:
           OPENPASS_TEST_WALLET_BROWSER: firefox
-        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login|migrates standalone records" tests/browser/standalone-accessibility.mjs
+        run: node --test --test-name-pattern "preserves legacy wallet handoff|wallet-confirmed availability|recovers a standalone web login|migrates standalone records|gets onboarding" tests/browser/standalone-accessibility.mjs
 
       - name: Test offline access and shared vault controls in Firefox
         env:

@@ -3154,7 +3154,52 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
   }
 });
 
-test("standalone " + chromiumClient + " gets onboarding and routes support without submitting vault data", { timeout: 60_000 }, async () => {
+async function checkSignInHelp(page, issuer, origin) {
+  const link = name => page.getByRole("link", { name, exact: true });
+  const apiFailure = await page.request.get(origin + "/auth/callback");
+  assert.equal(apiFailure.status(), 401);
+  assert.match(apiFailure.headers()["content-type"], /^application\/json/);
+  assert.equal((await apiFailure.json()).code, "unauthenticated");
+
+  async function expectFailure(status) {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === "/auth/callback"),
+      activate(page, link("Sign in")),
+    ]);
+    assert.equal(response.status(), status);
+    assert.match(response.headers()["content-type"], /^text\/html/);
+    assert.equal(response.headers()["cache-control"], "no-store");
+    assert.equal(response.headers()["referrer-policy"], "no-referrer");
+    await page.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    const html = await response.text();
+    for (const artifact of issuer.artifacts) assert.ok(!html.includes(artifact), "No provider details in the page");
+    assert.equal(await link("Try signing in again").getAttribute("href"), "/auth/login");
+    assert.equal(await link("Choose a sign-in provider").count(), 0);
+    assert.equal((await page.request.get(origin + "/v1/vault")).status(), 401);
+    await assertReflow(page);
+  }
+
+  issuer.setAuthorizationError(true);
+  await expectFailure(401);
+  assert.equal(issuer.tokenAttempts.length, 0);
+  await scan(page, "single provider sign-in help");
+  await activate(page, link("Get help with sign-in"));
+  await page.waitForURL(origin + "/help/#sign-in");
+  await page.getByRole("heading", { name: "Trouble signing in" }).waitFor();
+  assert.equal(await page.evaluate(() => document.referrer), "");
+  await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+  await activate(page, link("Open the vault"));
+
+  issuer.setAuthorizationError(false);
+  issuer.setMode("failure");
+  await expectFailure(503);
+  await page.getByText(/sign-in service is temporarily unavailable/).waitFor();
+  issuer.setMode("valid");
+  await activate(page, link("Try signing in again"));
+  await page.getByRole("heading", { name: "Create your personal vault" }).waitFor();
+}
+
+testVaultRecovery(walletClient + " gets onboarding and routes support", { timeout: 60_000 }, async (t, outage) => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -3170,12 +3215,13 @@ test("standalone " + chromiumClient + " gets onboarding and routes support witho
     issuer.setClaims({ sub: "onboarding-fixture" });
     vault = createVaultServer({
       origin: vaultOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks,
+      walletLookup: outage.adapter,
       accounts: [{ tenant: "support-fixture", subject: "onboarding-fixture" }],
       oidcFetch: trustedLoopbackFetch(tls.cert, [vaultOrigin, issuer.issuer]),
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchTestBrowser(t, walletBrowser);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
     context.setDefaultTimeout(8000);
     await context.route("**/*", async route => {
@@ -3213,13 +3259,15 @@ test("standalone " + chromiumClient + " gets onboarding and routes support witho
     assert.equal(publicNavigation, true);
 
     await page.goto(vaultOrigin);
-    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await checkSignInHelp(page, issuer, vaultOrigin);
     await unlock(page, true);
     await activate(page, page.getByRole("button", { name: "New item", exact: true }));
     await enterText(page, page.locator("#title"), item);
+    await enterText(page, page.locator("#item-field-website"), outage.website);
     await enterText(page, page.locator("#item-field-password"), password);
     await activate(page, page.getByRole("button", { name: "Save item" }));
     await page.getByRole("heading", { name: item, exact: true }).waitFor();
+    await outage.verifyLookup(page);
     await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
     await activate(page, page.getByRole("link", { name: "Help and support" }));
     await activate(page, page.getByRole("link", { name: "Recovery help", exact: true }));
