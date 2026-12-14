@@ -66,11 +66,14 @@ Playwright Firefox, set `OPENPASS_TEST_WALLET_BROWSER` to `msedge` or
 
 The [browser test](../tests/browser/incident-restore.mjs) uses temporary
 databases, a loopback provider and synthetic accounts. It runs once without
-openWallet and once with an enrolled adapter offline. It checks three
+openWallet and once with an enrolled adapter offline. It checks four
 separate browser profiles.
 
 1. The owner saves a collection, two versions of a login with distinct
-   attachments and an emergency kit. The test rotates the data key during
+   attachments and an emergency kit. A separate loopback HTTPS service
+   issues a password, an API credential and two one-time recovery codes.
+   The owner saves them as a login, a secure note and a recovery-codes
+   item before backup. The test rotates the data key during
    restore, backs up the held database and restores the new backup to a
    separate verification path.
 2. The owner clears the personal travel hold on the verification copy.
@@ -80,7 +83,20 @@ separate browser profiles.
    revision and checks that file too. The owner activates a fresh kit.
 3. After service restart, the owner recovers using the new kit and verifies
    the restored login, attachment and version number again.
+   The service still accepts the original values read from the recovered
+   vault. The first recovery code works once. The operator replaces the
+   credentials at the service and verifies rejection of the old password,
+   API credential and unused recovery code. The owner updates the vault
+   items through the editor, using **Edit protected fields** for the note
+   and recovery codes.
+4. Restart the verification vault and unlock it in a fresh profile. The
+   test checks that the service accepts the replacements read from the
+   saved items, still refuses the retired values and accepts a replacement
+   recovery code only once.
 
-The fixture calls the backup library directly. The attended terminal procedure,
-external account rotation and approval to reopen a deployed service remain
+The [test service](../tests/fixtures/incident-service.mjs) stays on
+loopback and holds only synthetic, in-memory state. It runs independently
+of the vault through both restarts. The browser test calls the backup
+library directly. The attended terminal procedure, rotation at each
+affected external service and approval to reopen a deployed vault remain
 operator responsibilities.
