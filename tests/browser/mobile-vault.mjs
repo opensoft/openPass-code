@@ -169,6 +169,62 @@ async function useInstalledDisplayMode(page) {
     !matchMedia("(pointer: coarse)").matches), true);
 }
 
+async function verifyAndroidHelp(page, origin) {
+  const help = page.getByRole("link", { name: "Get help with sign-in", exact: true });
+  assert.equal(await help.getAttribute("href"), "/help/#sign-in");
+  const [request] = await Promise.all([
+    page.waitForRequest(req => req.isNavigationRequest() && req.frame() === page.mainFrame()),
+    help.tap(),
+  ]);
+  assert.equal(request.method(), "GET");
+  assert.ok(request.url() === origin + "/help/", "Help must use the local path without callback parameters");
+  assert.ok(await request.headerValue("referer") === null, "Help must not receive a callback referrer");
+  await page.waitForURL(origin + "/help/#sign-in");
+  await page.getByRole("heading", { name: "Trouble signing in", exact: true }).waitFor();
+  await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+  await page.getByText(/Use your previously activated emergency kit/).waitFor();
+  const bugs = page.getByRole("link", { name: "open the public GitHub issues", exact: true });
+  assert.equal(await bugs.getAttribute("href"), "https://github.com/opensoft/openPass-code/issues");
+  assert.equal(await bugs.getAttribute("rel"), "noreferrer");
+}
+
+async function retryAndroidSignIn(page, issuer, origin, testCase) {
+  const link = name => page.getByRole("link", { name, exact: true });
+  issuer.setAuthorizationError(true);
+  async function refuse() {
+    const [callback] = await Promise.all([
+      page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.origin === origin && url.pathname === "/auth/callback";
+      }),
+      link("Sign in").tap(),
+    ]);
+    assert.equal(callback.status(), 401);
+    assert.equal(callback.headers()["cache-control"], "no-store");
+    assert.equal(callback.headers()["referrer-policy"], "no-referrer");
+    await page.getByRole("heading", { name: "Could not sign in", exact: true }).waitFor();
+    assert.equal(issuer.tokenAttempts.length, 0);
+    assert.equal(await page.evaluate(async () => (await fetch("/v1/vault")).status), 401);
+  }
+
+  await refuse();
+  await verifyAndroidHelp(page, origin);
+  await link("Open the vault").tap();
+  await refuse();
+
+  issuer.setAuthorizationError(false);
+  issuer.setInteractiveAuthorization(true);
+  try {
+    await link("Try signing in again").tap();
+    await link("Continue as disposable operator").tap();
+    await page.locator("#confirmation").waitFor();
+    assert.deepEqual(issuer.tokenAttempts, [{ validPkce: true }]);
+  } finally {
+    issuer.setInteractiveAuthorization(false);
+  }
+  testCase.diagnostic("Mobile sign-in refusal kept the vault closed. Local help, private support guidance and retry passed.");
+}
+
 async function unlock(page, passphrase) {
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#unlock").tap();
@@ -333,7 +389,8 @@ for (const disconnected of [false, true]) {
       }
       assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length), 0);
 
-      await page.getByRole("link", { name: "Sign in", exact: true }).tap();
+      if (iphone) await page.getByRole("link", { name: "Sign in", exact: true }).tap();
+      else await retryAndroidSignIn(page, issuer, origin, testCase);
       const passphrase = randomBytes(24).toString("base64url");
       await page.locator("#confirmation").fill(passphrase);
       await unlock(page, passphrase);
@@ -558,6 +615,14 @@ for (const disconnected of [false, true]) {
       await fillRecoveryFields();
       await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
       await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+      if (!iphone) {
+        await replacement.locator("#passphrase").fill(passphrase);
+        await replacement.locator("#unlock").tap();
+        await replacement.getByText("Could not unlock the vault. Check your vault passphrase and try again.", { exact: true }).waitFor();
+        assert.equal(await replacement.locator("#locked").isVisible(), true);
+        assert.equal(await replacement.locator("#unlocked").isVisible(), false);
+        testCase.diagnostic("The previous vault passphrase was rejected after Android recovery.");
+      }
       await unlock(replacement, next);
       const recovered = replacement.getByRole("button", { name: title, exact: true });
       await recovered.waitFor();

@@ -66,16 +66,17 @@ Playwright Firefox, set `OPENPASS_TEST_WALLET_BROWSER` to `msedge` or
 
 The [browser test](../tests/browser/incident-restore.mjs) uses temporary
 databases, a loopback provider and synthetic accounts. It runs once without
-openWallet and once with an enrolled adapter offline. It checks four
-separate browser profiles.
+openWallet and once with an enrolled adapter offline. It uses four fresh owner profiles
+and one offline profile that returns after recovery.
 
 1. The owner saves a collection, two versions of a login with distinct
    attachments and an emergency kit. A separate loopback HTTPS service
    issues a password, an API credential and two one-time recovery codes.
    The owner saves them as a login, a secure note and a recovery-codes
-   item before backup. The test rotates the data key during
-   restore, backs up the held database and restores the new backup to a
-   separate verification path.
+   item before backup. The owner enrolls a second browser and checks the
+   saved login while disconnected. The test rotates the data key during
+   restore, verifies retirement of that browser and the kit, backs up the
+   held database and restores the new backup to a separate verification path.
 2. The owner clears the personal travel hold on the verification copy.
    The previous passphrase fails and the old kit is gone. With the
    replacement passphrase the owner opens the saved collection, checks
@@ -93,10 +94,45 @@ separate browser profiles.
    test checks that the service accepts the replacements read from the
    saved items, still refuses the retired values and accepts a replacement
    recovery code only once.
+5. Return to the enrolled browser. After it receives a sign-in refusal
+   from the restored service, disconnect and reload the offline page.
+   It must keep the login hidden and offer no offline unlock. Sign in
+   again and try the old passphrase. No enrollment should occur. Use
+   the current passphrase to enroll explicitly and verify a different
+   enrollment ID. Disconnect again and verify the restored login value.
+
+This checks the browser after it contacts the restored service. Until a
+disconnected browser learns of a change, its previous offline window can
+remain valid. Treat old copies according to the incident retention policy.
 
 The [test service](../tests/fixtures/incident-service.mjs) stays on
 loopback and holds only synthetic, in-memory state. It runs independently
-of the vault through both restarts. The browser test calls the backup
-library directly. The attended terminal procedure, rotation at each
-affected external service and approval to reopen a deployed vault remain
-operator responsibilities.
+of the vault through both restarts. The automated test runs the backup
+command to create both archives, restore the verification copy and release
+it. The test checks the two archive digests and confirms that the original
+receipt cannot release the verification copy. It also checks that the
+incident command rejects non-terminal input before creating a database.
+The automated test then uses the library for the incident step.
+
+### Rehearse the terminal prompts
+
+Use a terminal in the code repository, the same browser setup and a private
+temporary directory on a filesystem that supports hard links. Run the file
+directly so the incident command can ask for hidden input.
+
+```sh
+node tests/browser/incident-restore.mjs --terminal
+```
+
+For each of the two wallet conditions, enter two different disposable
+passphrases of 16 to 256 characters. The test uses the first to create a
+synthetic vault. When the incident command asks for the previous
+passphrase, enter the first one again. Enter the second one at both new
+passphrase prompts. Never use a real vault passphrase for this test.
+
+Expect two passing cases. The test opens only the released verification
+copy. It confirms that the incident database remains held and removes the
+temporary files after each case. The exercise uses one test operator and
+local fixtures. A deployed cutover still requires the owner and recovery
+operator, credential rotation at the affected services and approval to
+reopen access.

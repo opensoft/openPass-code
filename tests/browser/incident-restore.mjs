@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium, firefox } from "playwright";
-import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
+import { privateInput } from "../../src/developer/private-input.ts";
+import { RestoreHoldError } from "../../src/human-vault/restore-hold.ts";
+import { openHumanVault } from "../../src/human-vault/store.ts";
+import { restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 import { activateEmergencyKit, recoverWithKit } from "../fixtures/desktop-app.mjs";
 import { createVaultTestHost, testVaultRecovery } from "../fixtures/desktop-vault.mjs";
 import { startIncidentService } from "../fixtures/incident-service.mjs";
@@ -86,24 +91,69 @@ async function seedVault(page, passphrase, versions, outage, credentials) {
   return { vault: (await response.json()).id, firstKit };
 }
 
+const terminal = process.argv.includes("--terminal");
+if (terminal) {
+  assert.ok(process.stdin.isTTY && process.stderr.isTTY, "Run the disposable rehearsal in a terminal.");
+}
+
+function backupCommand(args, { prompt = false, refusal } = {}) {
+  const entry = fileURLToPath(new URL("../../src/human-vault/backup-cli.ts", import.meta.url));
+  const result = spawnSync(process.execPath, [entry, ...args], {
+    encoding: "utf8",
+    stdio: prompt ? ["inherit", "pipe", "inherit"] : "pipe",
+    timeout: prompt ? 180_000 : 30_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, refusal ? 1 : 0, result.stderr || "Unexpected " + args[0] + " outcome");
+  if (refusal) {
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, refusal);
+    return;
+  }
+  return JSON.parse(result.stdout);
+}
+
+async function createArchive(db, archive, recipient) {
+  const { sha256 } = backupCommand(["create", db, archive, recipient]);
+  assert.equal(sha256, createHash("sha256").update(await readFile(archive)).digest("hex"));
+  return sha256;
+}
+
 async function stageVerificationCopy(dir, incident) {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const recipient = join(dir, "fixture-public.pem");
+  const recovery = join(dir, "fixture-private.pem");
+  await writeFile(recipient, publicKey.export({ type: "spki", format: "pem" }), { flag: "wx", mode: 0o600 });
+  await writeFile(recovery, privateKey.export({ type: "pkcs8", format: "pem" }), { flag: "wx", mode: 0o600 });
   const source = join(dir, "before.opb");
   const held = join(dir, "held.sqlite");
   const replacement = join(dir, "after.opb");
   const verified = join(dir, "verification.sqlite");
-  const before = await createVaultBackup(join(dir, "source.sqlite"), source, publicKey);
-  const receipt = await restoreVaultBackup(source, held, privateKey, before.sha256, incident);
+  const before = await createArchive(join(dir, "source.sqlite"), source, recipient);
+  const command = ["incident-restore", source, held, recovery, before, incident.vault];
+  backupCommand(command, { refusal: /requires an attended terminal/ });
+  await assert.rejects(stat(held), { code: "ENOENT" });
+  const receipt = terminal
+    ? backupCommand(command, { prompt: true })
+    : await restoreVaultBackup(source, held, privateKey, before, incident);
+  assert.equal(receipt.sha256, before);
   assert.equal(receipt.hold, "pending");
   assert.equal(receipt.retired.emergencyKits, 1);
+  assert.equal(receipt.retired.offlineEnrollments, 1);
   assert.deepEqual(receipt.rekey, {
     vault: incident.vault, revisions: 5, attachments: 2, collections: 1, migrationReceipts: 0,
   });
-  const after = await createVaultBackup(held, replacement, publicKey);
-  assert.notEqual(before.sha256, after.sha256);
-  const restored = await restoreVaultBackup(replacement, verified, privateKey, after.sha256);
+  assert.throws(() => openHumanVault(held), RestoreHoldError);
+  const after = await createArchive(held, replacement, recipient);
+  assert.notEqual(before, after);
+  const restored = backupCommand(["restore", replacement, verified, recovery, after]);
+  assert.equal(restored.sha256, after);
   assert.equal(restored.hold, "pending");
-  assert.equal((await releaseVaultRestore(verified, after.sha256)).hold, "released");
+  assert.equal(restored.retired.offlineEnrollments, 0);
+  backupCommand(["release", verified, before], { refusal: /digest does not match/ });
+  assert.throws(() => openHumanVault(verified), RestoreHoldError);
+  assert.deepEqual(backupCommand(["release", verified, after]), { sha256: after, hold: "released" });
+  assert.throws(() => openHumanVault(held), RestoreHoldError);
   return verified;
 }
 
@@ -160,42 +210,165 @@ async function verifyRestored(page, incident, versions, outage) {
   return kit;
 }
 
+async function ownerProfile(browser, { origin, issuer }) {
+  const context = await browser.newContext({ baseURL: origin, ignoreHTTPSErrors: true });
+  context.setDefaultTimeout(10_000);
+  const blocked = [];
+  const outside = url => url.origin !== origin && url.origin !== issuer.issuer;
+  const deny = route => {
+    blocked.push("external");
+    return route.abort();
+  };
+  await context.route(outside, deny);
+  return {
+    context,
+    async disconnect() {
+      await context.setOffline(true);
+      // In Playwright Firefox, request interception prevents a service worker reload.
+      if (engine === "firefox") await context.unroute(outside, deny);
+    },
+    async reconnect() {
+      if (engine === "firefox") await context.route(outside, deny);
+      await context.setOffline(false);
+    },
+    async close() {
+      await context.close();
+      assert.equal(blocked.length, 0);
+    },
+  };
+}
+
 async function withOwner(browser, fixture, path, exercise) {
-  const { origin, port, issuer } = fixture;
   const server = fixture.openVault(path);
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
-  let context;
+  // Browser preconnects can outlive a page without starting an HTTP request.
+  // Close those sockets too before opening the next database on this port.
+  const sockets = new Set();
+  server.on("connection", socket => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  let owner;
   try {
-    context = await browser.newContext({ baseURL: origin, ignoreHTTPSErrors: true });
-    const blocked = [];
-    await context.route(url => url.origin !== origin && url.origin !== issuer.issuer, route => {
-      blocked.push("external");
-      return route.abort();
-    });
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
+    server.listen(fixture.port, "127.0.0.1");
+    await once(server, "listening");
+    owner = await ownerProfile(browser, fixture);
+    const page = await owner.context.newPage();
     await page.goto("/");
     await page.getByRole("link", { name: "Sign in", exact: true }).click();
-    const result = await exercise(page);
-    assert.equal(blocked.length, 0);
-    return result;
+    return await exercise(page);
   } finally {
     try {
-      await context?.close();
+      await owner?.close();
     } finally {
+      for (const socket of sockets) socket.destroy();
       await closeHttpsServer(server);
     }
   }
 }
 
-testVaultRecovery(engine + " owner verifies a rekeyed backup and rotates relying service credentials", { timeout: 90_000 }, async (t, outage) => {
+async function offlineUnlock(page, value) {
+  await page.locator("#passphrase").fill(value);
+  await page.locator("#unlock").click();
+}
+
+async function enrollBrowser(page, passphrase, previous) {
+  let attempts = 0;
+  const enrollment = request => request.method() === "POST" &&
+    new URL(request.url()).pathname === "/v1/offline-devices";
+  page.on("request", request => { if (enrollment(request)) attempts++; });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Sign in", exact: true }).click();
+  await button(page, "Unlock").waitFor();
+  await page.goto("/offline/");
+  await button(page, "Enable offline access").waitFor();
+  if (previous) {
+    await offlineUnlock(page, previous);
+    await page.getByText(/Could not unlock the offline vault/).waitFor();
+    assert.equal(await button(page, title).isVisible(), false);
+  }
+  assert.equal(attempts, 0, "Enrollment requires an explicit unlock with the current passphrase");
+  const [response] = await Promise.all([
+    page.waitForResponse(result => enrollment(result.request())), offlineUnlock(page, passphrase),
+  ]);
+  assert.ok(response.ok());
+  await button(page, title).waitFor();
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  assert.equal(attempts, 1);
+  const { id } = await response.json();
+  assert.ok(typeof id === "string" && id.length > 0);
+  return id;
+}
+
+async function reloadDisconnected(owner, page) {
+  await owner.disconnect();
+  await page.reload();
+  await page.waitForFunction(() => !navigator.onLine && Boolean(navigator.serviceWorker.controller));
+}
+
+async function verifyOfflineRevision(owner, page, passphrase, version) {
+  await reloadDisconnected(owner, page);
+  await button(page, "Unlock offline vault").waitFor();
+  await offlineUnlock(page, passphrase);
+  await button(page, title).click();
+  await button(page, "Show password").click();
+  await button(page, "Hide password").waitFor();
+  assert.ok(await page.locator("#password").inputValue() === version.value, "Wrong offline login revision");
+  await page.close();
+  await owner.reconnect();
+}
+
+async function prepareOfflineBrowser(t, browser, fixture, passphrase, version) {
+  const owner = await ownerProfile(browser, fixture);
+  t.after(() => owner.close());
+  const { context } = owner;
+  const page = await context.newPage();
+  const id = await enrollBrowser(page, passphrase);
+  await verifyOfflineRevision(owner, page, passphrase, version);
+  return { owner, id };
+}
+
+async function verifyRetiredBrowser(t, device, previous, replacement, version) {
+  const { owner, id } = device;
+  const page = await owner.context.newPage();
+  const [session] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/v1/session"),
+    page.goto("/offline/"),
+  ]);
+  assert.equal(session.status(), 401);
+  await page.getByText("Sign in to the same vault to continue.", { exact: true }).waitFor();
+  assert.equal(await page.locator("#offline-unlock").isVisible(), false);
+  await reloadDisconnected(owner, page);
+  await page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
+  assert.equal(await page.locator("#offline-unlock").isVisible(), false);
+  assert.equal(await button(page, title).isVisible(), false);
+  await page.close();
+
+  await owner.reconnect();
+  const fresh = await owner.context.newPage();
+  const newId = await enrollBrowser(fresh, replacement, previous);
+  assert.ok(newId !== id, "The returning browser must receive a new enrollment");
+  await verifyOfflineRevision(owner, fresh, replacement, version);
+  t.diagnostic("Offline browser retirement passed. The new enrollment opened the restored login offline.");
+}
+
+testVaultRecovery(engine + " owner verifies a rekeyed backup and rotates relying service credentials", { timeout: terminal ? 480_000 : 90_000 }, async (t, outage) => {
+  const previousPassphrase = terminal ? await privateInput("Disposable original passphrase: ") : synthetic();
+  const replacementPassphrase = terminal ? await privateInput("Disposable replacement passphrase: ") : synthetic();
+  if (terminal) {
+    assert.ok([previousPassphrase, replacementPassphrase].every(value => value.length >= 16 && value.length <= 256)
+      && previousPassphrase !== replacementPassphrase, "Use two different disposable passphrases of 16 to 256 characters.");
+  }
+
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const dir = await mkdtemp(join(tmpdir(), "openpass-rekey-ui-"));
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  cleanup.defer(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
   const fixture = await createVaultTestHost("incident-ui", outage);
-  t.after(() => fixture.issuer.close());
-  const browser = engine === "firefox" ? await firefox.launch() : await chromium.launch({ channel: engine });
-  t.after(() => browser.close());
+  cleanup.defer(() => fixture.issuer.close());
+  const browser = engine === "firefox" ? await firefox.launch() : await chromium.launch({
+    channel: engine, args: ["--ignore-certificate-errors-spki-list=" + fixture.fixturePin],
+  });
+  cleanup.defer(() => browser.close());
   t.diagnostic(engine + " " + browser.version());
 
   const versions = ["first", "second"].map(name => ({
@@ -204,11 +377,15 @@ testVaultRecovery(engine + " owner verifies a rekeyed backup and rotates relying
   }));
   const service = await startIncidentService(t);
   const original = service.issue();
-  const previousPassphrase = synthetic();
-  const { vault, firstKit } = await withOwner(browser, fixture, join(dir, "source.sqlite"),
-    page => seedVault(page, previousPassphrase, versions, outage, original));
-  const incident = { vault, previousPassphrase, replacementPassphrase: synthetic() };
+  const { vault, firstKit, device } = await withOwner(browser, fixture, join(dir, "source.sqlite"), async page => {
+    const seeded = await seedVault(page, previousPassphrase, versions, outage, original);
+    const device = await prepareOfflineBrowser(t, browser, fixture, previousPassphrase, versions[1]);
+    return { ...seeded, device };
+  });
+  t.signal.throwIfAborted();
+  const incident = { vault, previousPassphrase, replacementPassphrase };
   const verified = await stageVerificationCopy(dir, incident);
+  t.diagnostic((terminal ? "Terminal" : "Library") + " incident restore passed. Both backup digests, holds and release checked.");
   const replacementKit = await withOwner(browser, fixture, verified,
     page => verifyRestored(page, incident, versions, outage));
   assert.ok(replacementKit !== firstKit, "A fresh emergency kit is required");
@@ -239,5 +416,6 @@ testVaultRecovery(engine + " owner verifies a rekeyed backup and rotates relying
     await button(page, "Unlock").click();
     await service.verifyCurrent(await readServiceItems(page));
     await service.verifyRetired(original);
+    await verifyRetiredBrowser(t, device, previousPassphrase, next, versions[0]);
   });
 });
