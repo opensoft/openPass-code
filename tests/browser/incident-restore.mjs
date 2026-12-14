@@ -8,6 +8,7 @@ import { chromium, firefox } from "playwright";
 import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 import { activateEmergencyKit, recoverWithKit } from "../fixtures/desktop-app.mjs";
 import { createVaultTestHost, testVaultRecovery } from "../fixtures/desktop-vault.mjs";
+import { startIncidentService } from "../fixtures/incident-service.mjs";
 import { closeHttpsServer } from "../fixtures/oidc-issuer.ts";
 
 const engine = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
@@ -18,19 +19,56 @@ const title = "Quarterly ledger";
 const alternate = "Team directory";
 const collection = "Accounts for review";
 
-async function seedVault(page, passphrase, versions, outage) {
+const serviceItems = [
+  { title: alternate, type: "login", field: "password", key: "password" },
+  { title: "Directory API credential", type: "secure-note", field: "note", key: "api" },
+  { title: "Directory recovery codes", type: "recovery-codes", field: "codes", key: "codes" },
+];
+
+async function saveServiceItems(page, values, { createFor } = {}) {
+  for (const item of serviceItems) {
+    if (createFor) {
+      await button(page, "New item").click();
+      await page.locator("#item-type").selectOption(item.type);
+      await page.locator("#title").fill(item.title);
+      if (item.type === "login") await page.locator("#item-field-website").fill(createFor);
+    } else {
+      await button(page, item.title).click();
+      await page.getByRole("heading", { name: item.title, exact: true }).waitFor();
+      await button(page, "Edit").click();
+      if (item.type !== "login") await button(page, "Edit protected fields").click();
+    }
+    await page.locator("#item-field-" + item.field).fill(values[item.key]);
+    await button(page, "Save item").click();
+    await page.getByRole("heading", { name: item.title, exact: true }).waitFor();
+    await button(page, "Edit").waitFor();
+  }
+}
+
+async function readServiceItems(page) {
+  const values = {};
+  for (const item of serviceItems) {
+    await button(page, item.title).click();
+    await page.getByRole("heading", { name: item.title, exact: true }).waitFor();
+    await page.locator("#show").click();
+    values[item.key] = await page.locator("#protected-fields dd").textContent();
+    await page.locator("#show").click();
+  }
+  return values;
+}
+
+async function seedVault(page, passphrase, versions, outage, credentials) {
   await page.getByLabel("Vault passphrase", { exact: true }).fill(passphrase);
   await page.getByLabel("Repeat passphrase").fill(passphrase);
   await button(page, "Create vault").click();
-  for (const name of [alternate, title]) {
-    await button(page, "New item").click();
-    await page.locator("#title").fill(name);
-    await page.locator("#item-field-website").fill(outage.website);
-    await page.locator("#item-field-password").fill(name === title ? versions[0].value : synthetic());
-    if (name === title) await page.locator("#attachment").setInputFiles(versions[0].file);
-    await button(page, "Save item").click();
-    await page.getByRole("heading", { name, exact: true }).waitFor();
-  }
+  await saveServiceItems(page, credentials, { createFor: outage.website });
+  await button(page, "New item").click();
+  await page.locator("#title").fill(title);
+  await page.locator("#item-field-website").fill(outage.website);
+  await page.locator("#item-field-password").fill(versions[0].value);
+  await page.locator("#attachment").setInputFiles(versions[0].file);
+  await button(page, "Save item").click();
+  await page.getByRole("heading", { name: title, exact: true }).waitFor();
   await outage.verifyLookup(page);
   await button(page, "Edit").click();
   await page.locator("#item-field-password").fill(versions[1].value);
@@ -59,7 +97,7 @@ async function stageVerificationCopy(dir, incident) {
   assert.equal(receipt.hold, "pending");
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.deepEqual(receipt.rekey, {
-    vault: incident.vault, revisions: 3, attachments: 2, collections: 1, migrationReceipts: 0,
+    vault: incident.vault, revisions: 5, attachments: 2, collections: 1, migrationReceipts: 0,
   });
   const after = await createVaultBackup(held, replacement, publicKey);
   assert.notEqual(before.sha256, after.sha256);
@@ -151,7 +189,7 @@ async function withOwner(browser, fixture, path, exercise) {
   }
 }
 
-testVaultRecovery(engine + " owner verifies a rekeyed backup in a fresh profile", { timeout: 90_000 }, async (t, outage) => {
+testVaultRecovery(engine + " owner verifies a rekeyed backup and rotates relying service credentials", { timeout: 90_000 }, async (t, outage) => {
   const dir = await mkdtemp(join(tmpdir(), "openpass-rekey-ui-"));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
   const fixture = await createVaultTestHost("incident-ui", outage);
@@ -164,9 +202,11 @@ testVaultRecovery(engine + " owner verifies a rekeyed backup in a fresh profile"
     value: synthetic(),
     file: { name: name + ".bin", mimeType: "application/octet-stream", buffer: randomBytes(96) },
   }));
+  const service = await startIncidentService(t);
+  const original = service.issue();
   const previousPassphrase = synthetic();
   const { vault, firstKit } = await withOwner(browser, fixture, join(dir, "source.sqlite"),
-    page => seedVault(page, previousPassphrase, versions, outage));
+    page => seedVault(page, previousPassphrase, versions, outage, original));
   const incident = { vault, previousPassphrase, replacementPassphrase: synthetic() };
   const verified = await stageVerificationCopy(dir, incident);
   const replacementKit = await withOwner(browser, fixture, verified,
@@ -174,8 +214,8 @@ testVaultRecovery(engine + " owner verifies a rekeyed backup in a fresh profile"
   assert.ok(replacementKit !== firstKit, "A fresh emergency kit is required");
 
   // Reopen the isolated verification copy to check the new kit and revision survived restart.
+  const next = synthetic();
   await withOwner(browser, fixture, verified, async page => {
-    const next = synthetic();
     await recoverWithKit(page, replacementKit, next);
     await page.getByLabel("Vault passphrase", { exact: true }).fill(next);
     await button(page, "Unlock").click();
@@ -183,5 +223,21 @@ testVaultRecovery(engine + " owner verifies a rekeyed backup in a fresh profile"
     await checkContent(page, versions[0], outage);
     await button(page, "Version history").click();
     await page.getByText("Version 3 · current", { exact: true }).waitFor();
+
+    // Recovering the vault does not change the relying service. Use values read
+    // back from the recovered UI, then replace all three through normal edits.
+    const retired = await readServiceItems(page);
+    await service.verifyCurrent(retired);
+    const replacements = service.issue();
+    await service.verifyRetired(retired);
+    await saveServiceItems(page, replacements);
+  });
+
+  // A restarted vault server and owner profile rule out transient editor state.
+  await withOwner(browser, fixture, verified, async page => {
+    await page.getByLabel("Vault passphrase", { exact: true }).fill(next);
+    await button(page, "Unlock").click();
+    await service.verifyCurrent(await readServiceItems(page));
+    await service.verifyRetired(original);
   });
 });
