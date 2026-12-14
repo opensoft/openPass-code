@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The system picker hosts this RemoteViews row outside the app activity.
+     Its background must travel with its text color across host themes. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:ignore="Overdraw"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="48dp"
+    android:paddingHorizontal="16dp"
+    android:paddingVertical="12dp"
+    android:gravity="center"
+    android:background="@color/vault_background"
+    android:forceDarkAllowed="false"
+    android:text="@string/fill_title"
+    android:textColor="@android:color/white"
+    android:textSize="16sp"
+    android:textStyle="bold" />

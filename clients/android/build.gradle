@@ -8,7 +8,8 @@ android {
 
     defaultConfig {
         applicationId 'one.opensoft.openpass.autofill'
-        minSdk 33
+        // Keep the standard APK at 33 until Android 12 is qualified on hardware.
+        minSdk (project.providers.gradleProperty('android12Qa').getOrElse('false').toBoolean() ? 31 : 33)
         targetSdk 36
         versionCode 1
         versionName '0.1.0-dev'

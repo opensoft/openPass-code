@@ -3,6 +3,8 @@ package one.opensoft.openpass.autofill;
 import android.app.Activity;
 import android.app.assist.AssistStructure;
 import android.content.Intent;
+import android.os.BadParcelableException;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.autofill.AutofillManager;
 import android.widget.Button;
@@ -34,7 +36,7 @@ public final class FillActivity extends Activity {
         }
 
         store = new TransferStore(this);
-        var structure = getIntent().getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE, AssistStructure.class);
+        var structure = assistStructure(getIntent());
         if (!approval.form().equals(FillForm.inspect(structure, approval.copy().target().packageName())) || !stillApproved()) {
             finish();
             return;
@@ -45,6 +47,21 @@ public final class FillActivity extends Activity {
         fill = screen.button(getString(R.string.fill_password), this::confirm);
         screen.button(getString(R.string.cancel), this::finish);
         status = screen.status();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AssistStructure assistStructure(Intent intent) {
+        try {
+            // The android12Qa build also runs on API 31 and 32.
+            //noinspection ObsoleteSdkInt
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return intent.getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE, AssistStructure.class);
+            }
+            Object value = intent.getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE);
+            return value instanceof AssistStructure structure ? structure : null;
+        } catch (BadParcelableException | ClassCastException invalid) {
+            return null;
+        }
     }
 
     private boolean stillApproved() {
