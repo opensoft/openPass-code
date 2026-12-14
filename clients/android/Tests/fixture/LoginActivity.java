@@ -50,6 +50,12 @@ public final class LoginActivity extends Activity {
             username.getText().clear();
             password.getText().clear();
         }));
+        // Keep the current Autofill session alive to catch cached credential replay.
+        form.addView(button("Clear without ending session", () -> {
+            username.getText().clear();
+            password.getText().clear();
+            username.requestFocus();
+        }));
         var result = new TextView(this);
         form.addView(button("Check fields", () -> {
             String observed;

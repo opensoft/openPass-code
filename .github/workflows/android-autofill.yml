@@ -27,3 +27,45 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;35.0.0'
       - name: Build and lint the Android provider
         run: gradle --no-daemon -p clients/android lintDebug assembleDebug
+      - name: Test bounded transfer reads
+        working-directory: clients/android
+        shell: bash
+        run: |
+          sdk="$ANDROID_HOME/platforms/android-36/android.jar"
+          classes="$(mktemp -d)"
+          javac -encoding UTF-8 --release 17 -cp "$sdk" -d "$classes" \
+            src/main/java/one/opensoft/openpass/autofill/{PasswordTransfer,TargetApp,TransferStore}.java \
+            Tests/EnvelopeReadTests.java
+          java -cp "$classes:$sdk" one.opensoft.openpass.autofill.EnvelopeReadTests
+      - name: Build both unsigned Android 12 QA apps and check the three APKs
+        working-directory: clients/android
+        shell: bash
+        run: |
+          gradle --no-daemon -Pandroid12Qa=true lintRelease assembleRelease
+          sdk="$ANDROID_HOME/platforms/android-36/android.jar"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          work="$(mktemp -d)"
+          mkdir "$work/classes" "$work/dex"
+          javac -encoding UTF-8 --release 17 -cp "$sdk" -d "$work/classes" Tests/fixture/LoginActivity.java
+          jar cfM "$work/fixture.jar" -C "$work/classes" .
+          java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --lib "$sdk" --min-api 31 \
+            --output "$work/dex" "$work/fixture.jar"
+          "$tools/aapt2" link -I "$sdk" --manifest Tests/fixture/AndroidManifest.xml \
+            --version-code 1 --version-name 0.1.0-qa -o "$work/login.apk"
+          jar uf "$work/login.apk" -C "$work/dex" classes.dex
+          "$tools/zipalign" 4 "$work/login.apk" "$work/fixture.apk"
+          info=$("$tools/aapt2" dump badging "$work/fixture.apk")
+          grep -Fq "launchable-activity: name='one.opensoft.openpass.autofill.fixture.LoginActivity'" <<< "$info"
+
+          check_manifest() {
+            [[ $# -eq 2 && -f "$2" ]] || return 1
+            local minimum="$1" manifest
+            manifest=$("$tools/aapt2" dump xmltree "$2" --file AndroidManifest.xml)
+            grep -Eq "android:minSdkVersion\([^)]+\)=$minimum$" <<< "$manifest"
+            grep -Eq 'android:targetSdkVersion\([^)]+\)=36$' <<< "$manifest"
+            grep -Eq 'android:allowBackup\([^)]+\)=false$' <<< "$manifest"
+            grep -Eq 'android:usesCleartextTraffic\([^)]+\)=false$' <<< "$manifest"
+          }
+          check_manifest 33 build/outputs/apk/debug/*.apk
+          check_manifest 31 build/outputs/apk/release/*.apk
+          check_manifest 31 "$work/fixture.apk"

@@ -21,7 +21,9 @@ and use stay in openWallet.
 4. In the Android app, enter the same package, choose the download in the file
    picker, and import it using the transfer passphrase.
 5. Open the target's native login form and invoke its system Autofill menu.
-   Select **Fill with openPass**, review the package, enter the transfer
+   Verify **Fill with openPass** is readable in the suggestion before tapping it.
+   Repeat in light and dark mode. Check the rendered text as well as the
+   accessibility label. Select the suggestion, review the package, enter the transfer
    passphrase, and select **Fill password**. Use the synthetic form to
    verify the filled account and password.
 6. Clear the target form and verify it requires a fresh confirmation.
@@ -43,6 +45,34 @@ The synthetic target in `Tests/fixture` reports only whether both form values
 match its fixture. Its case outcomes can be used without logging credential
 values. The Java tests in `Tests` assess interoperability with the browser
 export and verify rejection of invalid transfers.
+
+## Android 12 QA
+
+The standard provider still requires API 33. For a synthetic test on Android 12
+or 12L, build with `gradle -p clients/android -Pandroid12Qa=true lintDebug lintRelease assembleRelease`.
+Sign that APK and the synthetic target in `Tests/fixture` with separate test keys.
+The fixture manifest declares API 31 as its minimum. Both apps target API 36.
+Verify the installed target certificate before creating a new test transfer.
+
+The [Android provider job](../../.github/workflows/android-autofill.yml)
+checks the standard debug provider and builds unsigned Android 12 QA packages
+for both the provider and the synthetic login app. It checks the fixture
+launcher and verifies the minimum API, target API, backup and cleartext
+settings in all three packaged manifests. The host test in
+`Tests/EnvelopeReadTests.java` exercises the bounded file reader.
+Provider selection, rendering and confirmation require the device tests below.
+
+API 31 is the minimum for an explicitly ephemeral authenticated dataset.
+Android 12 uses the older field builder and package lookup APIs, checks the
+type of the returned assist structure, and enforces the same single-use
+confirmation, signer, native form, lifetime, and transfer size limits.
+
+After a successful fill, select **Clear without ending session** in the fixture.
+Try the suggestion again if it appears. Cancel any new prompt, then use
+**Check fields**. Expect **empty login**. Use **Clear fields** and **Request
+autofill** to start a new session and verify that the passphrase is required
+again. Test ambiguity, WebView rejection, expiry, and removal separately.
+Keep this opt-in build limited to synthetic data on test devices.
 
 ## Test the browser download with the Java importer
 

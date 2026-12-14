@@ -80,10 +80,19 @@ final class TransferStore {
 
     static byte[] readEnvelope(InputStream input) throws IOException {
         if (input == null) throw new IOException("No transfer file");
-        byte[] envelope = input.readNBytes(PasswordTransfer.MAX_FILE_BYTES + 1);
-        if (envelope.length == 0 || envelope.length > PasswordTransfer.MAX_FILE_BYTES) {
+        // InputStream.readNBytes(int) is unavailable on Android 12. Read one
+        // extra byte to reject oversize transfers even from a chunked provider.
+        byte[] buffer = new byte[PasswordTransfer.MAX_FILE_BYTES + 1];
+        int size = 0;
+        while (size < buffer.length) {
+            int count = input.read(buffer, size, buffer.length - size);
+            if (count == -1) break;
+            if (count <= 0 || count > buffer.length - size) throw new IOException("Invalid transfer read");
+            size += count;
+        }
+        if (size == 0 || size > PasswordTransfer.MAX_FILE_BYTES) {
             throw new IOException("Invalid transfer file size");
         }
-        return envelope;
+        return Arrays.copyOf(buffer, size);
     }
 }

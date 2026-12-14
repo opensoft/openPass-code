@@ -4,6 +4,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.CancellationSignal;
 import android.os.SystemClock;
 import android.service.autofill.AutofillService;
@@ -66,8 +67,13 @@ public final class PasswordAutofillService extends AutofillService {
     }
 
     static Dataset.Builder fields(Context context, FillForm form, PasswordTransfer.Login login) {
-        var label = new RemoteViews(context.getPackageName(), android.R.layout.simple_list_item_1);
-        label.setTextViewText(android.R.id.text1, "Fill with openPass");
+        // The system picker can inflate its default row with a different theme than its surface.
+        var label = new RemoteViews(context.getPackageName(), R.layout.autofill_suggestion);
+        // The android12Qa build also runs on API 31 and 32.
+        //noinspection ObsoleteSdkInt
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return android12Fields(label, form, login);
+        }
         var presentations = new Presentations.Builder().setMenuPresentation(label).build();
         var dataset = new Dataset.Builder(presentations);
         if (login == null) {
@@ -77,6 +83,14 @@ public final class PasswordAutofillService extends AutofillService {
                         new Field.Builder().setValue(AutofillValue.forText(login.username())).build())
                 .setField(form.password(),
                         new Field.Builder().setValue(AutofillValue.forText(login.password())).build());
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Dataset.Builder android12Fields(RemoteViews label, FillForm form, PasswordTransfer.Login login) {
+        // As on API 33+, the locked dataset contains only field IDs and a generic label.
+        return new Dataset.Builder(label)
+                .setValue(form.username(), login == null ? null : AutofillValue.forText(login.username()))
+                .setValue(form.password(), login == null ? null : AutofillValue.forText(login.password()));
     }
 
     private static synchronized Request prepare(FillForm form, TransferStore.Copy copy) {
