@@ -72,6 +72,15 @@ export async function recoverWithKit(page, code, newPassphrase) {
   await page.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
 }
 
+async function reloadAndCheckSession(page, expected) {
+  const url = new URL("/v1/session", page.url()).href;
+  const [session] = await Promise.all([
+    page.waitForResponse(response => response.url() === url && response.request().method() === "GET"),
+    page.reload(),
+  ]);
+  assert.equal(session.status(), expected);
+}
+
 export async function exerciseClientRecovery(t, { client, launch, outage }) {
   const page = await launch("owner");
   const signIn = window => window.getByRole("link", { name: "Sign in", exact: true }).click();
@@ -111,7 +120,18 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   const code = await activateEmergencyKit(page, passphrase);
   const replacement = await launch("replacement");
   await signIn(replacement);
+  await passphraseInput(replacement).waitFor();
+  await reloadAndCheckSession(page, 200);
+  await passphraseInput(page).waitFor();
+
   await recoverWithKit(replacement, code, newPassphrase);
+  await reloadAndCheckSession(page, 401);
+  await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(await passphraseInput(page).isVisible(), false);
+  assert.equal(await page.locator("#unlocked").isVisible(), false);
+  assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
+  t.diagnostic("The original profile retained access after peer sign-in and lost it after recovery");
+
   await unlock(replacement, passphrase);
   await replacement.getByText("Could not unlock the vault. Check your vault passphrase and try again.", { exact: true }).waitFor();
   await unlock(replacement, newPassphrase);

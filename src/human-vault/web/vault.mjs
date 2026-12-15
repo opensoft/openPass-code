@@ -8,6 +8,7 @@ import { itemTypes } from "./item-types.mjs";
 import { createItemControl, downloadFile } from "./item-controls.mjs";
 import { createTotp, TotpSetupError } from "./totp.mjs";
 
+import { vaultOrigin as extensionDemoOrigin } from "./extension-binding.mjs";
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
 
@@ -1597,8 +1598,6 @@ byId("history-button").onclick = run(async active => {
   history.hidden = false;
   byId("history-button").setAttribute("aria-expanded", "true");
 }, "Could not load version history.");
-
-const extensionDemoOrigin = "https://127.0.0.1:8443";
 
 function extensionState() {
   if (!csrf || sessionExpires <= Date.now()) return { mode: "signedOut" };

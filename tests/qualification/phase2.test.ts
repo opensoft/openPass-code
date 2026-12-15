@@ -34,6 +34,7 @@ import { createCustodyFixture } from "../fixtures/custody.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { createFixtureTls } from "../fixtures/tls.ts";
 import { asJson, pilotVaultClients } from "../fixtures/pilot.ts";
 
 const repository = {
@@ -369,13 +370,11 @@ test("private staging services require mTLS for snapshots and the exact signer H
   const caFile = join(directory, "server-trust.pem");
   const clientCertFile = join(directory, "client.pem");
   const clientKeyFile = join(directory, "client-key.pem");
+  const client = await createFixtureTls("client");
   await Promise.all([
     writeFile(caFile, tls.cert),
-    promisify(execFile)("openssl", [
-      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-      "-days", "1", "-subj", "/CN=openpass-broker-fixture",
-      "-addext", "extendedKeyUsage=clientAuth", "-keyout", clientKeyFile, "-out", clientCertFile,
-    ], { timeout: 10_000 }),
+    writeFile(clientKeyFile, client.key, { mode: 0o600 }),
+    writeFile(clientCertFile, client.cert),
   ]);
   async function start(server: HttpsServer) {
     server.listen(0, "127.0.0.1");

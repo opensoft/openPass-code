@@ -225,6 +225,62 @@ async function retryAndroidSignIn(page, issuer, origin, testCase) {
   testCase.diagnostic("Mobile sign-in refusal kept the vault closed. Local help, private support guidance and retry passed.");
 }
 
+async function checkAndroidAccess(page, expected) {
+  // Observe access using this profile's own browser session, without reading any vault data.
+  const results = await page.evaluate(async () => Promise.all(["/v1/session", "/v1/vault"].map(async path => {
+    const response = await fetch(path);
+    return [response.status, response.headers.get("cache-control")];
+  })));
+  assert.deepEqual(results, [[expected, "no-store"], [expected, "no-store"]]);
+  // This fresh Home Screen profile has never opted into offline storage.
+  assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length), 0);
+  assert.equal(await page.evaluate(async () => (await caches.keys()).length), 0);
+}
+
+async function checkAndroidSignedOut(page) {
+  await page.locator("#sign-in-link").waitFor();
+  assert.equal(await page.locator("#locked").isVisible(), false);
+  assert.equal(await page.locator("#unlocked").isVisible(), false);
+  assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
+  assert.equal(await page.locator("#passphrase").inputValue(), "");
+}
+
+async function confirmAndroidAction(page, name, path) {
+  const url = new URL(path, page.url()).href;
+  const [result] = await Promise.all([
+    page.waitForResponse(response => response.url() === url && response.request().method() === "POST"),
+    page.getByRole("button", { name, exact: true }).tap(),
+  ]);
+  assert.equal(result.status(), 200);
+  assert.equal(result.headers()["cache-control"], "no-store");
+}
+
+async function verifyAndroidRecovery(original, replacement) {
+  // The kit activation reload reset the original profile's simulated display mode.
+  await useInstalledDisplayMode(original);
+  await setBackground(original, true);
+  await original.getByText("Vault locked in the background.", { exact: true }).waitFor();
+  await checkAndroidAccess(original, 200);
+  await confirmAndroidAction(replacement, "Recover vault", "/v1/vault/recover");
+  await setBackground(original, false);
+  await checkAndroidAccess(original, 401);
+  // Advance to the next online policy check on the existing page.
+  await original.clock.fastForward(30_001);
+  await checkAndroidSignedOut(original);
+  await original.reload();
+  await checkAndroidSignedOut(original);
+}
+
+async function verifyAndroidSignOut(page) {
+  await checkAndroidAccess(page, 200);
+  await confirmAndroidAction(page, "Sign out", "/v1/sign-out");
+  await page.getByText("Signed out of openPass.", { exact: true }).waitFor();
+  await checkAndroidSignedOut(page);
+  await page.reload();
+  await checkAndroidSignedOut(page);
+  await checkAndroidAccess(page, 401);
+}
+
 async function unlock(page, passphrase) {
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#unlock").tap();
@@ -613,7 +669,12 @@ for (const disconnected of [false, true]) {
 
       await forgot.tap();
       await fillRecoveryFields();
-      await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
+      if (iphone) {
+        await replacement.getByRole("button", { name: "Recover vault", exact: true }).tap();
+      } else {
+        await verifyAndroidRecovery(page, replacement);
+        testCase.diagnostic("Recovery retired the original Android session. Sign-in was required on the next check and after reload.");
+      }
       await replacement.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
       if (!iphone) {
         await replacement.locator("#passphrase").fill(passphrase);
@@ -638,6 +699,11 @@ for (const disconnected of [false, true]) {
       await simulateBackground(replacement);
       await replacement.getByText("Vault locked in the background.", { exact: true }).waitFor();
       assert.equal(await replacement.locator("#protected-fields dd").count(), 0);
+      if (!iphone) {
+        await verifyAndroidSignOut(replacement);
+        outage?.assertNoFurtherRequests();
+        testCase.diagnostic("Android sign-out persisted after reload with no active vault view, service worker or Cache Storage entries.");
+      }
     } finally {
       await session?.detach();
     }

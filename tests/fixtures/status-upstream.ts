@@ -1,11 +1,7 @@
-import { execFile } from "node:child_process";
 import { once, EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
+import { createFixtureTls } from "./tls.ts";
 
 const listenHost = "127.0.0.1";
 const statusPath = "/v1/status";
@@ -19,25 +15,6 @@ type Attempt = {
   headerNames: readonly string[];
 };
 
-async function createTlsMaterial() {
-  const directory = await mkdtemp(join(tmpdir(), "openpass-test-tls-"));
-  try {
-    const keyPath = join(directory, "key.pem");
-    const certPath = join(directory, "cert.pem");
-    await promisify(execFile)("openssl", [
-      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-      "-nodes", "-days", "1", "-subj", `/CN=${listenHost}`,
-      "-addext", `subjectAltName=IP:${listenHost}`,
-      "-addext", "extendedKeyUsage=serverAuth",
-      "-keyout", keyPath, "-out", certPath,
-    ], { timeout: 10_000 });
-    const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
-    return { key, cert };
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-}
-
 function sendJson(response: ServerResponse, statusCode: number, payload: object) {
   response.writeHead(statusCode, { "content-type": "application/json" });
   response.end(JSON.stringify(payload));
@@ -48,7 +25,7 @@ export async function startStatusUpstream(options: {
   status?: ServiceStatus;
   mode?: StatusMode;
 } = {}) {
-  const tls = await createTlsMaterial();
+  const tls = await createFixtureTls("status");
   const authorizationValues = new Set(options.tokens?.map(token => `Bearer ${token}`));
   const attempts: Attempt[] = [];
   const events = new EventEmitter();

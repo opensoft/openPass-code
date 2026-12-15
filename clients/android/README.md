@@ -55,10 +55,12 @@ The fixture manifest declares API 31 as its minimum. Both apps target API 36.
 Verify the installed target certificate before creating a new test transfer.
 
 The [Android provider job](../../.github/workflows/android-autofill.yml)
-checks the standard debug provider and builds unsigned Android 12 QA packages
-for both the provider and the synthetic login app. It checks the fixture
-launcher and verifies the minimum API, target API, backup and cleartext
-settings in all three packaged manifests. The host test in
+builds and lints the standard debug and unsigned release providers before
+building the Android 12 QA provider and synthetic login app. It verifies
+the minimum API, target API, backup and cleartext settings in all four
+manifests and checks the fixture launcher. It rejects debuggable release
+packages. The two provider release variants share an output path, so check
+the standard package before building with the QA flag. The host test in
 `Tests/EnvelopeReadTests.java` exercises the bounded file reader.
 Provider selection, rendering and confirmation require the device tests below.
 

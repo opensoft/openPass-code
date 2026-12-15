@@ -17,10 +17,12 @@ export interface OperatorOidcOptions {
   fetch?: typeof globalThis.fetch;
   callbackPath?: string;
   clientSecret?: string;
+  renewPrimarySession?: boolean;
   authenticationContext?: { acrValues: readonly string[]; maxAgeSeconds: number };
 }
 
-type OpenSession = (assertion: string, nonce: string) => Promise<{ setCookie: string }>;
+type Renew = () => Promise<string>;
+type OpenSession = (assertion: string, nonce: string, renew?: Renew) => Promise<{ setCookie: string }>;
 
 interface Transaction {
   state: string;
@@ -60,7 +62,12 @@ function correlation(request: IncomingMessage): string | undefined {
   return cookies?.length === 1 && value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
 }
 
-async function readAssertion(response: Response): Promise<string> {
+function tokenValue(value: unknown): string {
+  if (typeof value !== "string" || !value.length || value.length > 16_384) throw new Problem(503);
+  return value;
+}
+
+async function readAssertion(response: Response, renewal: boolean) {
   if (response.status === 400 || response.status === 401 || response.status === 403) throw new Problem(401);
   if (response.status !== 200 || !response.body ||
     response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
@@ -84,9 +91,10 @@ async function readAssertion(response: Response): Promise<string> {
   }
   const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts, size)));
   if (!data || typeof data !== "object" || !Object.hasOwn(data, "id_token")) throw new Problem(503);
-  const assertion = (data as Record<string, unknown>).id_token;
-  if (typeof assertion !== "string" || !assertion.length || assertion.length > 16_384) throw new Problem(503);
-  return assertion;
+  const tokens = data as Record<string, unknown>;
+  const assertion = tokenValue(tokens.id_token);
+  const refresh = renewal && Object.hasOwn(tokens, "refresh_token") ? tokenValue(tokens.refresh_token) : undefined;
+  return { assertion, refresh };
 }
 
 export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSession: OpenSession,
@@ -111,7 +119,7 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
   const clock = options.clock ?? Date.now;
   const fetchToken = options.fetch ?? globalThis.fetch;
 
-  async function exchange(code: string, verifier: string): Promise<string> {
+  async function exchange(body: URLSearchParams) {
     const controller = new AbortController();
     const deadline = Promise.withResolvers<never>();
     const timer = setTimeout(() => {
@@ -119,14 +127,13 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       controller.abort();
     }, 5_000);
     try {
-      const body = new URLSearchParams({ grant_type: "authorization_code", client_id: clientId, code,
-        redirect_uri: redirectUri, code_verifier: verifier });
+      body.set("client_id", clientId);
       if (secret !== undefined) body.set("client_secret", secret);
       const request = fetchToken(tokenEndpoint.href, {
         method: "POST", redirect: "error", credentials: "omit", cache: "no-store", signal: controller.signal,
         headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
         body,
-      }).then(readAssertion);
+      }).then(reply => readAssertion(reply, options.renewPrimarySession === true));
       return await Promise.race([request, deadline.promise]);
     } catch (error) {
       throw error instanceof Problem ? error : new Problem(503);
@@ -134,6 +141,15 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       clearTimeout(timer);
       controller.abort();
     }
+  }
+
+  function renewal(initial: string): Renew {
+    let current = initial;
+    return async () => {
+      const result = await exchange(new URLSearchParams({ grant_type: "refresh_token", refresh_token: current }));
+      current = result.refresh ?? current;
+      return result.assertion;
+    };
   }
 
   function cancel(request: IncomingMessage): void {
@@ -186,11 +202,14 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       if (tx.expiresAt <= clock() || issuers.length > 1 || issuers.length === 1 && issuers[0] !== issuer
         || params.has("error") || params.has("id_token") || params.has("access_token")
         || codes.length !== 1 || !code || code.length > 4096) throw new Problem(401);
-      const assertion = await exchange(code, tx.verifier);
+      const { assertion, refresh } = await exchange(new URLSearchParams({
+        grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: tx.verifier,
+      }));
+      if (options.renewPrimarySession && !refresh) throw new Problem(503);
       if (tx.expiresAt <= clock()) throw new Problem(401);
       let session;
       try {
-        session = await openOperatorSession(assertion, tx.nonce);
+        session = await openOperatorSession(assertion, tx.nonce, refresh ? renewal(refresh) : undefined);
       } catch (error) {
         throw error instanceof Problem ? error : new Problem(401);
       }

@@ -15,6 +15,7 @@ try {
     $names.AddIpAddress([System.Net.IPAddress]::Parse('127.0.0.1'))
     $names.AddIpAddress([System.Net.IPAddress]::Parse('127.0.0.2'))
     $names.AddDnsName('localhost')
+    $names.AddDnsName('vault.qa.example.test')
     $request.CertificateExtensions.Add($names.Build())
     $usages = [System.Security.Cryptography.OidCollection]::new()
     [void]$usages.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1'))

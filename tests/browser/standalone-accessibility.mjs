@@ -2423,15 +2423,12 @@ async function verifyMigration(t, outage) {
 }
 
 
-test(chromiumClient + " standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
+async function withAccessibilityVault(exercise) {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
   assert.equal(dirname(resolve(directory)), tempRoot);
   let issuer;
   let vault;
-  let site;
-  let siblingSite;
-  let context;
   try {
     const tls = await createOidcTls();
     const identities = await createIdentityFixture();
@@ -2440,8 +2437,9 @@ test(chromiumClient + " standalone vault supports accessible sign-in, lock, and 
     const now = Math.floor(Date.now() / 1000);
     issuer.setClaims({ acr: providerAcr, auth_time: now, exp: now + 1200 });
     let testClock;
+    const dbPath = join(directory, "vault.sqlite");
     vault = createVaultServer({
-      dbPath: join(directory, "vault.sqlite"), tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
+      dbPath, tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
       clock: () => testClock ?? Date.now(),
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" },
@@ -2466,6 +2464,19 @@ test(chromiumClient + " standalone vault supports accessible sign-in, lock, and 
     });
     vault.listen(8443, "127.0.0.1");
     await once(vault, "listening");
+    await exercise({ directory, dbPath, tls, issuer, now, setClock: value => { testClock = value; } });
+  } finally {
+    if (vault?.listening) await closeHttpsServer(vault);
+    await issuer?.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+async function verifyPersonalWorkflows({ directory, tls }) {
+  let site;
+  let siblingSite;
+  let context;
+  try {
     site = await startLoginSite(tls);
     siblingSite = await startLoginSite(tls);
     const loginOrigin = "https://127.0.0.2:" + site.address().port;
@@ -2488,19 +2499,25 @@ test(chromiumClient + " standalone vault supports accessible sign-in, lock, and 
     await verifyTrustedBrowsers(context, next);
     await verifyIdleLockAndSignOut(context, page, next);
     await verifyEmergencyRecovery(page, next);
-    await verifyScopedRecovery(issuer, now);
-    await verifyTravel(issuer, now);
-    await verifyCredentialHealth(issuer, now);
-    await verifySharedVaults(issuer, now, join(directory, "vault.sqlite"));
-    await verifyItemLinks(issuer, now, join(directory, "vault.sqlite"), value => { testClock = value; });
   } finally {
     await context?.close();
     if (site?.listening) await closeHttpsServer(site);
     if (siblingSite?.listening) await closeHttpsServer(siblingSite);
-    if (vault?.listening) await closeHttpsServer(vault);
-    await issuer?.close();
-    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+}
+
+test(chromiumClient + " standalone vault supports accessible sign-in, lock, and item workflows", { timeout: 120_000 }, async () => {
+  await withAccessibilityVault(verifyPersonalWorkflows);
+});
+
+test(chromiumClient + " standalone vault supports accessible recovery, travel, health and sharing", { timeout: 120_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now, dbPath, setClock }) => {
+    await verifyScopedRecovery(issuer, now);
+    await verifyTravel(issuer, now);
+    await verifyCredentialHealth(issuer, now);
+    await verifySharedVaults(issuer, now, dbPath);
+    await verifyItemLinks(issuer, now, dbPath, setClock);
+  });
 });
 
 async function verifyInterruptedUnlock(page, vault) {
