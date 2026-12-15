@@ -1,6 +1,5 @@
 
-const extensionId = "dagajpdnnddepkfecedkledlmihefcpa";
-const vaultOrigin = "https://127.0.0.1:8443";
+import { extensionId, vaultOrigin } from "./extension-binding.mjs";
 const storageKey = "openpass-checkout";
 const fragment = /^#checkout=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 

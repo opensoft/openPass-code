@@ -26,7 +26,7 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;35.0.0'
       - name: Build and lint the Android provider
-        run: gradle --no-daemon -p clients/android lintDebug assembleDebug
+        run: gradle --no-daemon -p clients/android lintDebug assembleDebug lintRelease assembleRelease
       - name: Test bounded transfer reads
         working-directory: clients/android
         shell: bash
@@ -37,11 +37,10 @@ jobs:
             src/main/java/one/opensoft/openpass/autofill/{PasswordTransfer,TargetApp,TransferStore}.java \
             Tests/EnvelopeReadTests.java
           java -cp "$classes:$sdk" one.opensoft.openpass.autofill.EnvelopeReadTests
-      - name: Build both unsigned Android 12 QA apps and check the three APKs
+      - name: Verify standard and Android 12 QA packages
         working-directory: clients/android
         shell: bash
         run: |
-          gradle --no-daemon -Pandroid12Qa=true lintRelease assembleRelease
           sdk="$ANDROID_HOME/platforms/android-36/android.jar"
           tools="$ANDROID_HOME/build-tools/35.0.0"
           work="$(mktemp -d)"
@@ -58,14 +57,22 @@ jobs:
           grep -Fq "launchable-activity: name='one.opensoft.openpass.autofill.fixture.LoginActivity'" <<< "$info"
 
           check_manifest() {
-            [[ $# -eq 2 && -f "$2" ]] || return 1
-            local minimum="$1" manifest
-            manifest=$("$tools/aapt2" dump xmltree "$2" --file AndroidManifest.xml)
+            [[ $# -eq 3 && -f "$3" ]] || return 1
+            local minimum="$1" variant="$2" manifest
+            manifest=$("$tools/aapt2" dump xmltree "$3" --file AndroidManifest.xml)
             grep -Eq "android:minSdkVersion\([^)]+\)=$minimum$" <<< "$manifest"
             grep -Eq 'android:targetSdkVersion\([^)]+\)=36$' <<< "$manifest"
             grep -Eq 'android:allowBackup\([^)]+\)=false$' <<< "$manifest"
             grep -Eq 'android:usesCleartextTraffic\([^)]+\)=false$' <<< "$manifest"
+            if [[ "$variant" == release ]] && grep -Eq 'android:debuggable\([^)]+\)=true$' <<< "$manifest"; then
+              echo "Release package enables debugging" >&2
+              return 1
+            fi
           }
-          check_manifest 33 build/outputs/apk/debug/*.apk
-          check_manifest 31 build/outputs/apk/release/*.apk
-          check_manifest 31 "$work/fixture.apk"
+          check_manifest 33 debug build/outputs/apk/debug/*.apk
+          check_manifest 33 release build/outputs/apk/release/*.apk
+          check_manifest 31 release "$work/fixture.apk"
+
+          # Both provider variants produce the same output path. Verify the standard APK first.
+          gradle --no-daemon -Pandroid12Qa=true lintRelease assembleRelease
+          check_manifest 31 release build/outputs/apk/release/*.apk

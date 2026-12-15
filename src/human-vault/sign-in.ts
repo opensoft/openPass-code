@@ -21,7 +21,8 @@ export type AdditionalVaultProvider = VaultOidc & {
 type ProviderBinding = { issuer: string; subject: string };
 export type SignInPolicy = { allowPrimary: boolean; bindings: ProviderBinding[] };
 type SignInAccount = Omit<Actor, "issuer"> & { signIn?: SignInPolicy };
-type OpenSession = (actor: Actor, tokenExpires: number, now: number) => { setCookie: string };
+export type Renewal = { expires: number; refresh: () => Promise<number>; pending?: Promise<void> };
+type OpenSession = (actor: Actor, tokenExpires: number, now: number, renewal?: Renewal) => { setCookie: string };
 type Provider = AdditionalVaultProvider & { callbackPath: string };
 
 const primaryId = "primary";
@@ -109,6 +110,7 @@ export function createVaultSignIn(options: {
   clock: () => number;
   fetch?: typeof fetch;
   openSession: OpenSession;
+  renewPrimarySession?: boolean;
 }) {
   const { origin, primary, jwks, accounts, clock, openSession } = options;
   const additional = options.providers ?? [];
@@ -126,18 +128,34 @@ export function createVaultSignIn(options: {
     const trustedKeys = createLocalJWKSet(provider.jwks);
     const allowedAcr = requiredAcrValues(provider.requiredAcrValues);
     const subjects = bindings.get(issuer)!;
-    const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, async (token, nonce) => {
+    async function verify(token: string, nonce: string, initial: boolean) {
       const now = clock();
       const { payload } = await jwtVerify(token, trustedKeys, {
-        algorithms: [algorithm], issuer, audience: clientId, requiredClaims: ["sub", "iat", "exp", "nonce"],
+        algorithms: [algorithm], issuer, audience: clientId, requiredClaims: ["sub", "iat", "exp", ...(initial ? ["nonce"] : [])],
         maxTokenAge: "10 minutes", currentDate: new Date(now),
       });
       const actor = payload.sub === undefined ? undefined : subjects.get(payload.sub);
-      if (!actor || payload.nonce !== nonce || payload.aud !== clientId ||
+      if (!actor || ((initial || payload.nonce !== undefined) && payload.nonce !== nonce) || payload.aud !== clientId ||
           (payload.azp !== undefined && payload.azp !== clientId)) throw new Problem(401);
       requireVaultAssurance(payload, allowedAcr, now);
-      return openSession(actor, payload.exp! * 1000, now);
+      return { actor, expires: payload.exp! * 1000, now };
+    }
+    const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, async (token, nonce, renew) => {
+      const { actor, expires, now } = await verify(token, nonce, true);
+      const renewal = renew && { expires, async refresh() {
+        const assertion = await renew();
+        try {
+          const updated = await verify(assertion, nonce, false);
+          // Each provider binding owns one actor instance for the life of this server.
+          if (updated.actor !== actor) throw new Problem(401);
+          return updated.expires;
+        } catch {
+          throw new Problem(401);
+        }
+      } };
+      return openSession(actor, expires, now, renewal);
     }, { clock, fetch: options.fetch, callbackPath, clientSecret,
+      renewPrimarySession: provider.id === primaryId && options.renewPrimarySession,
       authenticationContext: allowedAcr && { acrValues: allowedAcr, maxAgeSeconds: vaultAuthenticationMaxAgeSeconds } });
     return { provider, handler, available: subjects.size > 0 };
   });

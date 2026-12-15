@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
+import { vaultListener } from "./qa-profile.ts";
 import { createVaultServer } from "./server.ts";
 import { configuredPartnerIntegrations } from "./partner-integrations.ts";
 import { configuredBrowserHandoffs } from "./browser-handoff.ts";
@@ -17,7 +18,11 @@ import { RestoreHoldError } from "./restore-hold.ts";
 
 try {
   const config = record(JSON.parse(readBounded(configuredPath(process.env.OPENPASS_VAULT_CONFIG_FILE)).toString("utf-8")));
-  exact(config, ["origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
+  const qaFile = process.env.OPENPASS_QA_PROFILE_FILE;
+  const profile = qaFile === undefined ? undefined
+    : JSON.parse(readBounded(configuredPath(qaFile)).toString("utf8"));
+  const listener = vaultListener(config, profile, process.env.OPENPASS_QA_SESSION_RENEWAL);
+  exact(config, [...(listener.qa ? ["listenAddress", "listenPort", "extensionId"] : []), "origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
     ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill", "browserOfflineAccess"]
       .filter(key => Object.hasOwn(config, key))]);
   if (config.iphoneAutoFill !== undefined && typeof config.iphoneAutoFill !== "boolean") {
@@ -29,9 +34,6 @@ try {
   if (config.browserOfflineAccess !== undefined && typeof config.browserOfflineAccess !== "boolean") {
     throw new TypeError("Invalid browser offline access setting");
   }
-  const url = new URL(string(config.origin));
-  if (url.hostname !== "127.0.0.1" || url.origin !== config.origin) throw new TypeError("Expected a canonical IPv4 loopback origin");
-  const port = url.port ? Number(url.port) : 443;
   const { jwks, ...oidc } = primaryOidc(config.oidc);
   const providers = additionalProviders(config.providers);
   const directories = directoryConnectors(config.directories);
@@ -52,7 +54,7 @@ try {
       directory: directoryBinding(account.directory), familyBenefit: familyBenefitConfig(account.familyBenefit) };
   });
   const server = createVaultServer({
-    dbPath: configuredPath(config.dbPath), origin: url.origin,
+    dbPath: configuredPath(config.dbPath), origin: listener.origin, qa: listener.qa,
     tls: {
       cert: readFileSync(configuredPath(config.certificatePath)),
       key: readFileSync(configuredPath(config.privateKeyPath)),
@@ -66,7 +68,7 @@ try {
     process.exitCode = 1;
     server.close();
   });
-  server.listen(port, "127.0.0.1", () => console.log("Standalone vault listening at " + url.origin));
+  server.listen(listener.port, listener.address, () => console.log("Standalone vault listening at " + listener.origin));
 } catch (error) {
   console.error(error instanceof RestoreHoldError ? error.message : "Standalone vault configuration could not be loaded");
   process.exitCode = 1;

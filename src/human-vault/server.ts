@@ -19,7 +19,8 @@ import type { EventSubscriber } from "./reporting-config.ts";
 import { directoryPolicy, directoryState } from "./directory.ts";
 import type { DirectoryConnector } from "./directory.ts";
 import { createVaultSignIn } from "./sign-in.ts";
-import type { AdditionalVaultProvider, VaultOidc } from "./sign-in.ts";
+import type { QaProfile } from "./qa-profile.ts";
+import type { AdditionalVaultProvider, Renewal, VaultOidc } from "./sign-in.ts";
 import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
@@ -53,10 +54,12 @@ export interface VaultServerOptions {
   oidcFetch?: typeof fetch;
   walletPreview?: WalletPreview;
   walletLookup?: WalletLookup;
+  qa?: QaProfile;
 }
 
 interface Session {
   actor: Actor;
+  renewal?: Renewal;
   epoch: string | null;
   expires: number;
   csrf: string;
@@ -235,6 +238,11 @@ export function createVaultServer(options: VaultServerOptions) {
   const clock = options.clock ?? Date.now;
   const browserOfflineAccess = options.browserOfflineAccess !== false;
   const passkeyLookup = createWalletLookup(options.walletLookup, clock);
+  const extensionOrigin = options.qa ? options.origin : "https://127.0.0.1:8443";
+  const extensionId = options.qa?.extensionId ?? "dagajpdnnddepkfecedkledlmihefcpa";
+  if (!/^[a-p]{32}$/.test(extensionId)) throw new TypeError("Invalid extension identity");
+  const binding = "export const extensionId = " + JSON.stringify(extensionId) + ";\n"
+    + "export const vaultOrigin = " + JSON.stringify(extensionOrigin) + ";\n";
   const sessions = new Map<string, Session>();
   const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
     [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel),
@@ -253,8 +261,9 @@ export function createVaultServer(options: VaultServerOptions) {
   const signIn = createVaultSignIn({
     origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
     accounts: options.accounts, clock, fetch: options.oidcFetch,
-    openSession(actor, tokenExpires, now) {
-      const expires = Math.min(tokenExpires, now + 900_000);
+    renewPrimarySession: options.qa?.renew,
+    openSession(actor, tokenExpires, now, renewal) {
+      const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
       const epoch = accountEpoch(actor);
       if (expires <= now || epoch === undefined) throw new Problem(401);
       for (const [key, session] of sessions) {
@@ -262,7 +271,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       if (sessions.size >= 128) throw new Problem(503);
       const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, epoch, csrf: randomBytes(32).toString("base64url") });
+      sessions.set(id, { actor, expires, epoch, renewal, csrf: randomBytes(32).toString("base64url") });
       return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
     },
   });
@@ -328,6 +337,11 @@ export function createVaultServer(options: VaultServerOptions) {
   async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
     if (await signIn.serve(request, response, path, target)) return true;
     switch (path) {
+      case "/assets/extension-binding.mjs":
+        baseHeaders(response);
+        response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        response.end(binding);
+        return true;
       case "/healthz":
         sendJson(response, 200, { status: "ready" });
         return true;
@@ -376,7 +390,20 @@ export function createVaultServer(options: VaultServerOptions) {
 
 
   function requireCurrentAccess(access: AuthorizedSession) {
-    if (sessions.get(access.id) !== access.session || !validSession(access.session)) throw new Problem(401);
+    const { session } = access;
+    if (sessions.get(access.id) !== session || !validSession(session) ||
+        (session.renewal && session.renewal.expires <= clock())) throw new Problem(401);
+  }
+
+  async function renewIfNeeded(access: AuthorizedSession, renewal: Renewal) {
+    renewal.pending ??= renewal.refresh()
+      .then(expires => { renewal.expires = expires; })
+      .catch(error => {
+        if (error instanceof Problem && error.status === 401) sessions.delete(access.id);
+        throw error;
+      })
+      .finally(() => { renewal.pending = undefined; });
+    await renewal.pending;
   }
 
   async function readAuthenticatedBody(request: IncomingMessage, access: AuthorizedSession,
@@ -1126,6 +1153,12 @@ export function createVaultServer(options: VaultServerOptions) {
       const access = currentSession(request);
       audit.actor = access.session.actor;
       if (request.method !== "GET") requireCsrf(request, access.session);
+      const renewal = access.session.renewal;
+      if (renewal && renewal.expires <= clock() && !(request.method === "POST" && path === "/v1/sign-out")) {
+        await renewIfNeeded(access, renewal);
+        // The owner may have signed out or been suspended during the provider request.
+        requireCurrentAccess(access);
+      }
       if (path === "/v1/travel" || path.startsWith("/v1/travel/")) {
         if (sharedGuest(access.session.actor)) throw new Problem(403);
         await serveTravel(request, response, path, access, audit);

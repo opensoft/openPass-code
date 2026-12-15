@@ -317,18 +317,76 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const { id: newDevice } = await fresh.json() as { id: string };
   assert.notEqual(newDevice, oldDevice.id);
 
-  const shared = await (await client.get("/v1/shared-vaults/" + sharedId)).json() as {
-    key: VaultKey; role: string; keyGeneration: number; rotationRequired: boolean;
+  const sharedPath = "/v1/shared-vaults/" + sharedId;
+  const sharedState = async () => {
+    const response = await client.get(sharedPath);
+    assert.equal(response.status, 200);
+    return await response.json() as { key: VaultKey; role: string; keyGeneration: number; rotationRequired: boolean };
   };
+  const readSharedItem = async () => {
+    const response = await client.get(sharedPath + "/items");
+    assert.equal(response.status, 200);
+    const rows = await response.json() as (Revision & { id: string })[];
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.id, sharedItem);
+    return rows[0]!;
+  };
+  const shared = await sharedState();
   assert.equal(shared.role, "owner");
   assert.ok(shared.keyGeneration > 1);
   assert.equal(shared.rotationRequired, true);
   const reopenedShare = await cryptoClient.unlockKey(sharedId, shared.key, sharedCode);
-  const sharedRows = await (await client.get("/v1/shared-vaults/" + sharedId + "/items")).json() as Revision[];
-  assert.equal(await cryptoClient.openPassword(reopenedShare, sharedId, sharedItem, sharedRows[0]!), contents.password);
+  const original = await readSharedItem();
+  assert.equal(original.version, 1);
+  assert.ok(await cryptoClient.openPassword(reopenedShare, sharedId, sharedItem, original) === contents.password);
 
   const formerMember = await signIn(peer.subject);
-  assert.equal((await formerMember.get("/v1/shared-vaults/" + sharedId)).status, 403);
+  assert.equal((await formerMember.get(sharedPath)).status, 403);
+
+  await t.test("a restored share refuses writes until the owner replaces its data key", async () => {
+    const itemUrl = sharedPath + "/items/" + sharedItem;
+    const changedLogin = { ...contents, password: randomBytes(24).toString("base64url") };
+    const staleWrite = {
+      expectedVersion: 1, keyGeneration: shared.keyGeneration,
+      envelope: await cryptoClient.sealLogin(reopenedShare, sharedId, sharedItem, 2, changedLogin),
+    };
+    assert.equal((await client.write(itemUrl, "PUT", staleWrite)).status, 409);
+    assert.deepEqual(await readSharedItem(), original);
+
+    const replacementCode = randomBytes(32).toString("base64url");
+    const { key: freshKey, salt, wrapped } = await cryptoClient.createKey(sharedId, replacementCode);
+    const rotation = {
+      expectedKeyGeneration: shared.keyGeneration, salt, wrapped,
+      items: [{ id: sharedItem, version: 1, envelope: await cryptoClient.sealLogin(freshKey, sharedId, sharedItem, 1, contents) }],
+    };
+    const rotatePath = sharedPath + "/rotation";
+    assert.equal((await formerMember.write(rotatePath, "PUT", rotation)).status, 403);
+    assert.equal((await client.write(rotatePath, "PUT", { ...rotation, items: [] })).status, 409);
+    assert.deepEqual(await sharedState(), shared);
+    assert.deepEqual(await readSharedItem(), original);
+    assert.equal((await client.write(rotatePath, "PUT", rotation)).status, 200);
+    const current = await sharedState();
+    assert.equal(current.rotationRequired, false);
+    assert.equal(current.keyGeneration, shared.keyGeneration + 1);
+    assert.equal((await formerMember.get(sharedPath)).status, 403);
+    assert.equal((await formerMember.get(sharedPath + "/items")).status, 403);
+    await assert.rejects(cryptoClient.unlockKey(sharedId, current.key, sharedCode));
+    const currentKey = await cryptoClient.unlockKey(sharedId, current.key, replacementCode);
+    const verifyRevision = async (version: number, password: string) => {
+      const row = await readSharedItem();
+      assert.equal(row.version, version);
+      assert.ok(await cryptoClient.openPassword(currentKey, sharedId, sharedItem, row) === password);
+      await assert.rejects(cryptoClient.openPassword(reopenedShare, sharedId, sharedItem, row));
+    };
+    assert.equal((await client.write(itemUrl, "PUT", staleWrite)).status, 409);
+    await verifyRevision(1, contents.password);
+    const update = {
+      expectedVersion: 1, keyGeneration: current.keyGeneration,
+      envelope: await cryptoClient.sealLogin(currentKey, sharedId, sharedItem, 2, changedLogin),
+    };
+    assert.equal((await client.write(itemUrl, "PUT", update)).status, 201);
+    await verifyRevision(2, changedLogin.password);
+  });
   assert.equal((await formerMember.get("/v1/item-links/" + linkId)).status, 403);
   assert.equal((await formerMember.get(itemPath)).status, 403);
   assert.equal(source.latest(owner, vault)[0]?.version, 2);

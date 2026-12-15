@@ -1,18 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, request as httpsRequest } from "node:https";
 import type { Server, ServerOptions } from "node:https";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { decodeJwt, SignJWT } from "jose";
 import type { JWTPayload } from "jose";
 import type { createIdentityFixture } from "./identity.ts";
+import { createFixtureTls } from "./tls.ts";
 
 const brokerHost = "127.0.0.1";
 const issuerHost = "127.0.0.2";
@@ -24,29 +19,8 @@ export type AuthorizationInteraction = {
   complete(form: URLSearchParams | null): { url: URL; claims: JWTPayload } | null;
 };
 
-export async function createOidcTls() {
-  const directory = await mkdtemp(join(tmpdir(), "openpass-oidc-tls-"));
-  try {
-    const keyPath = join(directory, "key.pem");
-    const certPath = join(directory, "cert.pem");
-    const run = promisify(execFile);
-    if (process.platform === "win32") {
-      const generator = fileURLToPath(new URL("./new-oidc-tls.ps1", import.meta.url));
-      await run("pwsh", ["-NoProfile", "-NonInteractive", "-File", generator,
-        "-KeyPath", keyPath, "-CertificatePath", certPath], { timeout: 15_000, windowsHide: true });
-    } else {
-      await run("openssl", [
-        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-        "-days", "1", "-subj", `/CN=${brokerHost}`,
-        "-addext", `subjectAltName=IP:${brokerHost},IP:${issuerHost},DNS:localhost`,
-        "-addext", "extendedKeyUsage=serverAuth", "-keyout", keyPath, "-out", certPath,
-      ], { timeout: 10_000 });
-    }
-    const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
-    return { key, cert };
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+export function createOidcTls() {
+  return createFixtureTls("oidc");
 }
 
 export async function closeHttpsServer(server: Server) {
