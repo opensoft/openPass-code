@@ -57,9 +57,10 @@ jobs:
           grep -Fq "launchable-activity: name='one.opensoft.openpass.autofill.fixture.LoginActivity'" <<< "$info"
 
           check_manifest() {
-            [[ $# -eq 3 && -f "$3" ]] || return 1
-            local minimum="$1" variant="$2" manifest
-            manifest=$("$tools/aapt2" dump xmltree "$3" --file AndroidManifest.xml)
+            [[ $# -eq 3 ]] || return 1
+            local minimum="$1" variant="$2" apk="$3" manifest
+            [[ -f "$apk" ]] || return 1
+            manifest=$("$tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
             grep -Eq "android:minSdkVersion\([^)]+\)=$minimum$" <<< "$manifest"
             grep -Eq 'android:targetSdkVersion\([^)]+\)=36$' <<< "$manifest"
             grep -Eq 'android:allowBackup\([^)]+\)=false$' <<< "$manifest"

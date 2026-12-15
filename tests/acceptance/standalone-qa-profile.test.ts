@@ -101,6 +101,9 @@ test("QA renewal stays within the approved account and fixed session, even while
     const token = (claims = {}) => identities.signOperator({ iss: issuer, aud: clientId, ...claims });
     if (form.get("grant_type") === "authorization_code") {
       assert.ok(form.get("code_verifier"));
+      if (outcome === "empty-assertion") return Response.json({ id_token: "", refresh_token: "unused" });
+      if (outcome === "invalid-refresh") return Response.json({ id_token: await token({ nonce }), refresh_token: 42 });
+      if (outcome === "long-refresh") return Response.json({ id_token: await token({ nonce }), refresh_token: "x".repeat(16_385) });
       current = "fixture-initial";
       return Response.json({ id_token: await token({ nonce }), ...(outcome !== "missing" && { refresh_token: current }) });
     }
@@ -129,13 +132,13 @@ test("QA renewal stays within the approved account and fixed session, even while
     method: csrf ? "POST" : "GET", redirect: "manual", headers: { host: new URL(origin).host, ...(cookie && { cookie }),
       ...(csrf && { origin, "x-csrf-token": csrf }) },
   });
-  async function signIn() {
+  async function signIn(expectRefusal = false) {
     const begin = await request("/auth/login");
     const providerUrl = new URL(begin.headers.get("location")!);
     nonce = providerUrl.searchParams.get("nonce")!;
     const correlation = begin.headers.getSetCookie()[0]!.split(";", 1)[0];
     const response = await request("/auth/callback?code=test&state=" + providerUrl.searchParams.get("state"), correlation);
-    if (outcome === "missing") {
+    if (expectRefusal) {
       assert.equal(response.status, 503);
       assert.ok(!response.headers.getSetCookie().some(value => value.startsWith("__Host-openpass-vault=")));
       return "";
@@ -168,8 +171,10 @@ test("QA renewal stays within the approved account and fixed session, even while
   assert.equal((await request("/v1/session", cookie)).status, 401);
   assert.equal(attempts, 3);
 
-  outcome = "missing";
-  await signIn();
+  for (const invalid of ["missing", "empty-assertion", "invalid-refresh", "long-refresh"]) {
+    outcome = invalid;
+    await signIn(true);
+  }
   for (const refusal of ["other", "issuer", "audience", "nonce", "expiry", "revoked"]) {
     outcome = refusal;
     const fresh = await signIn();

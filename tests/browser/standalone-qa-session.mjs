@@ -93,7 +93,7 @@ test("QA renewal leaves an idle vault locked and provider revocation ends an act
   await page.goto(origin);
   await page.locator("#sign-in-link").waitFor();
   const binding = await page.evaluate(async () => {
-    const { extensionId, vaultOrigin } = await import("/assets/extension-binding.mjs");
+    const { extensionId, vaultOrigin } = await import("./assets/extension-binding.mjs");
     return { extensionId, vaultOrigin };
   });
   assert.deepEqual(binding, { extensionId, vaultOrigin: origin });

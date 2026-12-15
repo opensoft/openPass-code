@@ -62,6 +62,11 @@ function correlation(request: IncomingMessage): string | undefined {
   return cookies?.length === 1 && value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
 }
 
+function tokenValue(value: unknown): string {
+  if (typeof value !== "string" || !value.length || value.length > 16_384) throw new Problem(503);
+  return value;
+}
+
 async function readAssertion(response: Response, renewal: boolean) {
   if (response.status === 400 || response.status === 401 || response.status === 403) throw new Problem(401);
   if (response.status !== 200 || !response.body ||
@@ -86,13 +91,9 @@ async function readAssertion(response: Response, renewal: boolean) {
   }
   const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts, size)));
   if (!data || typeof data !== "object" || !Object.hasOwn(data, "id_token")) throw new Problem(503);
-  const assertion = (data as Record<string, unknown>).id_token;
-  if (typeof assertion !== "string" || !assertion.length || assertion.length > 16_384) throw new Problem(503);
-  const refresh = renewal && Object.hasOwn(data, "refresh_token")
-    ? (data as Record<string, unknown>).refresh_token : undefined;
-  if (refresh !== undefined && (typeof refresh !== "string" || !refresh.length || refresh.length > 16_384)) {
-    throw new Problem(503);
-  }
+  const tokens = data as Record<string, unknown>;
+  const assertion = tokenValue(tokens.id_token);
+  const refresh = renewal && Object.hasOwn(tokens, "refresh_token") ? tokenValue(tokens.refresh_token) : undefined;
   return { assertion, refresh };
 }
 

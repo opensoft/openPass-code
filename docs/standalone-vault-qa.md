@@ -48,18 +48,21 @@ format. Keep both files outside the source tree. Do not use a signing key,
 token, account configuration or a package copied from an older rehearsal.
 
 From the code root, with the profile variable set, run the following
-command with absolute paths. The parent directory must already exist.
+command with the absolute path to the public binding file.
 
 ```text
-node scripts/build-qa-extension.ts <public-binding-file> <new-output-directory>
+node scripts/build-qa-extension.ts <public-binding-file>
 ```
 
 The builder checks the extension ID derived from the public key against
 the approved profile and requires a separate identity from the loopback
 build. It uses the current worker and bridge, binds both manifest patterns
-to the exact origin and leaves login-site approval to the user. An existing
-output directory is refused. If staging fails, inspect the error and use a
-new directory on retry.
+to the exact origin and leaves login-site approval to the user.
+
+Each build creates a fresh directory under the operating system's temporary
+directory and prints its path on success. Use that path for **Load unpacked**
+in the disposable browser profile. The command rejects an output path argument.
+Keep the directory available for the duration of the test.
 
 Inspect the manifest and confirm the extension ID when loading the result
 in a disposable QA browser profile. Exercise the popup after sign-in,

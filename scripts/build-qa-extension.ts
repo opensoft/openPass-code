@@ -1,5 +1,6 @@
 import { createHash, createPublicKey } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { configuredPath, exact, readBounded, record, string } from "../src/config/protected-file.ts";
@@ -16,7 +17,7 @@ function chromiumId(value: string) {
     throw new TypeError("Expected a canonical Chromium public key");
   }
   return createHash("sha256").update(der).digest("hex").slice(0, 32)
-    .replace(/[a-f0-9]/g, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+    .replace(/[a-f0-9]/g, digit => String.fromCodePoint(97 + Number.parseInt(digit, 16)));
 }
 
 function bindSource(text: string, origin: string) {
@@ -26,7 +27,7 @@ function bindSource(text: string, origin: string) {
 
 // Stage only the reviewed runtime files. Write the manifest last so an
 // interrupted build cannot be loaded as an extension.
-export async function buildQaExtension(output: string, approved: unknown, binding: unknown) {
+export async function buildQaExtension(approved: unknown, binding: unknown) {
   const { origin, extensionId } = approvedQaBinding(approved);
   const expected = record(binding);
   exact(expected, ["origin", "key"]);
@@ -56,20 +57,22 @@ export async function buildQaExtension(output: string, approved: unknown, bindin
     if (content.includes(localOrigin)) throw new Error("Unexpected remaining loopback binding");
     return { name, content };
   }));
-  await mkdir(output);
+  // Never take an output path from the command line or a supplied binding.
+  const output = await mkdtemp(join(tmpdir(), "openpass-qa-extension-"));
   for (const { name, content } of files) await writeFile(join(output, name), content, { flag: "wx" });
   await writeFile(join(output, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
+  return output;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
-    if (process.argv.length !== 4) throw new TypeError();
+    if (process.argv.length !== 3) throw new TypeError("Expected one public binding file");
     const profile = JSON.parse(readBounded(configuredPath(process.env.OPENPASS_QA_PROFILE_FILE)).toString("utf8"));
     const binding = JSON.parse(readBounded(configuredPath(process.argv[2])).toString("utf8"));
-    await buildQaExtension(configuredPath(process.argv[3]), profile, binding);
-    console.log("Unpacked QA extension staged.");
+    const output = await buildQaExtension(profile, binding);
+    console.log(output);
   } catch {
-    console.error("QA build failed. Check the profile, public binding, absolute paths and unused output directory.");
+    console.error("QA build failed. Check the QA profile, absolute binding path and temporary directory.");
     process.exitCode = 1;
   }
 }
