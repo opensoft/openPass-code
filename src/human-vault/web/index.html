@@ -52,9 +52,20 @@
       <ul id="review-recovery-list"></ul>
       <button id="refresh-recovery-requests" type="button">Refresh recovery requests</button>
     </details>
+    <section id="lookup-failed" hidden>
+      <h1>Could not check your vault</h1>
+      <p>Check your connection and try again. Your existing vault stays intact.</p>
+      <button type="button" id="retry-lookup">Try again</button>
+    </section>
     <section id="locked" hidden>
-      <h1 id="unlock-heading">Unlock your vault</h1>
+      <h1 id="unlock-heading" tabindex="-1">Unlock your vault</h1>
+      <p id="vault-account"></p>
       <p id="unlock-help"></p>
+      <div id="device-options" hidden>
+        <button type="button" class="primary" id="device-unlock" hidden>Unlock with this device</button>
+        <p id="device-hint"></p>
+        <button type="button" id="ask-device" hidden>Ask another device to approve</button>
+      </div>
       <form id="unlock-form">
         <label>Vault passphrase<input id="passphrase" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off" required></label>
         <label id="confirmation-label" hidden>Repeat passphrase<input id="confirmation" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off"></label>
@@ -77,10 +88,44 @@
         </form>
       </details>
     </section>
+    <section id="device-request" hidden aria-labelledby="device-heading">
+      <h2 id="device-heading">Trust this device</h2>
+      <form id="device-enroll">
+        <label>Device name<input id="device-label" autocomplete="off" maxlength="48" required></label>
+        <button type="submit">Verify this device</button>
+      </form>
+      <div id="pairing" hidden>
+        <p id="pair-guide"></p><output id="pair-code" aria-live="polite"></output>
+        <button type="button" id="pair-check">Check approval</button>
+      </div>
+      <button type="button" id="pair-cancel">Cancel request</button>
+    </section>
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
 
+      <details id="device-settings" hidden>
+        <summary>Trusted devices</summary>
+        <p>Unlock online with a biometric or device PIN. Your vault still locks after five minutes. Recovery and changes to key protection retire device access.</p>
+        <button type="button" id="add-device" hidden>Trust this device</button>
+        <button type="button" id="list-devices">Refresh devices</button>
+        <ul id="device-list"></ul>
+        <div id="confirm-removal" hidden>
+          <p id="removal-label"></p>
+          <button type="button" id="remove-confirm">Remove device and end sessions</button>
+          <button type="button" id="remove-cancel">Keep device</button>
+        </div>
+        <form id="find-pair">
+          <label>Code from the other device<input id="pair-input" autocomplete="off" maxlength="12" required></label>
+          <button type="submit">Review request</button>
+        </form>
+        <form id="approve-pair" hidden>
+          <p id="approve-name"></p>
+          <label id="approval-passphrase">Vault passphrase for device approval<input id="approval-secret" type="password" maxlength="256" autocomplete="off"></label>
+          <label><input id="approve-check" type="checkbox" required> I recognize this device and verified the code.</label>
+          <button type="submit">Approve device</button>
+        </form>
+      </details>
       <details id="migration">
         <summary>Vault migration</summary>
         <form id="import-form">

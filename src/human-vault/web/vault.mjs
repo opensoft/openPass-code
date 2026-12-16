@@ -1,3 +1,4 @@
+import { deviceControls } from "./device-controls.mjs";
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
@@ -26,6 +27,9 @@ import { createMigrationControls } from "./migration-controls.mjs";
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
 let csrf;
+let deviceAccess = false;
+const devices = deviceControls({ api, run, status, currentVault: () => vault, currentKey: () => key,
+  unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded });
 let vault;
 let key;
 let entries = [];
@@ -157,6 +161,7 @@ function lock() {
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
+  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed);
   extensionUnlock = undefined;
   entries = [];
   selected = undefined;
@@ -199,6 +204,8 @@ function signedOut({ preserveCheckout = false } = {}) {
   travelClosed = false;
   travelControls.render(undefined);
   csrf = undefined;
+  deviceAccess = false;
+  byId("vault-account").textContent = "";
   sessionExpires = undefined;
   vault = undefined;
   recoveryControls.clear();
@@ -217,8 +224,8 @@ function sessionEnded(restoreFocus = true) {
 function configureUnlock() {
   byId("unlock-heading").textContent = vault ? "Unlock your vault" : "Create your personal vault";
   byId("unlock-help").textContent = vault
-    ? "Enter the vault passphrase you set when you created this vault."
-    : "Choose a long, unique passphrase of at least 16 characters. Save it somewhere safe. Set up an emergency kit after you unlock.";
+    ? "This account already has an encrypted vault. Sign-in confirms your account. Unlock separately to read your items. To switch accounts, sign out first."
+    : "Your vault passphrase is separate from sign-in. Choose a long, unique passphrase of at least 16 characters. Save it somewhere safe. Set up an emergency kit after you unlock.";
   byId("unlock").textContent = vault ? "Unlock" : "Create vault";
   byId("confirmation-label").hidden = Boolean(vault);
   byId("passphrase-help").hidden = !vault;
@@ -827,7 +834,7 @@ function lockWithMessage(message, restoreFocus = true) {
   clearCheckout();
   renderCheckout();
   status(message);
-  if (restoreFocus) byId("passphrase").focus();
+  if (restoreFocus) byId(deviceAccess ? "unlock-heading" : "passphrase").focus();
 }
 
 byId("lock").onclick = () => lockWithMessage("Vault locked.");
@@ -951,14 +958,25 @@ byId("unlock-form").onsubmit = run(async active => {
   const confirmation = byId("confirmation").value;
   byId("unlock-form").reset();
   clearUnlockFeedback();
-  vault = await api("/v1/vault");
+  const latest = await api("/v1/vault");
   if (!active()) return;
+  if ((latest !== null && !latest?.id) || latest?.id !== vault?.id) {
+    status("The vault changed. Reload the page before continuing.");
+    return;
+  }
+  vault = latest;
   configureUnlock();
   const unlocked = await unlockOrCreateVault(active, passphrase, confirmation);
   if (!active() || !unlocked) return;
+  await showUnlocked(active, unlocked);
+}, "Could not open the vault. Try again.");
+
+async function showUnlocked(active, unlocked, device) {
+  if (!active()) return;
   key = unlocked;
   try {
     const [snapshots, saved] = await Promise.all([readEntries(active), readCollections(active)]);
+    if (active()) await devices.opened(active, device);
     if (!active()) return;
     entries = snapshots;
     collections = saved.saved;
@@ -967,7 +985,10 @@ byId("unlock-form").onsubmit = run(async active => {
     renderTags();
     renderList();
   } catch (error) {
-    key = undefined;
+    if (active()) {
+      key = undefined;
+      devices.configure(deviceAccess);
+    }
     throw error;
   }
   if (!active()) return;
@@ -981,7 +1002,7 @@ byId("unlock-form").onsubmit = run(async active => {
   announceExtensionState();
   byId(checkout ? "checkout-context" : "search").focus();
   await resumeKitActivation(active);
-}, "Could not open the vault. Try again.");
+}
 
 
 vaultChanges?.addEventListener("message", event => {
@@ -1221,6 +1242,11 @@ async function saveRecoveryKit(active, request, message) {
   const updated = await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
   if (!active()) return false;
   vault = updated;
+  if (deviceAccess) {
+    configureUnlock();
+    lockWithMessage(message + " Unlock again to enroll trusted devices.");
+    return true;
+  }
   configureUnlock();
   renderKitSettings();
   status(message);
@@ -1694,6 +1720,8 @@ await openSession(async active => {
     return;
   }
   csrf = session.csrf;
+  deviceAccess = session.trustedDevices === true;
+  if (session.account) byId("vault-account").textContent = "Signed in as " + session.account.subject + " · " + session.account.tenant;
   sessionExpires = session.expires;
   if (session.browserOfflineAccessDisabled === true) await disableOfflineUnlock().catch(() => {});
   if (!active()) return;
@@ -1708,6 +1736,7 @@ await openSession(async active => {
     try {
       const initial = await api("/v1/vault");
       if (!active()) return;
+      if (initial !== null && (!initial?.id || !initial.key?.wrapped)) throw new Error("Incomplete vault response");
       vault = initial;
       await recoveryControls.refresh(active).catch(() => {});
       if (!active()) return;
@@ -1725,7 +1754,11 @@ await openSession(async active => {
 }, error => {
   const needsSignIn = error instanceof RequestError && error.statusCode === 401;
   signedOut({ preserveCheckout: needsSignIn });
-  if (!needsSignIn) status("Could not open the vault.");
+  if (!needsSignIn) {
+    byId("lookup-failed").hidden = false;
+    byId("retry-lookup").onclick = () => location.reload();
+    byId("sign-in").hidden = true;
+  }
 });
 const request = await pendingCheckout;
 if (request && csrf && !travelClosed) {

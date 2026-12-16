@@ -22,9 +22,10 @@ export interface OperatorOidcOptions {
 }
 
 type Renew = () => Promise<string>;
-type OpenSession = (assertion: string, nonce: string, renew?: Renew) => Promise<{ setCookie: string }>;
+type OpenSession = (assertion: string, nonce: string, renew?: Renew, appChallenge?: string) => Promise<{ setCookie: string } | { appCode: string }>;
 
 interface Transaction {
+  appChallenge?: string;
   state: string;
   verifier: string;
   nonce: string;
@@ -161,7 +162,7 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
     clear(): void { transactions.clear(); },
     cancel,
 
-    start(request: IncomingMessage, response: ServerResponse): void {
+    start(request: IncomingMessage, response: ServerResponse, appChallenge?: string): void {
       baseHeaders(response);
       if (request.method !== "GET") throw new Problem(400);
       const now = clock();
@@ -169,7 +170,7 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       cancel(request);
       if (transactions.size >= 128) throw new Problem(503);
       const browser = randomValue();
-      const tx = { state: randomValue(), verifier: randomValue(), nonce: randomValue(), expiresAt: now + ttl };
+      const tx = { appChallenge, state: randomValue(), verifier: randomValue(), nonce: randomValue(), expiresAt: now + ttl };
       transactions.set(browser, tx);
       const url = new URL(authorizationEndpoint);
       url.search = new URLSearchParams({ response_type: "code", scope: "openid", client_id: clientId,
@@ -209,9 +210,16 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       if (tx.expiresAt <= clock()) throw new Problem(401);
       let session;
       try {
-        session = await openOperatorSession(assertion, tx.nonce, refresh ? renewal(refresh) : undefined);
+        session = await openOperatorSession(assertion, tx.nonce, refresh ? renewal(refresh) : undefined, tx.appChallenge);
       } catch (error) {
         throw error instanceof Problem ? error : new Problem(401);
+      }
+      if ("appCode" in session) {
+        if (!tx.appChallenge || !/^[A-Za-z0-9_-]{43}$/.test(session.appCode)) throw new Problem(401);
+        // A fragment keeps the short-lived, proof-bound code out of access logs.
+        response.writeHead(303, { Location: "/auth/android/finish#" + session.appCode });
+        response.end();
+        return;
       }
       response.writeHead(303, { Location: "/auth/complete", "Set-Cookie": [clearCookie, session.setCookie] });
       response.end();

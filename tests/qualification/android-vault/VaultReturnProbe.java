@@ -1,0 +1,207 @@
+package one.opensoft.openpass.vault.test;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.content.res.AssetManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/** Offline, test-only instrumentation for the reserved vault.invalid build. */
+public final class VaultReturnProbe extends Instrumentation {
+    private static final String HOME = "https://vault.invalid/";
+    private static final String START = HOME + "auth/android/start/";
+    private static final String PLACEHOLDER = "android.app.Activity";
+    private final ArrayBlockingQueue<String> launches = new ArrayBlockingQueue<>(4);
+    private final Bundle results = new Bundle();
+    private Activity activity;
+    private WebView view;
+    private String stage = "startup";
+
+    @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
+
+    @Override public void onStart() {
+        try {
+            exercise();
+            results.putString("result", "PASS");
+            finish(Activity.RESULT_OK, results);
+        } catch (Throwable failure) {
+            results.putString("result", "FAILED at " + stage + " (" + failure.getClass().getSimpleName() + ")");
+            finish(Activity.RESULT_CANCELED, results);
+        }
+    }
+
+    private static void require(boolean expected) {
+        if (!expected) throw new AssertionError();
+    }
+
+    private String js(String expression) throws Exception {
+        ArrayBlockingQueue<String> response = new ArrayBlockingQueue<>(1);
+        runOnMainSync(() -> view.evaluateJavascript(expression, result -> response.add(String.valueOf(result))));
+        String value = response.poll(5, TimeUnit.SECONDS);
+        require(value != null);
+        return value;
+    }
+
+    private void until(String expression) throws Exception {
+        long end = SystemClock.elapsedRealtime() + 12000;
+        do {
+            if ("true".equals(js(expression))) return;
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < end);
+        throw new AssertionError();
+    }
+
+    private String startLogin() throws Exception {
+        js("document.getElementById('status').textContent = ''; document.getElementById('sign-in-link').click()");
+        String url = launches.poll(5, TimeUnit.SECONDS);
+        require(url != null && url.startsWith(START));
+        until("document.hidden");
+        String challenge = url.substring(START.length());
+        require(challenge.matches("[a-zA-Z0-9_-]{43}"));
+        return challenge;
+    }
+
+    private void deliver(String url) {
+        Intent intent = url == null ? new Intent(Intent.ACTION_MAIN) : new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        getTargetContext().startActivity(intent.setComponent(activity.getComponentName())
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+    }
+
+    private void installFixture() {
+        ViewGroup content = activity.findViewById(android.R.id.content);
+        view = (WebView) content.getChildAt(0);
+        require(HOME.equals(view.getUrl()));
+        require((activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
+        require(!view.getSettings().getAllowFileAccess() && !view.getSettings().getAllowContentAccess());
+        AssetManager assets = getContext().getAssets();
+        WebViewClient original = view.getWebViewClient();
+        view.stopLoading();
+        view.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView browser, WebResourceRequest request) {
+                return original.shouldOverrideUrlLoading(browser, request);
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView browser, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (url.startsWith(HOME)) {
+                    String file = url.equals(HOME) ? "index.html" : url.substring(HOME.length());
+                    if (file.matches("index\\.html|assets/[a-z0-9-]+\\.(mjs|js|css)")) {
+                        String type = file.endsWith("html") ? "text/html" :
+                            file.endsWith("css") ? "text/css" : "text/javascript";
+                        try { return new WebResourceResponse(type, "utf-8", assets.open(file)); }
+                        catch (IOException missing) { /* fail closed below */ }
+                    }
+                }
+                return new WebResourceResponse("text/plain", "utf-8", 404, "Missing", null,
+                    new ByteArrayInputStream(new byte[0]));
+            }
+        });
+        view.loadUrl(HOME);
+    }
+
+    private void exercise() throws Exception {
+        stage = "emulator guard";
+        require(Build.HARDWARE.startsWith("ranchu"));
+        String pkg = getTargetContext().getPackageName();
+        require("one.opensoft.openpass.vault".equals(pkg));
+        require("https://vault.invalid".equals(Class.forName(pkg + ".BuildConfig").getField("VAULT_ORIGIN").get(null)));
+        require(!getTargetContext().getSystemService(android.app.KeyguardManager.class).isDeviceSecure());
+        stage = "launch";
+        activity = startActivitySync(new Intent(Intent.ACTION_MAIN)
+            .setClassName(pkg, pkg + ".VaultActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        stage = "root and window controls";
+        runOnMainSync(() -> {
+            try { installFixture(); }
+            catch (RuntimeException | AssertionError unavailable) { view = null; }
+        });
+        require(view != null);
+        stage = "real vault page";
+        until("typeof window.openPassDevice === 'object' && !!document.querySelector('#sign-in:not([hidden])')");
+        results.putString("webview", "secure window, restricted content and sign-in screen");
+        // Replace only browser selection. Android still runs both activity lifecycles.
+        addMonitor(new ActivityMonitor() {
+            @Override public ActivityResult onStartActivity(Intent intent) {
+                if (intent.getComponent() != null) return null;
+                if (!Intent.ACTION_VIEW.equals(intent.getAction()) || !intent.hasCategory(Intent.CATEGORY_BROWSABLE))
+                    return new ActivityResult(Activity.RESULT_CANCELED, null);
+                launches.offer(intent.getDataString());
+                intent.setClassName(getContext().getPackageName(), PLACEHOLDER);
+                intent.setData(null);
+                return null;
+            }
+        });
+        checkReturns();
+        checkFallback();
+        checkBackgroundLock();
+        stage = "sign-out";
+        js("document.getElementById('sign-out').click()");
+        until("!document.getElementById('sign-in').hidden && document.getElementById('locked').hidden && !sessionStorage.returned");
+        results.putString("signout", "returned to signed-out view");
+    }
+
+    private void checkReturns() throws Exception {
+        stage = "cancel";
+        String first = startLogin();
+        deliver(null);
+        until("document.getElementById('status').textContent.includes('cancelled') && !sessionStorage.returned");
+        require("true".equals(js("!sessionStorage.attempts")));
+        stage = "mismatched return";
+        String second = startLogin();
+        require(!first.equals(second));
+        require("true".equals(js("!document.getElementById('status').textContent.includes('cancelled')")));
+        deliver(HOME + "auth/android/other#" + "r".repeat(43));
+        until("!document.hidden && document.getElementById('status').textContent.includes('cancelled') && !sessionStorage.returned");
+        require("true".equals(js("!sessionStorage.attempts")));
+        results.putString("denied", "cancellation and wrong return path required fresh attempts");
+        stage = "correct return";
+        String third = startLogin();
+        require(!first.equals(third) && !second.equals(third));
+        js("window.expectedChallenge='" + third + "'");
+        deliver(HOME + "auth/android/return#" + "r".repeat(43));
+        until("sessionStorage.returned === 'yes'");
+        stage = "locked after return";
+        until("window.enumerated && !document.getElementById('locked').hidden && document.getElementById('unlocked').hidden");
+        until("sessionStorage.attempts === '1' && document.getElementById('vault-account').textContent.includes('phone-test')");
+        results.putString("return", "verified per-attempt challenge and returned to the locked synthetic account");
+    }
+
+    private void checkFallback() throws Exception {
+        stage = "no local verification";
+        until("document.getElementById('device-unlock').hidden && document.getElementById('ask-device').hidden "
+            + "&& document.getElementById('device-hint').textContent.includes('unavailable') "
+            + "&& document.getElementById('passphrase').value === '' && !document.getElementById('unlock').disabled");
+        js("window.openPassDevice.addEventListener('message', e => { const v=JSON.parse(e.data); "
+            + "if (v.request === 'fixture' && !v.value) window.declined = true; }); "
+            + "window.openPassDevice.postMessage(JSON.stringify({action:'lookup', scope:'s'.repeat(43), request:'fixture'}))");
+        until("window.declined === true && document.getElementById('device-unlock').hidden "
+            + "&& document.getElementById('ask-device').hidden");
+        results.putString("fallback", "passphrase available, no device unlock or approval request");
+    }
+
+    private void checkBackgroundLock() throws Exception {
+        stage = "passphrase fallback";
+        js("window.fillFixture()");
+        until("!document.getElementById('unlocked').hidden && document.getElementById('items').textContent.includes('Synthetic example')");
+        stage = "pause after unlock";
+        runOnMainSync(() -> activity.startActivity(new Intent().setClassName(getContext().getPackageName(), PLACEHOLDER)));
+        until("location.href === 'about:blank' && !document.getElementById('items')");
+        stage = "return after unlock";
+        deliver(null);
+        until("window.enumerated && !document.hidden && !document.getElementById('locked').hidden "
+            + "&& document.getElementById('unlocked').hidden && !document.getElementById('items').childElementCount "
+            + "&& !document.getElementById('passphrase').value");
+        results.putString("lifecycle", "decrypted a synthetic item summary, cleared page in background and returned locked");
+    }
+}

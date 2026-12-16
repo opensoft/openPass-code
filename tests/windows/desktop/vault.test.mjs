@@ -47,12 +47,31 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
     }
   });
 
+async function readCompletedKit(download, testCase) {
+  const { signal } = testCase;
+  const cancel = () => { void download.cancel().catch(() => {}); };
+  const started = performance.now();
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    if (signal.aborted) cancel();
+    signal.throwIfAborted();
+    const path = await download.path();
+    signal.throwIfAborted();
+    testCase.diagnostic("Edge completed the emergency kit download in " + Math.round(performance.now() - started) + " ms");
+    return await readFile(path, "utf8");
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 for (const throughLauncher of [false, true]) {
   const name = throughLauncher
     ? "Published Windows executable supports standalone recovery and sign-out"
     : "Windows Edge app supports standalone vault workflows with the keyboard";
   const skip = process.platform !== "win32" || (throughLauncher && !desktopLauncher);
-  testVaultRecovery(name, { skip, timeout: 55_000 }, async (testCase, outage) => {
+  // Edge can take 60 seconds to finalize the kit after emitting the download
+  // event. Keep the existing UI deadlines and allow for that separate wait.
+  testVaultRecovery(name, { skip, timeout: 115_000 }, async (testCase, outage) => {
     const tempRoot = resolve(tmpdir());
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
     assert.equal(dirname(temp), tempRoot);
@@ -92,6 +111,24 @@ for (const throughLauncher of [false, true]) {
       if (creating) await enterText(page, page.getByLabel("Repeat passphrase", { exact: true }), passphrase);
       await activate(page, page.getByRole("button", { name: creating ? "Create vault" : "Unlock", exact: true }));
       await assertFocus(searchField(page));
+    }
+
+    // The executable reuses one profile for its origin. Only app mode keeps
+    // the original profile open alongside an independently signed-in peer.
+    async function checkOriginalProfile(page, expectedStatus) {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + "/v1/session" && r.request().method() === "GET"),
+        page.reload(),
+      ]);
+      assert.equal(response.status(), expectedStatus);
+      if (expectedStatus === 200) {
+        await passphraseField(page).waitFor();
+      } else {
+        await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+        assert.equal(await passphraseField(page).isVisible(), false);
+      }
+      assert.equal(await page.locator("#unlocked").isVisible(), false);
+      assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
     }
 
     async function expectLiveStatus(page, message) {
@@ -141,7 +178,7 @@ for (const throughLauncher of [false, true]) {
       const downloading = page.waitForEvent("download");
       await activate(page, page.getByRole("button", { name: "Download emergency kit" }));
       const kit = await downloading;
-      const text = await readFile(await kit.path(), "utf8");
+      const text = await readCompletedKit(kit, testCase);
       const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
       assert.ok(code);
       await tabTo(page, page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }));
@@ -152,6 +189,10 @@ for (const throughLauncher of [false, true]) {
       testCase.diagnostic("Emergency kit activated");
       if (throughLauncher) await page.close();
       const replacement = await openApp("replacement");
+      if (!throughLauncher) {
+        await passphraseField(replacement).waitFor();
+        await checkOriginalProfile(page, 200);
+      }
       await activate(replacement, replacement.locator("#passphrase-help > summary").filter({ hasText: "Forgot your vault passphrase?" }));
       const recoveryForm = replacement.locator("#recovery-form");
       const next = randomBytes(24).toString("base64url");
@@ -161,6 +202,10 @@ for (const throughLauncher of [false, true]) {
       await activate(replacement, replacement.getByRole("button", { name: "Recover vault", exact: true }));
       await expectLiveStatus(replacement, "Vault recovered. Unlock with your new passphrase.");
       await assertFocus(passphraseField(replacement));
+      if (!throughLauncher) {
+        await checkOriginalProfile(page, 401);
+        testCase.diagnostic("Original Edge profile stayed signed in after peer sign-in and lost access on recovery");
+      }
 
       await enterText(replacement, passphraseField(replacement), passphrase);
       await activate(replacement, replacement.getByRole("button", { name: "Unlock", exact: true }));

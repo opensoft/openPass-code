@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import { createECDH, createHash, generateKeyPairSync, randomBytes, randomUUID, sign, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { test } from "node:test";
+import { chromium } from "playwright";
+import { createVaultServer } from "../../src/human-vault/server.ts";
+import { createIdentityFixture } from "../fixtures/identity.ts";
+import { reservePort } from "../fixtures/oidc.ts";
+import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
+
+// Test-only substitute for the signed Android client. No provider in product JS.
+async function simulatePhone(page, login) {
+  const signing = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const exchange = createECDH("prime256v1");
+  const device = { id: randomUUID(), agreement: exchange.generateKeys().toString("base64url"),
+    signing: signing.publicKey.export({ type: "spki", format: "der" }).subarray(-65).toString("base64url") };
+  let enrolled;
+  let cancel;
+  await page.exposeFunction("simulateDevice", ({ action, scope, peer, nonce }) => {
+    if (action === "login") return login();
+    if (action === "create") enrolled = scope;
+    if (action === "lookup" || action === "create") return enrolled === scope ? device : {};
+    assert.equal(action, "verify");
+    assert.equal(scope, enrolled);
+    if (cancel) { cancel = false; return null; }
+    return { proof: sign("sha256", Buffer.from(nonce), signing.privateKey).toString("base64url"),
+      shared: exchange.computeSecret(Buffer.from(peer, "base64url")).toString("base64url") };
+  });
+  await page.addInitScript(() => {
+    window.openPassDevice = {
+      async postMessage(data) {
+        const message = JSON.parse(data);
+        const value = await window.simulateDevice(message);
+        this.onmessage({ data: JSON.stringify({ request: message.request, value }) });
+      },
+    };
+  });
+  await page.reload();
+  return () => { cancel = true; };
+}
+
+// Emulate only the Android intent boundary. The two browser contexts use
+// separate cookies and the actual issuer, callback, return page and redemption.
+async function signInPhone(newPage, origin) {
+  const phone = await newPage();
+  const external = await newPage();
+  let attempt = 0;
+  await phone.goto(origin);
+  await simulatePhone(phone, async () => {
+    if (++attempt === 1) return null;
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    await external.goto(origin + "/auth/android/start/" + challenge);
+    const link = external.getByRole("link", { name: "Continue in openPass" });
+    await link.waitFor();
+    assert.equal(external.url(), origin + "/auth/android/finish");
+    const target = new URL(await link.getAttribute("href"), origin);
+    assert.equal(target.origin + target.pathname + target.search, origin + "/auth/android/return");
+    assert.match(target.hash, /^#[a-zA-Z0-9_-]{43}$/);
+    return { code: target.hash.slice(1), verifier };
+  });
+  await phone.click("#sign-in-link");
+  await phone.getByText(/Sign-in expired or was cancelled/).waitFor();
+  assert.equal(await phone.isVisible("#locked"), false);
+  const redeemed = phone.waitForResponse("**/auth/android/redeem");
+  await phone.click("#sign-in-link");
+  assert.equal((await redeemed).status(), 200);
+  await phone.waitForSelector("#locked");
+  assert.equal(phone.url(), origin + "/");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  await external.goto(origin);
+  await external.waitForSelector("#sign-in-link");
+  return { phone, external };
+}
+
+// Hold the actual final successful access response before the UI can show the vault.
+// Losing connectivity must invalidate even an unlock that would otherwise succeed.
+async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
+  await page.evaluate(() => {
+    const send = window.fetch;
+    const button = document.getElementById("device-unlock");
+    const handler = button.onclick;
+    button.onclick = event => {
+      button.onclick = handler;
+      window.unlockAttempt = handler(event);
+    };
+    let checks = 0;
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (args[0] === "/v1/trusted-devices/check" && ++checks === 2 && response.ok) {
+        window.fetch = send;
+        await new Promise(resolve => { window.resumeAccessCheck = resolve; });
+      }
+      return response;
+    };
+  });
+  await page.click("#device-unlock");
+  await page.waitForFunction(() => typeof window.resumeAccessCheck === "function");
+  await page.context().setOffline(true);
+  await page.waitForFunction(() => !navigator.onLine);
+  await page.getByText(/Device unlock requires an online check/).waitFor();
+  assert.equal(await page.isVisible("#device-unlock"), false);
+  if (reconnectBeforeReply) {
+    await page.context().setOffline(false);
+    await page.waitForSelector("#device-unlock");
+  }
+  await page.evaluate(async () => {
+    window.resumeAccessCheck();
+    delete window.resumeAccessCheck;
+    await window.unlockAttempt;
+    delete window.unlockAttempt;
+  });
+  assert.equal(await page.isVisible("#unlocked"), false, "Late access check reopened the vault offline");
+  assert.equal(await page.locator("#items > *").count(), 0);
+  if (!reconnectBeforeReply) await page.context().setOffline(false);
+  await page.waitForSelector("#device-unlock");
+  assert.equal(await page.isVisible("#locked"), true);
+}
+
+async function approve(page, secret, code, expectedLabel) {
+  if (code) {
+    await page.fill("#pair-input", code);
+    await page.click("#find-pair button");
+  }
+  await page.waitForSelector("#approve-name");
+  if (expectedLabel) {
+    const prompt = await page.innerText("#approve-name");
+    assert.ok(prompt.includes(expectedLabel) && prompt.includes(code), "Review must identify the requested device and code");
+  }
+  if (secret) await page.fill("#approval-secret", secret);
+  await page.check("#approve-check");
+  await page.click("#approve-pair button");
+  await page.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
+}
+
+async function checkSavedLogin(page, password) {
+  await page.getByRole("button", { name: "Device fixture", exact: true }).click();
+  await page.click("#history-button");
+  await page.waitForSelector("#history li");
+  assert.deepEqual(await page.locator("#history li span").allTextContents(), ["Version 1 · current"]);
+  await page.click("#show");
+  await page.locator("#protected-fields dd").first().waitFor();
+  assert.ok((await page.locator("#protected-fields dd").allTextContents()).includes(password));
+}
+
+// A passphrase-only browser can authorize the first phone without becoming
+// a trusted device itself. Keep this profile separate from the Android bridge.
+async function webOwnerApprovesPhone({ owner, newPage, origin, secret, password }) {
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await owner.click("#device-settings summary");
+  assert.equal(await owner.evaluate(() => typeof window.openPassDevice), "undefined");
+  assert.equal(await owner.isVisible("#add-device"), false);
+  const { phone, external } = await signInPhone(newPage, origin);
+  const label = "Phone approved on the web";
+  await phone.click("#ask-device");
+  await phone.fill("#device-label", label);
+  await phone.click("#device-enroll button");
+  await phone.waitForSelector("#pair-code");
+  await phone.click("#pair-check");
+  await phone.getByText(/No approval found/).waitFor();
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  await approve(owner, secret, await phone.innerText("#pair-code"), label);
+  await phone.click("#pair-check");
+  await phone.waitForSelector("#device-unlock");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.inputValue("#passphrase"), "");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, password);
+
+  const remove = owner.getByRole("button", { name: "Remove " + label, exact: true });
+  await remove.click();
+  await owner.click("#remove-cancel");
+  // Cancellation must preserve the ability to start a fresh device unlock.
+  await phone.click("#lock");
+  const verified = phone.waitForResponse("**/v1/trusted-devices/check");
+  await phone.click("#device-unlock");
+  assert.equal((await verified).status(), 200);
+  await checkSavedLogin(phone, password);
+  await remove.click();
+  // Either the device check or the travel-policy poll can observe the ended
+  // session first. Require a real denial and the signed-out UI without reload.
+  const [denial] = await Promise.all([
+    phone.waitForResponse(response => response.status() === 401 &&
+      [origin + "/v1/trusted-devices/check", origin + "/v1/travel"].includes(response.url()), { timeout: 30_000 }),
+    owner.click("#remove-confirm"),
+  ]);
+  await owner.getByText(/Device removed/).waitFor();
+  await remove.waitFor({ state: "detached" });
+  await phone.waitForSelector("#sign-in-link");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  await phone.click("#sign-in-link");
+  await phone.waitForSelector("#ask-device");
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await owner.isVisible("#unlocked"), true);
+  await owner.click("#lock");
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await checkSavedLogin(owner, password);
+  await owner.click("#lock");
+  await phone.close();
+  await external.close();
+  return new URL(denial.url()).pathname;
+}
+
+for (const offline of [false, true]) {
+  test("trusted devices in Chromium with simulated hardware and openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 75_000 }, async t => {
+      const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
+      const origin = "https://127.0.0.1:" + port;
+      const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
+      t.after(issuer.close);
+      issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900 });
+      const server = createVaultServer({
+        origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
+        accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic" }],
+        oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+        trustedAndroidCertificate: Array(32).fill("BA").join(":"),
+        walletLookup: offline ? unreachableWallet("https://example.invalid").adapter : undefined,
+      });
+      server.listen(port, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => closeHttpsServer(server));
+      const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
+      const pin = createHash("sha256").update(spki).digest("base64");
+      const browser = await chromium.launch({ channel: "chromium", args: ["--ignore-certificate-errors-spki-list=" + pin] });
+      t.after(() => browser.close());
+      const failures = [];
+      async function newPage() {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(7_500);
+        page.on("pageerror", error => failures.push(error.name));
+        return page;
+      }
+      const owner = await newPage();
+      await owner.goto(origin);
+      await owner.click("#sign-in-link");
+      await owner.waitForSelector("#locked");
+      const secret = randomUUID();
+      assert.match(await owner.textContent("#unlock-heading"), /Create your personal vault/);
+      await owner.fill("#passphrase", secret);
+      await owner.fill("#confirmation", secret);
+      await owner.click("#unlock");
+      const password = randomUUID();
+      await owner.click("#add");
+      await owner.fill("#title", "Device fixture");
+      await owner.fill("#item-field-username", "qa@example.invalid");
+      await owner.fill("#item-field-website", "https://example.invalid/");
+      await owner.fill("#item-field-password", password);
+      await owner.getByRole("button", { name: "Save item", exact: true }).click();
+      await owner.getByRole("button", { name: "Device fixture", exact: true }).waitFor();
+      await owner.reload();
+      await owner.waitForSelector("#locked");
+      assert.equal(await owner.isVisible("#device-unlock"), false);
+      assert.match(await owner.textContent("#unlock-help"), /already has an encrypted vault/);
+      assert.match(await owner.textContent("#vault-account"), /synthetic/);
+      await owner.route("**/v1/vault", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+      await owner.reload();
+      await owner.waitForSelector("#retry-lookup");
+      assert.equal(await owner.isVisible("#unlock"), false);
+      await owner.click("#retry-lookup");
+      await owner.waitForSelector("#locked");
+      const deniedAt = await webOwnerApprovesPhone({ owner, newPage, origin, secret, password });
+      t.diagnostic("Web approval, cancelled removal, HTTP 401 at " + deniedAt +
+        ", sign-in without trust and original passphrase access preserved revision 1");
+      const cancel = await simulatePhone(owner);
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      await owner.click("#device-settings summary");
+      await owner.click("#add-device");
+      await owner.fill("#device-label", "First phone");
+      await owner.click("#device-enroll button");
+      await approve(owner, secret);
+      await owner.click("#lock");
+      cancel();
+      await owner.click("#device-unlock");
+      await owner.getByText(/Could not verify this device/).waitFor();
+      assert.equal(await owner.isVisible("#unlocked"), false);
+      await owner.click("#device-unlock");
+      await owner.waitForSelector("#add");
+      await owner.click("#device-settings summary");
+      const { phone: other, external } = await signInPhone(newPage, origin);
+      await other.click("#ask-device");
+      await other.fill("#device-label", "Second phone");
+      await other.click("#device-enroll button");
+      await other.waitForSelector("#pair-code");
+      await approve(owner, undefined, await other.innerText("#pair-code"));
+      await other.click("#pair-check");
+      await other.waitForSelector("#device-unlock");
+      await other.click("#sign-out");
+      await other.waitForSelector("#sign-in-link");
+      const returning = other.waitForResponse("**/auth/android/redeem");
+      await other.click("#sign-in-link");
+      assert.equal((await returning).status(), 200);
+      await other.waitForSelector("#device-unlock");
+      assert.equal(await other.isVisible("#unlocked"), false);
+      assert.equal(await other.inputValue("#passphrase"), "");
+      await external.close();
+      await loseConnectionDuringUnlock(other, false);
+      await loseConnectionDuringUnlock(other, true);
+      await other.click("#device-unlock");
+      await checkSavedLogin(other, password);
+      assert.equal(await other.inputValue("#passphrase"), "");
+      await other.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await other.waitForSelector("#locked");
+      await other.click("#device-unlock");
+      await other.waitForSelector("#add");
+      await other.evaluate(() => {
+        const now = Date.now;
+        Date.now = () => now() + 301_000;
+        window.dispatchEvent(new Event("focus"));
+        Date.now = now;
+      });
+      await other.waitForSelector("#locked");
+      await other.click("#device-unlock");
+      await other.waitForSelector("#add");
+      await other.context().setOffline(true);
+      await other.waitForSelector("#locked");
+      assert.equal(await other.locator("#protected-fields dd").count(), 0);
+      await other.context().setOffline(false);
+      await other.waitForSelector("#device-unlock");
+      // A late proof cannot open the page after removal.
+      await other.evaluate(() => {
+        const send = window.fetch;
+        const held = new Promise(resolve => { window.release = resolve; });
+        window.fetch = async (...args) => {
+          const response = await send(...args);
+          if (args[0] === "/v1/trusted-devices/finish") await held;
+          return response;
+        };
+      });
+      const started = other.waitForResponse("**/v1/trusted-devices/finish");
+      await other.click("#device-unlock");
+      assert.equal((await started).status(), 200);
+      await owner.getByRole("button", { name: "Remove Second phone" }).click();
+      await owner.click("#remove-confirm");
+      await owner.getByText(/Device removed/).waitFor();
+      await other.evaluate(() => window.release());
+      await other.waitForSelector("#sign-in-link");
+      assert.equal(await other.isVisible("#unlocked"), false);
+      assert.equal(await owner.isVisible("#unlocked"), true);
+      await owner.click("#sign-out");
+      await owner.waitForSelector("#sign-in-link");
+      assert.deepEqual(failures, []);
+    });
+}

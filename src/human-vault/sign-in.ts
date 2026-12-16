@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import type { JSONWebKeySet } from "jose";
@@ -22,7 +23,7 @@ type ProviderBinding = { issuer: string; subject: string };
 export type SignInPolicy = { allowPrimary: boolean; bindings: ProviderBinding[] };
 type SignInAccount = Omit<Actor, "issuer"> & { signIn?: SignInPolicy };
 export type Renewal = { expires: number; refresh: () => Promise<number>; pending?: Promise<void> };
-type OpenSession = (actor: Actor, tokenExpires: number, now: number, renewal?: Renewal) => { setCookie: string };
+type OpenSession = (actor: Actor, tokenExpires: number, now: number, binding: string, assuranceUntil: number, renewal?: Renewal) => { setCookie: string };
 type Provider = AdditionalVaultProvider & { callbackPath: string };
 
 const primaryId = "primary";
@@ -109,6 +110,7 @@ export function createVaultSignIn(options: {
   accounts: SignInAccount[];
   clock: () => number;
   fetch?: typeof fetch;
+  android?: boolean;
   openSession: OpenSession;
   renewPrimarySession?: boolean;
 }) {
@@ -123,6 +125,15 @@ export function createVaultSignIn(options: {
   }
   const bindings = readBindings(providers, accounts, primary.issuer);
   const selectProvider = additional.length > 0;
+  const returns = new Map<string, { until: number; challenge: string; open: () => { setCookie: string } }>();
+  function redeem(code: unknown, verifier: unknown) {
+    if (typeof code !== "string" || typeof verifier !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(verifier)) throw new Problem(401);
+    const pending = returns.get(code);
+    returns.delete(code);
+    if (!pending || pending.until <= clock() ||
+        createHash("sha256").update(verifier).digest("base64url") !== pending.challenge) throw new Problem(401);
+    return pending.open();
+  }
   const methods = providers.map(provider => {
     const { issuer, clientId, algorithm, callbackPath, clientSecret } = provider;
     const trustedKeys = createLocalJWKSet(provider.jwks);
@@ -138,22 +149,30 @@ export function createVaultSignIn(options: {
       if (!actor || ((initial || payload.nonce !== undefined) && payload.nonce !== nonce) || payload.aud !== clientId ||
           (payload.azp !== undefined && payload.azp !== clientId)) throw new Problem(401);
       requireVaultAssurance(payload, allowedAcr, now);
-      return { actor, expires: payload.exp! * 1000, now };
+      const binding = createHash("sha256").update(JSON.stringify([provider.id, issuer, clientId, payload.sub])).digest("base64url");
+      const assuranceUntil = allowedAcr ? (Number(payload.auth_time) + vaultAuthenticationMaxAgeSeconds) * 1000 : Infinity;
+      return { actor, expires: payload.exp! * 1000, now, binding, assuranceUntil };
     }
-    const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, async (token, nonce, renew) => {
-      const { actor, expires, now } = await verify(token, nonce, true);
+    const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, async (token, nonce, renew, appChallenge) => {
+      const { actor, expires, now, binding, assuranceUntil } = await verify(token, nonce, true);
       const renewal = renew && { expires, async refresh() {
         const assertion = await renew();
         try {
           const updated = await verify(assertion, nonce, false);
           // Each provider binding owns one actor instance for the life of this server.
-          if (updated.actor !== actor) throw new Problem(401);
+          if (updated.actor !== actor || updated.binding !== binding) throw new Problem(401);
           return updated.expires;
         } catch {
           throw new Problem(401);
         }
       } };
-      return openSession(actor, expires, now, renewal);
+      const open = () => openSession(actor, expires, clock(), binding, assuranceUntil, renewal);
+      if (!appChallenge) return open();
+      for (const [code, entry] of returns) if (entry.until <= now) returns.delete(code);
+      if (!options.android || returns.size >= 128) throw new Problem(403);
+      const appCode = randomBytes(32).toString("base64url");
+      returns.set(appCode, { challenge: appChallenge, until: Math.min(now + 60_000, expires, assuranceUntil), open });
+      return { appCode };
     }, { clock, fetch: options.fetch, callbackPath, clientSecret,
       renewPrimarySession: provider.id === primaryId && options.renewPrimarySession,
       authenticationContext: allowedAcr && { acrValues: allowedAcr, maxAgeSeconds: vaultAuthenticationMaxAgeSeconds } });
@@ -168,6 +187,19 @@ export function createVaultSignIn(options: {
     '<li><a class="primary" href="/auth/login/' + provider.id + '">' + labelText(provider.label) + '</a></li>').join("");
 
   async function serve(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
+    const app = options.android && /^\/auth\/android\/start\/([A-Za-z0-9_-]{43})(?:\/([a-z0-9-]+))?$/.exec(path);
+    if (app) {
+      if (!app[2] && selectProvider) {
+        html(response, 200, "Choose a sign-in provider", "<ul>" +
+          choices.replaceAll('href="/auth/login/', 'href="' + path + '/') + "</ul>");
+        return true;
+      }
+      const method = available.find(({ provider }) => provider.id === (app[2] ?? primaryId));
+      if (!method) throw new Problem(403);
+      for (const other of methods) other.handler.cancel(request);
+      method.handler.start(request, response, app[1]);
+      return true;
+    }
     if (path === "/auth/login" && selectProvider) {
       html(response, 200, "Choose a sign-in provider",
         "<ul>" + choices + '</ul><p><a href="/help/#sign-in">Get help with sign-in</a></p>');
@@ -196,5 +228,5 @@ export function createVaultSignIn(options: {
     return true;
   }
 
-  return { serve, clear: () => methods.forEach(({ handler }) => handler.clear()) };
+  return { serve, redeem, clear() { returns.clear(); methods.forEach(({ handler }) => handler.clear()); } };
 }

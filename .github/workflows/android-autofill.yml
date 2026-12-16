@@ -25,6 +25,8 @@ jobs:
       - name: Install the required Android SDK
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;35.0.0'
+      - name: Build and lint the unsigned trusted-device vault for vault.invalid
+        run: gradle --no-daemon -p clients/android-vault assembleRelease lintRelease
       - name: Build and lint the Android provider
         run: gradle --no-daemon -p clients/android lintDebug assembleDebug lintRelease assembleRelease
       - name: Test bounded transfer reads

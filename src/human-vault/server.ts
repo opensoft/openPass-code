@@ -18,6 +18,7 @@ import { eventSubscribers } from "./reporting-config.ts";
 import type { EventSubscriber } from "./reporting-config.ts";
 import { directoryPolicy, directoryState } from "./directory.ts";
 import type { DirectoryConnector } from "./directory.ts";
+import { deviceFields } from "./trusted-devices.ts";
 import { createVaultSignIn } from "./sign-in.ts";
 import type { QaProfile } from "./qa-profile.ts";
 import type { AdditionalVaultProvider, Renewal, VaultOidc } from "./sign-in.ts";
@@ -46,6 +47,7 @@ export interface VaultServerOptions {
   browserHandoffGrants?: readonly BrowserHandoffGrant[];
   iphoneAutoFill?: boolean;
   androidAutoFill?: boolean;
+  trustedAndroidCertificate?: string;
   browserOfflineAccess?: boolean;
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
@@ -58,6 +60,9 @@ export interface VaultServerOptions {
 }
 
 interface Session {
+  binding: string;
+  assuranceUntil: number;
+  device?: string;
   actor: Actor;
   renewal?: Renewal;
   epoch: string | null;
@@ -125,6 +130,9 @@ const assetTypes = {
   "/assets/offline-page.mjs": ["offline-page.mjs", "text/javascript"],
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
+  "/assets/android-return.mjs": ["android-return.mjs", "text/javascript"],
+  "/assets/device-controls.mjs": ["device-controls.mjs", "text/javascript"],
+  "/assets/device-crypto.mjs": ["device-crypto.mjs", "text/javascript"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
   "/assets/travel-controls.mjs": ["travel-controls.mjs", "text/javascript"],
   "/assets/managed-recovery.mjs": ["managed-recovery.mjs", "text/javascript"],
@@ -244,6 +252,10 @@ export function createVaultServer(options: VaultServerOptions) {
   const binding = "export const extensionId = " + JSON.stringify(extensionId) + ";\n"
     + "export const vaultOrigin = " + JSON.stringify(extensionOrigin) + ";\n";
   const sessions = new Map<string, Session>();
+  const certificate = options.trustedAndroidCertificate;
+  if (certificate !== undefined && !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(certificate)) {
+    throw new TypeError("Expected the Android signing certificate SHA-256 fingerprint");
+  }
   const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
     [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel),
       sharedGuest, family: familyScope(family), organization: organizationScope(organization) }]));
@@ -262,16 +274,17 @@ export function createVaultServer(options: VaultServerOptions) {
     origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
     accounts: options.accounts, clock, fetch: options.oidcFetch,
     renewPrimarySession: options.qa?.renew,
-    openSession(actor, tokenExpires, now, renewal) {
+    android: Boolean(certificate),
+    openSession(actor, tokenExpires, now, binding, assuranceUntil, renewal) {
       const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
       const epoch = accountEpoch(actor);
-      if (expires <= now || epoch === undefined) throw new Problem(401);
+      if (tokenExpires <= now || expires <= now || epoch === undefined) throw new Problem(401);
       for (const [key, session] of sessions) {
         if (session.expires <= now) sessions.delete(key);
       }
       if (sessions.size >= 128) throw new Problem(503);
       const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, epoch, renewal, csrf: randomBytes(32).toString("base64url") });
+      sessions.set(id, { actor, expires, epoch, binding, assuranceUntil, renewal, csrf: randomBytes(32).toString("base64url") });
       return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
     },
   });
@@ -341,6 +354,23 @@ export function createVaultServer(options: VaultServerOptions) {
         baseHeaders(response);
         response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
         response.end(binding);
+        return true;
+      case "/.well-known/assetlinks.json":
+        if (!certificate) return false;
+        sendJson(response, 200, [{ relation: ["delegate_permission/common.handle_all_urls"], target: {
+          namespace: "android_app", package_name: "one.opensoft.openpass.vault", sha256_cert_fingerprints: [certificate],
+        } }]);
+        return true;
+      case "/auth/android/finish":
+      case "/auth/android/return":
+        if (!certificate) return false;
+        baseHeaders(response);
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        response.end('<!doctype html><html lang="en"><meta name="viewport" content="width=device-width, initial-scale=1">'
+          + '<title>Return to openPass</title><link rel="stylesheet" href="/assets/vault.css">'
+          + '<main><h1>Return to openPass</h1><a id="return" class="primary" hidden>Continue in openPass</a>'
+          + '<p>If the app does not open, check its verified links and restart sign-in in the app.</p></main>'
+          + '<script type="module" src="/assets/android-return.mjs"></script></html>');
         return true;
       case "/healthz":
         sendJson(response, 200, { status: "ready" });
@@ -586,6 +616,15 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
 
+  function retireDeviceSessions(access: AuthorizedSession) {
+    const { issuer, tenant, subject } = access.session.actor;
+    for (const [id, session] of sessions) {
+      if (session.device && session.actor.subject === subject && session.actor.tenant === tenant &&
+          session.actor.issuer === issuer && session !== access.session) sessions.delete(id);
+    }
+    delete access.session.device;
+  }
+
   async function serveRotation(request: IncomingMessage, response: ServerResponse, vault: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (request.method !== "PUT") throw new Problem(400);
@@ -595,6 +634,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const next = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
     const key = db.rotateVaultKey(access.session.actor, vault, keyGeneration(expectedGeneration), next,
       encoded(signature, 64), audit.requestId);
+    retireDeviceSessions(access);
     return sendJson(response, 200, presentVault(access.session.actor, { id: vault, key }));
   }
 
@@ -606,6 +646,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const id = uuid(vault);
     const key = db.updateRecoveryKit(access.session.actor, id, keyGeneration(expectedGeneration),
       recoveryKit(kit), encoded(signature, 64), audit.requestId);
+    retireDeviceSessions(access);
     return sendJson(response, 200, presentVault(access.session.actor, { id, key }));
   }
 
@@ -628,6 +669,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const key = db.completeRecovery(access.session.actor, id, keyGeneration(expectedGeneration), next,
       encoded(kitSignature, 64), encoded(vaultSignature, 64), audit.requestId,
       approval === undefined ? undefined : uuid(approval));
+    delete access.session.device;
     revokePeerSessions(access);
     return sendJson(response, 200, presentVault(access.session.actor, { id, key }));
   }
@@ -914,6 +956,29 @@ export function createVaultServer(options: VaultServerOptions) {
 
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
+    if (path.startsWith("/v1/trusted-devices/")) {
+      const operation = path.slice("/v1/trusted-devices/".length) as keyof typeof deviceFields;
+      if (request.method !== "POST" || !Object.hasOwn(deviceFields, operation)) throw new Problem(400);
+      audit.action = "trusted_device_" + operation;
+      const body = await readWrite(request, access, deviceFields[operation], 2048);
+      if (!certificate) throw new Problem(403);
+      if (typeof body.id === "string" && UUID_PATTERN.test(body.id)) audit.item = body.id;
+      return sendJson(response, 200, db.devices({
+        origin: options.origin, session: access.session, request: audit.requestId,
+        travel: db.travelStatus(access.session.actor).generation,
+        auditDevice(id) { audit.item = id; },
+        current(candidate) {
+          for (const session of sessions.values()) {
+            if (candidate === session) return validSession(session) && session.assuranceUntil > clock() &&
+              (!session.renewal || session.renewal.expires > clock()) && !db.travelRestricted(session.actor);
+          }
+          return false;
+        },
+        revoke(device) {
+          for (const [id, session] of sessions) if (session.device === device) sessions.delete(id);
+        },
+      }, operation, body));
+    }
     if (path.startsWith("/v1/item-links/")) return serveItemLinks(request, response, path, access, audit);
     if (path === "/v1/organization" || path.startsWith("/v1/organization/")) {
       return serveOrganization(request, response, path, access, audit);
@@ -951,7 +1016,10 @@ export function createVaultServer(options: VaultServerOptions) {
       case "GET /v1/session": {
         const personalTransfer = regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
           !configuredOrganization(actor);
-        return sendJson(response, 200, { csrf, expires, ...(sharedGuest(actor) && { sharedGuest: true }),
+        return sendJson(response, 200, { csrf, expires,
+          account: { subject: actor.subject, tenant: actor.tenant },
+          ...(certificate && regularAccount(actor) && { trustedDevices: true }),
+          ...(sharedGuest(actor) && { sharedGuest: true }),
           ...(!browserOfflineAccess && { browserOfflineAccessDisabled: true }),
           ...(personalTransfer && options.iphoneAutoFill && { iphoneAutoFillAvailable: true }),
           ...(personalTransfer && options.androidAutoFill && { androidAutoFillAvailable: true }),
@@ -1081,7 +1149,7 @@ export function createVaultServer(options: VaultServerOptions) {
 
   function recordRefusal(audit: RequestAudit, error: unknown): unknown {
     if (!audit.actor || !(error instanceof Problem) ||
-        (![403, 409].includes(error.status) && !(audit.sharedVault !== undefined && error.status === 423))) return error;
+        (!audit.action.startsWith("trusted_device_") && ![403, 409].includes(error.status) && !(audit.sharedVault !== undefined && error.status === 423))) return error;
     try {
       if (audit.sharedVault !== undefined) db.shared.audit(audit.actor, sharedEvent(audit), error.status);
       else db.audit(audit.actor, audit.requestId, audit.action, error.status, audit.item);
@@ -1134,6 +1202,13 @@ export function createVaultServer(options: VaultServerOptions) {
           target.startsWith("/\\")) throw new Problem(400);
       const path = target.split("?", 1)[0]!;
       if (request.method === "GET" && await servePublic(request, response, path, target)) return;
+      if (path === "/auth/android/redeem" && certificate && request.method === "POST") {
+        if (request.headers.origin !== options.origin || target !== path) throw new Problem(403);
+        const { code, verifier } = await readObject(request, ["code", "verifier"], 512);
+        response.setHeader("Set-Cookie", signIn.redeem(code, verifier).setCookie);
+        return sendJson(response, 200, {});
+      }
+      if (path.startsWith("/v1/trusted-devices/")) audit.action = "trusted_device_request";
       if (path.startsWith("/v1/partners/")) {
         servePartner(request, response, path, target, audit.requestId);
         return;

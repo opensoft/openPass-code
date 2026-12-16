@@ -1295,7 +1295,7 @@ async function verifyProviderRecovery(disconnected) {
         await devtools.detach();
       }
     };
-    const help = "Enter the vault passphrase you set when you created this vault.";
+    const help = "This account already has an encrypted vault. Sign-in confirms your account. Unlock separately to read your items. To switch accounts, sign out first.";
     assert.equal(await passphraseDescription(), help + " " + recoveryMessage);
     assert.equal(await owner.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 401);
     await enterText(fresh, field, passphrase);
