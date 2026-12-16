@@ -10,6 +10,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.ViewGroup;
+import android.view.MotionEvent;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -145,6 +147,7 @@ public final class VaultReturnProbe extends Instrumentation {
         });
         checkReturns();
         checkFallback();
+        checkKeyboard();
         checkBackgroundLock();
         stage = "sign-out";
         js("document.getElementById('sign-out').click()");
@@ -194,6 +197,59 @@ public final class VaultReturnProbe extends Instrumentation {
             until("document.getElementById('device-hint').textContent.includes('secure hardware')");
         }
         results.putString("fallback", "passphrase available, no device unlock or approval request");
+    }
+
+    private void checkKeyboard() throws Exception {
+        stage = "focus passphrase";
+        int[] frame = new int[3]; // original height, IME height, space between WebView and IME
+        // Scroll only enough to tap the field before Android opens the keyboard.
+        js("document.getElementById('passphrase').scrollIntoView({block:'nearest'})");
+        until("document.getElementById('passphrase').getBoundingClientRect().bottom <= innerHeight + 1");
+        float y = Float.parseFloat(js("(() => {const r = document.getElementById('passphrase').getBoundingClientRect();"
+            + "return (r.top + r.height / 2) / innerHeight;})()"));
+        runOnMainSync(() -> {
+            frame[0] = view.getHeight();
+            long time = SystemClock.uptimeMillis();
+            for (int action : new int[] { MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP }) {
+                MotionEvent tap = MotionEvent.obtain(time, SystemClock.uptimeMillis(), action,
+                    view.getWidth() / 2f, y * view.getHeight(), 0);
+                view.dispatchTouchEvent(tap);
+                tap.recycle();
+            }
+        });
+        until("document.activeElement.id === 'passphrase'");
+        stage = "vault above keyboard";
+        long end = SystemClock.elapsedRealtime() + 10000;
+        do {
+            runOnMainSync(() -> {
+                int keyboard = view.getRootWindowInsets().getInsets(WindowInsets.Type.ime()).bottom;
+                int[] position = new int[2];
+                view.getLocationInWindow(position);
+                frame[1] = keyboard;
+                frame[2] = view.getRootView().getHeight() - keyboard - position[1] - view.getHeight();
+            });
+            if (frame[1] > 0 && frame[2] >= 0) break;
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < end);
+        results.putString("layout", "keyboard height " + frame[1] + ", gap above keyboard " + frame[2]);
+        require(frame[1] > 0 && frame[2] >= 0);
+        stage = "input and Unlock visible together";
+        until("document.activeElement.id === 'passphrase' && ['passphrase','unlock'].every(id => {"
+            + "const rect = document.getElementById(id).getBoundingClientRect();"
+            + "return rect.height > 0 && rect.width > 0 && rect.top >= visualViewport.offsetTop && "
+            + "rect.bottom <= visualViewport.offsetTop + visualViewport.height; })");
+        stage = "restore vault height";
+        runOnMainSync(() -> view.getWindowInsetsController().hide(WindowInsets.Type.ime()));
+        end = SystemClock.elapsedRealtime() + 5000;
+        boolean[] restored = new boolean[1];
+        do {
+            runOnMainSync(() -> restored[0] = view.getHeight() == frame[0]
+                && !view.getRootWindowInsets().isVisible(WindowInsets.Type.ime()));
+            if (restored[0]) break;
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < end);
+        require(restored[0]);
+        results.putString("keyboard", "passphrase and Unlock visible with keyboard, full height restored");
     }
 
     private void checkBackgroundLock() throws Exception {

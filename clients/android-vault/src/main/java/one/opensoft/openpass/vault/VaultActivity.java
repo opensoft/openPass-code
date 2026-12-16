@@ -3,18 +3,21 @@ package one.opensoft.openpass.vault;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.SystemClock;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
+import androidx.core.view.WindowCompat;
 import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -61,14 +64,9 @@ public final class VaultActivity extends Activity {
             setContentView(unavailable);
             return;
         }
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         view = new WebView(this);
         view.setSaveEnabled(false);
-        view.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars()
-                | android.view.WindowInsets.Type.displayCutout() | android.view.WindowInsets.Type.ime());
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
-        });
         view.setImportantForAutofill(WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         WebSettings settings = view.getSettings();
         enableVaultModules(settings);
@@ -93,6 +91,13 @@ public final class VaultActivity extends Activity {
                 });
         }
         setContentView(view);
+        // Resize the WebView itself so focused controls can scroll above the keyboard.
+        findViewById(android.R.id.content).setOnApplyWindowInsetsListener((parent, insets) -> {
+            int types = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime();
+            Insets safe = insets.getInsets(types);
+            parent.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return new WindowInsets.Builder(insets).setInsets(types, Insets.NONE).build();
+        });
         view.loadUrl(HOME);
     }
 
