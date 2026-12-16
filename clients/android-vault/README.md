@@ -62,6 +62,21 @@ copies. Suspected compromise still needs data-key rotation. Backups exclude
 device envelopes. Offline enrollment, shared membership and agent authority
 remain independent.
 
+## Dependency updates
+
+Gradle requires the versions in `gradle.lockfile`. Normal builds use that file
+unchanged. When updating a dependency, run the following in this directory
+with Gradle 8.13 and the Android SDK installed.
+
+```sh
+gradle --write-locks dependencies assembleRelease lintRelease
+gradle assembleRelease lintRelease
+```
+
+Check the dependency report for failed resolutions. Review the changed
+versions and configurations in the generated lockfile before committing it
+with the dependency change.
+
 ## Local checks
 
 From the code root run `node --test tests/acceptance/standalone-trusted-devices.test.ts`
