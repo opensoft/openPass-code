@@ -3,6 +3,7 @@ package one.opensoft.openpass.vault.test;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.net.Uri;
 import android.os.Build;
@@ -183,10 +184,15 @@ public final class VaultReturnProbe extends Instrumentation {
             + "&& document.getElementById('device-hint').textContent.includes('unavailable') "
             + "&& document.getElementById('passphrase').value === '' && !document.getElementById('unlock').disabled");
         js("window.openPassDevice.addEventListener('message', e => { const v=JSON.parse(e.data); "
-            + "if (v.request === 'fixture' && !v.value) window.declined = true; }); "
+            + "if (v.request === 'fixture' && !v.value) window.declined = v.unavailable || 'other'; }); "
             + "window.openPassDevice.postMessage(JSON.stringify({action:'lookup', scope:'s'.repeat(43), request:'fixture'}))");
-        until("window.declined === true && document.getElementById('device-unlock').hidden "
-            + "&& document.getElementById('ask-device').hidden");
+        boolean hardware = activity.getPackageManager().hasSystemFeature(
+            PackageManager.FEATURE_HARDWARE_KEYSTORE, 100);
+        until("window.declined === '" + (hardware ? "other" : "hardware") + "' "
+            + "&& document.getElementById('device-unlock').hidden && document.getElementById('ask-device').hidden");
+        if (!hardware) {
+            until("document.getElementById('device-hint').textContent.includes('secure hardware')");
+        }
         results.putString("fallback", "passphrase available, no device unlock or approval request");
     }
 

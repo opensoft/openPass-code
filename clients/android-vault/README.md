@@ -5,6 +5,22 @@ same personal vault and provider policy as the web client. The Home Screen app,
 ordinary tabs and Android Autofill provider retain their existing access. An unlocked personal web vault can approve a request if the service enables
 device trust. Only the dedicated vault app supplies the Android key interface.
 
+### Device support
+
+Android 12 or later supports the standalone passphrase flow. The native app
+also checks for hardware-backed ECDH key agreement before offering local
+device trust. Android reports that capability through
+[FEATURE_HARDWARE_KEYSTORE version 100 or later](https://developer.android.com/reference/android/content/pm/PackageManager#FEATURE_HARDWARE_KEYSTORE).
+An OS update alone does not guarantee that the device has this hardware.
+The app still checks user verification and the protection of each generated
+key. It never substitutes software keys.
+
+On a phone without this capability, sign in and check the explanation on the
+lock screen. Unlock with the vault passphrase and open **Trusted devices**.
+Check that inventory and approval for another device remain available, while
+local enrollment and local PIN or biometric unlock are absent. Lock again
+and verify passphrase access. No local pairing request should be issued.
+
 ## Build and qualify
 
 1. From this directory use JDK 17, Android SDK 36 and Gradle 8.13. Run

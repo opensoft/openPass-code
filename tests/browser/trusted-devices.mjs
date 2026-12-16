@@ -10,7 +10,7 @@ import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch 
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 
 // Test-only substitute for the signed Android client. No provider in product JS.
-async function simulatePhone(page, login) {
+async function simulatePhone(page, login, missingHardware = false) {
   const signing = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const exchange = createECDH("prime256v1");
   const device = { id: randomUUID(), agreement: exchange.generateKeys().toString("base64url"),
@@ -27,22 +27,27 @@ async function simulatePhone(page, login) {
     return { proof: sign("sha256", Buffer.from(nonce), signing.privateKey).toString("base64url"),
       shared: exchange.computeSecret(Buffer.from(peer, "base64url")).toString("base64url") };
   });
-  await page.addInitScript(() => {
+  await page.addInitScript(unsupported => {
     window.openPassDevice = {
       async postMessage(data) {
         const message = JSON.parse(data);
+        if (unsupported && message.action !== "login") {
+          if (message.action !== "lookup") throw new Error("Unexpected device operation");
+          this.onmessage({ data: JSON.stringify({ request: message.request, unavailable: "hardware" }) });
+          return;
+        }
         const value = await window.simulateDevice(message);
         this.onmessage({ data: JSON.stringify({ request: message.request, value }) });
       },
     };
-  });
+  }, missingHardware);
   await page.reload();
   return () => { cancel = true; };
 }
 
 // Emulate only the Android intent boundary. The two browser contexts use
 // separate cookies and the actual issuer, callback, return page and redemption.
-async function signInPhone(newPage, origin) {
+async function signInPhone(newPage, origin, missingHardware = false) {
   const phone = await newPage();
   const external = await newPage();
   let attempt = 0;
@@ -59,7 +64,7 @@ async function signInPhone(newPage, origin) {
     assert.equal(target.origin + target.pathname + target.search, origin + "/auth/android/return");
     assert.match(target.hash, /^#[a-zA-Z0-9_-]{43}$/);
     return { code: target.hash.slice(1), verifier };
-  });
+  }, missingHardware);
   await phone.click("#sign-in-link");
   await phone.getByText(/Sign-in expired or was cancelled/).waitFor();
   assert.equal(await phone.isVisible("#locked"), false);
@@ -73,6 +78,39 @@ async function signInPhone(newPage, origin) {
   await external.goto(origin);
   await external.waitForSelector("#sign-in-link");
   return { phone, external };
+}
+
+// The native bridge still signs in when hardware key agreement is unavailable.
+async function passphraseOnlyPhone(newPage, origin, secret) {
+  const { phone, external } = await signInPhone(newPage, origin, true);
+  const deviceWrites = [];
+  phone.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/") && !path.endsWith("/list")) deviceWrites.push(path);
+  });
+  const reason = /secure hardware.*vault passphrase/i;
+  const hint = phone.locator("#device-hint").filter({ hasText: reason });
+  await hint.waitFor();
+  assert.equal(await phone.isVisible("#ask-device"), false);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.isEnabled("#unlock"), true);
+  await phone.fill("#passphrase", secret);
+  await phone.click("#unlock");
+  await phone.getByRole("button", { name: "Device fixture", exact: true }).waitFor();
+  await phone.click("#device-settings summary");
+  await phone.locator("#device-settings p").filter({ hasText: reason }).waitFor();
+  assert.equal(await phone.isVisible("#add-device"), false);
+  assert.equal(await phone.isVisible("#find-pair"), true);
+  await phone.click("#list-devices");
+  await phone.waitForFunction(() => !document.getElementById("list-devices").disabled);
+  assert.equal(await phone.isVisible("#add-device"), false);
+  await phone.click("#lock");
+  await hint.waitFor();
+  assert.equal(await phone.isVisible("#ask-device"), false);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.deepEqual(deviceWrites, []);
+  await phone.close();
+  await external.close();
 }
 
 // Hold the actual final successful access response before the UI can show the vault.
@@ -264,6 +302,7 @@ for (const offline of [false, true]) {
       assert.equal(await owner.isVisible("#unlock"), false);
       await owner.click("#retry-lookup");
       await owner.waitForSelector("#locked");
+      await passphraseOnlyPhone(newPage, origin, secret);
       const deniedAt = await webOwnerApprovesPhone({ owner, newPage, origin, secret, password });
       t.diagnostic("Web approval, cancelled removal, HTTP 401 at " + deniedAt +
         ", sign-in without trust and original passphrase access preserved revision 1");

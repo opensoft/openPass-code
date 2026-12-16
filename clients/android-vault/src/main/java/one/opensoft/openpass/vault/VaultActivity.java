@@ -2,6 +2,7 @@ package one.opensoft.openpass.vault;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
@@ -30,6 +31,8 @@ public final class VaultActivity extends Activity {
     private static final String RETURN = ORIGIN + "/auth/android/return#";
     private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG |
         BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+    // Android 12 can run on a device upgraded from a pre-KeyMint release.
+    private static final int KEYSTORE_ECDH_VERSION = 100;
     private WebView view;
     private CancellationSignal pending;
     private Login login;
@@ -37,10 +40,13 @@ public final class VaultActivity extends Activity {
     private boolean reloadWhenVisible;
 
     private record Reply(String request, JavaScriptReplyProxy target) {
-        void send(JSONObject value) {
+        void send(JSONObject value) { send(value, null); }
+
+        void send(JSONObject value, String unavailable) {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
-                target.postMessage(new JSONObject().put("request", request).put("value", value).toString());
+                target.postMessage(new JSONObject().put("request", request).put("value", value)
+                    .put("unavailable", unavailable).toString());
             } catch (Exception ignored) { /* Navigated or closed. No retry. */ }
         }
     }
@@ -114,6 +120,13 @@ public final class VaultActivity extends Activity {
                 login = new Login(verifier, SystemClock.elapsedRealtime() + 300_000, reply);
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ORIGIN + "/auth/android/start/" + challenge))
                     .addCategory(Intent.CATEGORY_BROWSABLE));
+                return;
+            }
+            // Keep sign-in and local key cleanup independent of enrollment capability.
+            // No value means older vault pages also hide the local device actions.
+            if (!"forget".equals(action) && !getPackageManager().hasSystemFeature(
+                    PackageManager.FEATURE_HARDWARE_KEYSTORE, KEYSTORE_ECDH_VERSION)) {
+                reply.send(null, "hardware");
                 return;
             }
             if (getSystemService(BiometricManager.class).canAuthenticate(AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {

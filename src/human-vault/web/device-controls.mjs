@@ -4,19 +4,22 @@ import { approveDevice, confirmAgreement, openDevice, pairingCode, signRemoval }
 const el = id => document.getElementById(id);
 const bridge = globalThis.openPassDevice;
 const calls = new Map();
+class UnsupportedHardware extends Error {}
+const hardwareHint = "Trusted-device unlock is unavailable because this phone lacks the required secure hardware. Use your vault passphrase.";
 if (bridge) bridge.onmessage = ({ data }) => {
-  const { request, value } = JSON.parse(data);
-  calls.get(request)?.(value);
+  const { request, value, unavailable } = JSON.parse(data);
+  calls.get(request)?.(value, unavailable);
 };
 
 function native(action, input = {}, timeout = 90_000) {
   const request = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => calls.get(request)?.(), timeout);
-    calls.set(request, value => {
+    calls.set(request, (value, unavailable) => {
       clearTimeout(timer);
       calls.delete(request);
-      if (value) resolve(value);
+      if (unavailable === "hardware") reject(new UnsupportedHardware());
+      else if (value) resolve(value);
       else reject(new Error("Device verification unavailable"));
     });
     try { bridge.postMessage(JSON.stringify({ action, request, ...input })); }
@@ -26,6 +29,7 @@ function native(action, input = {}, timeout = 90_000) {
 
 export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
+  const defaultHelp = el("device-help").textContent;
   let enabled = false;
   let version = 0;
   let scope;
@@ -134,12 +138,18 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     const result = await post("list");
     if (!active() || started !== version) return;
     scope = result.scope;
-    const found = bridge && await native("lookup", { scope }).catch(() => null);
+    let unsupported = false;
+    const found = bridge && await native("lookup", { scope }).catch(error => {
+      unsupported = error instanceof UnsupportedHardware;
+      return null;
+    });
     if (!active() || started !== version) return;
     local = found?.id && result.devices.some(d => d.eligible && d.id === found.id) ? { ...found, scope } : undefined;
     el("device-unlock").hidden = !local;
+    const fallback = unsupported ? hardwareHint : unavailable;
+    el("device-help").textContent = unsupported ? hardwareHint : defaultHelp;
     el("device-hint").textContent = local ? "Or use your vault passphrase." :
-      found ? "You can request approval from another unlocked device on this account." : unavailable;
+      found ? "You can request approval from another unlocked device on this account." : fallback;
     el("ask-device").hidden = el("add-device").hidden = !found || Boolean(local);
     el("device-settings").hidden = !currentKey();
     if (currentKey()) showDevices(result.devices);
@@ -194,6 +204,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   }, denied);
 
   function request() {
+    if (el("add-device").hidden) return;
     resetPairing();
     el("device-request").hidden = false;
     el("device-enroll").hidden = false;
@@ -220,7 +231,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
 
   el("device-enroll").onsubmit = run(async active => {
     const label = el("device-label").value.trim();
-    if (!label || !scope || local) return;
+    if (!label || !scope || local || el("add-device").hidden) return;
     const device = await native("create", { scope });
     if (!active()) return;
     const { id, signing, agreement } = device;
