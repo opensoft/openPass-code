@@ -27,6 +27,7 @@ function checkStandalone(db: DatabaseSync) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'")
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
+  tables.delete("vault_trusted_devices");
   // Older snapshots may lack an entire feature schema.
   const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
     browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
@@ -113,9 +114,13 @@ async function snapshotOf(source: string, target: string) {
   } finally {
     input.close();
   }
-  const copy = new DatabaseSync(target, { readOnly: true });
+  const copy = new DatabaseSync(target);
   try {
     checkStandalone(copy);
+    if (copy.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vault_trusted_devices'").get()) {
+      // Never distribute a live device envelope, even in an encrypted backup.
+      copy.exec("PRAGMA secure_delete=ON; DELETE FROM vault_trusted_devices; VACUUM;");
+    }
     checkIntegrity(copy);
   } finally {
     copy.close();
@@ -151,6 +156,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (vault) DO UPDATE SET generation = excluded.generation, rotation_required = 1
     `).run(randomInt(2 ** 47, 2 ** 48));
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    if (hasTable.get("vault_trusted_devices")) db.exec("DELETE FROM vault_trusted_devices");
     const walletPasskeyLinks = hasTable.get("vault_wallet_passkeys")
       ? db.prepare("DELETE FROM vault_wallet_passkeys WHERE sealed IS NOT NULL").run().changes : 0;
     const partnerApprovals = hasTable.get("vault_partner_approvals")

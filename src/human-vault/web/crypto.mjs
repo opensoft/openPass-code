@@ -49,7 +49,7 @@ async function wrapVaultKey(id, passphrase, material) {
   return { salt: encoded(salt), wrapped: { iv: encoded(iv), data: encoded(wrapped) } };
 }
 
-function importVaultKey(material) {
+export function importVaultKey(material) {
   return crypto.subtle.importKey("raw", material, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
@@ -86,7 +86,7 @@ export async function enrollVaultRotation(key, id) {
   }
 }
 
-async function openRotationSigner(key, id, rotation) {
+export async function openRotationSigner(key, id, rotation) {
   const { iv, data } = rotation.signer;
   const raw = new Uint8Array(await crypto.subtle.decrypt(
     cipher(bytes(iv), rotationSignerData(id, rotation)), key, bytes(data)));
@@ -97,13 +97,13 @@ async function openRotationSigner(key, id, rotation) {
   }
 }
 
-async function openVaultMaterial(id, { salt, wrapped }, passphrase) {
+export async function openVaultMaterial(id, { salt, wrapped }, passphrase) {
   const unwrap = await derive(passphrase, bytes(salt), "decrypt");
   return new Uint8Array(await crypto.subtle.decrypt(
     cipher(bytes(wrapped.iv), associatedData(id, "key")), unwrap, bytes(wrapped.data)));
 }
 
-async function signVaultPayload(signer, payload) {
+export async function signVaultPayload(signer, payload) {
   const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer, text.encode(JSON.stringify(payload)));
   return encoded(signature);
 }

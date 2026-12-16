@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { trustedDevices } from "./trusted-devices.ts";
 import { Problem } from "../api/problems.ts";
 import { verifyKitUpdate, verifyRecovery } from "./recovery.ts";
 import type { RecoveryKit } from "./recovery.ts";
@@ -180,8 +181,11 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   }
 
   function audit(actor: Actor, request: string, action: string, status: number, item: string | null) {
+    const deviceAction = action.startsWith("trusted_device_");
+    const subject = deviceAction ? createHash("sha256")
+      .update(JSON.stringify([actor.issuer, actor.tenant, actor.subject])).digest("base64url") : actor.subject;
     db.prepare("INSERT INTO vault_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(request, new Date().toISOString(), actor.issuer, actor.tenant, actor.subject, item, action, status);
+      .run(request, new Date().toISOString(), actor.issuer, actor.tenant, subject, item, action, status);
   }
 
   function setPersonalTravel(actor: Actor, enabled: boolean, operation: string) {
@@ -262,6 +266,15 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return { key, rotation: key.rotation };
   }
 
+  // The key-update trigger deletes the envelopes. Record only their opaque IDs
+  // in the same transaction, with a distinct audit row per retired device.
+  function recordDeviceRetirements(actor: Actor, request: string, vault: string, reason: "recovery" | "rotation" | "kit") {
+    const rows = db.prepare("SELECT id FROM vault_trusted_devices WHERE vault = ? ORDER BY id").all(vault);
+    rows.forEach((row, index) => {
+      audit(actor, request + "." + (index + 1), "trusted_device_retired_" + reason, 200, String(row.id));
+    });
+  }
+
   function saveKeyUpdate(vault: string, { salt, wrapped }: VaultKeyWrap, rotation: VaultRotation,
     recovery: RecoveryKit | null | undefined): VaultKey {
     const key = { salt, wrapped, rotation: { ...rotation, generation: rotation.generation + 1 },
@@ -275,6 +288,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return atomic(() => {
       const { key, rotation } = currentKeyForUpdate(actor, vault, expected);
       if (!verifyRotation(vault, expected, next, rotation, signature)) throw new Problem(403);
+      recordDeviceRetirements(actor, request, vault, "rotation");
       const saved = saveKeyUpdate(vault, next, rotation, key.recovery);
       audit(actor, request, "rotate_vault_key", 200, null);
       return saved;
@@ -286,6 +300,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return atomic(() => {
       const { key, rotation } = currentKeyForUpdate(actor, vault, expected);
       if (!verifyKitUpdate(vault, expected, kit, rotation, signature)) throw new Problem(403);
+      recordDeviceRetirements(actor, request, vault, "kit");
       const saved = saveKeyUpdate(vault, key, rotation, kit);
       audit(actor, request, kit ? "activate_recovery_kit" : "retire_recovery_kit", 200, null);
       return saved;
@@ -323,6 +338,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
       if (!key.recovery || !verifyRecovery(vault, expected, next, key.recovery, rotation, kitSignature, vaultSignature, approval)) {
         throw new Problem(403);
       }
+      recordDeviceRetirements(actor, request, vault, "recovery");
       const saved = saveKeyUpdate(vault, next, rotation, null);
       db.prepare("DELETE FROM offline_devices WHERE vault = ?").run(vault);
       if (authorized) requests.consume(actor, authorized, request);
@@ -599,6 +615,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   }
 
   return {
+    devices: trustedDevices(db, clock, atomic, getVault, audit),
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,

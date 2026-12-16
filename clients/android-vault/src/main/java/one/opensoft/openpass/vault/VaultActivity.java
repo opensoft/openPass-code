@@ -1,0 +1,220 @@
+package one.opensoft.openpass.vault;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.SystemClock;
+import android.view.WindowManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.TextView;
+import androidx.webkit.JavaScriptReplyProxy;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.util.Set;
+import org.json.JSONObject;
+
+public final class VaultActivity extends Activity {
+    private static final String ORIGIN = BuildConfig.VAULT_ORIGIN;
+    private static final String HOME = ORIGIN + "/";
+    private static final String RETURN = ORIGIN + "/auth/android/return#";
+    private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG |
+        BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+    private WebView view;
+    private CancellationSignal pending;
+    private Login login;
+    private boolean foreground;
+    private boolean reloadWhenVisible;
+
+    private record Reply(String request, JavaScriptReplyProxy target) {
+        void send(JSONObject value) {
+            try {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+                target.postMessage(new JSONObject().put("request", request).put("value", value).toString());
+            } catch (Exception ignored) { /* Navigated or closed. No retry. */ }
+        }
+    }
+    private record Login(String verifier, long expires, Reply reply) {}
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            TextView unavailable = new TextView(this);
+            unavailable.setText(R.string.unavailable);
+            setContentView(unavailable);
+            return;
+        }
+        view = new WebView(this);
+        view.setSaveEnabled(false);
+        view.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                | android.view.WindowInsets.Type.displayCutout() | android.view.WindowInsets.Type.ime());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
+        view.setImportantForAutofill(WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        WebSettings settings = view.getSettings();
+        enableVaultModules(settings);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        view.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView browser, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                return !request.isForMainFrame() || !uri.toString().startsWith(HOME) ||
+                    uri.getPath() == null || uri.getPath().startsWith("/auth/");
+            }
+        });
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(view, "openPassDevice", Set.of(ORIGIN),
+                (browser, message, source, main, target) -> {
+                    if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
+                    if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
+                    handle(message.getData(), target);
+                });
+        }
+        setContentView(view);
+        view.loadUrl(HOME);
+    }
+
+    // Vault decryption runs in same-origin JS modules. No file access, injected JS
+    // interfaces, HTTP fallback, provider pages or arbitrary navigation.
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    private static void enableVaultModules(WebSettings settings) {
+        settings.setJavaScriptEnabled(true);
+    }
+
+    private void handle(String input, JavaScriptReplyProxy target) {
+        Reply reply = null;
+        try {
+            if (input == null || input.length() > 2048) return;
+            JSONObject request = new JSONObject(input);
+            reply = new Reply(request.getString("request"), target);
+            String action = request.getString("action");
+            if (pending != null) throw new SecurityException();
+            if ("login".equals(action)) {
+                byte[] bytes = new byte[32];
+                new SecureRandom().nextBytes(bytes);
+                String verifier = DeviceKeys.encode(bytes);
+                String challenge = DeviceKeys.encode(MessageDigest.getInstance("SHA-256")
+                    .digest(verifier.getBytes(StandardCharsets.US_ASCII)));
+                login = new Login(verifier, SystemClock.elapsedRealtime() + 300_000, reply);
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ORIGIN + "/auth/android/start/" + challenge))
+                    .addCategory(Intent.CATEGORY_BROWSABLE));
+                return;
+            }
+            if (getSystemService(BiometricManager.class).canAuthenticate(AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
+                throw new SecurityException();
+            }
+            DeviceKeys keys = new DeviceKeys(this, request.getString("scope"));
+            switch (action) {
+                case "lookup" -> reply.send(keys.lookup());
+                case "create" -> reply.send(keys.create());
+                case "verify" -> {
+                    keys.check(request.getString("id"));
+                    verify(keys, request.getString("nonce"), request.getString("peer"), reply);
+                }
+                case "forget" -> {
+                    keys.forget(request.getString("id"));
+                    reply.send(new JSONObject());
+                }
+                default -> reply.send(null);
+            }
+        } catch (Exception unavailable) {
+            if (login != null && login.reply() == reply) login = null;
+            if (reply != null) reply.send(null);
+        }
+    }
+
+    private void verify(DeviceKeys keys, String nonce, String peer, Reply reply) throws Exception {
+        Signature operation = keys.begin();
+        CancellationSignal signal = new CancellationSignal();
+        BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+            .setTitle(getString(R.string.verify)).setAllowedAuthenticators(AUTH).build();
+        pending = signal;
+        try {
+            prompt.authenticate(new BiometricPrompt.CryptoObject(operation), signal, getMainExecutor(),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                        if (pending != signal) return;
+                        pending = null;
+                        try {
+                            if (!foreground || signal.isCanceled() || result.getCryptoObject() == null ||
+                                result.getCryptoObject().getSignature() != operation || !HOME.equals(view.getUrl())) {
+                                throw new SecurityException();
+                            }
+                            reply.send(keys.finish(operation, nonce, peer));
+                        } catch (Exception denied) { reply.send(null); }
+                    }
+                    @Override public void onAuthenticationError(int code, CharSequence message) {
+                        if (pending == signal) pending = null;
+                        reply.send(null);
+                    }
+                });
+        } catch (RuntimeException refused) {
+            pending = null;
+            throw refused;
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        Login attempt = login;
+        if (attempt == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        login = null;
+        String uri = intent.getDataString();
+        try {
+            if (SystemClock.elapsedRealtime() >= attempt.expires() || uri == null || !uri.startsWith(RETURN) ||
+                !uri.substring(RETURN.length()).matches("[a-zA-Z0-9_-]{43}")) throw new SecurityException();
+            attempt.reply().send(new JSONObject().put("code", uri.substring(RETURN.length()))
+                .put("verifier", attempt.verifier()));
+        } catch (Exception denied) { attempt.reply().send(null); }
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        foreground = true;
+        if (view != null && reloadWhenVisible) {
+            reloadWhenVisible = false;
+            view.loadUrl(HOME);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (login != null) {
+            login.reply().send(null);
+            login = null;
+        }
+    }
+
+    @Override protected void onStop() {
+        foreground = false;
+        if (pending != null) pending.cancel();
+        pending = null;
+        if (view != null && login == null) {
+            reloadWhenVisible = true;
+            view.loadUrl("about:blank");
+        }
+        super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        login = null;
+        if (view != null) view.destroy();
+        super.onDestroy();
+    }
+}

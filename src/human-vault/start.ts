@@ -23,7 +23,7 @@ try {
     : JSON.parse(readBounded(configuredPath(qaFile)).toString("utf8"));
   const listener = vaultListener(config, profile, process.env.OPENPASS_QA_SESSION_RENEWAL);
   exact(config, [...(listener.qa ? ["listenAddress", "listenPort", "extensionId"] : []), "origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
-    ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill", "browserOfflineAccess"]
+    ...["providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill", "browserOfflineAccess", "trustedAndroidCertificate"]
       .filter(key => Object.hasOwn(config, key))]);
   if (config.iphoneAutoFill !== undefined && typeof config.iphoneAutoFill !== "boolean") {
     throw new TypeError("Invalid iPhone AutoFill setting");
@@ -62,6 +62,7 @@ try {
     oidc, jwks, providers, directories, eventSubscribers, browserHandoffGrants, partnerIntegrations, accounts,
     iphoneAutoFill: config.iphoneAutoFill === true, androidAutoFill: config.androidAutoFill === true,
     browserOfflineAccess: config.browserOfflineAccess,
+    trustedAndroidCertificate: config.trustedAndroidCertificate === undefined ? undefined : string(config.trustedAndroidCertificate),
   });
   server.on("error", () => {
     console.error("Standalone vault listener failed");

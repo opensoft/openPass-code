@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { unsealBackup } from "../../src/human-vault/backup-envelope.ts";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -171,11 +172,24 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const scope = { issuer: owner.issuer, tenant: owner.tenant, organization: organization.id };
   const reportBefore = source.reporting.events(scope, null, 100);
   assert.equal(reportBefore.events.length, 4);
+  const marker = randomUUID();
+  const live = new DatabaseSync(sourcePath);
+  try {
+    live.prepare("INSERT INTO vault_trusted_devices VALUES (?, ?, ?, ?, NULL, ?)")
+      .run(randomUUID(), vault, "test", Date.now(), marker);
+  } finally { live.close(); }
   const archive = join(directory, "snapshot.opb");
   const restoredPath = join(directory, "restored.sqlite");
   await assert.rejects(run("create", sourcePath, archive, privatePath));
   const { stdout } = await run("create", sourcePath, archive, publicPath);
   const { sha256: digest } = JSON.parse(stdout) as { sha256: string };
+  const snapshot = join(directory, "inspect.sqlite");
+  await unsealBackup(archive, snapshot, privateKey, digest);
+  assert.equal((await readFile(snapshot)).includes(marker), false);
+  const online = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    assert.equal(online.prepare("SELECT record FROM vault_trusted_devices WHERE vault = ?").get(vault)?.record, marker);
+  } finally { online.close(); }
   const backupBytes = await readFile(archive);
   assert.equal(digest, sha256(backupBytes));
   const markers = [contents.password, contents.title, contents.username, owner.tenant, owner.subject,

@@ -166,6 +166,9 @@ jobs:
       - name: Test standalone vault accessibility in Chromium
         run: npm run test:a11y
 
+      - name: Verify Android sign-in and trusted-device flows with a simulated bridge
+        run: node --test tests/browser/trusted-devices.mjs
+
       - name: Verify incident recovery and sign-out in Chromium
         run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
 

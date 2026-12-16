@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+
+dependencyLocking {
+    lockAllConfigurations()
+    lockMode = LockMode.STRICT
+}
+
+def host = project.providers.gradleProperty('vaultHost').getOrElse('vault.invalid')
+if (!(host ==~ /(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/)) {
+    throw new GradleException("Use an exact HTTPS hostname, without scheme, path or port.")
+}
+
+def artwork = tasks.register("vaultArtwork", Sync) {
+    from("../android/src/main/res") {
+        include "mipmap-anydpi/ic_launcher.xml", "values/colors.xml",
+                "drawable-nodpi/vault_icon.png", "drawable/vault_monochrome.xml"
+    }
+    into layout.buildDirectory.dir("generated/vault-artwork")
+}
+
+android {
+    namespace 'one.opensoft.openpass.vault'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'one.opensoft.openpass.vault'
+        minSdk 31
+        targetSdk 36
+        versionCode 1
+        versionName '0.1.0-dev'
+        manifestPlaceholders = [vaultHost: host]
+        buildConfigField 'String', 'VAULT_ORIGIN', '"https://' + host + '"'
+    }
+    sourceSets.main.res.srcDir(layout.buildDirectory.dir("generated/vault-artwork"))
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+tasks.named("preBuild").configure { dependsOn artwork }
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.0'
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'androidx.annotation:annotation:1.9.1'
+    constraints { implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3' }
+}
