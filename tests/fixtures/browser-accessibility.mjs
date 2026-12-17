@@ -7,6 +7,8 @@ export async function assertFocus(locator) {
 }
 
 export async function tabTo(page, locator) {
+  // Authenticated controls can be in the DOM before the session check shows them.
+  await locator.waitFor({ state: "visible" });
   // A hidden control (for example after unlink) can return focus to the
   // document. Recheck after each key instead of assuming Tab will wrap.
   const firefox = page.context().browser()?.browserType().name() === "firefox";

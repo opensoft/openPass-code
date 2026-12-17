@@ -55,7 +55,7 @@ async function launchTestBrowser(t, engine) {
 async function restoreLoopbackOnlineState(page) {
   return page.evaluate(async () => {
     if (navigator.onLine) return false;
-    // An isolated Windows guest can keep reporting offline after loopback traffic resumes.
+    // An isolated browser can keep reporting offline after loopback traffic resumes.
     const response = await fetch("/v1/session", { cache: "no-store", signal: AbortSignal.timeout(4000) });
     if (!response.ok && response.status !== 401 && response.status !== 403) {
       throw new Error("The loopback vault did not respond to the reconnect fixture.");
@@ -614,6 +614,19 @@ async function reconnectOfflinePage(page) {
   }
 }
 
+async function expectSessionOffline(page) {
+  // Drop any loopback hint only after the browser really loses access.
+  assert.ok(await page.evaluate(() => fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+  await page.evaluate(() => Reflect.deleteProperty(navigator, "onLine"));
+  await page.waitForFunction(() => !navigator.onLine);
+}
+
+async function expectSessionOnline(page) {
+  await restoreLoopbackOnlineState(page);
+  await page.waitForFunction(() => navigator.onLine);
+  assert.equal(await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 200);
+}
+
 async function verifyMissedReconnect(page, draft, snapshot) {
   await page.addInitScript(() => {
     window.addEventListener("online", event => event.stopImmediatePropagation(), { capture: true });
@@ -621,16 +634,14 @@ async function verifyMissedReconnect(page, draft, snapshot) {
   await page.clock.install();
   await page.context().setOffline(true);
   await page.reload();
-  assert.ok(await page.evaluate(async () => !navigator.onLine &&
-    await fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+  await expectSessionOffline(page);
   await unlock(page);
   await draft.click();
   await page.getByRole("button", { name: "Show password", exact: true }).click();
   const revealed = page.getByLabel("Password", { exact: true });
   assert.ok(await revealed.inputValue() === password, "The authorized offline edit kept its password");
   await page.context().setOffline(false);
-  await page.waitForFunction(() => navigator.onLine);
-  assert.equal(await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 200);
+  await expectSessionOnline(page);
   assert.ok(await revealed.isVisible(), "The password is still visible before the periodic check");
   await page.clock.fastForward(30_000);
   await page.locator("#offline-unlock").waitFor();
@@ -644,10 +655,10 @@ async function verifyMissedReconnect(page, draft, snapshot) {
 
   // With the notification still blocked, Sync must lock before it can write.
   await page.context().setOffline(true);
-  await page.waitForFunction(() => !navigator.onLine);
+  await expectSessionOffline(page);
   await draft.click();
   await page.context().setOffline(false);
-  await page.waitForFunction(() => navigator.onLine);
+  await expectSessionOnline(page);
   let attemptedWrites = 0;
   const countWrite = request => { if (request.method() === "PUT") attemptedWrites++; };
   page.on("request", countWrite);
@@ -2576,10 +2587,10 @@ async function verifySharedDisconnect(page, vault, revealSavedLogin) {
       await page.getByRole("button", { name: "Edit shared login", exact: true }).click();
       await page.locator("#password").fill(randomBytes(24).toString("base64url"));
     }
+    assert.equal(await page.evaluate(() => navigator.onLine), true);
     await page.context().setOffline(true);
     try {
-      await page.waitForFunction(() => !navigator.onLine);
-      assert.ok(await page.evaluate(() => fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+      await expectSessionOffline(page);
       if (editing) {
         assert.ok(await page.locator("#password").inputValue());
         await page.keyboard.press("Tab");
@@ -2602,7 +2613,7 @@ async function verifySharedDisconnect(page, vault, revealSavedLogin) {
     } finally {
       await page.context().setOffline(false);
     }
-    await page.waitForFunction(() => navigator.onLine);
+    await expectSessionOnline(page);
     await openSharedVault(page, vault);
     await revealSavedLogin();
   }
@@ -2657,15 +2668,19 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
     await shared.locator("#secret").waitFor();
     assert.ok(await shared.locator("#revealed").textContent() === password);
   }
+  // Register before the application. Deliver the synthetic interruption
+  // during unlock, then suppress the browser's real offline notifications.
   await shared.addInitScript(() => {
     window.addEventListener("offline", event => {
-      if (!navigator.onLine) event.stopImmediatePropagation();
+      if (event.isTrusted) event.stopImmediatePropagation();
     }, { capture: true });
   });
   await shared.clock.install({ time: new Date(expires - 60_000) });
   await shared.goto(vaultOrigin + "/shared/");
   const sharedVault = await createSharedVault(shared);
   await verifyInterruptedUnlock(shared, sharedVault);
+  // Start the missed-event scenario only after testing delivery during unlock.
+  await expectSessionOnline(shared);
   await openSharedVault(shared, sharedVault);
   await activate(shared, shared.getByRole("button", { name: "New shared login", exact: true }));
   await enterText(shared, shared.getByLabel("Title", { exact: true }), "Shared expiry fixture");

@@ -151,14 +151,7 @@ for (const initiator of ["personal", "shared"]) {
   }
 }
 
-test(engine + " retires open Personal and Shared views after a fresh sign-in in another tab", {
-  timeout: 45_000,
-}, async t => {
-  const { context, origin } = await signOutFixture(t);
-  const replacement = await context.newPage();
-  await replacement.goto(origin);
-  await replacement.locator("#sign-in-link").waitFor();
-  const { personal, shared } = await openVaults(context, origin);
+async function editBothVaults(personal, shared) {
   const marker = randomBytes(24).toString("base64url");
   await shared.click("#new-login");
   await shared.fill("#title", "Shared test");
@@ -170,6 +163,54 @@ test(engine + " retires open Personal and Shared views after a fresh sign-in in 
   await personal.click("#choose-vault");
   await personal.locator("#vaults-view[open]").waitFor();
   assert.ok(await shared.inputValue("#password") === marker);
+  assert.ok(await personal.inputValue("#item-field-password") === marker);
+}
+
+test(engine + " locks both open vaults when the wall clock moves backwards during editing", {
+  timeout: 45_000,
+}, async t => {
+  const { context, origin } = await signOutFixture(t);
+  await context.clock.install();
+  const initial = Date.now();
+  await context.clock.setFixedTime(initial);
+  const { personal, shared } = await openVaults(context, origin);
+  await editBothVaults(personal, shared);
+  const pages = [personal, shared];
+  const focus = page => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  for (const page of pages) {
+    await focus(page);
+    assert.ok(await page.isVisible("#unlocked"));
+  }
+
+  await context.clock.setFixedTime(initial - 2000);
+  for (const page of pages) {
+    await focus(page);
+    assert.ok(await page.isVisible("#locked"));
+    assert.equal(await page.isVisible("#unlocked"), false);
+    assert.equal(await page.inputValue("#title"), "");
+    assert.equal(await page.locator("dialog[open]").count(), 0);
+  }
+  assert.equal(await personal.locator("#item-field-password").count(), 0);
+  assert.equal(await personal.textContent("#current-state"), "Locked");
+  assert.equal(await shared.inputValue("#password"), "");
+
+  await context.clock.setFixedTime(initial);
+  assert.equal((await context.request.get(origin + "/v1/session")).status(), 200);
+  for (const page of pages) {
+    await focus(page);
+    assert.ok(await page.isVisible("#locked"), "Correcting the clock must not unlock a vault");
+  }
+});
+
+test(engine + " retires open Personal and Shared views after a fresh sign-in in another tab", {
+  timeout: 45_000,
+}, async t => {
+  const { context, origin } = await signOutFixture(t);
+  const replacement = await context.newPage();
+  await replacement.goto(origin);
+  await replacement.locator("#sign-in-link").waitFor();
+  const { personal, shared } = await openVaults(context, origin);
+  await editBothVaults(personal, shared);
   const before = await (await context.request.get(origin + "/v1/session")).json();
   await replacement.bringToFront();
   await replacement.click("#sign-in-link");
