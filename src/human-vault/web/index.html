@@ -114,15 +114,20 @@
       <details id="device-settings" hidden>
         <summary>Trusted devices</summary>
         <p id="device-help">Unlock online with a biometric or device PIN.</p>
-        <p>Your vault still locks after five minutes. Recovery and changes to key protection retire device access.</p>
-        <button type="button" id="add-device" hidden>Trust this device</button>
-        <button type="button" id="list-devices">Refresh devices</button>
-        <ul id="device-list"></ul>
+        <p>Your vault locks after five minutes of inactivity. Recovery and changes to key protection retire device access.</p>
+        <div class="actions">
+          <button type="button" id="add-device" hidden>Trust this device</button>
+          <button type="button" id="list-devices" aria-controls="device-list">Refresh devices</button>
+        </div>
+        <output id="device-refresh-status" aria-live="polite" aria-atomic="true"></output>
+        <ul id="device-list" aria-label="Trusted devices"></ul>
+        <p id="device-refreshed" hidden>Last refreshed <time id="device-refresh-time"></time></p>
         <div id="confirm-removal" hidden>
           <p id="removal-label"></p>
           <button type="button" id="remove-confirm">Remove device and end sessions</button>
           <button type="button" id="remove-cancel">Keep device</button>
         </div>
+        <h2 class="device-pair-title">Approve another device</h2>
         <form id="find-pair">
           <label>Code from the other device<input id="pair-input" autocomplete="off" maxlength="12" required></label>
           <button type="submit">Review request</button>

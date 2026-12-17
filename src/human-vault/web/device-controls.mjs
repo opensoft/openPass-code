@@ -45,13 +45,23 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   let localExpiry;
   let watching;
   let unlocking = false;
+  const refreshButton = el("list-devices");
+  const refreshStatus = el("device-refresh-status");
+  const refreshTime = el("device-refresh-time");
+  const inventory = el("device-list");
+  let feedbackTimer;
   let removing;
   function cancelRemoval() {
     removing = undefined;
+    inventory.after(el("confirm-removal"));
     el("confirm-removal").hidden = true;
     el("removal-label").textContent = "";
   }
-  el("remove-cancel").onclick = cancelRemoval;
+  el("remove-cancel").onclick = () => {
+    const button = el("confirm-removal").closest("li")?.querySelector("button");
+    cancelRemoval();
+    button?.focus();
+  };
   el("remove-confirm").onclick = run(async active => {
     const id = removing;
     cancelRemoval();
@@ -104,7 +114,11 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     if (currentVault()) for (const cancel of calls.values()) cancel();
     resetPairing();
     el("device-settings").open = false;
-    el("device-list").replaceChildren();
+    inventory.replaceChildren();
+    clearFeedback();
+    refreshTime.textContent = "";
+    refreshTime.removeAttribute("datetime");
+    el("device-refreshed").hidden = true;
     for (const id of ["device-unlock", "ask-device", "add-device", "device-options", "device-settings"]) el(id).hidden = true;
   }
 
@@ -124,29 +138,81 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     status("Device removed. Rotate the vault data key separately if you suspect exposure.");
   }
 
-  function showDevices(devices) {
-    el("device-list").replaceChildren(...devices.map(({ id, label, enrolled, used }) => {
-      const row = document.createElement("li");
-      const button = document.createElement("button");
-      row.append(label + " · Enrolled " + new Date(enrolled).toLocaleString() +
-        (used ? " · Last used " + new Date(used).toLocaleString() : " · Never used"));
-      button.type = "button";
-      button.textContent = "Remove";
-      button.setAttribute("aria-label", "Remove " + label);
-      button.onclick = () => {
-        removing = id;
-        el("removal-label").textContent = "Remove “" + label + "” and end its sessions? Existing copies cannot be erased remotely.";
-        el("confirm-removal").hidden = false;
-        el("remove-cancel").focus();
-      };
-      row.append(button);
-      return row;
-    }));
+  function deviceDate(list, name, value) {
+    const caption = document.createElement("dt");
+    const detail = document.createElement("dd");
+    caption.textContent = name;
+    detail.textContent = value ? new Date(value).toLocaleString() : "Never used";
+    list.append(caption, detail);
   }
 
-  async function refresh(active) {
+  function deviceCard({ id, label, enrolled, used }, index) {
+    const card = document.createElement("li");
+    const title = document.createElement("h2");
+    title.id = "trusted-device-" + index;
+    title.textContent = label;
+    card.setAttribute("aria-labelledby", title.id);
+    card.append(title);
+    if (id === local?.id) {
+      const current = document.createElement("span");
+      current.textContent = "This device";
+      card.append(current);
+    }
+    const details = document.createElement("dl");
+    deviceDate(details, "Enrolled", enrolled);
+    deviceDate(details, "Last used", used);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Remove";
+    button.setAttribute("aria-label", "Remove " + label);
+    button.onclick = () => {
+      removing = id;
+      card.append(el("confirm-removal"));
+      el("removal-label").textContent = "Remove “" + label + "” and end its sessions? Existing copies cannot be erased remotely.";
+      el("confirm-removal").hidden = false;
+      el("remove-cancel").focus();
+    };
+    card.append(details, button);
+    return card;
+  }
+
+  function clearFeedback() {
+    clearTimeout(feedbackTimer);
+    refreshButton.disabled = false;
+    refreshButton.removeAttribute("aria-busy");
+    refreshButton.textContent = "Refresh devices";
+    refreshStatus.textContent = "";
+  }
+
+  function showDevices(devices, requestedAt) {
+    cancelRemoval();
+    inventory.replaceChildren(...devices.map(deviceCard));
+    const now = new Date();
+    refreshTime.dateTime = now.toISOString();
+    refreshTime.textContent = now.toLocaleString();
+    el("device-refreshed").hidden = false;
+    const count = devices.length + (devices.length === 1 ? " trusted device" : " trusted devices");
+    const summary = devices.length ? count : "No trusted devices";
+    clearTimeout(feedbackTimer);
+    if (requestedAt === undefined) {
+      clearFeedback();
+      refreshStatus.textContent = summary;
+      return;
+    }
+    // Keep fast responses perceptible without delaying the list or other vault actions.
+    feedbackTimer = setTimeout(() => {
+      clearFeedback();
+      refreshStatus.textContent = "Devices refreshed. " + count + ".";
+      feedbackTimer = setTimeout(() => { refreshStatus.textContent = summary; }, 5000);
+    }, Math.max(0, 400 - (performance.now() - requestedAt)));
+  }
+
+  async function refresh(active, requestedAt) {
     const started = ++version;
-    if (!enabled || !navigator.onLine || !currentVault()?.key.rotation) return;
+    if (!enabled || !navigator.onLine || !currentVault()?.key.rotation) {
+      if (requestedAt !== undefined) throw new Error("Refresh unavailable");
+      return;
+    }
     const result = await post("list");
     if (!active() || started !== version) return;
     scope = result.scope;
@@ -164,7 +230,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el("device-hint").textContent = local ? "Or use your vault passphrase." : requestHint;
     el("ask-device").hidden = el("add-device").hidden = !found || Boolean(local);
     el("device-settings").hidden = !currentKey();
-    if (currentKey()) showDevices(result.devices);
+    if (currentKey()) showDevices(result.devices, requestedAt);
     return local;
   }
 
@@ -229,7 +295,24 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     resetPairing();
     lock("Device request cancelled.");
   };
-  el("list-devices").onclick = run(refresh, unavailable);
+  const failedRefresh = "Could not refresh devices. Check your connection and try again.";
+  refreshButton.onclick = run(async active => {
+    clearFeedback();
+    cancelRemoval();
+    refreshButton.disabled = true;
+    refreshButton.setAttribute("aria-busy", "true");
+    refreshButton.textContent = "Refreshing…";
+    refreshStatus.textContent = "Checking trusted devices…";
+    try {
+      await refresh(active, performance.now());
+    } catch (error) {
+      if (active()) {
+        clearFeedback();
+        refreshStatus.textContent = failedRefresh;
+      }
+      throw error;
+    }
+  }, failedRefresh);
 
   function showLocalApproval(pair) {
     el("this-device-name").textContent = "Allow “" + pair.label + "” to unlock this vault with a fingerprint or device PIN?";

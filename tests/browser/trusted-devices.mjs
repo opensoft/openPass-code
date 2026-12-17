@@ -683,6 +683,74 @@ async function verifyRetiredPhone(phone) {
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
 }
 
+test("Trusted device refresh feedback and per-device actions at phone width", { timeout: 60_000 }, async t => {
+  const { owner, secret, failures } = await deviceFixture(t, false);
+  await owner.setViewportSize({ width: 360, height: 800 });
+  const enrolled = Date.UTC(2026, 1, 15, 10);
+  const phone = { id: randomUUID(), label: "QA phone", enrolled, used: enrolled + 3600000 };
+  const tablet = { id: randomUUID(), label: "QA tablet", enrolled, used: null };
+  const refresh = owner.locator("#list-devices");
+  const notice = owner.locator("#device-refresh-status");
+  const timestamp = owner.locator("#device-refresh-time");
+  const cards = owner.locator("#device-list > li");
+  const listPath = "**/v1/trusted-devices/list";
+  const reply = (route, devices) => route.fulfill({ json: { scope: "inventory-test", devices } });
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await owner.click("#device-settings > summary");
+  await owner.getByText("No trusted devices", { exact: true }).waitFor();
+
+  const first = await timestamp.getAttribute("datetime");
+  assert.ok(first);
+  const waiting = new Promise(resolve => owner.route(listPath, resolve, { times: 1 }));
+  await refresh.click();
+  const held = await waiting;
+  assert.equal(await refresh.isDisabled(), true);
+  assert.equal(await refresh.getAttribute("aria-busy"), "true");
+  assert.equal(await refresh.textContent(), "Refreshing…");
+  assert.equal(await timestamp.getAttribute("datetime"), first);
+  await reply(held, [phone]);
+  await owner.getByText("Devices refreshed. 1 trusted device.", { exact: true }).waitFor();
+  assert.equal(await refresh.isEnabled(), true);
+  assert.notEqual(await timestamp.getAttribute("datetime"), first);
+  assert.equal(await cards.count(), 1);
+  const lastUsed = await cards.locator("dd").last().textContent();
+
+  await owner.route(listPath, route => reply(route, [phone, tablet]), { times: 1 });
+  await refresh.click();
+  await owner.getByText("Devices refreshed. 2 trusted devices.", { exact: true }).waitFor();
+  assert.equal(await cards.count(), 2);
+  assert.equal(await cards.first().locator("dd").last().textContent(), lastUsed);
+  assert.equal(await cards.last().locator("dd").last().textContent(), "Never used");
+  const one = await cards.first().boundingBox();
+  const two = await cards.last().boundingBox();
+  assert.ok(two.y > one.y + one.height);
+  assert.equal(await owner.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const remove = cards.last().getByRole("button", { name: "Remove QA tablet", exact: true });
+  await remove.click();
+  assert.equal(await cards.first().locator("#confirm-removal").count(), 0);
+  assert.match(await cards.last().locator("#removal-label").textContent(), /QA tablet/);
+  await owner.click("#remove-cancel");
+  assert.equal(await remove.evaluate(button => button === document.activeElement), true);
+  assert.equal(await cards.count(), 2);
+
+  const lastGood = await timestamp.getAttribute("datetime");
+  await owner.route(listPath, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await refresh.click();
+  await notice.filter({ hasText: "Could not refresh devices" }).waitFor();
+  assert.equal(await refresh.isEnabled(), true);
+  assert.equal(await timestamp.getAttribute("datetime"), lastGood);
+  assert.equal(await cards.count(), 2);
+  await refresh.click();
+  await owner.getByText("Devices refreshed. 0 trusted devices.", { exact: true }).waitFor();
+  assert.equal(await cards.count(), 0);
+  await owner.click("#lock");
+  await owner.waitForSelector("#locked");
+  assert.equal(await timestamp.getAttribute("datetime"), null);
+  assert.equal(await notice.textContent(), "");
+  assert.deepEqual(failures, []);
+});
+
 for (const offline of [false, true]) {
   test("trusted devices in Chromium with simulated hardware and openWallet " + (offline ? "unreachable" : "absent"),
     { timeout: 75_000 }, async t => {
