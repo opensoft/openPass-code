@@ -671,8 +671,8 @@ async function checkSeparateOfflineEnrollment(phone, secret, password, enrollmen
   await phone.waitForSelector("#unlocked");
   assert.equal(enrollments.length, 1);
   const cached = await readCache();
-  assert.deepEqual(Object.keys(cached.device).sort(), ["id", "proof"]);
-  assert.deepEqual(Object.keys(cached.vault.key).sort(), ["salt", "wrapped"]);
+  assert.deepEqual(Object.keys(cached.device).sort((a, b) => a.localeCompare(b)), ["id", "proof"]);
+  assert.deepEqual(Object.keys(cached.vault.key).sort((a, b) => a.localeCompare(b)), ["salt", "wrapped"]);
   const serialized = JSON.stringify(cached);
   for (const marker of [secret, password, "Personal phone", "Device fixture", "Shared fixture"]) {
     assert.ok(!serialized.includes(marker), "Unexpected plaintext in the offline copy");
