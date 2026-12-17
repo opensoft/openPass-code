@@ -17,7 +17,6 @@ async function sample() {
   });
   window.fillFixture = () => {
     document.getElementById("passphrase").value = phrase;
-    document.getElementById("unlock").click();
   };
   return {
     vault: { id: vaultId, key: { ...wrapped, rotation: { ...rotation, generation: 1 } } },
@@ -40,7 +39,7 @@ window.fetch = async (path, options) => {
   if (!sessionStorage.returned) return jsonReply({}, 401);
   if (path === "/v1/session") return jsonReply({
     csrf: "synthetic", expires: Date.now() + 300000, trustedDevices: true,
-    account: { subject: "phone-test", tenant: "synthetic" },
+    account: { subject: "phone-test", username: "Jordan Lee", tenant: "synthetic" },
   });
   if (path === "/v1/travel") return jsonReply({ generation: 0, vaultId, restricted: false });
   if (path === "/v1/recovery-requests") return jsonReply({ approvals: [] });

@@ -150,12 +150,15 @@ public final class VaultReturnProbe extends Instrumentation {
         });
         checkReturns();
         checkFallback();
-        checkKeyboard();
+        checkPersonal();
+        checkKeyboard("#passphrase", false);
         checkBackgroundLock();
-        stage = "sign-out";
-        js("document.getElementById('sign-out').click()");
+        openMenu();
+        tap("#sign-out");
         until("!document.getElementById('sign-in').hidden && document.getElementById('locked').hidden && !sessionStorage.returned");
-        results.putString("signout", "returned to signed-out view");
+        until("document.querySelector('#current-vault').hidden && document.querySelector('#session-actions').hidden "
+            + "&& ['account-name','profile-name','vault-account'].every(id => !document.getElementById(id).textContent)");
+        results.putString("signout", "menu sign-out cleared the account and current vault");
     }
 
     private void checkReturns() throws Exception {
@@ -180,7 +183,7 @@ public final class VaultReturnProbe extends Instrumentation {
         until("sessionStorage.returned === 'yes'");
         stage = "locked after return";
         until("window.enumerated && !document.getElementById('locked').hidden && document.getElementById('unlocked').hidden");
-        until("sessionStorage.attempts === '1' && document.getElementById('vault-account').textContent.includes('phone-test')");
+        until("sessionStorage.attempts === '1' && document.getElementById('vault-account').textContent.includes('Jordan Lee')");
         results.putString("return", "verified per-attempt challenge and returned to the locked synthetic account");
     }
 
@@ -202,26 +205,99 @@ public final class VaultReturnProbe extends Instrumentation {
         results.putString("fallback", "passphrase available, no device unlock or approval request");
     }
 
-    private void checkKeyboard() throws Exception {
-        stage = "focus passphrase";
-        int[] frame = new int[3]; // original height, IME height, space between WebView and IME
-        // Scroll only enough to tap the field before Android opens the keyboard.
-        js("document.getElementById('passphrase').scrollIntoView({block:'nearest'})");
-        until("document.getElementById('passphrase').getBoundingClientRect().bottom <= innerHeight + 1");
-        float y = Float.parseFloat(js("(() => {const r = document.getElementById('passphrase').getBoundingClientRect();"
-            + "return (r.top + r.height / 2) / innerHeight;})()"));
+    private void awaitFrame() throws Exception {
+        // Wait for the compositor to apply the last scroll or keyboard resize.
+        ArrayBlockingQueue<Boolean> rendered = new ArrayBlockingQueue<>(1);
+        runOnMainSync(() -> view.postVisualStateCallback(1, new WebView.VisualStateCallback() {
+            @Override public void onComplete(long id) {
+                view.postOnAnimation(() -> rendered.offer(true));
+            }
+        }));
+        require(rendered.poll(5, TimeUnit.SECONDS) != null);
+    }
+
+    // Tap the visible control in the Android WebView. Calling click() on
+    // a hidden menu item would also succeed if a user could never reach it.
+    private void tap(String selector) throws Exception {
+        tap(selector, true);
+    }
+
+    private void tap(String selector, boolean scroll) throws Exception {
+        stage = "tap " + selector;
+        String target = "document.querySelector('" + selector + "')";
+        until(target + "?.getClientRects().length > 0");
+        if (scroll) js(target + ".scrollIntoView({block:'nearest', inline:'nearest'})");
+        stage += " / hit test";
+        until("(() => {const el = " + target + ", r = el.getBoundingClientRect();"
+            + "return !el.disabled && el.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));})()");
+        awaitFrame();
+        stage = "dispatch " + selector;
+        String[] center = js("(() => {const r = " + target + ".getBoundingClientRect();"
+            + "return [(r.x+r.width/2)/innerWidth, (r.y+r.height/2)/innerHeight];})()")
+            .replace("[", "").replace("]", "").split(",");
+        float x = Float.parseFloat(center[0]);
+        float y = Float.parseFloat(center[1]);
+        require(x > 0 && x < 1 && y > 0 && y < 1);
+        js("window.receivedTap = false; " + target
+            + ".addEventListener('click', e => { window.receivedTap = e.isTrusted; }, {once:true})");
         runOnMainSync(() -> {
-            frame[0] = view.getHeight();
             long time = SystemClock.uptimeMillis();
             for (int action : new int[] { MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP }) {
                 MotionEvent tap = MotionEvent.obtain(time, SystemClock.uptimeMillis(), action,
-                    view.getWidth() / 2f, y * view.getHeight(), 0);
-                view.dispatchTouchEvent(tap);
-                tap.recycle();
+                    x * view.getWidth(), y * view.getHeight(), 0);
+                try { require(view.dispatchTouchEvent(tap)); }
+                finally { tap.recycle(); }
             }
         });
+        stage = "visible click " + selector;
+        until("window.receivedTap === true");
+        stage = "after " + selector;
+    }
+
+    private void openMenu() throws Exception {
+        tap("#account-button");
+        until("document.querySelector('#account-button').getAttribute('aria-expanded') === 'true' "
+            + "&& !document.querySelector('#account-panel').hidden");
+        require("true".equals(js("Array.from(document.querySelector('#account-panel').children, "
+            + "e => e.innerText.trim()).join('|') === 'Jordan Lee|Vaults|Offline Mode|Account|Sign out'")));
+    }
+
+    private void checkPersonal() throws Exception {
+        stage = "locked Personal below device status";
+        // Android WebView may report the same display edge as two slightly different CSS positions.
+        until("document.querySelector('#verification-state').innerText === 'Not verified' "
+            + "&& document.querySelector('#current-state').innerText === 'Locked' "
+            + "&& document.querySelector('#verification').getBoundingClientRect().bottom "
+            + "<= document.querySelector('#current-vault').getBoundingClientRect().top + 0.001");
+        tap("#verification-help");
+        until("document.querySelector('#verification-dialog').open "
+            + "&& document.querySelector('#verification-explanation').innerText.length > 0");
+        tap("#verification-close");
+        until("!document.querySelector('#verification-dialog').open");
+        openMenu();
+        tap("#vaults-button");
+        until("document.querySelector('#vaults-view').open && document.querySelector('#account-panel').hidden");
+        require("true".equals(js("document.querySelectorAll('.vault-choice').length === 1 "
+            + "&& document.querySelector('.vault-choice').innerText.includes('Personal') "
+            + "&& document.querySelector('.vault-choice').getAttribute('aria-current') === 'true' "
+            + "&& document.querySelector('.vault-add').disabled")));
+        tap(".vault-choice");
+        until("!document.querySelector('#vaults-view').open && !document.querySelector('#locked').hidden "
+            + "&& document.querySelector('#unlocked').hidden && !document.querySelector('#items').childElementCount");
+        openMenu();
+        tap("#profile-button");
+        until("document.querySelector('#profile-view').open && document.querySelector('#profile-name').innerText === 'Jordan Lee'");
+        tap("#profile-view .view-close");
+        until("!document.querySelector('#profile-view').open");
+        results.putString("personal", "opened explanation, named account and Personal picker, selection stayed locked");
+    }
+
+    private void checkKeyboard(String selector, boolean submit) throws Exception {
+        int[] frame = new int[3]; // original height, IME height, space between WebView and IME
+        runOnMainSync(() -> frame[0] = view.getHeight());
+        tap(selector);
         until("document.activeElement.id === 'passphrase'");
-        stage = "vault above keyboard";
+        stage = "vault above keyboard " + selector;
         long end = SystemClock.elapsedRealtime() + 10000;
         do {
             runOnMainSync(() -> {
@@ -241,6 +317,7 @@ public final class VaultReturnProbe extends Instrumentation {
             + "const rect = document.getElementById(id).getBoundingClientRect();"
             + "return rect.height > 0 && rect.width > 0 && rect.top >= visualViewport.offsetTop && "
             + "rect.bottom <= visualViewport.offsetTop + visualViewport.height; })");
+        if (submit) unlockPersonal();
         stage = "restore vault height";
         runOnMainSync(() -> view.getWindowInsetsController().hide(WindowInsets.Type.ime()));
         end = SystemClock.elapsedRealtime() + 5000;
@@ -252,7 +329,8 @@ public final class VaultReturnProbe extends Instrumentation {
             SystemClock.sleep(100);
         } while (SystemClock.elapsedRealtime() < end);
         require(restored[0]);
-        results.putString("keyboard", "passphrase and Unlock visible with keyboard, full height restored");
+        until("visualViewport.height >= innerHeight - 1 && Math.abs(innerHeight * devicePixelRatio - " + frame[0] + ") < 3");
+        results.putString(submit ? "keyboardPadlock" : "keyboard", "passphrase and Unlock visible with keyboard, full height restored");
     }
 
     private void waitForDisplayChange(int oldWidth) throws Exception {
@@ -319,10 +397,28 @@ public final class VaultReturnProbe extends Instrumentation {
         results.putString("fold", "same unlocked page on cover and inner displays");
     }
 
-    private void checkBackgroundLock() throws Exception {
-        stage = "passphrase fallback";
+    private void unlockPersonal() throws Exception {
         js("window.fillFixture()");
+        until("document.querySelector('#passphrase').value.length > 0 && !document.querySelector('#unlock').disabled");
+        // Submit while the keyboard is still open, without scrolling the button into view.
+        runOnMainSync(() -> require(view.getRootWindowInsets().isVisible(WindowInsets.Type.ime())));
+        tap("#unlock", false);
+        stage = "unlocked content";
         until("!document.getElementById('unlocked').hidden && document.getElementById('items').textContent.includes('Synthetic example')");
+        stage = "separate lock and device status";
+        until("document.querySelector('#current-state').innerText === 'Unlocked' "
+            + "&& document.querySelector('#verification-state').innerText === 'Not verified'");
+    }
+
+    private void checkBackgroundLock() throws Exception {
+        checkKeyboard("#unlock-current", true);
+        results.putString("unlocked", "Personal opened with the keyboard visible");
+        tap("#lock");
+        until("document.querySelector('#current-state').innerText === 'Locked' && document.querySelector('#unlocked').hidden "
+            + "&& !document.querySelector('#items').childElementCount && !document.querySelector('#passphrase').value");
+        results.putString("manual", "manual lock cleared Personal");
+        checkKeyboard("#unlock-current", true);
+        results.putString("padlock", "passphrase reopened Personal after manual lock without device verification");
         checkDisplayChanges();
         stage = "pause after unlock";
         runOnMainSync(() -> activity.startActivity(new Intent().setClassName(getContext().getPackageName(), PLACEHOLDER)));
