@@ -67,9 +67,9 @@ final class CheckView {
         model.setText(device);
         stepLabel = label(body, 14, R.color.opc_accent, true, 18);
         progress = box(body, false, 6);
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < titles.length; i++) {
             View segment = new View(app);
-            LinearLayout.LayoutParams part = new LinearLayout.LayoutParams(0, dp(5), 1);
+            LinearLayout.LayoutParams part = new LinearLayout.LayoutParams(0, dp(7), 1);
             if (i > 0) part.setMarginStart(dp(5));
             progress.addView(segment, part);
         }
@@ -254,18 +254,45 @@ final class CheckView {
         page.post(() -> page.fullScroll(View.FOCUS_DOWN));
     }
 
+    private void renderProgress(CheckReport report, boolean running) {
+        StringBuilder failures = new StringBuilder();
+        if (report != null) {
+            for (int i = 0; i < titles.length; i++) {
+                Step part = Step.values()[i];
+                Status state = report.progress(part);
+                int shade;
+                switch (state) {
+                    case FAILED: shade = R.color.opc_error; break;
+                    case PASSED:
+                    case READY: shade = R.color.opc_accent; break;
+                    case UNAVAILABLE: shade = R.color.opc_warning; break;
+                    default: shade = R.color.opc_edge;
+                }
+                progress.getChildAt(i).setBackground(shape(shade, 4, false));
+                if (state == Status.FAILED && part != report.step()) {
+                    if (failures.length() > 0) failures.append(" · ");
+                    failures.append(app.getString(R.string.opc_failed_step, i + 1));
+                }
+            }
+        }
+        boolean visible = running || failures.length() > 0;
+        stepLabel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        progress.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible) return;
+        boolean retry = report.retrying();
+        int format = retry ? R.string.opc_retry_step : R.string.opc_progress;
+        String current = running ? app.getString(format, report.step().ordinal() + 1) : "";
+        stepLabel.setTextColor(color(retry || failures.length() > 0 ? R.color.opc_error : R.color.opc_accent));
+        stepLabel.setText(failures.length() > 0 && running ? current + "\n" + failures : current + failures);
+    }
+
     void offer(CheckReport report, int message, Runnable action) {
         Step step = report == null ? Step.CHECK : report.step();
         boolean done = report != null && report.completed();
         boolean running = step != Step.CHECK && !done;
         rows(report);
-        stepLabel.setVisibility(running ? View.VISIBLE : View.GONE);
-        progress.setVisibility(running ? View.VISIBLE : View.GONE);
-        if (running) {
-            stepLabel.setText(app.getString(R.string.opc_progress, step.ordinal() + 1));
-            for (int i = 0; i < 5; i++) progress.getChildAt(i).setBackground(
-                    shape(i <= step.ordinal() ? R.color.opc_accent : R.color.opc_edge, 4, false));
-        }
+        renderProgress(report, running);
+        exit.setText(done ? R.string.opc_done : R.string.opc_exit);
         if (done) {
             title.setText(report.aes == Protection.SKIPPED || report.passed() == 0
                     ? app.getString(R.string.opc_not_ready)

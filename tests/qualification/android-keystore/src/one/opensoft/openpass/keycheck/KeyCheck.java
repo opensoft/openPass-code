@@ -30,8 +30,10 @@ public final class KeyCheck extends Activity {
     private CheckView screen;
     private CheckReport report;
     // A display hint for this process only. No account or authorization information.
-    private static String statusHint = "unchecked";
-    public static String localStatus() { return statusHint; }
+    private static final CheckReport.ReturnHint hint = new CheckReport.ReturnHint();
+    public static String localStatus() { return hint.status(); }
+    public static boolean takeHighlight() { return hint.takeHighlight(); }
+    private AlertDialog notice;
     private CancellationSignal prompt;
     private String model, androidVersion, keystore = "Unknown";
     private boolean active, interrupted, started;
@@ -63,6 +65,10 @@ public final class KeyCheck extends Activity {
 
     @Override protected void onStop() {
         active = false;
+        if (notice != null) {
+            notice.dismiss();
+            notice = null;
+        }
         invalidatePrompt();
         if (report == null || !report.completed()) {
             interrupted = started;
@@ -106,10 +112,11 @@ public final class KeyCheck extends Activity {
                         report.keysRemoved();
                         boolean hardware = getPackageManager().hasSystemFeature(
                             PackageManager.FEATURE_HARDWARE_KEYSTORE, 100);
-                        statusHint = report.qualifies(hardware) ? "qualified" : "incomplete";
+                        hint.complete(report, hardware);
                     } else report = null;
                     started = false;
                     offer(interrupted ? R.string.opc_reset : 0);
+                    if (finishRun && "qualified".equals(localStatus())) showQualified();
                     interrupted = false;
                 });
             } catch (Exception e) {
@@ -136,7 +143,7 @@ public final class KeyCheck extends Activity {
 
     private void inspect() {
         if (!active || started) return;
-        statusHint = "unchecked";
+        hint.reset();
         started = true;
         report = null;
         screen.offer(null, 0, this::inspect);
@@ -164,7 +171,7 @@ public final class KeyCheck extends Activity {
 
     private void begin(Step step) {
         if (!active || report == null || report.step() != step || prompt != null) return;
-        screen.busy(R.string.opc_waiting, false);
+        screen.busy(step == Step.CANCEL ? R.string.opc_auth_cancel : R.string.opc_waiting, false);
         int id = ++token;
         WORK.execute(() -> {
             try {
@@ -195,6 +202,7 @@ public final class KeyCheck extends Activity {
                         dismissed(step, id);
                     } else {
                         invalidatePrompt();
+                        report.retry(step);
                         offer(R.string.opc_retry);
                     }
                 }
@@ -203,8 +211,11 @@ public final class KeyCheck extends Activity {
                     if (!current(id)) return;
                     prompt = null;
                     if (negative) {
-                        ++token;
+                        // Discard the authenticated operation without using its cipher.
+                        invalidatePrompt();
+                        report.retry(step);
                         offer(R.string.opc_retry_cancel);
+                        showCancelHelp();
                     } else if (auth.getAuthenticationType() != BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC
                             || auth.getCryptoObject() != obj) {
                         result(step, id, false);
@@ -221,6 +232,7 @@ public final class KeyCheck extends Activity {
         if (step == Step.CANCEL) result(step, id, true);
         else {
             invalidatePrompt();
+            report.retry(step);
             offer(R.string.opc_cancelled);
         }
     }
@@ -248,10 +260,30 @@ public final class KeyCheck extends Activity {
         });
     }
 
+    private void showCancelHelp() {
+        int attempt = token;
+        notice = new AlertDialog.Builder(this)
+            .setTitle(R.string.opc_cancel_title)
+            .setMessage(R.string.opc_cancel_explain)
+            .setNegativeButton(R.string.opc_close, null)
+            .setPositiveButton(R.string.opc_try_again, (dialog, which) -> {
+                if (current(attempt)) begin(Step.CANCEL);
+            }).show();
+    }
+
+    private void showQualified() {
+        notice = new AlertDialog.Builder(this)
+            .setTitle(R.string.opc_qualified)
+            .setMessage(R.string.opc_qualified_message)
+            .setNegativeButton(R.string.opc_send_report, (dialog, which) -> preview())
+            .setPositiveButton(R.string.opc_done, (dialog, which) -> finish())
+            .show();
+    }
+
     private void preview() {
         if (!active || report == null || !report.completed()) return;
         String text = report.summary(model, androidVersion, getString(R.string.opc_version), keystore);
-        new AlertDialog.Builder(this)
+        notice = new AlertDialog.Builder(this)
             .setTitle(R.string.opc_report)
             .setMessage(getString(R.string.opc_disclosure) + "\n\n" + text)
             .setNegativeButton(android.R.string.cancel, null)

@@ -1,5 +1,6 @@
 package one.opensoft.openpass.vault;
 
+import android.animation.ValueAnimator;
 import android.webkit.WebView;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -22,6 +23,10 @@ final class PhoneCheckMenu {
                     "status".equals(message.getData()) &&
                     WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                     target.postMessage(KeyCheck.localStatus());
+                    // Consume even with animation disabled, so a later reload never replays it.
+                    if (KeyCheck.takeHighlight() && ValueAnimator.areAnimatorsEnabled()) {
+                        target.postMessage("highlight");
+                    }
                 }
             });
     }

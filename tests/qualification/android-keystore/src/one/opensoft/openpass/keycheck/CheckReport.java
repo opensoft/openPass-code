@@ -18,7 +18,8 @@ final class CheckReport {
     final Protection agreement, aes, signing;
     final String biometric;
     private Step step;
-    private boolean encrypted, cancelled, decrypted, signed, aesFailed, signFailed, clean;
+    private boolean encrypted, cancelled, decrypted, signed, signFailed, clean, retry;
+    private Step failedAesStep;
 
     CheckReport(Protection agreement, Protection aes, Protection signing, String biometric) {
         this.agreement = agreement;
@@ -35,18 +36,63 @@ final class CheckReport {
     boolean qualifies(boolean supportsAgreement) {
         return completed() && supportsAgreement && passed() == 3;
     }
+    // Only this display hint survives a return to the vault. No samples or account details.
+    static final class ReturnHint {
+        private String status = "unchecked";
+        private boolean highlight;
+
+        void reset() {
+            status = "unchecked";
+            highlight = false;
+        }
+
+        void complete(CheckReport report, boolean supportsAgreement) {
+            if (!report.completed()) throw new IllegalStateException();
+            highlight = report.qualifies(supportsAgreement);
+            status = highlight ? "qualified" : "incomplete";
+        }
+
+        String status() { return status; }
+        boolean takeHighlight() {
+            boolean pending = highlight;
+            highlight = false;
+            return pending;
+        }
+    }
+
     boolean encrypted() { return encrypted; }
     boolean cancelled() { return cancelled; }
+
+    // A retry is a display state. It never completes an operation or changes a result.
+    void retry(Step attempt) {
+        if (attempt != step || step == Step.FINISH) throw new IllegalStateException();
+        retry = true;
+    }
+
+    boolean retrying() { return retry; }
+
+    Status progress(Step part) {
+        if (part == Step.FINISH) throw new IllegalArgumentException();
+        if (part == Step.CHECK) return exchangeResult();
+        if (part == failedAesStep || (part == step && retry)) return Status.FAILED;
+        if (part == Step.SIGN && (signFailed || signed || !signing.ready())) return signingResult();
+        if (part == Step.ENCRYPT && !aes.ready()) return encryptionResult();
+        if ((part == Step.ENCRYPT && encrypted) || (part == Step.CANCEL && cancelled)
+                || (part == Step.DECRYPT && decrypted)) return Status.PASSED;
+        if (part == step) return Status.READY;
+        return part.ordinal() < step.ordinal() ? Status.SKIPPED : Status.WAITING;
+    }
 
     // Called only after a matching operation finished or the deliberate Cancel was received.
     void record(Step performed, boolean success) {
         if (step != performed || step == Step.FINISH) throw new IllegalStateException();
+        retry = false;
         if (step == Step.SIGN) {
             signed = success;
             signFailed = !success;
             step = Step.FINISH;
         } else if (!success) {
-            aesFailed = true;
+            failedAesStep = step;
             step = signingStep();
         } else if (step == Step.ENCRYPT) {
             encrypted = true;
@@ -77,7 +123,7 @@ final class CheckReport {
         return passed ? Status.PASSED : Status.READY;
     }
 
-    Status encryptionResult() { return result(aes, encrypted && cancelled && decrypted, aesFailed); }
+    Status encryptionResult() { return result(aes, encrypted && cancelled && decrypted, failedAesStep != null); }
     Status signingResult() { return result(signing, signed, signFailed); }
     int passed() {
         int count = 0;

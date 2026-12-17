@@ -34,8 +34,20 @@ function displayQualification() {
   const panel = byId("qualification");
   const link = byId("qualify-device");
   panel.hidden = false;
+  byId("qualification-state").setAttribute("role", "status");
   byId("phone-security").hidden = false;
+  let highlighted = false;
   checker.onmessage = ({ data }) => {
+    if (data === "highlight" && panel.dataset.qualified === "true" && !highlighted) {
+      highlighted = true;
+      // Keep the text steady and readable. Only the background of the qualification row pulses.
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        panel.animate([
+          { backgroundColor: "#e4f6ed" }, { backgroundColor: "#8dddb3" }, { backgroundColor: "#e4f6ed" },
+        ], { duration: 900, iterations: 5, easing: "ease-in-out" });
+      }
+      return;
+    }
     if (data !== "qualified" && data !== "incomplete") return;
     const passed = data === "qualified";
     panel.dataset.qualified = String(passed);

@@ -1765,3 +1765,52 @@ for (const outage of [false, true]) {
     assert.deepEqual(failures, []);
   });
 }
+
+test("Android qualification pulses five times only on a fresh successful return", { timeout: 40_000 }, async t => {
+  const { owner: page, failures } = await deviceFixture(t, false);
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.addInitScript(() => {
+    window.openPassKeyCheck = {
+      postMessage(request) {
+        if (request === "status") this.onmessage({ data: "unchecked" });
+      },
+    };
+  });
+  const panel = page.locator("#qualification");
+  const label = page.locator("#qualification-state");
+  const send = data => page.evaluate(status => window.openPassKeyCheck.onmessage({ data: status }), data);
+  const count = () => panel.evaluate(row => row.getAnimations().length);
+
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.reload();
+  await page.waitForSelector("#locked");
+  await send("incomplete");
+  await send("highlight");
+  assert.equal(await label.textContent(), "Checks incomplete");
+  assert.equal(await count(), 0);
+  await send("qualified");
+  assert.equal(await count(), 0);
+  await send("highlight");
+  await send("highlight");
+  assert.equal(await label.textContent(), "Device qualified");
+  assert.equal(await label.getAttribute("role"), "status");
+  const timing = await panel.evaluate(row => row.getAnimations().map(animation => {
+    const { iterations, duration } = animation.effect.getTiming();
+    return { iterations, duration };
+  }));
+  assert.deepEqual(timing, [{ iterations: 5, duration: 900 }]);
+  await panel.evaluate(row => Promise.all(row.getAnimations().map(item => item.finished)));
+  await send("highlight");
+  assert.equal(await count(), 0);
+  assert.equal(await label.textContent(), "Device qualified");
+  assert.equal(await page.isVisible("#locked"), true);
+  assert.equal(await page.isVisible("#unlocked"), false);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.reload();
+  await page.waitForSelector("#locked");
+  await send("qualified");
+  await send("highlight");
+  assert.equal(await count(), 0);
+  assert.equal(await label.textContent(), "Device qualified");
+  assert.deepEqual(failures, []);
+});

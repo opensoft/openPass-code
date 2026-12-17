@@ -1,6 +1,6 @@
 <resources>
     <string name="opc_app_name">openPass Key Check</string>
-    <string name="opc_version" translatable="false">1.1-qa</string>
+    <string name="opc_version" translatable="false">1.2-qa</string>
     <string name="opc_brand_name">openPass</string>
     <string name="opc_publisher">by Opensoft</string>
     <string name="opc_local">Offline test</string>
@@ -15,7 +15,7 @@
     <string name="opc_progress">Step %1$d of 5</string>
     <string name="opc_step1">Check hardware</string>
     <string name="opc_step2">Protect a sample</string>
-    <string name="opc_step3">Test cancellation</string>
+    <string name="opc_step3">Tap Cancel on the next prompt</string>
     <string name="opc_step4">Open the sample</string>
     <string name="opc_step5">Verify a signature</string>
     <string name="opc_encrypt">Encrypt sample</string>
@@ -23,13 +23,13 @@
     <string name="opc_decrypt">Decrypt sample</string>
     <string name="opc_sign">Sign challenge</string>
     <string name="opc_encrypt_hint">Use your biometric when Android asks. Then we’ll check that the sample stays protected without a new prompt.</string>
-    <string name="opc_cancel_hint">Leave the fingerprint sensor alone. Tap Test Cancel, then tap Cancel in the Android prompt.</string>
+    <string name="opc_cancel_hint">Do not use your fingerprint or face. Keep your finger off the sensor and look away from the camera. Tap Test Cancel, then tap Cancel.</string>
     <string name="opc_decrypt_hint">Cancellation kept the sample closed. Now use your biometric to open it and check for an exact match.</string>
     <string name="opc_sign_hint">Use your biometric to sign random data. We’ll check that the signature works only for the original data.</string>
-    <string name="opc_auth_cancel">Tap Cancel for this test</string>
-    <string name="opc_auth_help">Keep your finger off the sensor.</string>
+    <string name="opc_auth_cancel">Tap Cancel now</string>
+    <string name="opc_auth_help">Do not use your fingerprint or face.</string>
     <string name="opc_auth_use">Use your biometric for this test.</string>
-    <string name="opc_retry_cancel">Android authenticated before you cancelled. Tap Test Cancel again and choose Cancel without authenticating.</string>
+    <string name="opc_retry_cancel">Android recognized you. Try this step again and tap Cancel. Do not use your fingerprint or face.</string>
     <string name="opc_cancelled">You cancelled. This step has not passed. Try again or clear and exit.</string>
     <string name="opc_retry">Android stopped the prompt. Wait a moment and try again, or clear and exit.</string>
     <string name="opc_waiting">Follow the Android prompt…</string>
@@ -78,4 +78,13 @@
     <string name="opc_reset">The previous check was interrupted. Start again to use fresh test keys.</string>
     <string name="opc_qualified">Device qualified</string>
     <string name="opc_old_keystore">This Android Keystore version does not support trusted unlock in openPass. Use your vault passphrase.</string>
+    <string name="opc_retry_step">Step %1$d of 5 · Try again</string>
+    <string name="opc_failed_step">Step %1$d · Failed</string>
+    <string name="opc_cancel_title">Tap Cancel to pass step 3</string>
+    <string name="opc_cancel_explain">Android recognized you before you tapped Cancel. This step checks that the sample stays locked when you cancel.\n\nKeep your finger off the sensor and look away from the camera. On the next prompt, tap Cancel.</string>
+    <string name="opc_try_again">Try again</string>
+    <string name="opc_close">Close</string>
+    <string name="opc_done">Done</string>
+    <string name="opc_send_report">Send report</string>
+    <string name="opc_qualified_message">All three hardware checks passed. Test keys were removed.\n\nTap Done to return. Your vault stays locked. You can also review and share a report.</string>
 </resources>

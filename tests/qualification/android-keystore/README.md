@@ -20,7 +20,7 @@ provider do not contain this Android screen.
 2. Tap **Encrypt sample** and authenticate when Android asks. The app also
    attempts to decrypt without another prompt. That attempt must be refused.
 3. Tap **Test Cancel**. Keep your finger off the sensor and tap **Cancel** on
-   the Android prompt. If Android authenticates first, repeat this step.
+   the Android prompt. If Android recognizes you first, step 3 turns red. Tap **Try again**, keep your finger away from the sensor, look away from the camera and tap **Cancel**.
 4. Tap **Decrypt sample** and authenticate. The reopened sample must match.
 5. Tap **Sign challenge** and authenticate. The original signature must verify
    and a one-byte change must fail verification.
@@ -57,7 +57,7 @@ Encryption and signing also check per-operation hardware authentication,
 strong biometrics and invalidation on enrollment change. It does not modify
 the phone’s enrolled biometrics to exercise invalidation.
 
-After **Test keys removed**, tap **Review report**. The preview includes
+After all checks pass and the test keys are removed, **Device qualified** offers **Done** to return or **Send report** to preview the results. The Android share sheet opens only when you choose **Share report** in the preview. On return the qualification row pulses five times, unless motion is reduced. The vault stays locked. For incomplete checks, use **Review report** to see details. The preview includes
 the phone model, Android version, Keystore version, check version and results.
 It omits device identifiers such as the serial number, account information,
 keys, samples and raw logs. **Share report** opens Android’s share sheet for
