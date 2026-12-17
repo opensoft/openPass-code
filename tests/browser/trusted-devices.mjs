@@ -638,6 +638,35 @@ async function recoverOnReplacement(phone, code, oldSecret) {
   return next;
 }
 
+// The service has issued the device wrap, but the phone has not consumed it yet.
+async function invalidateAfterFinish(phone, invalidate) {
+  await phone.evaluate(() => {
+    const send = window.fetch;
+    const held = new Promise(resolve => { window.releaseFinish = resolve; });
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (args[0] === "/v1/trusted-devices/finish") {
+        window.fetch = send;
+        await held;
+      }
+      return response;
+    };
+  });
+  const finish = phone.waitForResponse("**/v1/trusted-devices/finish");
+  await phone.click("#device-unlock");
+  assert.equal((await finish).status(), 200);
+  await invalidate();
+  const check = phone.waitForResponse("**/v1/trusted-devices/check");
+  await phone.evaluate(() => {
+    window.releaseFinish();
+    delete window.releaseFinish;
+  });
+  assert.equal((await check).status(), 401);
+  await phone.waitForSelector("#sign-in-link");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+}
+
 async function verifyRetiredPhone(phone) {
   assert.equal(await sessionStatus(phone), 401);
   await phone.reload();
@@ -724,25 +753,11 @@ for (const offline of [false, true]) {
       assert.equal(await other.locator("#protected-fields dd").count(), 0);
       await other.context().setOffline(false);
       await other.waitForSelector("#device-unlock");
-      // A late proof cannot open the page after removal.
-      await other.evaluate(() => {
-        const send = window.fetch;
-        const held = new Promise(resolve => { window.release = resolve; });
-        window.fetch = async (...args) => {
-          const response = await send(...args);
-          if (args[0] === "/v1/trusted-devices/finish") await held;
-          return response;
-        };
+      await invalidateAfterFinish(other, async () => {
+        await owner.getByRole("button", { name: "Remove Second phone" }).click();
+        await owner.click("#remove-confirm");
+        await owner.getByText(/Device removed/).waitFor();
       });
-      const started = other.waitForResponse("**/v1/trusted-devices/finish");
-      await other.click("#device-unlock");
-      assert.equal((await started).status(), 200);
-      await owner.getByRole("button", { name: "Remove Second phone" }).click();
-      await owner.click("#remove-confirm");
-      await owner.getByText(/Device removed/).waitFor();
-      await other.evaluate(() => window.release());
-      await other.waitForSelector("#sign-in-link");
-      assert.equal(await other.isVisible("#unlocked"), false);
       assert.equal(await owner.isVisible("#unlocked"), true);
       await owner.click("#sign-out");
       await owner.waitForSelector("#sign-in-link");
@@ -772,6 +787,40 @@ for (const offline of [false, true]) {
       await enrollAndVerify(replacement, "Replacement phone", next, password, outage);
       assert.deepEqual(failures, []);
       t.diagnostic("Recovery revoked the original phone. Explicit re-enrollment preserved the password at revision 1.");
+    });
+
+  test("Android device wrap retirement on passphrase change with openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 60_000 }, async t => {
+      const { owner, newPage, origin, secret, password, failures, outage } = await deviceFixture(t, offline);
+      const { phone } = await signInPhone(newPage, origin);
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await enrollAndVerify(phone, "Original phone", secret, password, outage);
+
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      await owner.click("#vault-key-settings > summary");
+      const next = randomUUID();
+      await owner.fill("#rotation-current", secret);
+      await owner.fill("#rotation-next", next);
+      await owner.fill("#rotation-confirmation", next);
+      await invalidateAfterFinish(phone, async () => {
+        await owner.click("#rotation-form button");
+        await owner.getByText("Vault passphrase changed. Unlock with your new passphrase.", { exact: true }).waitFor();
+      });
+      assert.equal(await sessionStatus(phone), 401);
+      assert.deepEqual(await signInAndListDevices(phone), []);
+      await phone.waitForSelector("#ask-device");
+      assert.equal(await phone.isVisible("#device-unlock"), false);
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await phone.waitForSelector('#passphrase[aria-invalid="true"]');
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      await phone.fill("#passphrase", next);
+      await phone.click("#unlock");
+      await enrollAndVerify(phone, "Re-enrolled phone", next, password, outage);
+      assert.deepEqual(failures, []);
+      t.diagnostic("The old wrap and passphrase failed. Fresh enrollment opened the same password at revision 1.");
     });
 
   test("Android device trust across directory suspension with openWallet " + (offline ? "unreachable" : "absent"),
