@@ -157,17 +157,73 @@ async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
   assert.equal(await page.isVisible("#locked"), true);
 }
 
-async function approve(page, secret, code, expectedLabel) {
-  if (code) {
-    await page.fill("#pair-input", code);
-    await page.click("#find-pair button");
+async function approveThisPhone(page, secret) {
+  const submissions = [];
+  const approvals = request => {
+    if (request.url().endsWith("/v1/trusted-devices/approve")) submissions.push(request.method());
+  };
+  page.on("request", approvals);
+  async function verifyPhone() {
+    await page.click("#add-device");
+    await page.fill("#device-label", "First phone");
+    await page.click("#device-enroll button");
   }
+
+  // A changed proof response must not enable the local consent form.
+  await page.evaluate(() => {
+    const send = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (args[0] !== "/v1/trusted-devices/prove" || !response.ok) return response;
+      window.fetch = send;
+      const body = await response.json();
+      body.pair.ticket = "x".repeat(43);
+      return Response.json(body);
+    };
+  });
+  await verifyPhone();
+  await page.getByText(/device request could not be confirmed/i).waitFor();
+  assert.equal(await page.isVisible("#approve-this-device"), false);
+  await page.click("#pair-cancel");
+  await page.fill("#passphrase", secret);
+  await page.click("#unlock");
+  await page.click("#device-settings summary");
+
+  await verifyPhone();
+  await page.waitForSelector("#this-device-passphrase");
+  assert.match(await page.innerText("#this-device-name"), /First phone/);
+  assert.equal(await page.innerText("#pair-code"), "");
+  for (const selector of ["#pairing", "#find-pair", "#approve-pair", "#approve-check"]) {
+    assert.equal(await page.isVisible(selector), false);
+  }
+  assert.doesNotMatch(await page.innerText("#device-request"), /pairing code|verify code|compare/i);
+  await page.fill("#this-device-passphrase", "incorrect test phrase");
+  await page.click("#approve-this-device button");
+  await page.locator("#this-device-message").filter({ hasText: /passphrase/i }).waitFor();
+  assert.equal(await page.inputValue("#this-device-passphrase"), "");
+  assert.deepEqual(submissions, []);
+  await page.fill("#this-device-passphrase", secret);
+  await page.click("#approve-this-device button");
+  await page.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
+  assert.deepEqual(submissions, ["POST"]);
+  assert.equal(await page.inputValue("#this-device-passphrase"), "");
+  assert.equal(await page.isVisible("#approve-this-device"), false);
+  page.off("request", approvals);
+}
+
+async function approve(page, secret, code, expectedLabel) {
+  assert.match(code, /^[a-zA-Z0-9_-]{12}$/);
+  await page.fill("#pair-input", code);
+  await page.click("#find-pair button");
   await page.waitForSelector("#approve-name");
   if (expectedLabel) {
     const prompt = await page.innerText("#approve-name");
     assert.ok(prompt.includes(expectedLabel) && prompt.includes(code), "Review must identify the requested device and code");
   }
   if (secret) await page.fill("#approval-secret", secret);
+  assert.equal(await page.isVisible("#approve-this-device"), false);
+  assert.equal(await page.isVisible("#approve-check"), true);
+  assert.equal(await page.locator("#approve-check").evaluate(input => input.required), true);
   await page.check("#approve-check");
   await page.click("#approve-pair button");
   await page.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
@@ -310,10 +366,7 @@ for (const offline of [false, true]) {
       await owner.fill("#passphrase", secret);
       await owner.click("#unlock");
       await owner.click("#device-settings summary");
-      await owner.click("#add-device");
-      await owner.fill("#device-label", "First phone");
-      await owner.click("#device-enroll button");
-      await approve(owner, secret);
+      await approveThisPhone(owner, secret);
       await owner.click("#lock");
       cancel();
       await owner.click("#device-unlock");
@@ -327,7 +380,7 @@ for (const offline of [false, true]) {
       await other.fill("#device-label", "Second phone");
       await other.click("#device-enroll button");
       await other.waitForSelector("#pair-code");
-      await approve(owner, undefined, await other.innerText("#pair-code"));
+      await approve(owner, undefined, await other.innerText("#pair-code"), "Second phone");
       await other.click("#pair-check");
       await other.waitForSelector("#device-unlock");
       await other.click("#sign-out");

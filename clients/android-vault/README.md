@@ -40,8 +40,11 @@ and verify passphrase access. No local pairing request should be issued.
    pending request is missing, restart sign-in from the app. Do not copy a
    return URL or disable link verification.
 4. With a disposable unlocked vault, open **Trusted devices**, choose
-   **Trust this device**, name it, verify locally, and compare the pairing
-   code. Confirm the passphrase and approve. Lock the vault, then choose
+   **Trust this device**, name the phone and verify locally. Check its name,
+   enter the vault passphrase and choose **Approve this device** within three
+   minutes. The same phone verifies the returned request against its own
+   enrollment, so there is no code to manually compare. Confirm that a wrong
+   passphrase leaves the device unapproved. Lock the vault, then choose
    **Unlock with this device**. Test both a strong biometric and screen-lock
    credential where supported. On a second device use **Ask another device to
    approve**. Compare the code on the already unlocked client within three

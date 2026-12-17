@@ -37,6 +37,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   let candidate;
   let pending;
   let approval;
+  let localExpiry;
   let watching;
   let unlocking = false;
   let removing;
@@ -71,6 +72,12 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   }
 
   function resetPairing() {
+    clearTimeout(localExpiry);
+    el("this-device-name").textContent = "";
+    el("this-device-message").textContent = "";
+    el("approve-this-device").reset();
+    el("approve-this-device").hidden = true;
+    if (currentKey() && enabled) el("device-settings").hidden = false;
     if (pending) post("cancel", { ticket: pending.ticket }).catch(() => {});
     pending = undefined;
     approval = undefined;
@@ -206,6 +213,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   function request() {
     if (el("add-device").hidden) return;
     resetPairing();
+    el("device-settings").hidden = true;
     el("device-request").hidden = false;
     el("device-enroll").hidden = false;
     el("device-label").focus();
@@ -217,6 +225,23 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     lock("Device request cancelled.");
   };
   el("list-devices").onclick = run(refresh, unavailable);
+
+  function showLocalApproval(pair) {
+    el("this-device-name").textContent = "Allow “" + pair.label + "” to unlock this vault with a fingerprint or device PIN?";
+    el("approve-this-device").hidden = false;
+    el("this-device-name").focus();
+    localExpiry = setTimeout(() => {
+      if (pending !== pair) return;
+      resetPairing();
+      status("Device approval expired. Choose Trust this device to start again.");
+      el("add-device").focus();
+    }, Math.max(0, pair.expires - Date.now()));
+  }
+
+  function matchesProof(pair, proven) {
+    return ["scope", "id", "label", "signing", "agreement", "ticket", "expires"]
+      .every(field => pair[field] === proven?.[field]);
+  }
 
   async function review(pair, entered) {
     const code = await pairingCode(pair);
@@ -240,22 +265,23 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         pair.signing !== signing || pair.agreement !== agreement) return;
     const { proof, shared } = await native("verify", { scope, id, peer, nonce });
     const confirmation = await confirmAgreement(shared, nonce);
-    const code = await pairingCode(pair);
-    if (!active()) return;
-    await post("prove", { ticket: pair.ticket, proof, confirmation });
-    if (!active()) {
+    const receipt = await post("prove", { ticket: pair.ticket, proof, confirmation });
+    if (!active() || !matchesProof(pair, receipt.pair)) {
       post("cancel", { ticket: pair.ticket }).catch(() => {});
+      if (active()) throw new Error("Device request changed");
       return;
     }
     pending = pair;
     candidate = device;
     el("device-enroll").hidden = true;
+    if (currentKey()) return showLocalApproval(pair);
+
+    const code = await pairingCode(pair);
+    if (!active() || pending !== pair) return;
     el("pair-code").textContent = code;
-    el("pair-guide").textContent = currentKey() ? "Confirm this code in Trusted devices below." :
+    el("pair-guide").textContent =
       "On an unlocked device using the same sign-in provider, enter this code in Trusted devices within three minutes.";
     el("pairing").hidden = false;
-    el("pair-check").hidden = Boolean(currentKey());
-    if (currentKey()) await review(pair, code);
   }, retry);
 
   el("pair-check").onclick = run(async active => {
@@ -271,30 +297,59 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     status("Device approved. Verify locally to unlock.");
   }, retry);
   el("find-pair").onsubmit = run(async active => {
+    if (pending || !el("device-request").hidden) return;
     const code = el("pair-input").value.trim();
     const { pair } = await post("inspect", { code });
     if (active()) await review(pair, code);
   }, retry);
+  // Local consent is only for the exact request this unlocked app just proved.
+  // Requests looked up by code always need the separate comparison and checkbox.
+  el("approve-this-device").onsubmit = run(async active => {
+    const pair = pending;
+    if (!pair || !currentKey() || local || pair.id !== candidate?.id || pair.scope !== scope ||
+        el("approve-this-device").hidden || pair.expires <= Date.now()) return;
+    const input = el("this-device-passphrase");
+    const passphrase = input.value;
+    input.value = "";
+    el("this-device-message").textContent = "";
+    const vault = currentVault();
+    const valid = () => active() && pending === pair && pair.expires > Date.now();
+    let raw;
+    try {
+      raw = await openVaultMaterial(vault.id, vault.key, passphrase);
+    } catch {
+      if (valid()) {
+        el("this-device-message").textContent = "Check your vault passphrase and try again.";
+        input.focus();
+      }
+      return;
+    }
+    await grant(active, valid, pair, vault, raw);
+  }, "Could not approve this device. Start a new request.");
+
   el("approve-pair").onsubmit = run(async active => {
     const pair = approval;
-    if (!pair || !el("approve-check").checked) return;
+    if (!pair || pending || !el("approve-check").checked) return;
     const passphrase = el("approval-secret").value;
     el("approve-pair").reset();
     const vault = currentVault();
     const raw = local ? (await unlock(active))?.raw : await openVaultMaterial(vault.id, vault.key, passphrase);
-    if (!raw) return;
-    try {
-      if (!active() || approval !== pair) return;
-      const signed = await approveDevice(vault, currentKey(), raw, pair);
-      if (!active() || approval !== pair) return;
-      await post("approve", signed);
-      if (!active()) return;
-      pending = undefined;
-      resetPairing();
-      await refresh(active);
-      if (active()) status("Device approved. Local verification is required each time you unlock.");
-    } finally { raw.fill(0); }
+    if (raw) await grant(active, () => active() && approval === pair, pair, vault, raw);
   }, "Could not approve this device. Check your verification and request a fresh code.");
+
+  async function grant(active, valid, pair, vault, raw) {
+    try {
+      if (!valid()) return;
+      const signed = await approveDevice(vault, currentKey(), raw, pair);
+      if (!valid()) return;
+      await post("approve", signed);
+    } finally { raw.fill(0); }
+    if (!valid()) return;
+    pending = undefined;
+    resetPairing();
+    await refresh(active);
+    if (active()) status("Device approved. Local verification is required each time you unlock.");
+  }
 
   window.addEventListener("offline", () => {
     if (unlocking || watching !== undefined) {
