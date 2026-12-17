@@ -121,7 +121,7 @@ async function passphraseOnlyPhone(newPage, origin, secret) {
 
 // Hold the actual final successful access response before the UI can show the vault.
 // Losing connectivity must invalidate even an unlock that would otherwise succeed.
-async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
+async function holdFinalUnlock(page) {
   await page.evaluate(() => {
     const send = window.fetch;
     const button = document.getElementById("device-unlock");
@@ -142,6 +142,19 @@ async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
   });
   await page.click("#device-unlock");
   await page.waitForFunction(() => typeof window.resumeAccessCheck === "function");
+}
+
+async function releaseFinalUnlock(page) {
+  await page.evaluate(async () => {
+    window.resumeAccessCheck();
+    delete window.resumeAccessCheck;
+    await window.unlockAttempt;
+    delete window.unlockAttempt;
+  });
+}
+
+async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
+  await holdFinalUnlock(page);
   await page.context().setOffline(true);
   await page.waitForFunction(() => !navigator.onLine);
   await page.getByText(/Device unlock requires an online check/).waitFor();
@@ -150,12 +163,7 @@ async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
     await page.context().setOffline(false);
     await page.waitForSelector("#device-unlock");
   }
-  await page.evaluate(async () => {
-    window.resumeAccessCheck();
-    delete window.resumeAccessCheck;
-    await window.unlockAttempt;
-    delete window.unlockAttempt;
-  });
+  await releaseFinalUnlock(page);
   assert.equal(await page.isVisible("#unlocked"), false, "Late access check reopened the vault offline");
   assert.equal(await page.locator("#items > *").count(), 0);
   if (!reconnectBeforeReply) await page.context().setOffline(false);
@@ -512,7 +520,7 @@ async function returnThroughWork(phone) {
   return devices[0].eligible;
 }
 
-async function deviceFixture(t, offline, { managed = false, configured = false, username } = {}) {
+async function deviceFixture(t, offline, { managed = false, configured = false, username, second } = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -527,7 +535,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   }
   const { restart, database } = await startDeviceVault(t, port, {
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
-    accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", ...directory?.member }],
+    accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", ...directory?.member }, ...(second ? [second] : [])],
     directories: directory?.connectors,
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     trustedAndroidCertificate: Array(32).fill("BA").join(":"),
@@ -540,7 +548,8 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   t.after(() => browser.close());
   const failures = [];
   async function newPage() {
-    const page = await browser.newPage();
+    const context = await browser.newContext();
+    const page = await context.newPage();
     page.setDefaultTimeout(7_500);
     page.on("pageerror", error => failures.push(error.name));
     return page;
@@ -553,7 +562,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   const { secret, password } = await createPersonalLogin(owner);
   await owner.reload();
   await owner.waitForSelector("#locked");
-  return { owner, newPage, origin, secret, password, failures, outage, directory, work, restart, database };
+  return { owner, newPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database };
 }
 
 async function createPersonalLogin(owner) {
@@ -1044,6 +1053,49 @@ for (const offline of [false, true]) {
       await enrollAndVerify(replacement, "Replacement phone", next, password, outage);
       assert.deepEqual(failures, []);
       t.diagnostic("Recovery revoked the original phone. Explicit re-enrollment preserved the password at revision 1.");
+    });
+
+  test("Android discards a final unlock response after an account switch with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
+      const username = "Casey Example";
+      const second = { subject: "other-owner", tenant: "synthetic" };
+      const { owner, origin, newPage, issuer, secret, password, failures, outage } =
+        await deviceFixture(t, offline, { username, second });
+      const { phone } = await signInPhone(newPage, origin);
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await enrollAndVerify(phone, "Original phone", secret, password, outage);
+
+      await holdFinalUnlock(phone);
+      issuer.setClaims({ sub: second.subject, preferred_username: username });
+      const replacement = await phone.context().newPage();
+      replacement.setDefaultTimeout(7_500);
+      replacement.on("pageerror", error => failures.push(error.name));
+      await replacement.goto(origin + "/auth/login");
+      await replacement.getByText("Create your personal vault", { exact: true }).waitFor();
+      assert.equal(await replacement.textContent("#account-name"), username);
+      await phone.waitForSelector("#sign-in-link");
+      await releaseFinalUnlock(phone);
+      for (const id of ["unlocked", "locked", "current-vault", "verification", "device-unlock"]) {
+        assert.equal(await phone.isVisible("#" + id), false);
+      }
+      assert.equal(await phone.textContent("#account-name"), "");
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      const current = await replacement.evaluate(async () => {
+        const session = await fetch("/v1/session", { cache: "no-store" });
+        const vault = await fetch("/v1/vault", { cache: "no-store" });
+        return {
+          subject: session.ok && (await session.json()).account.subject,
+          empty: vault.ok && (await vault.json()) === null,
+        };
+      });
+      assert.deepEqual(current, { subject: second.subject, empty: true });
+
+      // The original owner's independent profile still opens the saved revision.
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      await checkSavedLogin(owner, password);
+      assert.deepEqual(failures, []);
     });
 
   test("Android device wrap retirement on passphrase change with openWallet " + (offline ? "unreachable" : "absent"),

@@ -40,7 +40,7 @@ class RequestError extends Error {
 
 async function api(path, method = "GET", payload) {
   const headers = payload === undefined ? {} : { "Content-Type": "application/json" };
-  if (method !== "GET") headers["X-CSRF-Token"] = session?.csrf;
+  if (session?.csrf) headers["X-CSRF-Token"] = session.csrf;
   const response = await fetch(path, { method, headers, keepalive: path === "/v1/sign-out", cache: "no-store", redirect: "error",
     signal: AbortSignal.timeout(5000), body: payload === undefined ? undefined : JSON.stringify(payload) });
   if (!response.ok) throw new RequestError(response.status);
@@ -469,7 +469,7 @@ const openSession = installSignOut({
   channel: accessChanges,
   request: () => api("/v1/sign-out", "POST"),
   clear: () => signedOut(""),
-  signedIn: () => Boolean(session),
+  sessionProof: () => session?.csrf,
 });
 window.addEventListener("offline", () => {
   if (view || (busy && session)) lockWithMessage(disconnected);
@@ -484,8 +484,7 @@ for (const type of ["click", "keydown", "input", "submit"]) {
   byId("unlocked").addEventListener(type, guardInteraction, { capture: true });
 }
 window.addEventListener("pagehide", lock);
-await openSession(async active => {
-  const initial = await api("/v1/session");
+await openSession(() => api("/v1/session"), async (active, initial) => {
   if (!active()) return;
   session = initial;
   byId("personal").hidden = Boolean(session.sharedGuest);

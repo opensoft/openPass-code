@@ -412,11 +412,15 @@ export function createVaultServer(options: VaultServerOptions) {
     return { id, session };
   }
 
-  function requireCsrf(request: IncomingMessage, session: Session) {
+  function checkSessionProof(request: IncomingMessage, session: Session) {
     const proof = request.headers["x-csrf-token"];
-    if (request.headers.origin !== options.origin || typeof proof !== "string" || proof.length !== 43 ||
+    // A loaded tab can still hold the previous session after another tab signs in.
+    // Initial reads have only the cookie. Bound reads must match both.
+    const read = request.method === "GET";
+    if (read && proof === undefined) return;
+    if ((!read && request.headers.origin !== options.origin) || typeof proof !== "string" || proof.length !== 43 ||
         !codePattern.test(proof) || !timingSafeEqual(Buffer.from(proof), Buffer.from(session.csrf))) {
-      throw new Problem(403);
+      throw new Problem(read ? 401 : 403);
     }
   }
 
@@ -1229,7 +1233,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       const access = currentSession(request);
       audit.actor = access.session.actor;
-      if (request.method !== "GET") requireCsrf(request, access.session);
+      checkSessionProof(request, access.session);
       const renewal = access.session.renewal;
       if (renewal && renewal.expires <= clock() && !(request.method === "POST" && path === "/v1/sign-out")) {
         await renewIfNeeded(access, renewal);

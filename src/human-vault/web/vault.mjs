@@ -97,9 +97,9 @@ async function disableOfflineUnlock() {
 
 async function api(path, { method = "GET", payload, timeoutMs = 15_000 } = {}) {
   const headers = {};
-  if (method !== "GET") headers["x-csrf-token"] = csrf;
+  if (csrf) headers["x-csrf-token"] = csrf;
   if (payload !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, keepalive: path === "/v1/sign-out", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
+  const response = await fetch(path, { method, headers, redirect: "error", keepalive: path === "/v1/sign-out", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
     body: payload === undefined ? undefined : JSON.stringify(payload) });
 
   if (response.status === 401 || (response.status === 403 && ["/v1/session", "/v1/vault"].includes(path))) {
@@ -914,7 +914,7 @@ const openSession = installSignOut({
   channel: vaultChanges,
   request: () => api("/v1/sign-out", { method: "POST" }),
   clear: signedOut,
-  signedIn: () => Boolean(csrf),
+  sessionProof: () => csrf,
 });
 window.addEventListener("pagehide", () => lock());
 window.addEventListener("online", observeTravel);
@@ -1784,8 +1784,7 @@ if (location.origin === extensionDemoOrigin && window === window.top) {
 
 let checkoutExpired = false;
 const pendingCheckout = checkoutRequest(() => { checkoutExpired = true; });
-await openSession(async active => {
-  const session = await api("/v1/session");
+await openSession(() => api("/v1/session"), async (active, session) => {
   if (!active()) return;
   if (session.sharedGuest) {
     location.replace("/shared/");

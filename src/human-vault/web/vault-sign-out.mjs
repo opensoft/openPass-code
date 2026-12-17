@@ -7,9 +7,30 @@ const messages = {
   unknown: "The vault is locked. Sign-out could not be confirmed.",
 };
 
-export function installSignOut({ channel, request, clear, signedIn }) {
+export function installSignOut({ channel, request, clear, sessionProof }) {
   const byId = id => document.getElementById(id);
   let opening = true;
+  let notices = 0;
+
+  // The message is a prompt to check the cookie, never an authority to open
+  // a vault. Keep the proof, account identity and item data inside this tab.
+  async function stillCurrent(proof) {
+    try {
+      const response = await fetch("/v1/session", {
+        headers: { "X-CSRF-Token": proof }, cache: "no-store", redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (response.ok && (await response.json()).csrf === proof) return true;
+    } catch {
+      // A view with uncertain ownership must close without signing out its replacement.
+    }
+    if (!pending && (opening || sessionProof() === proof)) {
+      opening = false;
+      clear();
+      byId("status").textContent = "This tab could not confirm its session. Reload to check the current account.";
+    }
+    return false;
+  }
   let pending;
   let timeout;
 
@@ -34,9 +55,13 @@ export function installSignOut({ channel, request, clear, signedIn }) {
   }
 
   channel?.addEventListener("message", ({ data }) => {
-    if (data?.type === "sign-out-result") {
+    if (data === "session-opened") {
+      notices++;
+      const proof = sessionProof();
+      if (proof) void stillCurrent(proof);
+    } else if (data?.type === "sign-out-result") {
       finish(data.id, data.result);
-    } else if ((opening || signedIn()) && !pending) {
+    } else if ((opening || sessionProof()) && !pending) {
       if (data?.type === "sign-out-start" && typeof data.id === "string" && data.id) {
         begin(data.id);
       } else if (data === "sign-out") {
@@ -50,7 +75,7 @@ export function installSignOut({ channel, request, clear, signedIn }) {
   });
 
   byId("sign-out").onclick = async () => {
-    if (pending || !signedIn()) return;
+    if (pending || !sessionProof()) return;
     const id = crypto.randomUUID();
     const response = request();
     begin(id);
@@ -68,9 +93,17 @@ export function installSignOut({ channel, request, clear, signedIn }) {
   };
 
   // A sign-out in another tab can invalidate any stage of initial session loading.
-  return async function openSession(load, failed) {
+  return async function openSession(readSession, load, failed) {
     try {
-      await load(() => opening);
+      const initial = await readSession();
+      // Another sign-in may have raced the initial response itself.
+      while (opening && notices) {
+        notices = 0;
+        if (!await stillCurrent(initial.csrf)) return;
+      }
+      if (!opening) return;
+      channel?.postMessage("session-opened");
+      await load(() => opening, initial);
     } catch (error) {
       if (opening) failed(error);
     } finally {
