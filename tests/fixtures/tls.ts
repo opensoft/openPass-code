@@ -17,7 +17,10 @@ type Profile = keyof typeof profiles;
 async function issueWithOpenSsl(cwd: string, profile: Profile) {
   // OpenSSL 3.0 needs the ca command to set the start time. Keep its index
   // and the self-signed leaf in the same disposable directory as the key.
+  // Also configure req locally. Some Windows distributions point to a
+  // machine-wide openssl.cnf that is absent outside their own shell.
   const config = [
+    "[req]", "distinguished_name=dn", "[dn]", "commonName=Common Name",
     "[ca]", "default_ca=fixture", "[fixture]", "database=index.txt", "serial=serial.txt", "new_certs_dir=.",
     "default_md=sha256", "policy=subject", "x509_extensions=leaf", "[subject]",
     "commonName=supplied", "[leaf]", "basicConstraints=critical,CA:FALSE", ...profiles[profile],
@@ -27,7 +30,7 @@ async function issueWithOpenSsl(cwd: string, profile: Profile) {
   const opts = { cwd, timeout: 10_000, windowsHide: true };
   const name = profile === "client" ? "openpass-broker-fixture" : "127.0.0.1";
   await run("openssl", [
-    "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+    "req", "-config", "fixture.cnf", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
     "-subj", "/CN=" + name, "-keyout", "key.pem", "-out", "request.pem",
   ], opts);
   // Match the Windows OIDC fixture. A virtual clock can step backwards

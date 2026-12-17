@@ -47,6 +47,24 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
     }
   });
 
+async function selectPersonal(page, expectedState) {
+  const menu = page.getByRole("button", { name: "Account menu", exact: true });
+  await activate(page, menu);
+  assert.equal(await page.innerText("#account-name"), "operator-synthetic");
+  await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
+  const picker = page.getByRole("dialog", { name: "Vaults" });
+  await picker.waitFor();
+  const selected = picker.locator('li [aria-current="true"]');
+  assert.equal(await picker.locator("li").count(), 1);
+  assert.match(await selected.innerText(), /Personal/);
+  assert.equal(await picker.getByRole("button", { name: "Add vault" }).isDisabled(), true);
+  await activate(page, selected);
+  await picker.waitFor({ state: "hidden" });
+  await assertFocus(menu);
+  assert.equal(await page.innerText("#current-state"), expectedState);
+  assert.equal(await page.isVisible("#unlocked"), expectedState === "Unlocked");
+}
+
 async function readCompletedKit(download, testCase) {
   const { signal } = testCase;
   const cancel = () => { void download.cancel().catch(() => {}); };
@@ -166,10 +184,17 @@ for (const throughLauncher of [false, true]) {
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.waitFor();
 
+      await selectPersonal(page, "Unlocked");
+      await saved.waitFor();
       await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
       await assertFocus(passphraseField(page));
       await expectLiveStatus(page, "Vault locked.");
       assert.equal(await saved.isVisible(), false);
+      await selectPersonal(page, "Locked");
+      await activate(page, page.getByRole("button", { name: "Unlock vault", exact: true }));
+      await assertFocus(passphraseField(page));
+      assert.equal(await passphraseField(page).inputValue(), "");
+      assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
       await unlock(page, passphrase);
       await saved.waitFor();
       await activate(page, page.locator("#kit-settings > summary").filter({ hasText: "Emergency kit" }));
@@ -225,6 +250,9 @@ for (const throughLauncher of [false, true]) {
       await expectLiveStatus(replacement, "Signed out of openPass.");
       const signIn = replacement.getByRole("link", { name: "Sign in", exact: true });
       await assertFocus(signIn);
+      assert.equal(await replacement.isVisible("#current-vault"), false);
+      assert.equal(await replacement.textContent("#account-name"), "");
+      assert.equal(await replacement.textContent("#profile-name"), "");
       assert.equal(await replacement.locator("#protected-fields dd").count(), 0);
       assert.equal(await replacement.locator("#items button").count(), 0);
       await replacement.reload();

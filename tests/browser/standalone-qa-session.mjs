@@ -33,7 +33,8 @@ function providerFixture(identities) {
     if (!state.allowed) return Response.json({}, { status: 400 });
     current = randomBytes(24).toString("base64url");
     return Response.json({
-      id_token: await identities.signOperator({ iss: issuer, aud: clientId, ...(initial && { nonce: state.nonce }) }),
+      id_token: await identities.signOperator({ iss: issuer, aud: clientId,
+        ...(initial && { nonce: state.nonce, preferred_username: "QA operator" }) }),
       refresh_token: current,
     });
   }
@@ -118,6 +119,11 @@ test("QA renewal leaves an idle vault locked and provider revocation ends an act
   await page.locator("#unlocked").waitFor();
   assert.deepEqual(provider.state.grants, ["authorization_code", "authorization_code"]);
 
+  const menu = page.getByRole("button", { name: "Account menu", exact: true });
+  await menu.click();
+  await page.getByRole("button", { name: "Vaults", exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "Vaults" });
+  await picker.waitFor();
   now += 301_000;
   await page.clock.fastForward(301_000);
   await page.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
@@ -125,6 +131,12 @@ test("QA renewal leaves an idle vault locked and provider revocation ends an act
   assert.equal(await page.locator("#unlocked").isVisible(), false);
   assert.equal(await page.locator("#passphrase").inputValue(), "");
   assert.equal(provider.state.grants.at(-1), "refresh_token");
+  assert.equal(await picker.isVisible(), false);
+  assert.equal(await page.innerText("#current-state"), "Locked");
+  assert.equal(await page.textContent("#account-name"), "QA operator");
+  await page.getByRole("button", { name: "Unlock vault", exact: true }).click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "passphrase");
+  assert.equal(await page.isVisible("#unlocked"), false);
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#unlock").click();
   await page.locator("#unlocked").waitFor();
@@ -134,11 +146,21 @@ test("QA renewal leaves an idle vault locked and provider revocation ends an act
   await page.clock.fastForward(240_000);
   await page.keyboard.press("Tab");
   assert.equal(await page.locator("#unlocked").isVisible(), true);
+  await menu.click();
+  await page.getByRole("button", { name: "Account", exact: true }).click();
+  const profile = page.getByRole("dialog", { name: "Account" });
+  await profile.getByText("QA operator", { exact: true }).waitFor();
   provider.state.allowed = false;
   now += 61_000;
   await page.clock.fastForward(61_000);
   await page.getByText("Your session ended. Sign in again to unlock your vault.", { exact: true }).waitFor();
   assert.equal(await page.locator("#unlocked").isVisible(), false);
+  assert.equal(await profile.isVisible(), false);
+  assert.equal(await menu.isVisible(), false);
+  assert.equal(await page.isVisible("#current-vault"), false);
+  for (const id of ["profile-name", "account-name", "vault-account"]) {
+    assert.equal(await page.textContent("#" + id), "");
+  }
   assert.equal(await sessionStatus(page), 401);
   assert.deepEqual(provider.state.grants, ["authorization_code", "authorization_code", "refresh_token", "refresh_token"]);
   assert.equal(provider.state.unexpected, undefined);
