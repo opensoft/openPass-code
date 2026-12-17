@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
+import { pilot } from "../fixtures/pilot.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 const client = await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
@@ -29,6 +30,22 @@ function platform() {
         shared: exchange.computeSecret(Buffer.from(peer, "base64url")).toString("base64url") };
     },
   };
+}
+
+function checkStoredDevice(dbPath: string, id: string, privateValues: string[]) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT * FROM vault_trusted_devices WHERE id = ?").get(id);
+    assert.ok(row && typeof row.record === "string");
+    assert.deepEqual(Object.keys(row).sort(), ["enrolled", "id", "record", "scope", "used", "vault"]);
+    const record = JSON.parse(row.record);
+    assert.deepEqual(Object.keys(record).sort(), ["pair", "signature", "wrap"]);
+    assert.deepEqual(Object.keys(record.pair).sort(), ["agreement", "expires", "id", "label", "scope", "signing", "ticket"]);
+    assert.deepEqual(Object.keys(record.wrap).sort(), ["data", "ephemeral", "iv"]);
+    const serialized = JSON.stringify(row);
+    for (const value of privateValues) assert.ok(!serialized.includes(value), "Unexpected device record content");
+    return record;
+  } finally { db.close(); }
 }
 
 function checkAudit(dbPath: string, id: string, retired: Record<string, string>, privateValues: string[]) {
@@ -107,7 +124,7 @@ test("standalone device enrollment, SSO return, local unwrap, isolation and life
       assert.equal(result.status, status, action);
       return result.json() as Promise<Record<string, any>>;
     }
-    return { get, op, write };
+    return { get, op, write, Cookie };
   }
   const browser = await session(await login());
   let provider = await session(await login("/auth/login/work"));
@@ -200,10 +217,43 @@ test("standalone device enrollment, SSO return, local unwrap, isolation and life
   await phone.op("finish", payload, 403);
   await assert.rejects(trust.openDevice(vault, { ...local, scope: random() }, shared, envelope));
   await assert.rejects(trust.openDevice(vault, local, shared, { ...envelope, wrap: { ...envelope.wrap, iv: random() } }));
+  const stored = checkStoredDevice(dbPath, local.id, [
+    passphrase, password, kit.code, shared, payload.proof, Buffer.from(raw).toString("base64url"),
+  ]);
+  assert.ok(stored.wrap.data === envelope.wrap.data);
+  // The authentic service record and public metadata still require the
+  // matching agreement secret from this device to release the vault key.
+  await assert.rejects(trust.openDevice(vault, local, random(), stored), { name: "OperationError" });
   const opened = await trust.openDevice(vault, local, shared, envelope);
   assert.deepEqual(opened.raw, raw);
   assert.equal(opened.key.extractable, false);
   opened.raw.fill(0);
+  await t.test("a verified Personal device confers no offline, operator or agent authority", async t => {
+    await phone.op("check", target);
+    for (const value of [payload.proof, local.scope]) {
+      const offline = await send("/v1/offline-devices/current", {
+        headers: { Cookie: phone.Cookie, "x-openpass-vault": id, "x-openpass-device": value },
+      });
+      assert.equal(offline.status, 403);
+    }
+
+    // Only local synthetic services participate. Prove each rejected operation
+    // would otherwise work with the independent authority it requires.
+    const broker = await pilot();
+    t.after(broker.close);
+    const { itemId, grantId } = await broker.enrollAndGrant();
+    const counts = () => [broker.custody.readAttempts.length, broker.upstream.attempts.length];
+    const before = counts();
+    const items = "/v1/operator/items";
+    assert.equal((await broker.send(items, { headers: { Cookie: phone.Cookie } })).status, 401);
+    assert.equal((await broker.operator(items)).status, 200);
+    assert.equal((await broker.use(itemId, grantId, { workload: payload.proof })).status, 401);
+    assert.equal((await broker.use(itemId, grantId, { proof: payload.proof })).status, 403);
+    assert.deepEqual(counts(), before);
+    assert.equal((await broker.use(itemId, grantId)).status, 200);
+    assert.deepEqual(counts(), before.map(count => count + 1));
+    await phone.op("check", target);
+  });
   const travel = await unlock(phone);
   assert.equal((await browser.write("/v1/travel/personal", { enabled: true }, "PUT")).status, 200);
   await phone.op("finish", travel.payload, 423);

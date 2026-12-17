@@ -573,6 +573,112 @@ async function createPersonalLogin(owner) {
   return { secret, password };
 }
 
+async function createSharedFixture(owner) {
+  await owner.click("#account-button");
+  await owner.click("#vaults-button");
+  await owner.getByRole("link", { name: "Shared vaults", exact: true }).click();
+  await owner.click("#creation summary");
+  await owner.click("#generate");
+  const code = await owner.inputValue("#new-code");
+  assert.equal(code.length, 43);
+  await owner.click("#create");
+  await owner.getByText("Shared vault created. Enter its unlock code to open it.").waitFor();
+  await owner.fill("#unlock-code", code);
+  await owner.click("#open");
+  const password = randomUUID();
+  await owner.click("#new-login");
+  await owner.fill("#title", "Shared fixture");
+  await owner.fill("#password", password);
+  await owner.getByRole("button", { name: "Save shared login", exact: true }).click();
+  await owner.getByText("Shared login saved.", { exact: true }).waitFor();
+  await owner.click("#lock");
+  return { code, password };
+}
+
+async function checkSeparateSharedKey(phone, personalSecret, shared) {
+  await phone.click("#account-button");
+  await phone.click("#vaults-button");
+  await phone.getByRole("link", { name: "Shared vaults", exact: true }).click();
+  await phone.waitForURL("**/shared/");
+  await phone.waitForSelector("#unlock-code:enabled");
+  assert.equal(await phone.inputValue("#unlock-code"), "");
+  assert.equal(await phone.locator("#items button, #device-unlock").count(), 0);
+  await phone.fill("#unlock-code", personalSecret);
+  await phone.click("#open");
+  await phone.getByText("Could not unlock the shared vault. Check its unlock code.").waitFor();
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.textContent("#revealed"), "");
+  await phone.fill("#unlock-code", shared.code);
+  await phone.click("#open");
+  await phone.getByRole("button", { name: "Shared fixture", exact: true }).click();
+  await phone.click("#reveal");
+  await phone.waitForSelector("#revealed");
+  assert.ok(await phone.innerText("#revealed") === shared.password);
+  await phone.click("#personal");
+  await phone.waitForSelector("#device-unlock");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+}
+
+async function checkOfflineRelock(phone, secret, password) {
+  await phone.context().setOffline(true);
+  await phone.waitForFunction(() => !navigator.onLine);
+  await phone.fill("#passphrase", randomUUID());
+  await phone.click("#unlock");
+  await phone.waitForSelector('#passphrase[aria-invalid="true"]');
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.locator("#device-unlock, #items button").count(), 0);
+  await phone.fill("#passphrase", secret);
+  await phone.click("#unlock");
+  await phone.getByRole("button", { name: "Device fixture", exact: true }).click();
+  await phone.click("#show-protected");
+  await phone.waitForSelector('#password[type="text"]');
+  assert.ok(await phone.inputValue("#password") === password);
+  await phone.context().setOffline(false);
+  await phone.waitForSelector("#offline-unlock");
+  assert.equal(await phone.locator("#password, #items button").count(), 0);
+}
+
+async function checkSeparateOfflineEnrollment(phone, secret, password, enrollments) {
+  await phone.click("#account-button");
+  const inventory = phone.waitForResponse("**/v1/offline-devices");
+  await phone.getByRole("link", { name: "Offline Mode" }).click();
+  await phone.waitForURL("**/offline/");
+  const response = await inventory;
+  assert.equal(response.status(), 200);
+  assert.equal((await response.json()).length, 0);
+  const enable = phone.getByRole("button", { name: "Enable offline access", exact: true });
+  await enable.waitFor();
+  assert.equal(await phone.inputValue("#passphrase"), "");
+  assert.equal(await phone.locator("#device-unlock, #items button").count(), 0);
+  await phone.fill("#passphrase", randomUUID());
+  await enable.click();
+  await phone.getByText("Could not unlock the offline vault. Check the passphrase and try again.").waitFor();
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(enrollments.length, 0);
+  const readCache = () => phone.evaluate(async () => (await import("/assets/offline-cache.mjs")).readOffline());
+  assert.ok(!await readCache());
+  await phone.fill("#passphrase", secret);
+  await enable.click();
+  await phone.waitForSelector("#unlocked");
+  assert.equal(enrollments.length, 1);
+  const cached = await readCache();
+  assert.deepEqual(Object.keys(cached.device).sort(), ["id", "proof"]);
+  assert.deepEqual(Object.keys(cached.vault.key).sort(), ["salt", "wrapped"]);
+  const serialized = JSON.stringify(cached);
+  for (const marker of [secret, password, "Personal phone", "Device fixture", "Shared fixture"]) {
+    assert.ok(!serialized.includes(marker), "Unexpected plaintext in the offline copy");
+  }
+  assert.match(await phone.innerText("#items"), /Device fixture/);
+  assert.doesNotMatch(await phone.innerText("#items"), /Shared fixture/);
+  await phone.click("#lock");
+  await phone.getByRole("button", { name: "Unlock offline vault", exact: true }).waitFor();
+  assert.equal(await phone.locator("#browser-list li").count(), 1);
+  await checkOfflineRelock(phone, secret, password);
+  await phone.getByRole("link", { name: "Online vault", exact: true }).click();
+  await phone.waitForSelector("#device-unlock");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+}
+
 async function saveRecoveryCode(phone, secret) {
   await phone.click("#kit-settings > summary");
   await phone.fill("#kit-passphrase", secret);
@@ -972,6 +1078,39 @@ for (const offline of [false, true]) {
       await enrollAndVerify(phone, "Re-enrolled phone", next, password, outage);
       assert.deepEqual(failures, []);
       t.diagnostic("The old wrap and passphrase failed. Fresh enrollment opened the same password at revision 1.");
+    });
+
+  test("Android device unlock stays separate from shared keys and offline enrollment with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
+      const { owner, newPage, origin, secret, password, outage, failures } = await deviceFixture(t, offline);
+      const shared = await createSharedFixture(owner);
+      const { phone } = await signInPhone(newPage, origin);
+      const enrollments = [];
+      const proofs = [];
+      phone.on("request", request => {
+        if (request.method() !== "POST") return;
+        const path = new URL(request.url()).pathname;
+        if (path === "/v1/offline-devices") enrollments.push(path);
+        if (path === "/v1/trusted-devices/finish") proofs.push(path);
+      });
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await enrollAndVerify(phone, "Personal phone", secret, password, outage);
+      async function openPersonal() {
+        await phone.click("#unlock-current");
+        await checkSavedLogin(phone, password);
+        await outage?.verifyLookup(phone);
+      }
+      await openPersonal();
+      await checkSeparateSharedKey(phone, secret, shared);
+      assert.equal(proofs.length, 2);
+      await openPersonal();
+      await checkSeparateOfflineEnrollment(phone, secret, password, enrollments);
+      assert.equal(proofs.length, 3);
+      await openPersonal();
+      assert.equal(proofs.length, 4);
+      assert.equal(enrollments.length, 1);
+      assert.deepEqual(failures, []);
     });
 
   test("Android QA renewal, fresh device proof and absolute expiry with openWallet " + (offline ? "unreachable" : "absent"),
