@@ -51,14 +51,23 @@ export async function activateEmergencyKit(page, passphrase) {
   await page.locator("#kit-settings > summary").click();
   await page.locator("#kit-form").getByLabel("Current vault passphrase", { exact: true }).fill(passphrase);
   await page.getByRole("button", { name: "Generate emergency kit" }).click();
-  const downloading = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download emergency kit" }).click();
+  await assertFocus(page.getByRole("button", { name: "View recovery code" }));
+  // Observe both operations immediately so a failed download cannot reject
+  // outside the test and leave its loopback server running into the next case.
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    activate(page, page.getByRole("button", { name: "Download emergency kit" })),
+  ]);
   const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(
-    await readFile(await (await downloading).path(), "utf8"),
+    await readFile(await download.path(), "utf8"),
   )?.[1];
   assert.ok(code);
-  await page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }).check();
-  await page.getByRole("button", { name: "Activate saved kit" }).click();
+  const saved = page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." });
+  await assertFocus(saved);
+  assert.equal(await saved.isChecked(), false);
+  await page.keyboard.press("Space");
+  assert.equal(await saved.isChecked(), true);
+  await activate(page, page.getByRole("button", { name: "Activate saved kit" }));
   await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
   return code;
 }
