@@ -52,7 +52,7 @@ async function signInPhone(newPage, origin, missingHardware = false) {
   const external = await newPage();
   let attempt = 0;
   await phone.goto(origin);
-  await simulatePhone(phone, async () => {
+  const cancelVerification = await simulatePhone(phone, async () => {
     if (++attempt === 1) return null;
     const verifier = randomBytes(32).toString("base64url");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -77,7 +77,7 @@ async function signInPhone(newPage, origin, missingHardware = false) {
   assert.equal(await phone.isVisible("#device-unlock"), false);
   await external.goto(origin);
   await external.waitForSelector("#sign-in-link");
-  return { phone, external };
+  return { phone, external, cancelVerification };
 }
 
 // The native bridge still signs in when hardware key agreement is unavailable.
@@ -229,6 +229,59 @@ async function approve(page, secret, code, expectedLabel) {
   await page.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
 }
 
+// Keep a second copy of the synthetic session in a separate browser context.
+// Clearing a cookie or broadcasting sign-out cannot invalidate this copy.
+async function verifyDeviceSignOut(phone, origin) {
+  const browser = phone.context().browser();
+  const before = await browser.newContext({ storageState: await phone.context().storageState() });
+  try {
+    const observer = await before.newPage();
+    await observer.goto(origin);
+    const sessionStatus = () => observer.evaluate(async () =>
+      (await fetch("/v1/session", { cache: "no-store" })).status);
+    assert.equal(await sessionStatus(), 200);
+    const ended = phone.waitForResponse("**/v1/sign-out");
+    await phone.click("#sign-out");
+    assert.equal((await ended).status(), 200);
+    await phone.waitForSelector("#sign-in-link");
+    assert.equal(await phone.textContent("#status"), "Signed out of openPass.");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    assert.equal(await sessionStatus(), 401);
+  } finally {
+    await before.close();
+  }
+}
+
+async function returnToEnrolledPhone(phone, external, origin, cancelVerification) {
+  await verifyDeviceSignOut(phone, origin);
+  const requests = [];
+  const track = request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/") && !path.endsWith("/list")) requests.push(path);
+  };
+  phone.on("request", track);
+  try {
+    const returning = phone.waitForResponse("**/auth/android/redeem");
+    await phone.click("#sign-in-link");
+    assert.equal((await returning).status(), 200);
+    await phone.waitForSelector("#device-unlock");
+    assert.equal(await phone.isVisible("#locked"), true);
+    assert.equal(await phone.isVisible("#unlocked"), false);
+    assert.equal(await phone.inputValue("#passphrase"), "");
+    assert.deepEqual(requests, []);
+    await external.goto(origin);
+    await external.waitForSelector("#sign-in-link");
+    cancelVerification();
+    await phone.click("#device-unlock");
+    await phone.getByText(/Could not verify this device/).waitFor();
+    assert.deepEqual(requests, ["/v1/trusted-devices/unlock"]);
+    assert.equal(await phone.isVisible("#unlocked"), false);
+    assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  } finally {
+    phone.off("request", track);
+  }
+}
+
 async function checkSavedLogin(page, password) {
   await page.getByRole("button", { name: "Device fixture", exact: true }).click();
   await page.click("#history-button");
@@ -375,7 +428,7 @@ for (const offline of [false, true]) {
       await owner.click("#device-unlock");
       await owner.waitForSelector("#add");
       await owner.click("#device-settings summary");
-      const { phone: other, external } = await signInPhone(newPage, origin);
+      const { phone: other, external, cancelVerification } = await signInPhone(newPage, origin);
       await other.click("#ask-device");
       await other.fill("#device-label", "Second phone");
       await other.click("#device-enroll button");
@@ -383,14 +436,8 @@ for (const offline of [false, true]) {
       await approve(owner, undefined, await other.innerText("#pair-code"), "Second phone");
       await other.click("#pair-check");
       await other.waitForSelector("#device-unlock");
-      await other.click("#sign-out");
-      await other.waitForSelector("#sign-in-link");
-      const returning = other.waitForResponse("**/auth/android/redeem");
-      await other.click("#sign-in-link");
-      assert.equal((await returning).status(), 200);
-      await other.waitForSelector("#device-unlock");
-      assert.equal(await other.isVisible("#unlocked"), false);
-      assert.equal(await other.inputValue("#passphrase"), "");
+      await returnToEnrolledPhone(other, external, origin, cancelVerification);
+      t.diagnostic("Sign-out retired the prior session. Fresh SSO stayed locked and cancellation sent no finish.");
       await external.close();
       await loseConnectionDuringUnlock(other, false);
       await loseConnectionDuringUnlock(other, true);
