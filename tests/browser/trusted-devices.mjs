@@ -168,6 +168,51 @@ async function requestThisPhone(page, label) {
   await page.click("#device-enroll button");
 }
 
+// Pause the real confirmation after local verification, before it can be sent.
+async function cancelDuringConfirmation(page, secret) {
+  const sent = [];
+  const track = request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/") && !path.endsWith("/list")) sent.push(path);
+  };
+  page.on("request", track);
+  await page.evaluate(() => {
+    const form = document.getElementById("device-enroll");
+    const enroll = form.onsubmit;
+    form.onsubmit = event => {
+      form.onsubmit = enroll;
+      window.enrollmentAttempt = enroll(event);
+    };
+    const sign = crypto.subtle.sign;
+    crypto.subtle.sign = async (...args) => {
+      const result = await sign.apply(crypto.subtle, args);
+      if (args[1].algorithm.name === "HMAC") {
+        delete crypto.subtle.sign;
+        await new Promise(resolve => { window.resumeConfirmation = resolve; });
+      }
+      return result;
+    };
+  });
+  await requestThisPhone(page, "Cancelled phone");
+  await page.waitForFunction(() => typeof window.resumeConfirmation === "function");
+  await page.click("#pair-cancel");
+  await page.waitForSelector("#locked");
+  await page.evaluate(async () => {
+    window.resumeConfirmation();
+    delete window.resumeConfirmation;
+    await window.enrollmentAttempt;
+    delete window.enrollmentAttempt;
+  });
+  page.off("request", track);
+  assert.deepEqual(sent, ["/v1/trusted-devices/enroll"]);
+  assert.equal(await page.isVisible("#approve-this-device"), false);
+  assert.equal(await page.isVisible("#device-unlock"), false);
+  assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
+  await page.fill("#passphrase", secret);
+  await page.click("#unlock");
+  await page.click("#device-settings summary");
+}
+
 async function approveThisPhone(page, secret) {
   const submissions = [];
   const approvals = request => {
@@ -629,6 +674,7 @@ for (const offline of [false, true]) {
       await owner.fill("#passphrase", secret);
       await owner.click("#unlock");
       await owner.click("#device-settings summary");
+      await cancelDuringConfirmation(owner, secret);
       await approveThisPhone(owner, secret);
       await owner.click("#lock");
       cancel();

@@ -265,6 +265,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         pair.signing !== signing || pair.agreement !== agreement) return;
     const { proof, shared } = await native("verify", { scope, id, peer, nonce });
     const confirmation = await confirmAgreement(shared, nonce);
+    if (!active()) return;
     const receipt = await post("prove", { ticket: pair.ticket, proof, confirmation });
     if (!active() || !matchesProof(pair, receipt.pair)) {
       post("cancel", { ticket: pair.ticket }).catch(() => {});
