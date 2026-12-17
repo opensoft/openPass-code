@@ -2,12 +2,14 @@ package one.opensoft.openpass.vault.test;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.UiAutomation;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.view.ViewGroup;
 import android.view.MotionEvent;
@@ -19,6 +21,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -252,10 +255,75 @@ public final class VaultReturnProbe extends Instrumentation {
         results.putString("keyboard", "passphrase and Unlock visible with keyboard, full height restored");
     }
 
+    private void waitForDisplayChange(int oldWidth) throws Exception {
+        stage += " / resize";
+        until("innerWidth !== " + oldWidth);
+        waitForIdleSync();
+        stage += " / same activity";
+        require(!activity.isDestroyed() && !activity.isFinishing());
+        stage += " / visible item";
+        until("window.displayMarker === true && !document.hidden && !document.getElementById('unlocked').hidden "
+            + "&& document.getElementById('items').textContent.includes('Synthetic example')");
+    }
+
+    private String deviceState(String command) throws IOException {
+        try (var input = new ParcelFileDescriptor.AutoCloseInputStream(
+                getUiAutomation().executeShellCommand("cmd device_state " + command))) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private void checkDisplayChanges() throws Exception {
+        stage = "rotate unlocked vault";
+        js("window.displayMarker = true");
+        int width = Integer.parseInt(js("innerWidth"));
+        int rotation = activity.getDisplay().getRotation();
+        try {
+            require(getUiAutomation().setRotation((rotation + 1) % 4));
+            waitForDisplayChange(width);
+            stage = "rotate back";
+            int turned = Integer.parseInt(js("innerWidth"));
+            require(getUiAutomation().setRotation(rotation));
+            waitForDisplayChange(turned);
+        } finally {
+            getUiAutomation().setRotation(UiAutomation.ROTATION_UNFREEZE);
+        }
+        results.putString("rotation", "same unlocked page after rotating both ways");
+        if (!getTargetContext().getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) return;
+
+        // The emulator guard also checks the app origin and that no user lock is set.
+        stage = "check open foldable emulator";
+        require(deviceState("state").contains("name='OPENED'"));
+        require(deviceState("print-states").contains("identifier=0, name='CLOSED'"));
+        stage = "fold to outer display";
+        int openWidth = Integer.parseInt(js("innerWidth"));
+        int foldedWidth;
+        // Simulate a continuous display handoff, independent of the emulator's sleep-on-fold default.
+        runOnMainSync(() -> activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
+        waitForIdleSync();
+        try {
+            deviceState("state 0");
+            waitForDisplayChange(openWidth);
+            require(deviceState("state").contains("name='CLOSED'"));
+            foldedWidth = Integer.parseInt(js("innerWidth"));
+        } finally {
+            try {
+                deviceState("state reset");
+            } finally {
+                runOnMainSync(() -> activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
+            }
+        }
+        stage = "unfold to inner display";
+        waitForDisplayChange(foldedWidth);
+        until("innerWidth === " + openWidth);
+        results.putString("fold", "same unlocked page on cover and inner displays");
+    }
+
     private void checkBackgroundLock() throws Exception {
         stage = "passphrase fallback";
         js("window.fillFixture()");
         until("!document.getElementById('unlocked').hidden && document.getElementById('items').textContent.includes('Synthetic example')");
+        checkDisplayChanges();
         stage = "pause after unlock";
         runOnMainSync(() -> activity.startActivity(new Intent().setClassName(getContext().getPackageName(), PLACEHOLDER)));
         until("location.href === 'about:blank' && !document.getElementById('items')");

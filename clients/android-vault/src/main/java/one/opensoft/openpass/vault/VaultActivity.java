@@ -3,6 +3,7 @@ package one.opensoft.openpass.vault;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
@@ -185,6 +186,15 @@ public final class VaultActivity extends Activity {
         } catch (RuntimeException refused) {
             pending = null;
             throw refused;
+        }
+    }
+
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        // Reflow the existing page on display changes. A real stop still clears it.
+        if (view != null) {
+            findViewById(android.R.id.content).requestApplyInsets();
+            view.invalidate();
         }
     }
 

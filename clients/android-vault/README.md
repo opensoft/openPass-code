@@ -49,7 +49,12 @@ and verify passphrase access. No local pairing request should be issued.
    credential where supported. On a second device use **Ask another device to
    approve**. Compare the code on the already unlocked client within three
    minutes. Confirm, check approval on the target and verify locally.
-5. Check denial, app switching, five-minute idle lock, sign-out, loss of
+5. Rotate the unlocked vault in both directions. On a foldable, switch
+   between the inner and cover displays while the app stays visible. The
+   same unlocked page should reflow without restarting the idle timer.
+   Leaving the app or turning the screen off must still lock it, including
+   when folding turns the screen off.
+6. Check denial, app switching, five-minute idle lock, sign-out, loss of
    connectivity, provider expiry, revocation during an unlock, and recovery
    with a previously activated kit. Verify the original item and its revision.
    Use only synthetic data for evidence. Recovery, kit and key changes retire
