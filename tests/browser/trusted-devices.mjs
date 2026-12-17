@@ -11,6 +11,7 @@ import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 import { restoreWithoutDeviceTrust } from "../fixtures/trusted-device-backup.mjs";
+import { renewableVault, origin as qaOrigin } from "../fixtures/renewable-vault.mjs";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 
 // Test-only substitute for the signed Android client. No provider in product JS.
@@ -549,6 +550,13 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   await owner.click("#sign-in-link");
   if (work) await owner.getByRole("link", { name: "Primary sign-in", exact: true }).click();
   await owner.waitForSelector("#locked");
+  const { secret, password } = await createPersonalLogin(owner);
+  await owner.reload();
+  await owner.waitForSelector("#locked");
+  return { owner, newPage, origin, secret, password, failures, outage, directory, work, restart, database };
+}
+
+async function createPersonalLogin(owner) {
   const secret = randomUUID();
   assert.match(await owner.textContent("#unlock-heading"), /Create your personal vault/);
   await owner.fill("#passphrase", secret);
@@ -562,9 +570,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   await owner.fill("#item-field-password", password);
   await owner.getByRole("button", { name: "Save item", exact: true }).click();
   await owner.getByRole("button", { name: "Device fixture", exact: true }).waitFor();
-  await owner.reload();
-  await owner.waitForSelector("#locked");
-  return { owner, newPage, origin, secret, password, failures, outage, directory, work, restart, database };
+  return { secret, password };
 }
 
 async function saveRecoveryCode(phone, secret) {
@@ -966,6 +972,75 @@ for (const offline of [false, true]) {
       await enrollAndVerify(phone, "Re-enrolled phone", next, password, outage);
       assert.deepEqual(failures, []);
       t.diagnostic("The old wrap and passphrase failed. Fresh enrollment opened the same password at revision 1.");
+    });
+
+  test("Android QA renewal, fresh device proof and absolute expiry with openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 60_000 }, async t => {
+      const outage = offline ? unreachableWallet("https://example.invalid") : undefined;
+      const { provider, newPage, clock, advance, errors } = await renewableVault(t, {
+        trustedAndroidCertificate: Array(32).fill("BA").join(":"), walletLookup: outage?.adapter,
+      });
+      provider.state.allowed = true;
+      const { phone, external, cancelVerification } = await signInPhone(newPage, qaOrigin, { provider: "Test operator" });
+      const { secret, password } = await createPersonalLogin(phone);
+      await enrollAndVerify(phone, "Renewal phone", secret, password, outage);
+      const sessionDeadline = () => phone.evaluate(async () => {
+        const response = await fetch("/v1/session", { cache: "no-store" });
+        return (await response.json()).expires;
+      });
+      const deadline = clock() + 86_400_000;
+      assert.equal(await sessionDeadline(), deadline);
+      const proofs = [];
+      phone.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (path === "/v1/trusted-devices/finish") proofs.push(request.method());
+      });
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      assert.deepEqual(provider.state.grants, ["authorization_code"]);
+      await advance(phone, 301_000);
+      await phone.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
+      await phone.waitForSelector("#device-unlock");
+      assert.equal(await sessionDeadline(), deadline);
+      assert.deepEqual(provider.state.grants, ["authorization_code", "refresh_token"]);
+      assert.equal(await phone.innerText("#current-state"), "Locked");
+      assert.equal(await phone.getAttribute("#verification", "data-tone"), "bad");
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.deepEqual(proofs, ["POST"]);
+      cancelVerification();
+      await phone.click("#unlock-current");
+      await phone.getByText("Verification incomplete", { exact: true }).waitFor();
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.deepEqual(proofs, ["POST"]);
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      assert.equal(await phone.inputValue("#passphrase"), "");
+      assert.deepEqual(proofs, ["POST", "POST"]);
+      assert.equal(await sessionStatus(external), 401);
+
+      // Renew and unlock one minute before the absolute deadline. Neither
+      // the new assertion nor recent activity may extend the signed-in day.
+      await advance(phone, deadline - clock() - 60_000);
+      await phone.waitForSelector("#device-unlock");
+      assert.equal(await sessionDeadline(), deadline);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.deepEqual(proofs, ["POST", "POST"]);
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      assert.deepEqual(proofs, ["POST", "POST", "POST"]);
+      await advance(phone, 60_000);
+      await phone.waitForSelector("#sign-in-link");
+      assert.equal(await sessionStatus(phone), 401);
+      assert.deepEqual(provider.state.grants, ["authorization_code", "refresh_token", "refresh_token"]);
+      assert.equal(await phone.isVisible("#verification"), false);
+      assert.equal(await phone.isVisible("#current-vault"), false);
+      assert.equal(await phone.textContent("#account-name"), "");
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.equal(provider.state.unexpected, undefined);
+      assert.deepEqual(errors, []);
     });
 
   test("Android recheck failures and recovery with openWallet " + (offline ? "unreachable" : "absent"),
