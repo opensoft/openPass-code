@@ -33,6 +33,12 @@
       </div>
     </nav>
   </header>
+  <section id="qualification" aria-label="Device qualification" hidden>
+    <div class="verification-inner">
+      <strong id="qualification-state">Device not tested</strong>
+      <a href="openpass-local://device-security/check-phone" id="qualify-device">Qualify device</a>
+    </div>
+  </section>
   <section id="verification" aria-label="Device verification" hidden>
     <div class="verification-inner">
       <div class="verification-copy">
@@ -75,6 +81,11 @@
         <dt>Signed in as</dt><dd id="profile-name" dir="auto"></dd>
         <dt>Current organization</dt><dd>Personal</dd>
       </dl>
+      <div id="phone-security" hidden>
+        <h3>Device security</h3>
+        <p id="phone-check-help">Run local hardware checks with temporary keys. Leaving this screen locks an open vault. Your enrollment stays unchanged.</p>
+        <a href="openpass-local://device-security/check-phone" aria-describedby="phone-check-help">Qualify device</a>
+      </div>
       <button id="profile-devices" class="account-link" type="button" hidden>Manage trusted devices</button>
       <button id="profile-password" class="account-link" type="button" hidden>Change vault passphrase</button>
       <div class="account-links">

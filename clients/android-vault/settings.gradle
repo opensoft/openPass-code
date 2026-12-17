@@ -6,3 +6,5 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = 'openPass Trusted Vault'
+include ':phoneCheck'
+project(':phoneCheck').projectDir = file('../../tests/qualification/android-keystore/library')

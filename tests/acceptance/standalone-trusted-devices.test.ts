@@ -25,6 +25,9 @@ function platform() {
   const local = { signing, agreement, id: randomUUID(), label: "Test phone" };
   return {
     local,
+    verifyOnly(nonce: string) {
+      return sign("sha256", Buffer.from("openpass-verify-only-v1:" + nonce), privateKey).toString("base64url");
+    },
     verify({ nonce, peer }: { nonce: string; peer: string }) {
       return { proof: sign("sha256", Buffer.from(nonce), privateKey).toString("base64url"),
         shared: exchange.computeSecret(Buffer.from(peer, "base64url")).toString("base64url") };
@@ -208,6 +211,26 @@ test("standalone device enrollment, SSO return, local unwrap, isolation and life
     const { proof, shared } = source.verify(challenge as { nonce: string; peer: string });
     return { payload: { ticket: challenge.ticket, proof }, shared };
   };
+  await other.op("verify", target, 403);
+  await provider.op("verify", target, 403);
+  await browser.op("observe", target, 403);
+  const probe = await browser.op("verify", target);
+  assert.deepEqual(Object.keys(probe).sort((a, b) => a.localeCompare(b)), ["nonce", "ticket"]);
+  const statement = { ticket: probe.ticket, proof: device.verifyOnly(String(probe.nonce)) };
+  await browser.op("finish", statement, 403);
+  await phone.op("confirm", statement, 403);
+  assert.deepEqual(await browser.op("confirm", statement), { scope: local.scope });
+  await browser.op("confirm", statement, 403);
+  assert.deepEqual(await browser.op("observe", target), { scope: local.scope });
+  await phone.op("observe", target, 403);
+  await browser.op("check", target, 403);
+  assert.equal((await browser.op("list")).devices[0].used, null);
+  const wrongPurpose = await phone.op("unlock", target);
+  await phone.op("finish", { ticket: wrongPurpose.ticket, proof: device.verifyOnly(String(wrongPurpose.nonce)) }, 403);
+  const badProbe = await phone.op("verify", target);
+  await phone.op("confirm", { ticket: badProbe.ticket, proof: random() }, 403);
+  await phone.op("confirm", { ticket: badProbe.ticket, proof: device.verifyOnly(String(badProbe.nonce)) }, 403);
+  assert.deepEqual(await read(), vault);
   const substituted = await unlock(phone);
   await phone.op("finish", { ...substituted.payload, proof: random() }, 403);
   await phone.op("finish", substituted.payload, 403);

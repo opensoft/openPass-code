@@ -108,3 +108,7 @@ and `node --test tests/browser/trusted-devices.mjs` with the repository Node
 version and Chromium installed. The latter simulates the native interface in
 test profiles. It cannot qualify physical keystore enforcement, App Links or
 the Android authentication dialog.
+
+## Qualify, verify and unlock
+
+Choose **Qualify device** before sign-in or under **Account → Device security**. [Key Check](../../tests/qualification/android-keystore/README.md) locks an open vault and uses separate temporary keys. After registration, **Verify device** signs a one-time challenge. **Device verified** can appear alongside **Personal · Locked**. Reverify checks authorization immediately. The next automatic check follows in 15 seconds. To open Personal, tap the closed padlock and authenticate separately. Passphrase access remains available without Key Check or openWallet.

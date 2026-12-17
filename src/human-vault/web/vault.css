@@ -194,6 +194,13 @@ textarea { resize: vertical; }
 .account-view a:hover { text-decoration: underline; }
 @media (max-width: 390px) { .current-inner { padding-inline: .5rem; } }
 
+#qualification { background: #f2f6f5; color: #29443e; border-bottom: 1px solid #d8e5e1; }
+#qualification[data-qualified="true"] { color: #115338; background: #e4f6ed; }
+#qualification .verification-inner { flex-flow: row wrap; gap: .25rem .8rem; align-items: center; justify-content: space-between; padding-block: .15rem; }
+#qualification-state { font-size: .94rem; }
+#qualify-device { display: inline-flex; min-height: 44px; align-items: center; font-weight: 600; color: #11594c; text-underline-offset: .18rem; }
+#phone-security h3 { font-size: 1.05rem; margin-bottom: .25rem; }
+#phone-security p { font-size: .95rem; line-height: 1.45; }
 #verification { color: #273e46; background: #e5eff3; border-bottom: 1px solid currentColor; }
 #verification[data-tone="bad"] { color: #85211e; background: #ffebe8; border-color: #efb7ad; }
 #verification[data-tone="good"] { color: #095936; background: #def7e7; border-color: #9ed9b4; }

@@ -76,9 +76,18 @@ public final class VaultActivity extends Activity {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        PhoneCheckMenu.install(view, ORIGIN);
         view.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView browser, WebResourceRequest request) {
                 Uri uri = request.getUrl();
+                if (PhoneCheckMenu.LINK.equals(uri.toString())) {
+                    if (foreground && pending == null && login == null && !isFinishing() &&
+                            HOME.equals(browser.getUrl()) && request.isForMainFrame() &&
+                            request.hasGesture() && !request.isRedirect() && "GET".equals(request.getMethod())) {
+                        startActivity(new Intent(VaultActivity.this, one.opensoft.openpass.keycheck.KeyCheck.class));
+                    }
+                    return true;
+                }
                 return !request.isForMainFrame() || !uri.toString().startsWith(HOME) ||
                     uri.getPath() == null || uri.getPath().startsWith("/auth/");
             }
@@ -140,7 +149,11 @@ public final class VaultActivity extends Activity {
             }
             DeviceKeys keys = new DeviceKeys(this, request.getString("scope"));
             switch (action) {
-                case "lookup" -> reply.send(keys.lookup());
+                case "lookup" -> reply.send(keys.lookup().put("verifyOnly", true));
+                case "verifyOnly" -> {
+                    keys.check(request.getString("id"));
+                    verify(keys, request.getString("nonce"), null, reply);
+                }
                 case "create" -> reply.send(keys.create());
                 case "verify" -> {
                     keys.check(request.getString("id"));
@@ -162,8 +175,15 @@ public final class VaultActivity extends Activity {
         Signature operation = keys.begin();
         CancellationSignal signal = new CancellationSignal();
         BiometricPrompt prompt = new BiometricPrompt.Builder(this)
-            .setTitle(getString(R.string.verify)).setAllowedAuthenticators(AUTH).build();
+            .setTitle(getString(peer == null ? R.string.verify_only : R.string.verify))
+            .setAllowedAuthenticators(AUTH).build();
         pending = signal;
+        view.postDelayed(() -> {
+            if (pending == signal) {
+                pending = null;
+                signal.cancel();
+            }
+        }, 90_000);
         try {
             prompt.authenticate(new BiometricPrompt.CryptoObject(operation), signal, getMainExecutor(),
                 new BiometricPrompt.AuthenticationCallback() {
@@ -175,7 +195,8 @@ public final class VaultActivity extends Activity {
                                 result.getCryptoObject().getSignature() != operation || !HOME.equals(view.getUrl())) {
                                 throw new SecurityException();
                             }
-                            reply.send(keys.finish(operation, nonce, peer));
+                            reply.send(peer == null ? keys.verifyOnly(operation, nonce) :
+                                keys.finish(operation, nonce, peer));
                         } catch (Exception denied) { reply.send(null); }
                     }
                     @Override public void onAuthenticationError(int code, CharSequence message) {

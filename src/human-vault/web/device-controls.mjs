@@ -47,6 +47,12 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   let approval;
   let localExpiry;
   let watching;
+  let monitor = 0;
+  function stopChecks() {
+    monitor++;
+    clearTimeout(watching);
+    watching = undefined;
+  }
   let unlocking = false;
   const refreshButton = el("list-devices");
   const refreshStatus = el("device-refresh-status");
@@ -109,8 +115,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   function reset() {
     version++;
     verification.reset();
-    clearTimeout(watching);
-    watching = undefined;
+    stopChecks();
     unlocking = false;
     cancelRemoval();
     local = undefined;
@@ -239,6 +244,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       if (unsupported) verification.show("hardware");
       else if (!found) reportFailure("failed");
       else if (!local) verification.show("unenrolled");
+      else if (!currentKey() && local.verifyOnly) verification.show("registered", verifyLocked);
       else verification.show(currentKey() ? "passphrase" : "ready");
     }
     return local;
@@ -296,6 +302,38 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     });
   }
 
+  // This path deliberately has no peer, shared secret, vault envelope or unlock callback.
+  const verifyLocked = run(async active => {
+    const device = local;
+    if (!device?.verifyOnly || currentKey() || !enabled || pending || unlocking) return;
+    if (!navigator.onLine) return reportFailure("network");
+    stopChecks();
+    const current = () => active() && local === device && !currentKey() && navigator.onLine;
+    unlocking = true;
+    verification.show("checking");
+    try {
+      const challenge = await post("verify", { id: device.id });
+      if (!current()) return;
+      const { proof } = await native("verifyOnly", {
+        id: device.id, scope: device.scope, nonce: challenge.nonce,
+      });
+      if (!current()) return;
+      const result = await post("confirm", { ticket: challenge.ticket, proof });
+      if (!current()) return;
+      if (result.scope !== device.scope) throw new Error("Verification scope changed");
+      await monitorDevice(active, device, "observe");
+    } catch (error) {
+      if (active()) {
+        const reason = verificationFailure(error);
+        if (reason === "failed" && local === device) verification.show(reason, verifyLocked);
+        else reportFailure(reason);
+      }
+      throw error;
+    } finally {
+      if (active()) unlocking = false;
+    }
+  }, denied);
+
   async function unlock(active) {
     const device = local;
     const challenge = await post("unlock", { id: device.id });
@@ -318,6 +356,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   el("device-unlock").onclick = run(async active => {
     const device = local;
     if (!navigator.onLine || !device) return status(unavailable);
+    stopChecks();
     // Invalidate the entire attempt on disconnect, including the final access
     // check while the view is being prepared and periodic checks haven't started.
     unlocking = true;
@@ -511,38 +550,46 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     else if (!pending) verifyRegistration();
   });
 
+  async function monitorDevice(active, device, action) {
+    stopChecks();
+    const started = monitor;
+    const current = () => active() && started === monitor;
+    const check = async () => {
+      const result = await post(action, { id: device.id });
+      if (result.scope !== device.scope) throw new Error("Device no longer trusted");
+    };
+    const schedule = () => {
+      watching = setTimeout(recheck, accessCheckMs);
+      verification.verified(recheck, accessCheckMs);
+    };
+    async function recheck() {
+      if (!current()) return;
+      clearTimeout(watching);
+      verification.rechecking();
+      try {
+        await check();
+        if (current()) schedule();
+      } catch (error) {
+        if (!current()) return;
+        if (error?.statusCode === 401) return signedOut();
+        const deviceFailure = verificationFailure(error);
+        const message = deviceFailure === "network" ? "Connection lost. Device unlock requires an online check."
+          : "Device access ended. Unlock again.";
+        lock(message, { deviceFailure });
+      }
+    }
+    await check();
+    if (current()) schedule();
+  }
+
   async function opened(active, device) {
     resetPairing();
+    stopChecks();
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-settings").hidden = false;
     if (device) {
-      const check = async () => {
-        const result = await post("check", { id: device.id });
-        if (result.scope !== device.scope) throw new Error("Device no longer trusted");
-      };
-      await check();
+      await monitorDevice(active, device, "check");
       if (!active()) return;
-      const schedule = () => {
-        watching = setTimeout(recheck, accessCheckMs);
-        verification.verified(recheck, accessCheckMs);
-      };
-      async function recheck() {
-        if (!active()) return;
-        clearTimeout(watching);
-        verification.rechecking();
-        try {
-          await check();
-          if (active()) schedule();
-        } catch (error) {
-          if (!active()) return;
-          if (error?.statusCode === 401) return signedOut();
-          const deviceFailure = verificationFailure(error);
-          const message = deviceFailure === "network" ? "Connection lost. Device unlock requires an online check."
-            : "Device access ended. Unlock again.";
-          lock(message, { deviceFailure });
-        }
-      }
-      schedule();
     } else if (bridge) {
       verification.show("passphrase");
     }

@@ -26,9 +26,13 @@ async function simulatePhone(page, login, missingHardware = false) {
     if (action === "login") return login();
     if (action === "create") enrolled = scope;
     if (action === "lookup" || action === "create") return enrolled === scope ? device : {};
-    assert.equal(action, "verify");
+    assert.ok(action === "verify" || action === "verifyOnly");
     assert.equal(scope, enrolled);
     if (cancel) { cancel = false; return null; }
+    if (action === "verifyOnly") {
+      assert.equal(peer, undefined);
+      return { proof: sign("sha256", Buffer.from("openpass-verify-only-v1:" + nonce), signing.privateKey).toString("base64url") };
+    }
     return { proof: sign("sha256", Buffer.from(nonce), signing.privateKey).toString("base64url"),
       shared: exchange.computeSecret(Buffer.from(peer, "base64url")).toString("base64url") };
   });
@@ -42,6 +46,7 @@ async function simulatePhone(page, login, missingHardware = false) {
           return;
         }
         const value = await window.simulateDevice(message);
+        if (message.action === "lookup" && value) value.verifyOnly = true;
         this.onmessage({ data: JSON.stringify({ request: message.request, value }) });
       },
     };
@@ -1693,3 +1698,70 @@ test("Personal organization menu and lock controls at phone width", { timeout: 6
   assert.equal(await page.textContent("#profile-name"), "");
   assert.deepEqual(failures, []);
 });
+
+for (const outage of [false, true]) {
+  const mode = outage ? "unreachable" : "absent";
+  test("Android verifies a locked device without key release with openWallet " + mode, { timeout: 70_000 }, async t => {
+    const { owner: page, password, secret, failures } = await deviceFixture(t, outage);
+    await page.setViewportSize({ width: 360, height: 800 });
+    assert.equal(await page.isVisible("#qualification"), false);
+    await page.addInitScript(() => {
+      window.openPassKeyCheck = { postMessage(value) {
+        if (value === "status") this.onmessage({ data: "qualified" });
+      } };
+    });
+    const cancel = await simulatePhone(page);
+    await page.getByText("Device qualified", { exact: true }).waitFor();
+    assert.equal(await page.getAttribute("#qualify-device", "href"), "openpass-local://device-security/check-phone");
+    await page.waitForSelector("#ask-device");
+    assert.equal(await page.isVisible("#device-unlock"), false);
+    await page.fill("#passphrase", secret);
+    await page.click("#unlock");
+    await enrollAndVerify(page, "Locked test", secret, password);
+    const requests = [];
+    page.on("request", req => {
+      const path = new URL(req.url()).pathname;
+      if (path.startsWith("/v1/trusted-devices/")) requests.push(path.split("/").pop());
+    });
+    const bar = page.locator("#verification");
+    const action = page.locator("#verification-action");
+    await bar.getByText("Device registered", { exact: true }).waitFor();
+    assert.equal(await action.textContent(), "Verify device");
+    cancel();
+    await action.click();
+    await bar.getByText("Verification incomplete").waitFor();
+    assert.equal(await page.isVisible("#locked"), true);
+    await action.click();
+    await bar.getByText("Device verified", { exact: true }).waitFor();
+    assert.equal(await bar.getAttribute("data-tone"), "good");
+    assert.equal(await page.isVisible("#locked"), true);
+    assert.equal(await page.isVisible("#unlocked"), false);
+    assert.equal(await page.locator("#protected-fields dd").count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(requests, ["verify", "verify", "confirm", "observe"]);
+    const again = page.waitForResponse("**/trusted-devices/observe");
+    await action.click();
+    assert.equal((await again).status(), 200);
+    await bar.getByText(/Next server check in/).waitFor();
+    if (!outage) {
+      const scheduled = await page.waitForResponse("**/trusted-devices/observe", { timeout: 21_000 });
+      assert.equal(scheduled.status(), 200);
+    }
+    assert.equal(await page.isVisible("#locked"), true);
+    assert.equal(requests.includes("unlock"), false);
+    assert.equal(requests.includes("finish"), false);
+    await page.context().setOffline(true);
+    await bar.getByText("Can’t reach openPass").waitFor();
+    assert.equal(await page.isVisible("#locked"), true);
+    await page.context().setOffline(false);
+    await bar.getByText("Device registered", { exact: true }).waitFor();
+    assert.equal(await bar.getAttribute("data-tone"), "bad");
+    await action.click();
+    await bar.getByText("Device verified", { exact: true }).waitFor();
+    await page.click("#unlock-current");
+    await checkSavedLogin(page, password);
+    assert.equal(requests.filter(r => r === "unlock").length, 1);
+    assert.equal(requests.filter(r => r === "finish").length, 1);
+    assert.deepEqual(failures, []);
+  });
+}

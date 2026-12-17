@@ -6,25 +6,47 @@ const reconnect = [
 ];
 const help = {
   network: ["Can’t reach openPass", "openPass could not contact the server to verify this device. This does not mean the device was removed.", reconnect],
+  registered: ["Device registered", "Verify this phone with your fingerprint or PIN while Personal stays locked.",
+    ["Verify device checks your registration with openPass. It cannot open your vault.",
+      "To see your items, choose the lock icon and authenticate separately."]],
   ready: ["Fingerprint or PIN required", "This device is registered. The vault still needs your fingerprint or device PIN and a fresh online check.",
     ["Choose Unlock with this device.", "Complete the phone prompt within 90 seconds. You can also use your vault passphrase."]],
   unenrolled: ["Device not registered", "This device has no matching approval for this vault.",
     ["Check that you signed in to the correct account.", "Unlock with your passphrase and choose Trusted devices, then Trust this device."]],
   hardware: ["Device unlock unavailable", "This device lacks the secure hardware required for trusted unlock.",
     ["Use your vault passphrase.", "Use a supported device to set up fingerprint or PIN unlock."]],
-  failed: ["Verification incomplete", "The request was cancelled, timed out or could not be confirmed.",
-    ["Check your connection and start a new unlock.", "If this keeps happening, use your vault passphrase and check Trusted devices."]],
+  failed: ["Verification incomplete", "The request was cancelled, timed out or could not be confirmed. Your vault access has not changed.",
+    ["Check your connection and try again.", "If this keeps happening, use your vault passphrase and check Trusted devices."]],
   denied: ["Device access unavailable", "openPass could not confirm access for this device.",
     ["Tap Verify device to check whether this phone is still registered.", "Use your passphrase and review Trusted devices before making a new request."]],
   passphrase: ["Passphrase access", "You opened the vault using your passphrase. This session did not verify your device.",
     ["To use a registered device, lock the vault and choose Unlock with this device."]],
   verified: ["Device verified", "Your phone confirmed your identity and openPass confirmed access for this vault.",
-    ["Reverify checks access with the server now. It does not enroll the device again.",
+    ["Reverify checks access with the server now. A locked vault still needs a separate unlock.",
       "The vault locks after five minutes without activity. Leaving the Android app locks it immediately."]],
   checking: ["Checking device", "openPass is checking whether this device can access the vault.", []],
 };
 
+// An informational local result only. It has no role in enrollment, proof or unlock.
+function displayQualification() {
+  const checker = globalThis.openPassKeyCheck;
+  if (!checker) return;
+  const panel = byId("qualification");
+  const link = byId("qualify-device");
+  panel.hidden = false;
+  byId("phone-security").hidden = false;
+  checker.onmessage = ({ data }) => {
+    if (data !== "qualified" && data !== "incomplete") return;
+    const passed = data === "qualified";
+    panel.dataset.qualified = String(passed);
+    byId("qualification-state").textContent = passed ? "Device qualified" : "Checks incomplete";
+    link.textContent = passed ? "Check again" : "Qualify device";
+  };
+  checker.postMessage("status");
+}
+
 export function deviceStatus() {
+  displayQualification();
   const bar = byId("verification");
   const label = byId("verification-state");
   const detail = byId("verification-detail");

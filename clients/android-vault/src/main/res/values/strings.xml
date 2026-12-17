@@ -2,4 +2,5 @@
     <string name="app_name">openPass Vault</string>
     <string name="verify">Verify access to your openPass vault</string>
     <string name="unavailable">Update Android System WebView or sign in from your browser to use the vault passphrase.</string>
+    <string name="verify_only">Verify this device only</string>
 </resources>

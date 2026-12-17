@@ -105,6 +105,13 @@ final class DeviceKeys {
         return proof;
     }
 
+    // Sign a purpose-specific proof. This path never opens the agreement key.
+    JSONObject verifyOnly(Signature proof, String nonce) throws Exception {
+        if (!nonce.matches("[a-zA-Z0-9_-]{43}")) throw new SecurityException();
+        proof.update(("openpass-verify-only-v1:" + nonce).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        return new JSONObject().put("proof", encode(proof.sign()));
+    }
+
     // Called only inside the successful, matching BiometricPrompt operation.
     JSONObject finish(Signature proof, String nonce, String peer) throws Exception {
         if (!nonce.matches("[a-zA-Z0-9_-]{43}") || !peer.matches("[a-zA-Z0-9_-]{87}")) throw new SecurityException();

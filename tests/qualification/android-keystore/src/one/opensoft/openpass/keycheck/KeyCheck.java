@@ -1,0 +1,268 @@
+package one.opensoft.openpass.keycheck;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.pm.FeatureInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.hardware.biometrics.BiometricPrompt.CryptoObject;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.view.WindowInsetsController;
+import android.widget.Toast;
+
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import one.opensoft.openpass.keycheck.CheckReport.Protection;
+import one.opensoft.openpass.keycheck.CheckReport.Step;
+
+public final class KeyCheck extends Activity {
+    private static final int STRONG = BiometricManager.Authenticators.BIOMETRIC_STRONG;
+    private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
+    private final Sample sample = new Sample();
+    private CheckView screen;
+    private CheckReport report;
+    // A display hint for this process only. No account or authorization information.
+    private static String statusHint = "unchecked";
+    public static String localStatus() { return statusHint; }
+    private CancellationSignal prompt;
+    private String model, androidVersion, keystore = "Unknown";
+    private boolean active, interrupted, started;
+    private int token;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        int bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        boolean night = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        model = Build.MANUFACTURER + " " + Build.MODEL;
+        androidVersion = "Android " + Build.VERSION.RELEASE;
+        screen = new CheckView(this, model + "  ·  " + androidVersion,
+                () -> cleanup(true, false), this::inspect);
+        getWindow().getInsetsController().setSystemBarsAppearance(night ? 0 : bars, bars);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        active = true;
+        if (report != null && report.completed()) {
+            offer(0); // Returning from the share sheet. No test keys remain.
+        } else {
+            cleanup(false, false);
+        }
+    }
+
+    @Override protected void onStop() {
+        active = false;
+        invalidatePrompt();
+        if (report == null || !report.completed()) {
+            interrupted = started;
+            report = null;
+        }
+        WORK.execute(() -> {
+            try { sample.clear(); } catch (Exception ignored) { /* Rechecked before each new run. */ }
+        });
+        super.onStop();
+    }
+
+    private void invalidatePrompt() {
+        token++;
+        if (prompt != null) prompt.cancel();
+        prompt = null;
+    }
+
+    private boolean current(int id) { return active && id == token; }
+
+    private void offer(int message) {
+        if (report == null) screen.offer(null, message, this::inspect);
+        else if (report.completed()) screen.offer(report, 0, this::preview);
+        else if (report.step() == Step.FINISH) cleanup(false, true);
+        else {
+            Step step = report.step();
+            screen.offer(report, message, () -> begin(step));
+        }
+    }
+
+    private void cleanup(boolean close, boolean finishRun) {
+        invalidatePrompt();
+        int id = token;
+        screen.busy(R.string.opc_cleaning, true);
+        WORK.execute(() -> {
+            try {
+                sample.clear();
+                runOnUiThread(() -> {
+                    if (!current(id)) return;
+                    if (close) { report = null; finish(); return; }
+                    if (finishRun) {
+                        report.keysRemoved();
+                        boolean hardware = getPackageManager().hasSystemFeature(
+                            PackageManager.FEATURE_HARDWARE_KEYSTORE, 100);
+                        statusHint = report.qualifies(hardware) ? "qualified" : "incomplete";
+                    } else report = null;
+                    started = false;
+                    offer(interrupted ? R.string.opc_reset : 0);
+                    interrupted = false;
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> { if (current(id)) screen.cleanupError(); });
+            }
+        });
+    }
+
+    private int biometricStatus() {
+        int result = getSystemService(BiometricManager.class).canAuthenticate(STRONG);
+        switch (result) {
+            case BiometricManager.BIOMETRIC_SUCCESS: return R.string.opc_available;
+            case BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED: return R.string.opc_not_enrolled;
+            case BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED: return R.string.opc_update;
+            case BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE: return R.string.opc_later;
+            default: return R.string.opc_no_biometrics;
+        }
+    }
+
+    private static Protection probe(Callable<Protection> check) {
+        try { return check.call(); }
+        catch (Exception unavailable) { return Protection.UNAVAILABLE; }
+    }
+
+    private void inspect() {
+        if (!active || started) return;
+        statusHint = "unchecked";
+        started = true;
+        report = null;
+        screen.offer(null, 0, this::inspect);
+        screen.busy(R.string.opc_checking, true);
+        for (FeatureInfo f : getPackageManager().getSystemAvailableFeatures()) {
+            if (PackageManager.FEATURE_HARDWARE_KEYSTORE.equals(f.name))
+                keystore = Integer.toString(f.version);
+        }
+        int status = biometricStatus();
+        boolean available = status == R.string.opc_available;
+        String description = getString(status);
+        int id = ++token;
+        WORK.execute(() -> {
+            // A missing capability never skips a different, independent check.
+            Protection agreement = probe(sample::testAgreement);
+            Protection aes = available ? probe(sample::prepareAes) : Protection.SKIPPED;
+            Protection signing = available ? probe(sample::prepareSigning) : Protection.SKIPPED;
+            runOnUiThread(() -> {
+                if (!current(id)) return;
+                report = new CheckReport(agreement, aes, signing, description);
+                offer(0);
+            });
+        });
+    }
+
+    private void begin(Step step) {
+        if (!active || report == null || report.step() != step || prompt != null) return;
+        screen.busy(R.string.opc_waiting, false);
+        int id = ++token;
+        WORK.execute(() -> {
+            try {
+                CryptoObject obj = step == Step.SIGN ? new CryptoObject(sample.signer())
+                    : new CryptoObject(sample.cipher(step == Step.ENCRYPT));
+                runOnUiThread(() -> {
+                    if (current(id)) authenticate(step, id, obj);
+                });
+            } catch (Exception e) { result(step, id, false); }
+        });
+    }
+
+    private void authenticate(Step step, int id, CryptoObject obj) {
+        prompt = new CancellationSignal();
+        boolean negative = step == Step.CANCEL;
+        try {
+            BiometricPrompt dialog = new BiometricPrompt.Builder(this)
+                .setTitle(getString(negative ? R.string.opc_auth_cancel : R.string.opc_app_name))
+                .setSubtitle(getString(negative ? R.string.opc_auth_help : R.string.opc_auth_use))
+                .setAllowedAuthenticators(STRONG)
+                .setNegativeButton(getString(android.R.string.cancel), getMainExecutor(),
+                        (d, w) -> dismissed(step, id))
+                .build();
+            dialog.authenticate(obj, prompt, getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                @Override public void onAuthenticationError(int error, CharSequence unused) {
+                    if (!current(id)) return;
+                    if (error == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED) {
+                        dismissed(step, id);
+                    } else {
+                        invalidatePrompt();
+                        offer(R.string.opc_retry);
+                    }
+                }
+
+                @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult auth) {
+                    if (!current(id)) return;
+                    prompt = null;
+                    if (negative) {
+                        ++token;
+                        offer(R.string.opc_retry_cancel);
+                    } else if (auth.getAuthenticationType() != BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC
+                            || auth.getCryptoObject() != obj) {
+                        result(step, id, false);
+                    } else {
+                        complete(step, ++token, obj);
+                    }
+                }
+            });
+        } catch (Exception e) { result(step, id, false); }
+    }
+
+    private void dismissed(Step step, int id) {
+        if (!current(id)) return;
+        if (step == Step.CANCEL) result(step, id, true);
+        else {
+            invalidatePrompt();
+            offer(R.string.opc_cancelled);
+        }
+    }
+
+    private void complete(Step step, int id, CryptoObject obj) {
+        WORK.execute(() -> {
+            try {
+                if (step == Step.ENCRYPT) {
+                    sample.encrypt(obj.getCipher());
+                    if (!sample.refusedWithoutPrompt()) throw new SecurityException();
+                } else if (step == Step.DECRYPT) sample.decrypt(obj.getCipher());
+                else if (step == Step.SIGN) sample.signAndVerify(obj.getSignature());
+                else throw new IllegalStateException();
+                result(step, id, true);
+            } catch (Exception e) { result(step, id, false); }
+        });
+    }
+
+    private void result(Step step, int id, boolean passed) {
+        runOnUiThread(() -> {
+            if (!current(id)) return;
+            invalidatePrompt();
+            report.record(step, passed);
+            offer(0);
+        });
+    }
+
+    private void preview() {
+        if (!active || report == null || !report.completed()) return;
+        String text = report.summary(model, androidVersion, getString(R.string.opc_version), keystore);
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.opc_report)
+            .setMessage(getString(R.string.opc_disclosure) + "\n\n" + text)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.opc_share, (dialog, which) -> {
+                if (!active || report == null || !report.completed()) return;
+                Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, text);
+                try { startActivity(Intent.createChooser(send, getString(R.string.opc_share))); }
+                catch (ActivityNotFoundException | SecurityException e) {
+                    Toast.makeText(this, R.string.opc_no_share, Toast.LENGTH_LONG).show();
+                }
+            }).show();
+    }
+}

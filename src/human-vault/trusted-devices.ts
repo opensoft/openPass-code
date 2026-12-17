@@ -11,7 +11,7 @@ type Pair = Device & { scope: string; ticket: string; expires: number };
 type Envelope = { ephemeral: string; iv: string; data: string };
 type Enrollment = { pair: Pair; wrap: Envelope; signature: string };
 type Pending = {
-  session: Authority; travel: number; pair: Pair; phase: "enroll" | "waiting" | "unlock" | "remove";
+  session: Authority; travel: number; pair: Pair; phase: "enroll" | "waiting" | "unlock" | "verify" | "remove";
   nonce: string; expires: number; confirmation?: Buffer;
 };
 type Context = {
@@ -48,8 +48,11 @@ function point(value: unknown) {
 }
 
 function checkSignature(challenge: Pending, proof: unknown) {
+  // A signature collected by the verification-only prompt cannot authorize
+  // an unlock, even if the caller substitutes an unlock nonce.
+  const message = challenge.phase === "verify" ? "openpass-verify-only-v1:" + challenge.nonce : challenge.nonce;
   if (typeof proof !== "string" || !/^[A-Za-z0-9_-]{10,96}$/.test(proof) ||
-      !verify("sha256", Buffer.from(challenge.nonce), point(challenge.pair.signing), Buffer.from(proof, "base64url"))) refuse();
+      !verify("sha256", Buffer.from(message), point(challenge.pair.signing), Buffer.from(proof, "base64url"))) refuse();
 }
 
 function binding(p: Pair) {
@@ -60,6 +63,7 @@ export const deviceFields = {
   list: [], enroll: ["id", "label", "signing", "agreement"], prove: ["ticket", "proof", "confirmation"],
   inspect: ["code"], approve: ["ticket", "ephemeral", "iv", "data", "signature"],
   cancel: ["ticket"], unlock: ["id"], finish: ["ticket", "proof"],
+  verify: ["id"], confirm: ["ticket", "proof"], observe: ["id"],
   retire: ["id"], remove: ["ticket", "signature"], check: ["id"],
 } as const;
 
@@ -77,6 +81,8 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
   `);
   // Like the sessions, unfinished requests never survive service restart.
   const pending = new Map<string, Pending>();
+  // Informational only. Never assign session.device or return a wrapped key here.
+  const verified = new WeakMap<Authority, { id: string; enrollment: string; travel: number }>();
   function execute(ctx: Context, action: keyof typeof deviceFields, body: Record<string, unknown>) {
     const { session, current } = ctx;
     const { actor } = session;
@@ -169,6 +175,26 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       if (!result.changes) throw new Problem(409);
       target.device = pair.id;
       return finish(pair.id);
+    }
+    if (action === "verify") {
+      const { pair } = device(deviceId(body.id));
+      const { ticket, nonce } = issue("verify", pair);
+      return finish(pair.id, { ticket, nonce });
+    }
+    if (action === "confirm") {
+      const p = take("verify");
+      const { pair } = device(p.pair.id);
+      if (pair.ticket !== p.pair.ticket || (session.device && session.device !== pair.id)) return refuse();
+      checkSignature(p, body.proof);
+      const receipt = finish(pair.id, { scope });
+      verified.set(session, { id: pair.id, enrollment: pair.ticket, travel: ctx.travel });
+      return receipt;
+    }
+    if (action === "observe") {
+      const id = deviceId(body.id);
+      const prior = verified.get(session);
+      if (prior?.id !== id || prior.travel !== ctx.travel || device(id).pair.ticket !== prior.enrollment) return refuse();
+      return { scope };
     }
     if (action === "unlock") {
       const { pair, wrap } = device(deviceId(body.id));
