@@ -233,10 +233,22 @@ async function approve(page, secret, code, expectedLabel) {
 // Clearing a cookie or broadcasting sign-out cannot invalidate this copy.
 async function verifyDeviceSignOut(phone, origin) {
   const browser = phone.context().browser();
-  const before = await browser.newContext({ storageState: await phone.context().storageState() });
+  const storageState = await phone.context().storageState({ indexedDB: true });
+  const before = await browser.newContext({ storageState });
   try {
     const observer = await before.newPage();
+    observer.setDefaultTimeout(7_500);
+    // The second phone has the same browser data and an independent keystore.
+    // It must need approval even while the original app session is valid.
+    await simulatePhone(observer, () => assert.fail("Unexpected sign-in on the second phone"));
     await observer.goto(origin);
+    await observer.waitForSelector("#ask-device");
+    assert.equal(await phone.isVisible("#device-unlock"), true);
+    assert.equal(await observer.isVisible("#locked"), true);
+    assert.equal(await observer.isVisible("#device-unlock"), false);
+    assert.equal(await observer.isVisible("#unlocked"), false);
+    assert.equal(await observer.inputValue("#passphrase"), "");
+    assert.equal(await observer.locator("#items button, #protected-fields dd").count(), 0);
     const sessionStatus = () => observer.evaluate(async () =>
       (await fetch("/v1/session", { cache: "no-store" })).status);
     assert.equal(await sessionStatus(), 200);
