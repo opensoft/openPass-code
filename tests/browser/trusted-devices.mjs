@@ -968,6 +968,74 @@ for (const offline of [false, true]) {
       t.diagnostic("The old wrap and passphrase failed. Fresh enrollment opened the same password at revision 1.");
     });
 
+  test("Android recheck failures and recovery with openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 60_000 }, async t => {
+      const { owner: page, secret, password, failures, outage, directory } =
+        await deviceFixture(t, offline, { managed: true });
+      await page.clock.install();
+      await page.setViewportSize({ width: 360, height: 800 });
+      await simulatePhone(page);
+      await page.fill("#passphrase", secret);
+      await page.click("#unlock");
+      await enrollAndVerify(page, "Recheck phone", secret, password, outage);
+      const check = "**/v1/trusted-devices/check";
+      const bar = page.locator("#verification");
+      const retry = bar.getByRole("button", { name: "Verify device", exact: true });
+      const proofs = [];
+      page.on("request", req => {
+        if (req.url().endsWith("/trusted-devices/finish")) proofs.push(req.method());
+      });
+      async function openAgain() {
+        await page.click("#unlock-current");
+        await bar.getByText("Device verified", { exact: true }).waitFor();
+        await checkSavedLogin(page, password);
+        await outage?.verifyLookup(page);
+      }
+
+      for (const scheduled of [false, true]) {
+        await openAgain();
+        const count = proofs.length;
+        if (scheduled) {
+          await page.route(check, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+          await page.clock.fastForward(15_100);
+        } else {
+          await page.route(check, route => route.abort(), { times: 1 });
+          await bar.getByRole("button", { name: "Reverify" }).click();
+        }
+        await page.waitForSelector("#locked");
+        assert.equal(await page.evaluate(() => navigator.onLine), true);
+        assert.equal(await page.innerText("#current-state"), "Locked");
+        assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
+        await bar.getByText("Can’t reach openPass").waitFor();
+        assert.equal(await bar.getAttribute("data-tone"), "bad");
+        assert.equal(await page.isVisible("#device-unlock"), false);
+        await page.click("#verification-help");
+        const help = page.getByRole("dialog", { name: "Can’t reach openPass" });
+        await help.getByText(/could not contact the server/).waitFor();
+        await help.getByRole("button", { name: "Close explanation" }).click();
+        const listed = page.waitForResponse("**/v1/trusted-devices/list");
+        await retry.click();
+        assert.equal((await listed).status(), 200);
+        await page.waitForSelector("#device-unlock");
+        assert.equal(proofs.length, count, "Checking registration must not submit another proof");
+        assert.equal(await page.isVisible("#unlocked"), false);
+        assert.equal(await bar.getAttribute("data-tone"), "bad");
+      }
+
+      await openAgain();
+      assert.deepEqual(proofs, ["POST", "POST", "POST"]);
+      await directory.reconcile(2, false);
+      const denied = page.waitForResponse(check);
+      await bar.getByRole("button", { name: "Reverify" }).click();
+      assert.equal((await denied).status(), 401);
+      await page.waitForSelector("#sign-in-link");
+      assert.equal(await bar.isVisible(), false);
+      assert.equal(await page.isVisible("#current-vault"), false);
+      assert.equal(await page.textContent("#account-name"), "");
+      assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
+      assert.deepEqual(failures, []);
+    });
+
   test("Android device trust across directory suspension with openWallet " + (offline ? "unreachable" : "absent"),
     { timeout: 60_000 }, async t => {
       const { owner, newPage, origin, secret, password, failures, outage, directory } =

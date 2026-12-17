@@ -85,7 +85,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       } catch { status("Sign-in expired or was cancelled. Start sign-in again from this app."); }
     };
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden && currentVault()) lock("Vault locked in the background.", false);
+      if (document.hidden && currentVault()) lock("Vault locked in the background.", { restoreFocus: false });
     });
   }
 
@@ -244,13 +244,16 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     return local;
   }
 
-  function configure(allowed) {
+  function configure(allowed, failure) {
     reset();
     enabled = allowed;
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-options").hidden = false;
     el("device-hint").textContent = unavailable;
-    verifyRegistration();
+    // A successful inventory read cannot undo a failed access check.
+    // Keep the reason visible until the user retries or connectivity returns.
+    if (failure) reportFailure(failure);
+    else verifyRegistration();
   }
 
   function verificationFailure(error) {
@@ -533,8 +536,10 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         } catch (error) {
           if (!active()) return;
           if (error?.statusCode === 401) return signedOut();
-          const network = verificationFailure(error) === "network";
-          lock(network ? "Connection lost. Device unlock requires an online check." : "Device access ended. Unlock again.");
+          const deviceFailure = verificationFailure(error);
+          const message = deviceFailure === "network" ? "Connection lost. Device unlock requires an online check."
+            : "Device access ended. Unlock again.";
+          lock(message, { deviceFailure });
         }
       }
       schedule();

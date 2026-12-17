@@ -56,7 +56,7 @@ const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     sessionEnded();
   } else if (reason === "background") {
-    if (csrf) lockWithMessage("Vault locked in the background.", false);
+    if (csrf) lockWithMessage("Vault locked in the background.", { restoreFocus: false });
   } else {
     lockWithMessage("Vault locked after inactivity.");
   }
@@ -220,7 +220,7 @@ byId("unlock-current").onclick = () => {
   }
 };
 
-function lock() {
+function lock(deviceFailure) {
   showAccount(false);
   byId("vaults-view").close();
   byId("profile-view").close();
@@ -229,7 +229,7 @@ function lock() {
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
-  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed);
+  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure);
   extensionUnlock = undefined;
   entries = [];
   selected = undefined;
@@ -898,8 +898,8 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   return true;
 }
 
-function lockWithMessage(message, restoreFocus = true) {
-  lock();
+function lockWithMessage(message, { restoreFocus = true, deviceFailure } = {}) {
+  lock(deviceFailure);
   checkout = undefined;
   clearCheckout();
   renderCheckout();
@@ -914,7 +914,7 @@ const openSession = installSignOut({
   clear: signedOut,
   signedIn: () => Boolean(csrf),
 });
-window.addEventListener("pagehide", lock);
+window.addEventListener("pagehide", () => lock());
 window.addEventListener("online", observeTravel);
 window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
 byId("search").oninput = renderList;
@@ -1359,7 +1359,7 @@ async function publishVaultRecovery(active, replacement) {
   if (active()) {
     vault = updated;
     configureUnlock();
-    lockWithMessage("Vault recovered. Unlock with your new passphrase.", false);
+    lockWithMessage("Vault recovered. Unlock with your new passphrase.", { restoreFocus: false });
     focusUnlockFeedback(byId("passphrase"));
   }
 }
