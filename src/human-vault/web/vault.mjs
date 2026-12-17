@@ -155,7 +155,30 @@ function clearEditor() {
   editing = undefined;
 }
 
+const accountButton = byId("account-button");
+const accountPanel = byId("account-panel");
+
+function showAccount(open) {
+  accountPanel.hidden = !open;
+  accountButton.setAttribute("aria-expanded", String(open));
+}
+
+accountButton.onclick = () => showAccount(accountPanel.hidden);
+document.addEventListener("click", event => {
+  if (!accountPanel.hidden && !accountButton.contains(event.target)) showAccount(false);
+});
+document.addEventListener("focusin", event => {
+  if (!accountPanel.hidden && !byId("account").contains(event.target)) showAccount(false);
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !accountPanel.hidden) {
+    showAccount(false);
+    accountButton.focus();
+  }
+});
+
 function lock() {
+  showAccount(false);
   clearTimeout(searchAnnouncementTimer);
   byId("search-announcement").textContent = "";
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });

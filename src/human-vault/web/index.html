@@ -13,20 +13,49 @@
 
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
-  <header><div><strong>openPass</strong><span>Personal vault</span></div>
-    <nav aria-label="Help"><a class="primary" href="/help/">Help and support</a></nav>
+  <header class="personal-header">
+    <div class="wordmark"><strong>openPass</strong><small>by Opensoft</small></div>
+    <a class="vault-help" href="/help/" aria-label="Help and support">Help</a>
     <nav id="session-actions" aria-label="Session" hidden>
-
-      <a class="primary" id="organization-link" href="/organization/" hidden>Organization</a>
-      <a class="primary" id="family-link" href="/family/" hidden>Family</a>
-      <a class="primary" id="browser-handoff-link" href="/browser-handoff/" hidden>Browser sign-in requests</a>
-      <a class="primary" id="family-benefit-link" href="/family/benefit/" hidden>Family benefit</a>
-      <a class="primary" href="/shared/">Shared vaults</a>
-      <a class="primary" href="/offline/">Offline vault</a>
-      <button id="lock" type="button">Lock vault</button>
-      <button id="sign-out" type="button">Sign out</button>
+      <button id="lock" type="button" hidden>Lock vault</button>
+      <div id="account">
+        <button id="account-button" type="button" aria-label="Account" aria-expanded="false" aria-controls="account-panel">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <div id="account-panel" hidden>
+          <strong>Personal vault</strong>
+          <div class="switch-label">Change vault</div>
+          <a href="/shared/">Shared vaults</a>
+          <a href="/offline/">Offline vault</a>
+          <a id="organization-link" href="/organization/" hidden>Organization</a>
+          <a id="family-link" href="/family/" hidden>Family</a>
+          <a id="browser-handoff-link" href="/browser-handoff/" hidden>Browser sign-in requests</a>
+          <a id="family-benefit-link" href="/family/benefit/" hidden>Family benefit</a>
+          <button id="sign-out" type="button">Sign out</button>
+        </div>
+      </div>
     </nav>
   </header>
+  <section id="verification" aria-label="Device verification" hidden>
+    <div class="verification-inner">
+      <div class="verification-copy">
+        <strong id="verification-state" role="status" aria-atomic="true"></strong>
+        <span id="verification-detail"></span>
+      </div>
+      <div class="verification-actions">
+        <button type="button" id="verification-help" aria-haspopup="dialog">Explain</button>
+        <button type="button" id="verification-action" hidden>Verify device</button>
+      </div>
+    </div>
+  </section>
+  <dialog id="verification-dialog" aria-labelledby="verification-title" aria-describedby="verification-explanation">
+    <button id="verification-close" type="button" aria-label="Close explanation" autofocus>×</button>
+    <h2 id="verification-title">Device verification</h2>
+    <p id="verification-explanation"></p>
+    <ol id="verification-tips"></ol>
+  </dialog>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
     <output id="wallet-passkey-announcement" aria-live="polite" aria-atomic="true"></output>

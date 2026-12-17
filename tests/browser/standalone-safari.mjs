@@ -139,6 +139,7 @@ async function recover(ui, origin, passphrase, record, outage) {
   await ui.select(record.title);
   await checkWallet(ui, outage);
   await ui.reveal(record);
+  await ui.click("#account-button");
   await ui.click("#sign-out");
   await ui.show("#sign-in-link");
   assert.equal(await ui.evaluate(() => document.querySelector("#status").textContent === "Signed out of openPass."), true);
@@ -185,6 +186,7 @@ function startVaultLink(upstreamPort) {
 }
 
 async function editOffline(ui, fixture, passphrase, record, draft, first) {
+  await ui.click("#account-button");
   await ui.click('a[href="/offline/"]');
   await ui.text("#unlock", first ? "Enable offline access" : "Unlock offline vault");
   await ui.unlock(passphrase);
@@ -314,6 +316,7 @@ async function removeEnrollment(ui, fixture, manager, passphrase, saved) {
   const draft = { title: "Pending removal", password: secret() };
   const before = fixture.writes();
   await editOffline(ui, fixture, passphrase, saved, draft, false);
+  await manager.click("#account-button");
   await manager.locator('a[href="/offline/"]').click();
   const remove = manager.getByRole("button", { name: /^Remove browser / });
   await remove.waitFor();

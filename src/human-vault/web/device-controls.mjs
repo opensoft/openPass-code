@@ -1,6 +1,8 @@
 import { openVaultMaterial } from "./crypto.mjs";
 import { approveDevice, confirmAgreement, openDevice, pairingCode, signRemoval } from "./device-crypto.mjs";
+import { deviceStatus } from "./device-status.mjs";
 
+const accessCheckMs = 15_000;
 const el = id => document.getElementById(id);
 const bridge = globalThis.openPassDevice;
 const calls = new Map();
@@ -34,6 +36,7 @@ function matchesProof(pair, proven) {
 
 export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
+  const verification = deviceStatus();
   const defaultHelp = el("device-help").textContent;
   let enabled = false;
   let version = 0;
@@ -105,7 +108,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
 
   function reset() {
     version++;
-    clearInterval(watching);
+    verification.reset();
+    clearTimeout(watching);
     watching = undefined;
     unlocking = false;
     cancelRemoval();
@@ -231,6 +235,12 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el("ask-device").hidden = el("add-device").hidden = !found || Boolean(local);
     el("device-settings").hidden = !currentKey();
     if (currentKey()) showDevices(result.devices, requestedAt);
+    if (bridge && watching === undefined && !unlocking && !pending) {
+      if (unsupported) verification.show("hardware");
+      else if (!found) reportFailure("failed");
+      else if (!local) verification.show("unenrolled");
+      else verification.show(currentKey() ? "passphrase" : "ready");
+    }
     return local;
   }
 
@@ -240,9 +250,37 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-options").hidden = false;
     el("device-hint").textContent = unavailable;
+    verifyRegistration();
+  }
+
+  function verificationFailure(error) {
+    if (error instanceof UnsupportedHardware) return "hardware";
+    if (!navigator.onLine || error?.name === "TimeoutError" || error instanceof TypeError ||
+        error?.statusCode >= 500) return "network";
+    if (error?.statusCode === 403) return "denied";
+    return "failed";
+  }
+
+  function reportFailure(reason) {
+    if (reason === "network") el("device-hint").textContent = "Reconnect to verify this device. Your vault will stay locked until you unlock it.";
+    verification.show(reason, verifyRegistration);
+  }
+
+  function verifyRegistration(event) {
+    if (!enabled || unlocking || watching !== undefined) return;
+    if (bridge) {
+      if (!navigator.onLine) {
+        reportFailure("network");
+        if (event) verification.openHelp();
+        return;
+      }
+      verification.show("checking");
+    }
     const expected = version + 1;
     void refresh(() => true).catch(error => {
-      if (version === expected && error?.statusCode === 401) signedOut();
+      if (version !== expected) return;
+      if (error?.statusCode === 401) return signedOut();
+      if (bridge) reportFailure(verificationFailure(error));
     });
   }
 
@@ -271,19 +309,27 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     // Invalidate the entire attempt on disconnect, including the final access
     // check while the view is being prepared and periodic checks haven't started.
     unlocking = true;
+    verification.show("checking");
     try {
       const result = await unlock(active);
-      if (!result) return;
+      if (!result) {
+        if (active()) reportFailure("failed");
+        return;
+      }
       result.raw.fill(0);
       if (active() && local === device && navigator.onLine) await unlocked(active, result.key, device);
+    } catch (error) {
+      if (active()) reportFailure(verificationFailure(error));
+      throw error;
     } finally {
-      unlocking = false;
+      if (active()) unlocking = false;
     }
   }, denied);
 
   function request() {
     if (el("add-device").hidden) return;
     resetPairing();
+    verification.reset();
     el("device-settings").hidden = true;
     el("device-request").hidden = false;
     el("device-enroll").hidden = false;
@@ -440,11 +486,17 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       lock("Connection lost. Device unlock requires an online check.");
     } else if (enabled && bridge && !currentKey()) {
       configure(true);
+    } else if (enabled && bridge && !pending) {
+      version++;
+      clearFeedback();
+      reportFailure("network");
     }
   });
 
   window.addEventListener("online", () => {
-    if (enabled && bridge && !currentKey()) configure(true);
+    if (!enabled || !bridge) return;
+    if (!currentKey()) configure(true);
+    else if (!pending) verifyRegistration();
   });
 
   async function opened(active, device) {
@@ -458,11 +510,33 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       };
       await check();
       if (!active()) return;
-      watching = setInterval(() => {
-        if (active()) check().catch(() => { if (active()) lock("Device access ended. Unlock again."); });
-      }, 15_000);
+      const schedule = () => {
+        watching = setTimeout(recheck, accessCheckMs);
+        verification.verified(recheck, accessCheckMs);
+      };
+      async function recheck() {
+        if (!active()) return;
+        clearTimeout(watching);
+        verification.rechecking();
+        try {
+          await check();
+          if (active()) schedule();
+        } catch (error) {
+          if (!active()) return;
+          if (error?.statusCode === 401) return signedOut();
+          const network = verificationFailure(error) === "network";
+          lock(network ? "Connection lost. Device unlock requires an online check." : "Device access ended. Unlock again.");
+        }
+      }
+      schedule();
+    } else if (bridge) {
+      verification.show("passphrase");
     }
-    void refresh(active).catch(() => {});
+    void refresh(active).catch(error => {
+      if (bridge && active() && !device && watching === undefined) {
+        verification.show(verificationFailure(error), verifyRegistration);
+      }
+    });
   }
   return { configure, opened };
 }

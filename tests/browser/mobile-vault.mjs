@@ -273,6 +273,7 @@ async function verifyAndroidRecovery(original, replacement) {
 
 async function verifyAndroidSignOut(page) {
   await checkAndroidAccess(page, 200);
+  await page.locator("#account-button").tap();
   await confirmAndroidAction(page, "Sign out", "/v1/sign-out");
   await page.getByText("Signed out of openPass.", { exact: true }).waitFor();
   await checkAndroidSignedOut(page);

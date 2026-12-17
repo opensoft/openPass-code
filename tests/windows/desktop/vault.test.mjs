@@ -220,6 +220,7 @@ for (const throughLauncher of [false, true]) {
       await passwordVisible.waitFor();
       assert.ok(await replacement.locator("#protected-fields dd").textContent() === fixturePassword,
         "Recovery must preserve the exact saved password");
+      await activate(replacement, replacement.getByRole("button", { name: "Account", exact: true }));
       await activate(replacement, replacement.getByRole("button", { name: "Sign out", exact: true }));
       await expectLiveStatus(replacement, "Signed out of openPass.");
       const signIn = replacement.getByRole("link", { name: "Sign in", exact: true });

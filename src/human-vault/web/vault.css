@@ -121,3 +121,71 @@ textarea { resize: vertical; }
 .kit-management:has(button:not([hidden])) { margin-top: .75rem; }
 
 #handoffs { overflow-wrap: anywhere; }
+
+/* Personal vault header. Keep lock one tap away, even on a folded phone. */
+.personal-header { flex-wrap: nowrap; gap: .75rem; padding-block: .75rem; }
+.wordmark { display: grid; gap: .14rem; margin-inline-end: auto; }
+.wordmark strong { font-size: 1.36rem; letter-spacing: -.04em; line-height: 1.12; }
+.wordmark small { color: #cce9e0; font-size: .78rem; letter-spacing: .025em; }
+.vault-help { display: grid; place-items: center; min-width: 44px; min-height: 44px; color: #e2f4ee; font-weight: 550; }
+.personal-header #session-actions { flex-wrap: nowrap; align-items: center; }
+.personal-header #lock { padding: .45rem .68rem; background: transparent; border-color: #81a69d; color: white; }
+#account { position: relative; }
+#account-button {
+  display: grid; place-items: center; padding: 0; width: 44px; height: 44px;
+  border: 1px solid #9ad5bc; border-radius: 50%; background: #c2f0db; color: #123f35;
+}
+#account-button[aria-expanded="true"], #account-button:hover { background: white; }
+#account-panel {
+  display: grid; position: absolute; inset: calc(100% + .55rem) 0 auto auto; z-index: 5;
+  width: min(17rem, calc(100vw - 2rem)); padding: .45rem; overflow-y: auto;
+  max-height: calc(100dvh - 6rem); background: #fff; color: #193e36; border: 1px solid #c3d9cf;
+  border-radius: .9rem; box-shadow: 0 .6rem 2rem #0d2e2930;
+}
+#account-panel strong { padding: .6rem .8rem; font-size: 1.04rem; }
+.switch-label { padding: .55rem .8rem .25rem; color: #4a675e; font-size: .85rem; border-top: 1px solid #dfeae4; }
+#account-panel a, #account-panel button {
+  padding: .65rem .8rem; text-decoration: none; color: #194c40; border: 0;
+  font-weight: 550; display: flex; align-items: center; min-height: 44px; border-radius: .45rem;
+}
+#account-panel button { color: #972924; border-top: 1px solid #dfeae4; margin-top: .25rem; }
+#account-panel :focus-visible { outline-color: #08614e; outline-offset: -3px; }
+#account-panel :is(a,button):hover, #account-panel :focus-visible { background: #eef6f1; }
+
+#verification { color: #273e46; background: #e5eff3; border-bottom: 1px solid currentColor; }
+#verification[data-tone="bad"] { color: #85211e; background: #ffebe8; border-color: #efb7ad; }
+#verification[data-tone="good"] { color: #095936; background: #def7e7; border-color: #9ed9b4; }
+.verification-inner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem 1rem;
+  max-width: 74rem; margin: auto; padding: .625rem 1.25rem;
+}
+.verification-copy { display: grid; gap: .12rem; }
+#verification-state { display: flex; gap: .42rem; align-items: center; }
+#verification-state::before {
+  content: ""; height: .62rem; width: .62rem; background: currentColor; border-radius: 50%; flex: none;
+}
+#verification-detail { font-size: .9rem; font-variant-numeric: tabular-nums; }
+.verification-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .8rem; }
+.verification-actions button { background: transparent; border-color: currentColor; color: inherit; font-size: .92rem; font-weight: 600; }
+.verification-actions button:hover { background: #ffffff91; }
+#verification-help { text-decoration: underline; text-underline-offset: .17rem; padding-inline: .25rem; border: none; }
+#verification-dialog { max-width: min(27rem, calc(100vw - 2rem)); padding: 1.4rem; border: 0; border-radius: 1rem; color: #183e3a; background: white; }
+#verification-dialog::backdrop { background: #071e1abb; }
+#verification-close { float: right; font-size: 1.65rem; margin: -.35rem -.35rem .25rem .6rem; padding: 0; min-width: 44px; border-radius: 50%; }
+#verification-title { font-size: 1.3rem; padding-top: .23rem; }
+#verification-tips { padding-inline-start: 1.25rem; margin-bottom: 0; line-height: 1.5; }
+#verification-tips li { padding-inline-start: .25rem; margin-block: .5rem; }
+@media (max-width: 32rem) {
+  .personal-header { padding-inline: .85rem; gap: .4rem; }
+  .personal-header #session-actions { gap: .45rem; }
+  .personal-header #lock { font-size: .9rem; }
+  .verification-inner { padding-inline: 1rem; }
+  .verification-actions { margin-inline-start: auto; }
+  #verification:not([hidden]) ~ main #locked { margin-block: .85rem; padding: 1.1rem; }
+}
+@media (max-width: 22rem) {
+  .personal-header { flex-wrap: wrap; }
+  .personal-header #session-actions { margin-inline-start: auto; }
+  .wordmark strong { font-size: 1.16rem; }
+  .wordmark small { font-size: .72rem; }
+}

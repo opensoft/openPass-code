@@ -141,6 +141,7 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   await replacement.getByRole("button", { name: "Hide password", exact: true }).waitFor();
   assert.ok(await replacement.locator("#protected-fields dd").textContent() === password,
     "Recovery must preserve the exact saved password");
+  await replacement.click("#account-button");
   await replacement.getByRole("button", { name: "Sign out", exact: true }).click();
   await replacement.getByRole("link", { name: "Sign in", exact: true }).waitFor();
   await replacement.reload();

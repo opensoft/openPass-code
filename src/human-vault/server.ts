@@ -131,6 +131,7 @@ const assetTypes = {
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
   "/assets/android-return.mjs": ["android-return.mjs", "text/javascript"],
+  "/assets/device-status.mjs": ["device-status.mjs", "text/javascript"],
   "/assets/device-controls.mjs": ["device-controls.mjs", "text/javascript"],
   "/assets/device-crypto.mjs": ["device-crypto.mjs", "text/javascript"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],

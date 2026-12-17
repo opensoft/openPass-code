@@ -100,6 +100,7 @@ for (const initiator of ["personal", "shared"]) {
       const response = page.waitForResponse("**/v1/sign-out");
       try {
         const started = page.waitForRequest("**/v1/sign-out");
+        if (initiator === "personal") await page.click("#account-button");
         await page.locator("#sign-out").click();
         await started;
         for (const view of [page, peer]) {
@@ -184,6 +185,7 @@ for (const [view, path] of [
       assert.equal(response.status(), 200);
       const signingOut = await holdRequest(owner, origin + "/v1/sign-out");
       await owner.bringToFront();
+      await owner.click("#account-button");
       await owner.locator("#sign-out").click();
       const post = await signingOut.promise;
       await assertSignOutState(peer, false);
