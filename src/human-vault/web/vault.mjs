@@ -414,7 +414,9 @@ async function handleTravelDenial(error) {
 }
 
 function observeTravel() {
-  if (!csrf || !navigator.onLine) return;
+  // A local vault can remain reachable while the browser reports offline.
+  // Let the service confirm a signed-in session or report its retirement.
+  if (!csrf) return;
   const session = csrf;
   void refreshTravel().catch(async error => {
     if (csrf !== session || !(error instanceof RequestError)) return;

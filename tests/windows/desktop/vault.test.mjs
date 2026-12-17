@@ -11,6 +11,7 @@ import { chromium } from "playwright";
 import { prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
+import { checkRecoveryWhileOpen, openPickerBeforeRecovery, selectPersonal } from "../../fixtures/desktop-app.mjs";
 import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
@@ -46,24 +47,6 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
       if (server.listening) await new Promise(resolve => server.close(resolve));
     }
   });
-
-async function selectPersonal(page, expectedState) {
-  const menu = page.getByRole("button", { name: "Account menu", exact: true });
-  await activate(page, menu);
-  assert.equal(await page.innerText("#account-name"), "operator-synthetic");
-  await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
-  const picker = page.getByRole("dialog", { name: "Vaults" });
-  await picker.waitFor();
-  const selected = picker.locator('li [aria-current="true"]');
-  assert.equal(await picker.locator("li").count(), 1);
-  assert.match(await selected.innerText(), /Personal/);
-  assert.equal(await picker.getByRole("button", { name: "Add vault" }).isDisabled(), true);
-  await activate(page, selected);
-  await picker.waitFor({ state: "hidden" });
-  await assertFocus(menu);
-  assert.equal(await page.innerText("#current-state"), expectedState);
-  assert.equal(await page.isVisible("#unlocked"), expectedState === "Unlocked");
-}
 
 async function readCompletedKit(download, testCase) {
   const { signal } = testCase;
@@ -216,7 +199,9 @@ for (const throughLauncher of [false, true]) {
       const replacement = await openApp("replacement");
       if (!throughLauncher) {
         await passphraseField(replacement).waitFor();
+        await page.clock.install();
         await checkOriginalProfile(page, 200);
+        await openPickerBeforeRecovery(page, passphrase, title, fixturePassword);
       }
       await activate(replacement, replacement.locator("#passphrase-help > summary").filter({ hasText: "Forgot your vault passphrase?" }));
       const recoveryForm = replacement.locator("#recovery-form");
@@ -228,6 +213,8 @@ for (const throughLauncher of [false, true]) {
       await expectLiveStatus(replacement, "Vault recovered. Unlock with your new passphrase.");
       await assertFocus(passphraseField(replacement));
       if (!throughLauncher) {
+        await checkRecoveryWhileOpen(page);
+        testCase.diagnostic("Recovery closed the open Personal picker and cleared the original identity and password before reload");
         await checkOriginalProfile(page, 401);
         testCase.diagnostic("Original Edge profile stayed signed in after peer sign-in and lost access on recovery");
       }
