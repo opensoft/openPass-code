@@ -262,7 +262,15 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   }
 
   function reportFailure(reason) {
-    if (reason === "network") el("device-hint").textContent = "Reconnect to verify this device. Your vault will stay locked until you unlock it.";
+    if (!currentKey() && (reason === "denied" || reason === "network")) {
+      // A late inventory response must not revive an obsolete unlock action.
+      version++;
+      local = undefined;
+      el("device-unlock").hidden = true;
+      el("device-hint").textContent = reason === "network"
+        ? "Reconnect to verify this device. Your vault will stay locked until you unlock it."
+        : "Check this device again or unlock with your vault passphrase.";
+    }
     verification.show(reason, verifyRegistration);
   }
 
@@ -274,6 +282,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         if (event) verification.openHelp();
         return;
       }
+      if (event && !currentKey()) status("");
       verification.show("checking");
     }
     const expected = version + 1;

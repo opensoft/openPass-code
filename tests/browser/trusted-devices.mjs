@@ -641,6 +641,38 @@ async function recoverOnReplacement(phone, code, oldSecret) {
 }
 
 // The service has issued the device wrap, but the phone has not consumed it yet.
+async function linkSecondPhone(owner, newPage, origin) {
+  const { phone: other, external, cancelVerification } = await signInPhone(newPage, origin);
+  await other.click("#ask-device");
+  await other.fill("#device-label", "Second phone");
+  await other.click("#device-enroll button");
+  await other.waitForSelector("#pair-code");
+  await approve(owner, undefined, await other.innerText("#pair-code"), "Second phone");
+  await other.click("#pair-check");
+  await other.waitForSelector("#device-unlock");
+  return { phone: other, external, cancelVerification };
+}
+
+async function removeSecondPhone(owner) {
+  await owner.getByRole("button", { name: "Remove Second phone", exact: true }).click();
+  const removed = owner.waitForResponse("**/v1/trusted-devices/remove");
+  await owner.click("#remove-confirm");
+  assert.equal((await removed).status(), 200);
+  await owner.getByText(/Device removed/).waitFor();
+  assert.equal(await owner.locator("#device-list li").count(), 1);
+}
+
+async function verifySurvivingPhone(owner, password, outage) {
+  assert.equal(await sessionStatus(owner), 200);
+  await owner.click("#lock");
+  const verified = owner.waitForResponse("**/v1/trusted-devices/check");
+  await owner.click("#device-unlock");
+  assert.equal((await verified).status(), 200);
+  await owner.getByText("Device verified", { exact: true }).waitFor();
+  await checkSavedLogin(owner, password);
+  await outage?.verifyLookup(owner);
+}
+
 async function invalidateAfterFinish(phone, invalidate) {
   await phone.evaluate(() => {
     const send = window.fetch;
@@ -783,17 +815,9 @@ for (const offline of [false, true]) {
       await owner.click("#device-unlock");
       await owner.waitForSelector("#add");
       await owner.click("#device-settings summary");
-      const { phone: other, external, cancelVerification } = await signInPhone(newPage, origin);
-      await other.click("#ask-device");
-      await other.fill("#device-label", "Second phone");
-      await other.click("#device-enroll button");
-      await other.waitForSelector("#pair-code");
-      await approve(owner, undefined, await other.innerText("#pair-code"), "Second phone");
-      await other.click("#pair-check");
-      await other.waitForSelector("#device-unlock");
+      const { phone: other, external, cancelVerification } = await linkSecondPhone(owner, newPage, origin);
       await returnToEnrolledPhone(other, external, origin, cancelVerification);
       t.diagnostic("Sign-out retired the prior session. Fresh SSO stayed locked and cancellation sent no finish.");
-      await external.close();
       await loseConnectionDuringUnlock(other, false);
       await loseConnectionDuringUnlock(other, true);
       await other.click("#device-unlock");
@@ -823,15 +847,64 @@ for (const offline of [false, true]) {
       assert.equal(await other.locator("#protected-fields dd").count(), 0);
       await other.context().setOffline(false);
       await other.waitForSelector("#device-unlock");
-      await invalidateAfterFinish(other, async () => {
-        await owner.getByRole("button", { name: "Remove Second phone" }).click();
-        await owner.click("#remove-confirm");
-        await owner.getByText(/Device removed/).waitFor();
-      });
-      assert.equal(await owner.isVisible("#unlocked"), true);
+      await invalidateAfterFinish(other, () => removeSecondPhone(owner));
+      await verifyRetiredPhone(other);
+      await verifySurvivingPhone(owner, password, outage);
+      await external.close();
+      t.diagnostic("A late finish response could not restore trust. The remaining phone unlocked revision 1 again.");
       await owner.click("#account-button");
       await owner.click("#sign-out");
       await owner.waitForSelector("#sign-in-link");
+      assert.deepEqual(failures, []);
+    });
+
+  test("Android removal before proof submission with openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 60_000 }, async t => {
+      const { owner, newPage, origin, secret, password, failures, outage } = await deviceFixture(t, offline);
+      await simulatePhone(owner);
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      await enrollAndVerify(owner, "First phone", secret, password, outage);
+      await owner.click("#device-unlock");
+      await owner.click("#device-settings summary");
+      const { phone, external, cancelVerification } = await linkSecondPhone(owner, newPage, origin);
+      // Fresh sign-in has a valid account session but no completed device unlock.
+      await returnToEnrolledPhone(phone, external, origin, cancelVerification);
+      const finishPath = "**/v1/trusted-devices/finish";
+      const release = Promise.withResolvers();
+      const submitted = phone.waitForRequest(finishPath);
+      await phone.route(finishPath, async route => {
+        await release.promise;
+        await route.continue();
+      }, { times: 1 });
+      await phone.click("#device-unlock");
+      const pending = await submitted;
+      try {
+        assert.equal(await phone.isVisible("#locked"), true);
+        await removeSecondPhone(owner);
+      } finally {
+        release.resolve();
+      }
+      assert.equal((await pending.response()).status(), 403);
+      await phone.getByText("Device access unavailable", { exact: true }).waitFor();
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.equal(await phone.isVisible("#device-unlock"), false, "Retired device must not offer another stale unlock");
+      await phone.getByRole("button", { name: "Verify device", exact: true }).click();
+      await phone.waitForSelector("#ask-device");
+      await phone.getByText("Device not registered", { exact: true }).waitFor();
+      assert.equal(await phone.isVisible("#device-unlock"), false);
+      assert.equal(await phone.isVisible("#locked"), true);
+      await phone.click("#account-button");
+      await phone.click("#sign-out");
+      await phone.waitForSelector("#sign-in-link");
+      const devices = await signInAndListDevices(phone);
+      assert.deepEqual(devices.map(device => device.label), ["First phone"]);
+      await phone.waitForSelector("#ask-device");
+      assert.equal(await phone.isVisible("#device-unlock"), false);
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      await verifySurvivingPhone(owner, password, outage);
       assert.deepEqual(failures, []);
     });
 
@@ -1052,6 +1125,18 @@ test("Android verification status, offline help, retry and account menu at phone
   assert.equal(await page.isVisible("#locked"), true);
   assert.equal(requests.includes("unlock"), false);
   assert.equal(await bar.getAttribute("data-tone"), "bad");
+  // Connectivity can fail between the inventory lookup and the unlock tap
+  // even while Android continues to report a working network.
+  await page.route("**/v1/trusted-devices/unlock", route => route.abort(), { times: 1 });
+  await page.click("#device-unlock");
+  await bar.getByText("Can’t reach openPass").waitFor();
+  assert.equal(await page.isVisible("#device-unlock"), false);
+  assert.equal(await page.isVisible("#unlocked"), false);
+  await action.click();
+  await page.waitForSelector("#device-unlock");
+  assert.equal(await page.isVisible("#locked"), true);
+  assert.equal(requests.filter(x => x === "unlock").length, 1);
+  assert.equal(requests.includes("finish"), false);
   cancel();
   await page.click("#device-unlock");
   await bar.getByText("Verification incomplete").waitFor();

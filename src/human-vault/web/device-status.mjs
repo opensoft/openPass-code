@@ -15,7 +15,7 @@ const help = {
   failed: ["Verification incomplete", "The request was cancelled, timed out or could not be confirmed.",
     ["Check your connection and start a new unlock.", "If this keeps happening, use your vault passphrase and check Trusted devices."]],
   denied: ["Device access unavailable", "openPass could not confirm access for this device.",
-    ["Sign in again and check the account.", "Use your passphrase and review Trusted devices before making a new request."]],
+    ["Tap Verify device to check whether this phone is still registered.", "Use your passphrase and review Trusted devices before making a new request."]],
   passphrase: ["Passphrase access", "You opened the vault using your passphrase. This session did not verify your device.",
     ["To use a registered device, lock the vault and choose Unlock with this device."]],
   verified: ["Device verified", "Your phone confirmed your identity and openPass confirmed access for this vault.",
