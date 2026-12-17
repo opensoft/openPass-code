@@ -10,6 +10,7 @@ import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { restoreWithoutDeviceTrust } from "../fixtures/trusted-device-backup.mjs";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 
 // Test-only substitute for the signed Android client. No provider in product JS.
@@ -410,8 +411,7 @@ async function suspendDuringVerification(phone, directory) {
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
 }
 
-// Reopen the same synthetic vault with an unchanged or replaced SSO binding.
-// Only the binding test needs durable state between local service instances.
+// Use a disposable on-disk database for binding and restore checks across restarts.
 async function startDeviceVault(t, port, options, work) {
   const database = work && await mkdtemp(join(tmpdir(), "openpass-device-binding-"));
   let server;
@@ -422,10 +422,10 @@ async function startDeviceVault(t, port, options, work) {
       if (database) await rm(database, { recursive: true, force: true, maxRetries: 3 });
     }
   });
-  async function start(subject) {
+  async function start(subject, restored) {
     if (server?.listening) await closeHttpsServer(server);
     server = createVaultServer(work ? {
-      ...options, dbPath: join(database, "vault.sqlite"),
+      ...options, dbPath: restored ?? join(database, "vault.sqlite"),
       providers: [{ ...work, id: "work", label: "Work", algorithm: "ES256", jwks: options.jwks }],
       accounts: [{ ...options.accounts[0], signIn: {
         allowPrimary: true, bindings: [{ issuer: work.issuer, subject }],
@@ -436,17 +436,29 @@ async function startDeviceVault(t, port, options, work) {
     await once(server, "listening");
   }
   await start("original");
-  return start;
+  return { restart: start, database };
 }
 
-async function returnThroughWork(phone) {
+async function signInAndListDevices(phone, { restored = false } = {}) {
   await phone.reload();
   await phone.waitForSelector("#sign-in-link");
   const inventory = phone.waitForResponse("**/v1/trusted-devices/list");
   await phone.click("#sign-in-link");
+  if (restored) {
+    await phone.waitForSelector("#travel-blocked");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    assert.equal(await phone.isVisible("#passphrase"), false);
+    assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+    await phone.click("#travel-settings > summary");
+    await phone.getByRole("button", { name: "Turn off personal travel" }).click();
+  }
   const result = await inventory;
   assert.equal(result.status(), 200);
-  const { devices } = await result.json();
+  return (await result.json()).devices;
+}
+
+async function returnThroughWork(phone) {
+  const devices = await signInAndListDevices(phone);
   assert.equal(devices.length, 1);
   assert.equal(devices[0].label, "Work phone");
   return devices[0].eligible;
@@ -465,7 +477,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false }
     t.after(work.close);
     work.setClaims({ sub: "original", exp: Math.floor(Date.now() / 1000) + 900 });
   }
-  const restart = await startDeviceVault(t, port, {
+  const { restart, database } = await startDeviceVault(t, port, {
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
     accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", ...directory?.member }],
     directories: directory?.connectors,
@@ -505,7 +517,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false }
   await owner.getByRole("button", { name: "Device fixture", exact: true }).waitFor();
   await owner.reload();
   await owner.waitForSelector("#locked");
-  return { owner, newPage, origin, secret, password, failures, outage, directory, work, restart };
+  return { owner, newPage, origin, secret, password, failures, outage, directory, work, restart, database };
 }
 
 async function saveRecoveryCode(phone, secret) {
@@ -788,5 +800,44 @@ for (const offline of [false, true]) {
       await outage?.verifyLookup(phone);
       assert.deepEqual(failures, []);
       t.diagnostic("A restart preserved trust. Removing the binding rejected the old subject and denied inherited trust.");
+    });
+
+  test("Android backup restores the login without device trust and openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 60_000 }, async t => {
+      const { newPage, origin, secret, password, failures, outage, restart, database } =
+        await deviceFixture(t, offline, { configured: true });
+      const { phone } = await signInPhone(newPage, origin, { provider: "Work" });
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await enrollAndVerify(phone, "Snapshot phone", secret, password, outage);
+      const restored = await restoreWithoutDeviceTrust(database, secret, password);
+
+      // Taking the snapshot must not disable the source phone.
+      await phone.click("#device-unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      await phone.click("#lock");
+      await phone.waitForSelector("#device-unlock");
+
+      // Keep the same service origin, account, provider and simulated keystore.
+      await restart("original", restored);
+      assert.equal(await sessionStatus(phone), 401);
+      const devices = await signInAndListDevices(phone, { restored: true });
+      assert.equal(devices.length, 0);
+      await phone.waitForSelector("#ask-device");
+      assert.equal(await phone.isVisible("#device-unlock"), false);
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+
+      const { phone: replacement } = await signInPhone(newPage, origin, { provider: "Work" });
+      await replacement.fill("#passphrase", secret);
+      await replacement.click("#unlock");
+      await enrollAndVerify(replacement, "Restored phone", secret, password, outage);
+      assert.deepEqual(failures, []);
+      t.diagnostic("No device envelope in snapshot or restore. The source kept trust, the restored vault required approval.");
     });
 }
