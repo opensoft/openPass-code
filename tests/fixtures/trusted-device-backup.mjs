@@ -17,14 +17,18 @@ function registrations(path) {
   }
 }
 
+function fieldNames(record) {
+  return Object.keys(record).sort((left, right) => left.localeCompare(right, "en"));
+}
+
 // Inspect an actual, successfully used enrollment. The audit may retain the
 // opaque device ID, but none of the reusable device envelope may be exported.
 function enrollmentFields(record) {
   const stored = JSON.parse(record);
-  assert.deepEqual(Object.keys(stored).sort(), ["pair", "signature", "wrap"]);
+  assert.deepEqual(fieldNames(stored), ["pair", "signature", "wrap"]);
   const { pair, signature, wrap } = stored;
-  assert.deepEqual(Object.keys(pair).sort(), ["agreement", "expires", "id", "label", "scope", "signing", "ticket"]);
-  assert.deepEqual(Object.keys(wrap).sort(), ["data", "ephemeral", "iv"]);
+  assert.deepEqual(fieldNames(pair), ["agreement", "expires", "id", "label", "scope", "signing", "ticket"]);
+  assert.deepEqual(fieldNames(wrap), ["data", "ephemeral", "iv"]);
   return [pair.label, pair.scope, pair.signing, pair.agreement, pair.ticket, signature, wrap.ephemeral, wrap.iv, wrap.data];
 }
 

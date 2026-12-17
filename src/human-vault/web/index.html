@@ -63,7 +63,7 @@
       <p id="unlock-help"></p>
       <div id="device-options" hidden>
         <button type="button" class="primary" id="device-unlock" hidden>Unlock with this device</button>
-        <p id="device-hint" role="status"></p>
+        <p><output id="device-hint"></output></p>
         <button type="button" id="ask-device" hidden>Ask another device to approve</button>
       </div>
       <form id="unlock-form">
@@ -97,7 +97,7 @@
       <form id="approve-this-device" hidden>
         <p id="this-device-name" tabindex="-1"></p>
         <p>Enter the passphrase you use to unlock this vault. Approval expires three minutes after you start setup.</p>
-        <label>Vault passphrase<input id="this-device-passphrase" type="password" maxlength="256" autocomplete="off" required aria-describedby="this-device-message"></label>
+        <label>Vault passphrase to approve this device<input id="this-device-passphrase" type="password" maxlength="256" autocomplete="off" required aria-describedby="this-device-message"></label>
         <p id="this-device-message" role="alert"></p>
         <button type="submit" class="primary">Approve this device</button>
       </form>

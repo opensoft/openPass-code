@@ -27,6 +27,11 @@ function native(action, input = {}, timeout = 90_000) {
   });
 }
 
+function matchesProof(pair, proven) {
+  return ["scope", "id", "label", "signing", "agreement", "ticket", "expires"]
+    .every(field => pair[field] === proven?.[field]);
+}
+
 export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
   const defaultHelp = el("device-help").textContent;
@@ -155,8 +160,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el("device-unlock").hidden = !local;
     const fallback = unsupported ? hardwareHint : unavailable;
     el("device-help").textContent = unsupported ? hardwareHint : defaultHelp;
-    el("device-hint").textContent = local ? "Or use your vault passphrase." :
-      found ? "You can request approval from another unlocked device on this account." : fallback;
+    const requestHint = found ? "You can request approval from another unlocked device on this account." : fallback;
+    el("device-hint").textContent = local ? "Or use your vault passphrase." : requestHint;
     el("ask-device").hidden = el("add-device").hidden = !found || Boolean(local);
     el("device-settings").hidden = !currentKey();
     if (currentKey()) showDevices(result.devices);
@@ -236,11 +241,6 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       status("Device approval expired. Choose Trust this device to start again.");
       el("add-device").focus();
     }, Math.max(0, pair.expires - Date.now()));
-  }
-
-  function matchesProof(pair, proven) {
-    return ["scope", "id", "label", "signing", "agreement", "ticket", "expires"]
-      .every(field => pair[field] === proven?.[field]);
   }
 
   async function review(pair, entered) {

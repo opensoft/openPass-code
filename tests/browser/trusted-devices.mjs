@@ -240,7 +240,8 @@ async function approveThisPhone(page, secret) {
   await page.click("#device-settings summary");
 
   await requestThisPhone(page, "First phone");
-  await page.waitForSelector("#this-device-passphrase");
+  await page.getByLabel("Vault passphrase to approve this device", { exact: true }).waitFor();
+  assert.equal(await page.getByLabel("Vault passphrase", { exact: true }).count(), 1);
   assert.match(await page.innerText("#this-device-name"), /First phone/);
   assert.equal(await page.innerText("#pair-code"), "");
   for (const selector of ["#pairing", "#find-pair", "#approve-pair", "#approve-check"]) {
