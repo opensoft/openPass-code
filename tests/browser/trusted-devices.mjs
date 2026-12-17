@@ -1055,6 +1055,92 @@ for (const offline of [false, true]) {
       t.diagnostic("Recovery revoked the original phone. Explicit re-enrollment preserved the password at revision 1.");
     });
 
+  for (const trigger of ["the sign-in notice", "the next poll", "sync"]) {
+    test("Offline Mode protects a local draft on account change at " + trigger +
+      " with openWallet " + (offline ? "unreachable" : "absent"), { timeout: 45_000 }, async t => {
+        // The display name is deliberately identical on both accounts.
+        const username = "Casey Example";
+        const second = { subject: "other-owner", tenant: "synthetic" };
+        const { owner, origin, issuer, secret, password, failures } =
+          await deviceFixture(t, offline, { username, second });
+        if (trigger === "the next poll") await owner.clock.install();
+        await owner.click("#account-button");
+        await owner.getByRole("link", { name: "Offline Mode" }).click();
+        await owner.fill("#passphrase", secret);
+        await owner.getByRole("button", { name: "Enable offline access" }).click();
+        await owner.getByRole("button", { name: "Device fixture", exact: true }).click();
+        await owner.fill("#title", "Local change");
+        await owner.click("#save-local");
+        const draft = owner.getByRole("button", { name: "Local change · Pending sync", exact: true });
+        await draft.click();
+        await owner.click("#show-protected");
+        await owner.waitForSelector('#password[type="text"]');
+        assert.ok(await owner.inputValue("#password") === password);
+
+        const peer = await owner.context().newPage();
+        peer.setDefaultTimeout(7_500);
+        peer.on("pageerror", error => failures.push(error.name));
+        const sameSession = owner.waitForResponse("**/v1/offline-devices/current");
+        await peer.goto(origin);
+        await peer.waitForSelector("#locked");
+        assert.equal((await sameSession).status(), 200);
+        assert.ok(await owner.isVisible("#unlocked"), "Reopening the same session should leave the draft open");
+
+        const writes = [];
+        owner.on("request", request => {
+          if (request.method() !== "GET") writes.push(request.method());
+        });
+        issuer.setClaims({ sub: second.subject, preferred_username: username });
+        const rejected = owner.waitForResponse("**/v1/session");
+        if (trigger === "the sign-in notice") {
+          await peer.goto(origin + "/auth/login");
+          await peer.getByText("Create your personal vault", { exact: true }).waitFor();
+          assert.equal(await peer.textContent("#account-name"), username);
+        } else {
+          // Complete the redirect without a landing page script to notify other tabs.
+          await owner.evaluate(() => { Object.defineProperty(navigator, "onLine", { value: false }); });
+          await peer.route(origin + "/assets/vault.mjs", route =>
+            route.fulfill({ contentType: "text/javascript", body: "" }), { times: 1 });
+          await peer.goto(origin + "/auth/login");
+          await peer.waitForURL(origin + "/");
+          assert.ok(await owner.isVisible("#unlocked"), "No sign-in notice was sent");
+          if (trigger === "the next poll") await owner.clock.fastForward(31_000);
+          else await owner.click("#sync");
+        }
+        assert.equal((await rejected).status(), 401);
+        await owner.getByText(/offline copy for another vault/).waitFor();
+        assert.equal(await owner.isVisible("#unlocked"), false);
+        assert.equal(await owner.isVisible("#offline-unlock"), false);
+        assert.equal(await owner.inputValue("#title"), "");
+        assert.equal(await owner.textContent("#editor-title"), "Item");
+        assert.equal(await owner.textContent("#expiry"), "");
+        assert.equal(await owner.locator("#password, #items button, #drafts button").count(), 0);
+        const state = await owner.evaluate(async () => {
+          const copy = await (await import("/assets/offline-cache.mjs")).readOffline();
+          return { suspended: copy.checkedAt === null, drafts: copy.drafts.length };
+        });
+        assert.deepEqual(state, { suspended: true, drafts: 1 });
+        assert.deepEqual(writes, []);
+        const replacement = await peer.evaluate(async () => (await (await fetch("/v1/session")).json()).account.subject);
+        assert.equal(replacement, second.subject);
+
+        issuer.setClaims({ preferred_username: username });
+        await peer.goto(origin + "/auth/login");
+        await peer.waitForSelector("#locked");
+        await owner.reload();
+        await owner.fill("#passphrase", secret);
+        await owner.click("#unlock");
+        await draft.click();
+        await owner.click("#show-protected");
+        await owner.waitForSelector('#password[type="text"]');
+        assert.ok(await owner.inputValue("#password") === password);
+        await peer.fill("#passphrase", secret);
+        await peer.click("#unlock");
+        await checkSavedLogin(peer, password);
+        assert.deepEqual(failures, []);
+      });
+  }
+
   test("Android discards a final unlock response after an account switch with openWallet " +
     (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
       const username = "Casey Example";
