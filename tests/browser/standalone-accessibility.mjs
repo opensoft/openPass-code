@@ -239,6 +239,20 @@ async function verifyOnlineVault(page, loginOrigin) {
 
   await page.setViewportSize({ width: 320, height: 750 });
   await scan(page, "narrow vault");
+  const accountMenu = page.getByRole("button", { name: "Account menu", exact: true });
+  await activate(page, accountMenu);
+  await scan(page, "personal account menu");
+  await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
+  await page.getByRole("dialog", { name: "Vaults" }).waitFor();
+  await scan(page, "Personal organization picker");
+  await page.keyboard.press("Escape");
+  await assertFocus(accountMenu);
+  await activate(page, accountMenu);
+  await activate(page, page.getByRole("button", { name: "Account", exact: true }));
+  await page.getByRole("dialog", { name: "Account" }).waitFor();
+  await scan(page, "personal account details");
+  await activate(page, page.getByRole("button", { name: "Close account" }));
+  await assertFocus(accountMenu);
   await assertReflow(page);
   const lock = page.getByRole("button", { name: "Lock vault" });
   assert.ok((await lock.boundingBox()).height >= 44);
@@ -1002,7 +1016,7 @@ async function createOfflineDraft(context) {
 async function changeVaultPassphrase(page, next) {
   await page.goto(origin);
   await unlock(page);
-  await activate(page, page.getByText("Change vault passphrase", { exact: true }));
+  await activate(page, page.locator("#vault-key-settings").getByText("Change vault passphrase", { exact: true }));
   await enterText(page, page.locator("#rotation-current"), passphrase);
   await enterText(page, page.locator("#rotation-next"), next);
   await enterText(page, page.locator("#rotation-confirmation"), next);
@@ -1136,7 +1150,7 @@ async function verifyIdleLockAndSignOut(context, page, value) {
     assert.equal(await peer.locator("#protected-fields dd").count(), 0);
 
     await unlock(peer, false, value);
-    await activate(page, page.getByRole("button", { name: "Account", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Sign out", exact: true }));
     await page.getByText("Signed out of openPass.", { exact: true }).waitFor();
     await peer.getByRole("link", { name: "Sign in", exact: true }).waitFor();
@@ -1756,7 +1770,8 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     if (!guest) {
-      await activate(page, page.getByRole("button", { name: "Account", exact: true }));
+      await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+      await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
       await activate(page, page.getByRole("link", { name: "Shared vaults", exact: true }));
     }
     await page.waitForURL("**/shared/");
@@ -2035,8 +2050,10 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     const page = await context.newPage();
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
-    await activate(page, page.getByRole("button", { name: "Account", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
     await page.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
     return page;
   }
 
@@ -2130,8 +2147,10 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     const openedTab = recipientContext.waitForEvent("page");
     await activate(receiving, receiving.getByRole("link", { name: "Sign in in a new tab" }));
     const login = await openedTab;
-    await activate(login, login.getByRole("button", { name: "Account", exact: true }));
+    await activate(login, login.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(login, login.getByRole("button", { name: "Vaults", exact: true }));
     await login.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+    await login.keyboard.press("Escape");
     await receiving.bringToFront();
     await activate(receiving, receiving.getByRole("button", { name: "Reveal shared login" }));
     await receiving.getByRole("heading", { name: originalTitle, exact: true }).waitFor();
@@ -2721,6 +2740,7 @@ test("standalone " + chromiumClient + " family invitations and organizer control
     const page = await context.newPage();
     await page.goto(familyOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     await activate(page, page.getByRole("link", { name: "Family", exact: true }));
     return { page, unexpected };
@@ -2809,7 +2829,8 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await once(vault, "listening");
     browser = await launchTestBrowser(t, offlineBrowser);
     const admin = await signIn("test-admin");
-    await activate(admin, admin.getByRole("button", { name: "Account", exact: true }));
+    await activate(admin, admin.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(admin, admin.getByRole("button", { name: "Vaults", exact: true }));
     await activate(admin, admin.getByRole("link", { name: "Shared vaults", exact: true }));
     const sharedVault = await createSharedVault(admin);
     await openSharedVault(admin, sharedVault);
@@ -2821,6 +2842,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await activate(admin, admin.getByRole("button", { name: "Save shared login" }));
     await admin.getByText("Shared login saved.").waitFor();
     await activate(admin, admin.getByRole("link", { name: "Personal vault", exact: true }));
+    await activate(admin, admin.getByRole("button", { name: "Account menu", exact: true }));
     await activate(admin, admin.getByRole("button", { name: "Account", exact: true }));
     await activate(admin, admin.getByRole("link", { name: "Organization", exact: true }));
 
@@ -2838,7 +2860,8 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
 
     const user = await signIn(member);
     await user.clock.install();
-    await activate(user, user.getByRole("button", { name: "Account", exact: true }));
+    await activate(user, user.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(user, user.getByRole("button", { name: "Vaults", exact: true }));
     await activate(user, user.getByRole("link", { name: "Shared vaults", exact: true }));
     await openSharedVault(user, sharedVault);
     await activate(user, user.getByRole("button", { name: "Policy test login" }));
@@ -2875,7 +2898,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
 
     const account = await admin.context().newPage();
     await account.goto(policyOrigin);
-    await activate(account, account.getByRole("button", { name: "Account", exact: true }));
+    await activate(account, account.getByRole("button", { name: "Account menu", exact: true }));
     await activate(account, account.getByRole("button", { name: "Sign out", exact: true }));
     await admin.getByText("Signed out of openPass.").waitFor();
     assert.equal(await admin.locator("#managed-vaults").textContent(), "");
@@ -3118,8 +3141,10 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
     await page.goto(vaultOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await activate(page, page.getByRole("link", { name: label, exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     await page.getByRole("link", { name: "Family benefit", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
     return page;
   }
 
@@ -3149,11 +3174,14 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
     await personal.getByRole("heading", { name: item, exact: true }).waitFor();
 
     const worker = await signIn("Work SSO");
+    await activate(worker, worker.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(worker, worker.getByRole("button", { name: "Account", exact: true }));
     await activate(worker, worker.getByRole("link", { name: "Family benefit", exact: true }));
     await activate(worker, worker.getByRole("button", { name: "Offer family benefit" }));
     await worker.getByText("Family benefit offered.", { exact: false }).waitFor();
     assert.equal(await worker.getByRole("button", { name: "Accept family benefit" }).isVisible(), false);
 
+    await activate(personal, personal.getByRole("button", { name: "Account menu", exact: true }));
     await activate(personal, personal.getByRole("button", { name: "Account", exact: true }));
     await activate(personal, personal.getByRole("link", { name: "Family benefit", exact: true }));
     await personal.getByRole("link", { name: "Manage family" }).waitFor();
@@ -3174,7 +3202,7 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
     await personal.getByText("Family benefit ended.", { exact: true }).waitFor();
     const otherTab = await personal.context().newPage();
     await otherTab.goto(vaultOrigin);
-    await activate(otherTab, otherTab.getByRole("button", { name: "Account", exact: true }));
+    await activate(otherTab, otherTab.getByRole("button", { name: "Account menu", exact: true }));
     await activate(otherTab, otherTab.getByRole("button", { name: "Sign out", exact: true }));
     await personal.getByText("Sign in to view this benefit.", { exact: true }).waitFor();
     assert.deepEqual(unexpected, []);
@@ -3368,6 +3396,7 @@ test("standalone " + chromiumClient + " opens an eligible agent sign-in page onl
     const page = await context.newPage();
     await page.goto(vaultOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     const handoff = page.getByRole("link", { name: "Browser sign-in requests" });
     await handoff.waitFor();
@@ -3453,6 +3482,7 @@ test("standalone " + chromiumClient + " administrator approves and revokes a par
     const page = await context.newPage();
     await page.goto(vaultOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     const organization = page.getByRole("link", { name: "Organization", exact: true });
     await organization.waitFor();
@@ -3975,8 +4005,10 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
       recipientPage.setDefaultTimeout(8000);
       await recipientPage.goto(origin);
       await recipientPage.getByRole("link", { name: "Sign in", exact: true }).click();
-      await activate(recipientPage, recipientPage.getByRole("button", { name: "Account", exact: true }));
+      await activate(recipientPage, recipientPage.getByRole("button", { name: "Account menu", exact: true }));
+      await activate(recipientPage, recipientPage.getByRole("button", { name: "Vaults", exact: true }));
       await recipientPage.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+      await recipientPage.keyboard.press("Escape");
       await recipientPage.goto(shareUrl);
       const delivery = recipientPage.waitForResponse(response =>
         new URL(response.url()).pathname === "/v1/item-links/" + linkId + "/open" && response.ok());

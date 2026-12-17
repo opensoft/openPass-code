@@ -511,12 +511,12 @@ async function returnThroughWork(phone) {
   return devices[0].eligible;
 }
 
-async function deviceFixture(t, offline, { managed = false, configured = false } = {}) {
+async function deviceFixture(t, offline, { managed = false, configured = false, username } = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
   t.after(issuer.close);
-  issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900 });
+  issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900, preferred_username: username });
   const outage = offline ? unreachableWallet("https://example.invalid") : undefined;
   const directory = managed ? managedDirectory(tls, origin) : undefined;
   const work = configured ? await startOidcIssuer(tls, origin + "/auth/callback/work", keys) : undefined;
@@ -1172,13 +1172,14 @@ test("Android verification status, offline help, retry and account menu at phone
   assert.equal(requests.filter(x => x === "unlock").length, callsBefore);
   await checkSavedLogin(page, password);
   await page.click("#show");
-  const account = page.getByRole("button", { name: "Account", exact: true });
+  const account = page.getByRole("button", { name: "Account menu", exact: true });
   await account.focus();
   await page.keyboard.press("Enter");
   assert.equal(await account.getAttribute("aria-expanded"), "true");
-  await page.getByText("Change vault", { exact: true }).waitFor();
-  assert.equal(await page.getByRole("link", { name: "Shared vaults" }).getAttribute("href"), "/shared/");
-  assert.equal(await page.getByRole("link", { name: "Offline vault" }).getAttribute("href"), "/offline/");
+  assert.deepEqual(await page.locator("#account-panel :is(a,button)").allInnerTexts(),
+    ["Vaults", "Offline Mode", "Account", "Sign out"]);
+  assert.equal(await page.getByRole("link", { name: "Offline Mode" }).getAttribute("href"), "/offline/");
+  assert.equal(await page.textContent("#account-name"), "operator-synthetic");
   assert.ok(await page.getByRole("button", { name: "Sign out" }).isVisible());
   await page.keyboard.press("Escape");
   assert.equal(await account.getAttribute("aria-expanded"), "false");
@@ -1193,5 +1194,82 @@ test("Android verification status, offline help, retry and account menu at phone
   await page.waitForSelector("#sign-in-link");
   assert.equal(await bar.isVisible(), false);
   assert.equal(await page.isVisible("#account-panel"), false);
+  assert.equal(await page.isVisible("#current-vault"), false);
+  assert.equal(await page.textContent("#account-name"), "");
+  assert.equal(await page.textContent("#profile-name"), "");
+  assert.deepEqual(failures, []);
+});
+
+test("Personal organization menu and lock controls at phone width", { timeout: 60_000 }, async t => {
+  const username = "Alex Rivera";
+  const { owner: page, secret, password, failures } = await deviceFixture(t, false, { username });
+  await page.setViewportSize({ width: 360, height: 800 });
+  const menu = page.getByRole("button", { name: "Account menu", exact: true });
+  const current = page.getByRole("region", { name: "Current vault" });
+  const unlock = current.getByRole("button", { name: "Unlock vault", exact: true });
+  const lock = current.getByRole("button", { name: "Lock vault", exact: true });
+  assert.equal(await current.locator("#current-state").innerText(), "Locked");
+  await unlock.click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "passphrase");
+  assert.equal(await page.isVisible("#unlocked"), false);
+  await simulatePhone(page);
+  await page.waitForSelector("#ask-device");
+  await page.fill("#passphrase", secret);
+  await page.click("#unlock");
+  await enrollAndVerify(page, "Personal phone", secret, password);
+  await unlock.click();
+  await page.getByText("Device verified", { exact: true }).waitFor();
+  assert.equal(await current.locator("#current-state").innerText(), "Unlocked");
+  assert.equal(await page.inputValue("#passphrase"), "");
+  assert.ok(await page.evaluate(() => document.querySelector("#verification").getBoundingClientRect().bottom <=
+    document.querySelector("#current-vault").getBoundingClientRect().top));
+  await menu.click();
+  assert.equal(await page.innerText("#account-name"), username);
+  assert.ok(await page.locator("#account-name").evaluate(label => {
+    const style = getComputedStyle(label);
+    return Number(style.fontWeight) >= 700 && parseFloat(style.fontSize) > parseFloat(getComputedStyle(label.nextElementSibling).fontSize);
+  }));
+  await page.getByRole("button", { name: "Vaults", exact: true }).click();
+  const vaults = page.getByRole("dialog", { name: "Vaults" });
+  await vaults.waitFor();
+  assert.equal(await vaults.locator("li").count(), 1);
+  assert.match(await vaults.locator('[aria-current="true"]').innerText(), /Personal/);
+  assert.equal(await vaults.getByRole("button", { name: "Add vault" }).isDisabled(), true);
+  assert.equal(await vaults.getByRole("link", { name: "Shared vaults" }).getAttribute("href"), "/shared/");
+  await vaults.locator(".vault-choice").click();
+  await current.getByRole("button", { name: /Personal/ }).click();
+  await vaults.waitFor();
+  await page.keyboard.press("Escape");
+  await menu.click();
+  await page.getByRole("button", { name: "Account", exact: true }).click();
+  const profile = page.getByRole("dialog", { name: "Account" });
+  await profile.getByText(username, { exact: true }).waitFor();
+  await profile.getByRole("button", { name: "Manage trusted devices" }).click();
+  assert.equal(await page.locator("#device-settings").evaluate(node => node.open), true);
+  await lock.click();
+  assert.equal(await current.locator("#current-state").innerText(), "Locked");
+  assert.equal(await page.isVisible("#unlocked"), false);
+  await page.waitForSelector("#device-unlock");
+  await unlock.click();
+  await checkSavedLogin(page, password);
+  await page.click("#show");
+  await page.setViewportSize({ width: 320, height: 740 });
+  await menu.click();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole("button", { name: "Account", exact: true }).click();
+  await profile.waitFor();
+  await page.context().setOffline(true);
+  await page.waitForSelector("#locked");
+  assert.equal(await profile.isVisible(), false);
+  assert.equal(await current.locator("#current-state").innerText(), "Locked");
+  await page.context().setOffline(false);
+  await page.waitForSelector("#device-unlock");
+  assert.equal(await page.isVisible("#unlocked"), false);
+  await menu.click();
+  await page.click("#sign-out");
+  await page.waitForSelector("#sign-in-link");
+  assert.equal(await current.isVisible(), false);
+  assert.equal(await page.textContent("#account-name"), "");
+  assert.equal(await page.textContent("#profile-name"), "");
   assert.deepEqual(failures, []);
 });

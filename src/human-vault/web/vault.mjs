@@ -177,8 +177,53 @@ document.addEventListener("keydown", event => {
   }
 });
 
+function openAccountView(view) {
+  if (!csrf) return;
+  // Native dialogs restore focus to their opener. The menu item disappears.
+  if (!accountPanel.hidden) accountButton.focus();
+  showAccount(false);
+  if (view === "profile-view") {
+    byId("profile-devices").hidden = !key || byId("device-settings").hidden;
+    byId("profile-password").hidden = !key || byId("vault-key-settings").hidden;
+  }
+  byId(view).showModal();
+}
+
+function openVaultSettings(id) {
+  byId("profile-view").close();
+  const section = byId(id);
+  if (!key || !autoLock.check() || section.hidden) return;
+  section.open = true;
+  section.querySelector("summary").focus();
+  section.scrollIntoView({ block: "start" });
+}
+
+byId("vaults-button").onclick = byId("choose-vault").onclick = () => openAccountView("vaults-view");
+byId("profile-button").onclick = () => openAccountView("profile-view");
+byId("profile-devices").onclick = () => openVaultSettings("device-settings");
+byId("profile-password").onclick = () => openVaultSettings("vault-key-settings");
+
+function showCurrentVault(unlocked) {
+  byId("current-vault").hidden = !csrf || !vault || travelClosed;
+  byId("current-state").textContent = unlocked ? "Unlocked" : "Locked";
+  byId("unlock-current").hidden = unlocked;
+  byId("lock").hidden = !unlocked;
+}
+
+byId("unlock-current").onclick = () => {
+  if (!csrf || !vault || travelClosed || busy || key || !autoLock.check()) return;
+  const device = byId("device-unlock");
+  if (!byId("device-options").hidden && !device.hidden) {
+    device.click();
+  } else {
+    byId("passphrase").focus();
+  }
+};
+
 function lock() {
   showAccount(false);
+  byId("vaults-view").close();
+  byId("profile-view").close();
   clearTimeout(searchAnnouncementTimer);
   byId("search-announcement").textContent = "";
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
@@ -211,7 +256,7 @@ function lock() {
   applyFilters({ query: "", tag: "", mode: "items" });
   concealDetail();
   byId("unlocked").hidden = true;
-  byId("lock").hidden = true;
+  showCurrentVault(false);
   byId("locked").hidden = !csrf || travelClosed;
   byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
@@ -229,6 +274,8 @@ function signedOut({ preserveCheckout = false } = {}) {
   csrf = undefined;
   deviceAccess = false;
   byId("vault-account").textContent = "";
+  byId("profile-name").textContent = "";
+  byId("account-name").textContent = "";
   sessionExpires = undefined;
   vault = undefined;
   recoveryControls.clear();
@@ -1019,7 +1066,7 @@ async function showUnlocked(active, unlocked, device) {
   byId("unlocked").hidden = false;
   byId("vault-key-settings").hidden = !vault.key.rotation;
   renderKitSettings();
-  byId("lock").hidden = false;
+  showCurrentVault(true);
   autoLock.start();
   extensionUnlock = crypto.randomUUID();
   announceExtensionState();
@@ -1744,7 +1791,12 @@ await openSession(async active => {
   }
   csrf = session.csrf;
   deviceAccess = session.trustedDevices === true;
-  if (session.account) byId("vault-account").textContent = "Signed in as " + session.account.subject + " · " + session.account.tenant;
+  if (session.account) {
+    const username = session.account.username || session.account.subject;
+    byId("account-name").textContent = username;
+    byId("profile-name").textContent = username;
+    byId("vault-account").textContent = "Signed in as " + username + " · " + session.account.tenant;
+  }
   sessionExpires = session.expires;
   if (session.browserOfflineAccessDisabled === true) await disableOfflineUnlock().catch(() => {});
   if (!active()) return;

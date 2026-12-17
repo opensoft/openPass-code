@@ -60,6 +60,7 @@ export interface VaultServerOptions {
 }
 
 interface Session {
+  username?: string;
   binding: string;
   assuranceUntil: number;
   device?: string;
@@ -276,7 +277,7 @@ export function createVaultServer(options: VaultServerOptions) {
     accounts: options.accounts, clock, fetch: options.oidcFetch,
     renewPrimarySession: options.qa?.renew,
     android: Boolean(certificate),
-    openSession(actor, tokenExpires, now, binding, assuranceUntil, renewal) {
+    openSession(actor, tokenExpires, now, binding, assuranceUntil, renewal, username) {
       const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
       const epoch = accountEpoch(actor);
       if (tokenExpires <= now || expires <= now || epoch === undefined) throw new Problem(401);
@@ -285,7 +286,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       if (sessions.size >= 128) throw new Problem(503);
       const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, epoch, binding, assuranceUntil, renewal, csrf: randomBytes(32).toString("base64url") });
+      sessions.set(id, { actor, expires, epoch, binding, assuranceUntil, renewal, username, csrf: randomBytes(32).toString("base64url") });
       return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
     },
   });
@@ -1018,7 +1019,7 @@ export function createVaultServer(options: VaultServerOptions) {
         const personalTransfer = regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
           !configuredOrganization(actor);
         return sendJson(response, 200, { csrf, expires,
-          account: { subject: actor.subject, tenant: actor.tenant },
+          account: { subject: actor.subject, tenant: actor.tenant, username: access.session.username },
           ...(certificate && regularAccount(actor) && { trustedDevices: true }),
           ...(sharedGuest(actor) && { sharedGuest: true }),
           ...(!browserOfflineAccess && { browserOfflineAccessDisabled: true }),
