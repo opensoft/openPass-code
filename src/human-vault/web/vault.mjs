@@ -1074,7 +1074,13 @@ async function showUnlocked(active, unlocked, device) {
   autoLock.start();
   extensionUnlock = crypto.randomUUID();
   announceExtensionState();
-  byId(checkout ? "checkout-context" : "search").focus();
+  // In Android WebView an editable focus reopens the keyboard and hides the lock control.
+  if (!checkout && globalThis.openPassDevice) {
+    byId("choose-vault").focus();
+    window.scrollTo(0, 0);
+  } else {
+    byId(checkout ? "checkout-context" : "search").focus();
+  }
   await resumeKitActivation(active);
 }
 

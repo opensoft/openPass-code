@@ -1756,9 +1756,17 @@ test("Personal organization menu and lock controls at phone width", { timeout: 6
   await page.waitForSelector("#ask-device");
   await page.fill("#passphrase", secret);
   await page.click("#unlock");
+  async function checkFocus() {
+    await lock.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.id), "choose-vault");
+    const bounds = await lock.boundingBox();
+    assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= page.viewportSize().height);
+  }
+  await checkFocus();
   await enrollAndVerify(page, "Personal phone", secret, password);
   await unlock.click();
   await page.getByText("Device verified", { exact: true }).waitFor();
+  await checkFocus();
   assert.equal(await current.locator("#current-state").innerText(), "Unlocked");
   assert.equal(await page.inputValue("#passphrase"), "");
   assert.ok(await page.evaluate(() => document.querySelector("#verification").getBoundingClientRect().bottom <=

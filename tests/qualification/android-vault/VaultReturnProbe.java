@@ -319,7 +319,7 @@ public final class VaultReturnProbe extends Instrumentation {
             + "rect.bottom <= visualViewport.offsetTop + visualViewport.height; })");
         if (submit) unlockPersonal();
         stage = "restore vault height";
-        runOnMainSync(() -> view.getWindowInsetsController().hide(WindowInsets.Type.ime()));
+        if (!submit) runOnMainSync(() -> view.getWindowInsetsController().hide(WindowInsets.Type.ime()));
         end = SystemClock.elapsedRealtime() + 5000;
         boolean[] restored = new boolean[1];
         do {
@@ -351,6 +351,54 @@ public final class VaultReturnProbe extends Instrumentation {
         }
     }
 
+    // Some Android fold profiles sleep the inner display before showing the cover.
+    // Only an observed hidden page may take the locked path. Check the state in
+    // the visibility event, before the page can resume or request another key.
+    private void watchHandoff() throws Exception {
+        js("window.hiddenDuringFold = false; window.clearedDuringFold = true; "
+            + "window.recordFold = () => { if (document.hidden) { hiddenDuringFold = true; "
+            + "clearedDuringFold &&= !document.getElementById('locked').hidden "
+            + "&& document.getElementById('unlocked').hidden && !document.getElementById('items').childElementCount "
+            + "&& !document.getElementById('protected-fields').childElementCount && !document.getElementById('passphrase').value; }};"
+            + "document.addEventListener('visibilitychange', recordFold)");
+    }
+
+    private void waitForHandoffLayout() throws Exception {
+        // The cover and tablet windows can have different system bars. Take the
+        // keyboard baseline only after Android and the WebView agree on the size.
+        long end = SystemClock.elapsedRealtime() + 5000;
+        int previous = -1;
+        int matches = 0;
+        while (SystemClock.elapsedRealtime() < end) {
+            awaitFrame();
+            int[] height = new int[1];
+            runOnMainSync(() -> height[0] = view.getHeight());
+            boolean ready = "true".equals(js("Math.abs(innerHeight * devicePixelRatio - " + height[0] + ") < 3"));
+            matches = ready && previous == height[0] ? matches + 1 : 0;
+            if (matches >= 3) return;
+            previous = height[0];
+            SystemClock.sleep(100);
+        }
+        throw new AssertionError();
+    }
+
+    private void checkHandoff(int oldWidth, String direction) throws Exception {
+        until("window.displayMarker === true && !document.hidden && innerWidth !== " + oldWidth);
+        waitForHandoffLayout();
+        require(!activity.isDestroyed() && !activity.isFinishing());
+        js("document.removeEventListener('visibilitychange', recordFold)");
+        if ("true".equals(js("window.hiddenDuringFold"))) {
+            stage = direction + " / lock on hidden display";
+            require("true".equals(js("window.clearedDuringFold && !document.getElementById('locked').hidden "
+                + "&& document.getElementById('unlocked').hidden && !document.getElementById('items').childElementCount")));
+            checkKeyboard("#unlock-current", true);
+            results.putString(direction, "hidden display locked immediately, fresh passphrase reopened Personal");
+        } else {
+            results.putString(direction, "continuous handoff kept Personal open");
+        }
+        waitForDisplayChange(oldWidth);
+    }
+
     private void checkDisplayChanges() throws Exception {
         stage = "rotate unlocked vault";
         js("window.displayMarker = true");
@@ -376,14 +424,16 @@ public final class VaultReturnProbe extends Instrumentation {
         stage = "fold to outer display";
         int openWidth = Integer.parseInt(js("innerWidth"));
         int foldedWidth;
-        // Simulate a continuous display handoff, independent of the emulator's sleep-on-fold default.
+        // Request a continuous handoff. Some Android images still hide the page.
         runOnMainSync(() -> activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
         waitForIdleSync();
         try {
+            watchHandoff();
             deviceState("state 0");
-            waitForDisplayChange(openWidth);
+            checkHandoff(openWidth, "fold");
             require(deviceState("state").contains("name='CLOSED'"));
             foldedWidth = Integer.parseInt(js("innerWidth"));
+            watchHandoff();
         } finally {
             try {
                 deviceState("state reset");
@@ -392,9 +442,8 @@ public final class VaultReturnProbe extends Instrumentation {
             }
         }
         stage = "unfold to inner display";
-        waitForDisplayChange(foldedWidth);
+        checkHandoff(foldedWidth, "unfold");
         until("innerWidth === " + openWidth);
-        results.putString("fold", "same unlocked page on cover and inner displays");
     }
 
     private void unlockPersonal() throws Exception {
@@ -405,6 +454,9 @@ public final class VaultReturnProbe extends Instrumentation {
         tap("#unlock", false);
         stage = "unlocked content";
         until("!document.getElementById('unlocked').hidden && document.getElementById('items').textContent.includes('Synthetic example')");
+        // Focusing Search here makes Android reopen the keyboard and scroll Lock off screen.
+        stage = "Personal focus after unlock";
+        require("true".equals(js("document.activeElement.id === 'choose-vault'")));
         stage = "separate lock and device status";
         until("document.querySelector('#current-state').innerText === 'Unlocked' "
             + "&& document.querySelector('#verification-state').innerText === 'Not verified'");
@@ -413,7 +465,7 @@ public final class VaultReturnProbe extends Instrumentation {
     private void checkBackgroundLock() throws Exception {
         checkKeyboard("#unlock-current", true);
         results.putString("unlocked", "Personal opened with the keyboard visible");
-        tap("#lock");
+        tap("#lock", false);
         until("document.querySelector('#current-state').innerText === 'Locked' && document.querySelector('#unlocked').hidden "
             + "&& !document.querySelector('#items').childElementCount && !document.querySelector('#passphrase').value");
         results.putString("manual", "manual lock cleared Personal");
