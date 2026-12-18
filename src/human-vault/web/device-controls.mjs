@@ -219,6 +219,11 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     }, Math.max(0, 400 - (performance.now() - requestedAt)));
   }
 
+  function showRegistration(device) {
+    if (!currentKey() && device.verifyOnly) verification.show("registered", verifyLocked);
+    else verification.show(currentKey() ? "passphrase" : "ready");
+  }
+
   async function refresh(active, requestedAt) {
     const started = ++version;
     if (!enabled || !navigator.onLine || !currentVault()?.key.rotation) {
@@ -247,8 +252,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       if (unsupported) verification.show("hardware");
       else if (!found) reportFailure("failed");
       else if (!local) verification.show("unenrolled");
-      else if (!currentKey() && local.verifyOnly) verification.show("registered", verifyLocked);
-      else verification.show(currentKey() ? "passphrase" : "ready");
+      else showRegistration(local);
     }
     return local;
   }
@@ -487,6 +491,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     }
     pending = undefined;
     resetPairing();
+    showRegistration(result);
     el("device-unlock").focus();
     status("Device approved. Verify locally to unlock.");
   }, retry);

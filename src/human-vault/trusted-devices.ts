@@ -24,6 +24,25 @@ const token = () => randomBytes(32).toString("base64url");
 const digest = (data: unknown[]) => createHash("sha256").update(JSON.stringify(data)).digest("base64url");
 const refuse = (): never => { throw new Problem(403); };
 
+// Keep proof receipts private and tied to the live session object. Only
+// session.device may satisfy the post-unlock check or authorize key use.
+const verified = new WeakMap<Authority, { id: string; enrollment: string; travel: number }>();
+
+// For session isolation and revocation only.
+export function boundDevice(session: Authority) {
+  return session.device ?? verified.get(session)?.id;
+}
+
+export function clearDeviceBinding(session: Authority) {
+  delete session.device;
+  verified.delete(session);
+}
+
+function requireSameDevice(session: Authority, id: string) {
+  const bound = boundDevice(session);
+  if (bound && bound !== id) refuse();
+}
+
 function binary(value: unknown, length: number) {
   if (typeof value !== "string") throw new Problem(400);
   const raw = Buffer.from(value, "base64url");
@@ -81,8 +100,6 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
   `);
   // Like the sessions, unfinished requests never survive service restart.
   const pending = new Map<string, Pending>();
-  // Informational only. Never assign session.device or return a wrapped key here.
-  const verified = new WeakMap<Authority, { id: string; enrollment: string; travel: number }>();
   function execute(ctx: Context, action: keyof typeof deviceFields, body: Record<string, unknown>) {
     const { session, current } = ctx;
     const { actor } = session;
@@ -164,7 +181,7 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     }
     if (action === "approve") {
       const { pair, session: target } = take("waiting", false);
-      if (target.device && target.device !== pair.id) return refuse();
+      requireSameDevice(target, pair.id);
       const wrap = { ephemeral: binary(body.ephemeral, 65), iv: binary(body.iv, 12), data: binary(body.data, 48) };
       point(wrap.ephemeral);
       const signature = binary(body.signature, 64);
@@ -184,7 +201,8 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     if (action === "confirm") {
       const p = take("verify");
       const { pair } = device(p.pair.id);
-      if (pair.ticket !== p.pair.ticket || (session.device && session.device !== pair.id)) return refuse();
+      if (pair.ticket !== p.pair.ticket) return refuse();
+      requireSameDevice(session, pair.id);
       checkSignature(p, body.proof);
       const receipt = finish(pair.id, { scope });
       verified.set(session, { id: pair.id, enrollment: pair.ticket, travel: ctx.travel });
@@ -204,7 +222,8 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     if (action === "finish") {
       const p = take("unlock");
       const entry = device(p.pair.id);
-      if (entry.pair.ticket !== p.pair.ticket || (session.device && session.device !== p.pair.id)) return refuse();
+      if (entry.pair.ticket !== p.pair.ticket) return refuse();
+      requireSameDevice(session, p.pair.id);
       checkSignature(p, body.proof);
       db.prepare("UPDATE vault_trusted_devices SET used = ? WHERE id = ?").run(now, p.pair.id);
       session.device = p.pair.id;

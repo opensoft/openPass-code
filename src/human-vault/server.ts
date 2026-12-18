@@ -18,7 +18,7 @@ import { eventSubscribers } from "./reporting-config.ts";
 import type { EventSubscriber } from "./reporting-config.ts";
 import { directoryPolicy, directoryState } from "./directory.ts";
 import type { DirectoryConnector } from "./directory.ts";
-import { deviceFields } from "./trusted-devices.ts";
+import { boundDevice, clearDeviceBinding, deviceFields } from "./trusted-devices.ts";
 import { createVaultSignIn } from "./sign-in.ts";
 import type { QaProfile } from "./qa-profile.ts";
 import type { AdditionalVaultProvider, Renewal, VaultOidc } from "./sign-in.ts";
@@ -625,10 +625,10 @@ export function createVaultServer(options: VaultServerOptions) {
   function retireDeviceSessions(access: AuthorizedSession) {
     const { issuer, tenant, subject } = access.session.actor;
     for (const [id, session] of sessions) {
-      if (session.device && session.actor.subject === subject && session.actor.tenant === tenant &&
+      if (boundDevice(session) && session.actor.subject === subject && session.actor.tenant === tenant &&
           session.actor.issuer === issuer && session !== access.session) sessions.delete(id);
     }
-    delete access.session.device;
+    clearDeviceBinding(access.session);
   }
 
   async function serveRotation(request: IncomingMessage, response: ServerResponse, vault: string,
@@ -675,7 +675,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const key = db.completeRecovery(access.session.actor, id, keyGeneration(expectedGeneration), next,
       encoded(kitSignature, 64), encoded(vaultSignature, 64), audit.requestId,
       approval === undefined ? undefined : uuid(approval));
-    delete access.session.device;
+    clearDeviceBinding(access.session);
     revokePeerSessions(access);
     return sendJson(response, 200, presentVault(access.session.actor, { id, key }));
   }
@@ -981,7 +981,7 @@ export function createVaultServer(options: VaultServerOptions) {
           return false;
         },
         revoke(device) {
-          for (const [id, session] of sessions) if (session.device === device) sessions.delete(id);
+          for (const [id, session] of sessions) if (boundDevice(session) === device) sessions.delete(id);
         },
       }, operation, body));
     }
