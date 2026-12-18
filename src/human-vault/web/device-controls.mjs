@@ -47,9 +47,11 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   let approval;
   let localExpiry;
   let watching;
+  let checkedDevice;
   let monitor = 0;
   function stopChecks() {
     monitor++;
+    checkedDevice = undefined;
     clearTimeout(watching);
     watching = undefined;
   }
@@ -112,9 +114,10 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     for (const id of ["pairing", "device-request", "approve-pair"]) el(id).hidden = true;
   }
 
-  function reset() {
+  function reset(continuing) {
     version++;
-    verification.reset();
+    if (continuing) verification.rechecking();
+    else verification.reset();
     stopChecks();
     unlocking = false;
     cancelRemoval();
@@ -250,12 +253,22 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     return local;
   }
 
-  function configure(allowed, failure) {
-    reset();
+  function configure(allowed, failure, keepVerification = false) {
+    // Only a manual or idle lock may carry a checked device into the locked view.
+    // Retire the old monitor and its responses before starting a new check.
+    const resume = keepVerification && allowed && !failure && navigator.onLine &&
+      !document.hidden && currentVault()?.key.rotation && checkedDevice;
+    reset(resume);
     enabled = allowed;
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-options").hidden = false;
     el("device-hint").textContent = unavailable;
+    if (resume) {
+      local = resume;
+      scope = resume.scope;
+      void monitorDevice(() => !currentKey(), resume, "check", true);
+      return;
+    }
     // A successful inventory read cannot undo a failed access check.
     // Keep the reason visible until the user retries or connectivity returns.
     if (failure) reportFailure(failure);
@@ -550,7 +563,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     else if (!pending) verifyRegistration();
   });
 
-  async function monitorDevice(active, device, action) {
+  async function monitorDevice(active, device, action, resuming = false) {
     stopChecks();
     const started = monitor;
     const current = () => active() && started === monitor;
@@ -559,6 +572,15 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       if (result.scope !== device.scope) throw new Error("Device no longer trusted");
     };
     const schedule = () => {
+      // Only retain public lookup metadata. Every unlock still needs a new challenge.
+      if (action === "check") {
+        const { id, scope, verifyOnly, signing, agreement } = device;
+        checkedDevice = { id, scope, verifyOnly, signing, agreement };
+      }
+      if (resuming) {
+        el("device-unlock").hidden = false;
+        el("device-hint").textContent = "Or use your vault passphrase.";
+      }
       watching = setTimeout(recheck, accessCheckMs);
       verification.verified(recheck, accessCheckMs);
     };
@@ -578,6 +600,9 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         lock(message, { deviceFailure });
       }
     }
+    // A lock has already cleared the vault. Handle denial like a scheduled
+    // recheck, without waiting for or reusing any earlier unlock operation.
+    if (resuming) return recheck();
     await check();
     if (current()) schedule();
   }

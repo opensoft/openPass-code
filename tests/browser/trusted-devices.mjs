@@ -124,42 +124,42 @@ async function passphraseOnlyPhone(newPage, origin, secret) {
   await external.close();
 }
 
-// Hold the actual final successful access response before the UI can show the vault.
-// Losing connectivity must invalidate even an unlock that would otherwise succeed.
-async function holdFinalUnlock(page) {
-  await page.evaluate(() => {
+// Delay a real successful response after the browser has validated the pinned fixture.
+// A lock or connection loss must invalidate any earlier authorization in flight.
+async function holdAccessCheck(page, buttonId, ordinal) {
+  await page.evaluate(({ buttonId, ordinal }) => {
     const send = window.fetch;
-    const button = document.getElementById("device-unlock");
+    const button = document.getElementById(buttonId);
     const handler = button.onclick;
     button.onclick = event => {
       button.onclick = handler;
-      window.unlockAttempt = handler(event);
+      window.accessAttempt = handler(event);
     };
     let checks = 0;
     window.fetch = async (...args) => {
       const response = await send(...args);
-      if (args[0] === "/v1/trusted-devices/check" && ++checks === 2 && response.ok) {
+      if (args[0] === "/v1/trusted-devices/check" && ++checks === ordinal && response.ok) {
         window.fetch = send;
         await new Promise(resolve => { window.resumeAccessCheck = resolve; });
       }
       return response;
     };
-  });
-  await page.click("#device-unlock");
+  }, { buttonId, ordinal });
+  await page.click("#" + buttonId);
   await page.waitForFunction(() => typeof window.resumeAccessCheck === "function");
 }
 
-async function releaseFinalUnlock(page) {
+async function releaseAccessCheck(page) {
   await page.evaluate(async () => {
     window.resumeAccessCheck();
     delete window.resumeAccessCheck;
-    await window.unlockAttempt;
-    delete window.unlockAttempt;
+    await window.accessAttempt;
+    delete window.accessAttempt;
   });
 }
 
 async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
-  await holdFinalUnlock(page);
+  await holdAccessCheck(page, "device-unlock", 2);
   await page.context().setOffline(true);
   await page.waitForFunction(() => !navigator.onLine);
   await page.getByText(/Device unlock requires an online check/).waitFor();
@@ -168,7 +168,7 @@ async function loseConnectionDuringUnlock(page, reconnectBeforeReply) {
     await page.context().setOffline(false);
     await page.waitForSelector("#device-unlock");
   }
-  await releaseFinalUnlock(page);
+  await releaseAccessCheck(page);
   assert.equal(await page.isVisible("#unlocked"), false, "Late access check reopened the vault offline");
   assert.equal(await page.locator("#items > *").count(), 0);
   if (!reconnectBeforeReply) await page.context().setOffline(false);
@@ -713,6 +713,17 @@ async function saveRecoveryCode(phone, secret) {
   return code;
 }
 
+async function assertVerifiedLock(phone) {
+  await phone.waitForSelector("#locked");
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  assert.equal(await phone.getAttribute("#verification", "data-tone"), "good");
+  assert.equal(await phone.innerText("#verification-state"), "Device verified");
+  await phone.locator("#verification-detail").filter({ hasText: "Next server check" }).waitFor({ timeout: 5000 });
+  assert.equal(await phone.innerText("#verification-action"), "Reverify");
+}
+
 async function enrollAndVerify(phone, label, secret, password, outage) {
   await phone.click("#device-settings > summary");
   await phone.waitForSelector("#add-device");
@@ -1157,7 +1168,7 @@ for (const offline of [false, true]) {
       await phone.click("#unlock");
       await enrollAndVerify(phone, "Original phone", secret, password, outage);
 
-      await holdFinalUnlock(phone);
+      await holdAccessCheck(phone, "device-unlock", 2);
       issuer.setClaims({ sub: second.subject, preferred_username: username });
       const replacement = await phone.context().newPage();
       replacement.setDefaultTimeout(7_500);
@@ -1166,7 +1177,7 @@ for (const offline of [false, true]) {
       await replacement.getByText("Create your personal vault", { exact: true }).waitFor();
       assert.equal(await replacement.textContent("#account-name"), username);
       await phone.waitForSelector("#sign-in-link");
-      await releaseFinalUnlock(phone);
+      await releaseAccessCheck(phone);
       for (const id of ["unlocked", "locked", "current-vault", "verification", "device-unlock"]) {
         assert.equal(await phone.isVisible("#" + id), false);
       }
@@ -1281,13 +1292,15 @@ for (const offline of [false, true]) {
       await checkSavedLogin(phone, password);
       await outage?.verifyLookup(phone);
       assert.deepEqual(provider.state.grants, ["authorization_code"]);
+      const authorized = phone.waitForResponse("**/v1/trusted-devices/check");
       await advance(phone, 301_000);
+      assert.equal((await authorized).status(), 200);
       await phone.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
       await phone.waitForSelector("#device-unlock");
       assert.equal(await sessionDeadline(), deadline);
       assert.deepEqual(provider.state.grants, ["authorization_code", "refresh_token"]);
       assert.equal(await phone.innerText("#current-state"), "Locked");
-      assert.equal(await phone.getAttribute("#verification", "data-tone"), "bad");
+      await assertVerifiedLock(phone);
       assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
       assert.deepEqual(proofs, ["POST"]);
       cancelVerification();
@@ -1524,7 +1537,7 @@ test("Android verification status, offline help, retry and account menu at phone
   await page.fill("#passphrase", secret);
   await page.click("#unlock");
   await enrollAndVerify(page, "Mobile fixture", secret, password);
-  assert.equal(await bar.getAttribute("data-tone"), "bad", "Lock clears the previous verification");
+  await assertVerifiedLock(page);
   requests.length = 0;
   await page.context().setOffline(true);
   await bar.getByText("Can’t reach openPass").waitFor();
@@ -1718,6 +1731,10 @@ for (const outage of [false, true]) {
     await page.fill("#passphrase", secret);
     await page.click("#unlock");
     await enrollAndVerify(page, "Locked test", secret, password);
+    await assertVerifiedLock(page);
+    // A new page must not inherit the prior page's verification.
+    await page.reload();
+    await page.waitForSelector("#device-unlock");
     const requests = [];
     page.on("request", req => {
       const path = new URL(req.url()).pathname;
@@ -1765,6 +1782,52 @@ for (const outage of [false, true]) {
     assert.deepEqual(failures, []);
   });
 }
+
+test("Android manual lock rechecks without unlocking and ignores an old check after denial", { timeout: 50_000 }, async t => {
+  const { owner: page, password, secret, failures } = await deviceFixture(t, false);
+  await page.clock.install();
+  await simulatePhone(page);
+  await page.waitForSelector("#ask-device");
+  await page.fill("#passphrase", secret);
+  await page.click("#unlock");
+  const calls = [];
+  page.on("request", req => {
+    const path = new URL(req.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/")) calls.push(path.split("/").pop());
+  });
+  await enrollAndVerify(page, "Lock test", secret, password);
+  await assertVerifiedLock(page);
+  assert.equal(calls.at(-1), "check");
+  assert.equal(calls.filter(action => action === "finish").length, 1);
+
+  const check = "**/v1/trusted-devices/check";
+  calls.length = 0;
+  const next = page.waitForResponse(check);
+  await page.clock.fastForward(15_100);
+  assert.equal((await next).status(), 200);
+  await assertVerifiedLock(page);
+  assert.deepEqual(calls, ["check"]);
+
+  await page.click("#unlock-current");
+  await checkSavedLogin(page, password);
+  assert.equal(calls.filter(action => action === "unlock").length, 1);
+  assert.equal(calls.filter(action => action === "finish").length, 1);
+
+  // Hold an authorized pre-lock reply. Deny the new post-lock request first.
+  await holdAccessCheck(page, "verification-action", 1);
+  calls.length = 0;
+  await page.route(check, route => route.fulfill({ status: 403, json: {} }), { times: 1 });
+  await page.click("#lock");
+  await page.getByText("Device access unavailable", { exact: true }).waitFor();
+  await releaseAccessCheck(page);
+  await page.clock.fastForward(15_100);
+  assert.deepEqual(calls, ["check"]);
+  assert.equal(await page.getAttribute("#verification", "data-tone"), "bad");
+  assert.equal(await page.isVisible("#device-unlock"), false);
+  assert.equal(await page.isVisible("#locked"), true);
+  assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
+  assert.deepEqual(failures, []);
+});
 
 test("Android qualification pulses five times only on a fresh successful return", { timeout: 40_000 }, async t => {
   const { owner: page, failures } = await deviceFixture(t, false);

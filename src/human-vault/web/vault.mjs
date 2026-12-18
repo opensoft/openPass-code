@@ -58,7 +58,7 @@ const autoLock = createVaultAutoLock(reason => {
   } else if (reason === "background") {
     if (csrf) lockWithMessage("Vault locked in the background.", { restoreFocus: false });
   } else {
-    lockWithMessage("Vault locked after inactivity.");
+    lockWithMessage("Vault locked after inactivity.", { keepVerification: true });
   }
 }, () => {
   if (busy) return false;
@@ -220,7 +220,7 @@ byId("unlock-current").onclick = () => {
   }
 };
 
-function lock(deviceFailure) {
+function lock({ deviceFailure, keepVerification = false } = {}) {
   showAccount(false);
   byId("vaults-view").close();
   byId("profile-view").close();
@@ -229,7 +229,7 @@ function lock(deviceFailure) {
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
-  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure);
+  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
   entries = [];
   selected = undefined;
@@ -900,8 +900,8 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   return true;
 }
 
-function lockWithMessage(message, { restoreFocus = true, deviceFailure } = {}) {
-  lock(deviceFailure);
+function lockWithMessage(message, { restoreFocus = true, ...options } = {}) {
+  lock(options);
   checkout = undefined;
   clearCheckout();
   renderCheckout();
@@ -909,7 +909,7 @@ function lockWithMessage(message, { restoreFocus = true, deviceFailure } = {}) {
   if (restoreFocus) byId(deviceAccess ? "unlock-heading" : "passphrase").focus();
 }
 
-byId("lock").onclick = () => lockWithMessage("Vault locked.");
+byId("lock").onclick = () => lockWithMessage("Vault locked.", { keepVerification: true });
 const openSession = installSignOut({
   channel: vaultChanges,
   request: () => api("/v1/sign-out", { method: "POST" }),
