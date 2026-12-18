@@ -36,6 +36,76 @@ Set `OPENPASS_VAULT_CONFIG_FILE` to the absolute configuration path and run `npm
 
 
 
+## Upgrade from v0.2.0-alpha
+
+This guide covers rehearsal of the standalone beta candidate. Use a
+disposable vault first. The [alpha source](https://github.com/opensoft/openPass/releases/tag/v0.2.0-alpha)
+and a local candidate were tested with the same account and database.
+The paired upgrade checks used Chromium with simulated Android keys.
+The table lists the clients to qualify. Release approval, signed device
+checks and distribution remain open.
+
+### Client scope and known limitations
+
+| Client | How to open Personal | What to check after upgrading |
+| --- | --- | --- |
+| Web vault in Chromium, Edge or Firefox | Sign in with the configured provider, then enter the vault passphrase. | Open the saved login and check its version. A browser can approve another device when trust is enabled. |
+| [Windows](windows-desktop.md) and [Linux](linux-desktop.md) desktop launchers | Use the dedicated Edge or Chromium window and the vault passphrase. | Confirm the configured HTTPS address and the expected account. |
+| [Android Home Screen app](mobile-vault.md) | Use the vault passphrase in the installed web app. | Confirm the provider returns to the vault. Managed installation depends on device policy. |
+| [Android Vault](../clients/android-vault/README.md) | Use a passphrase or, on an enrolled and supported device, a fresh fingerprint or device PIN. | Check the Android return link, the existing registration, cancellation, and lock behavior. |
+| [Android Autofill](../clients/android/README.md) | Select a separately imported login through the system picker. | Test with a disposable login. The import does not enroll an Android Vault device. |
+| Browser extension | Unlock the matching web vault, then use the extension for the current site. | Verify save, update and fill in the test package. The Chrome Web Store listing is still a draft. |
+
+The alpha Android client lacks a separate **Verify device** option.
+The older interface supported device unlock in the simulated upgrade. For independent verification use the
+updated Android Vault app on hardware that supports the protected keys.
+If the app reports unsupported hardware, use the passphrase. Android
+version alone does not establish eligibility. Apple clients are deferred.
+Standalone access works without openWallet. Passkey storage stays in openWallet.
+
+### Rehearse an in-place upgrade
+
+1. Record the approved source revisions, artifact checksums, HTTPS origin,
+   provider and account mapping, database location and Android signing
+   identity. Keep site configuration and keys outside the source tree.
+   On the test account save a login, note its revision, activate an emergency
+   kit and approve a phone. Check both passphrase and device access.
+2. Finish pending edits and sync any offline changes. Arrange a maintenance
+   window, pause writes and [create an encrypted backup](standalone-vault-backup.md#create-a-consistent-backup).
+   Record the trusted digest separately. Verify recovery on a separate
+   path before relying on the backup. Protect the original database and
+   its SQLite side files together.
+3. Stop the old service. In the candidate code directory use the repository's
+   Node and npm versions and run `npm ci`. Check `OPENPASS_VAULT_CONFIG_FILE`
+   against the existing configuration, especially the origin, issuer, tenant,
+   subject and `dbPath`. Start one service with `npm run vault`. Keep the
+   same database for an in-place upgrade.
+4. Reload and sign in again. Expect **Unlock your vault** for an existing
+   account. If you see **Create your personal vault**, stop before entering
+   a new passphrase. Verify the account, provider, origin and database path
+   with the operator. A missing vault is a reason to investigate.
+5. Check the existing login and revision using the passphrase. Update the
+   Android Vault app in place using the approved signing identity. Preserve
+   app storage. Confirm the existing device appears once. Cancel a prompt
+   and verify Personal stays locked. Verify the device, open Personal with
+   a fresh prompt, then lock it. While authorized, **Device verified** should
+   stay green through the next 15-second check. Repeat after the five-minute
+   idle lock. Disconnecting should clear verification.
+6. Record the results against the exact candidate before resuming writes.
+   Use a separate rehearsal for emergency recovery. It changes the
+   passphrase and retires device trust.
+
+### If an upgrade fails
+
+Stop writes and preserve the original files and the failed candidate for
+investigation. Keep the previous service and backup available. Avoid starting
+older code against a database changed by a newer build without confirming
+compatibility. Follow the [restore procedure](standalone-vault-backup.md#stage-and-release-a-recovery)
+on a fresh path, reconcile changes since the snapshot and review the hold
+before release. Use the snapshot-era passphrase. Expect the personal travel
+hold and re-enroll trusted devices after recovery. Restoring a backup and
+opening the original database in place have different effects on device trust.
+
 ## Require provider MFA and lock the vault
 
 Use the identity provider to configure the approved MFA or passkey sign-in flow and its authentication context class. Set the optional `oidc.requiredAcrValues` array to the exact values this issuer returns for those flows. For example, use `["urn:example:assurance:phishing-resistant"]` only when your provider is explicitly configured to return that value for the approved flow. The array accepts one to eight distinct values. Omit it to use the original OIDC sign-in policy.
