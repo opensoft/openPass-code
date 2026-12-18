@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
-    <application>
+    <application android:allowBackup="false" android:usesCleartextTraffic="false">
         <activity android:name="one.opensoft.openpass.keycheck.KeyCheck"
             android:exported="false" android:theme="@style/OpenPassKeyCheckTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"/>
