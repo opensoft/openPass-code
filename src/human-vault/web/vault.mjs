@@ -49,6 +49,7 @@ let replacingKit = false;
 const savedKitActivationKey = "openpass-saved-kit-activation";
 const savedKitActivationMs = 10 * 60_000;
 let travel;
+let sessionReady = false;
 let travelClosed = false;
 let travelPoll;
 let travelRead = 0;
@@ -269,6 +270,7 @@ function signedOut({ preserveCheckout = false } = {}) {
   clearInterval(travelPoll);
   travelRead++;
   travel = undefined;
+  sessionReady = false;
   travelClosed = false;
   travelControls.render(undefined);
   csrf = undefined;
@@ -365,7 +367,7 @@ async function applyTravel(policy, read, announce) {
   const changed = travel && (travel.generation !== policy.generation || travel.restricted !== policy.restricted);
   const wasClosed = travelClosed;
   travel = policy;
-  travelControls.render(policy);
+  if (sessionReady) travelControls.render(policy);
 
   if (policy.restricted || changed) closeForTravel();
   const notify = changed || (policy.restricted && !wasClosed);
@@ -1826,7 +1828,12 @@ await openSession(() => api("/v1/session"), async (active, session) => {
     }
   }
   lock();
-  if (autoLock.setAccessDeadline(session.expires)) travelPoll = setInterval(observeTravel, 30_000);
+  if (autoLock.setAccessDeadline(session.expires)) {
+    // The initial lock invalidates pending work, including a managed member lookup.
+    sessionReady = true;
+    travelControls.render(travel);
+    travelPoll = setInterval(observeTravel, 30_000);
+  }
 }, error => {
   const needsSignIn = error instanceof RequestError && error.statusCode === 401;
   signedOut({ preserveCheckout: needsSignIn });

@@ -1454,7 +1454,24 @@ async function verifyTravel(issuer, now) {
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
     await page.goto(origin);
-    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    const start = () => activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    if (subject === "travel-administrator") {
+      // Hold startup between reading travel policy and establishing the locked view.
+      const release = Promise.withResolvers();
+      await page.route("**/v1/vault", async route => {
+        await release.promise;
+        await route.continue();
+      }, { times: 1 });
+      try {
+        await Promise.all([page.waitForRequest("**/v1/vault"), start()]);
+        assert.equal(await page.locator("#travel-settings").isVisible(), false,
+          "Travel settings must wait for the initial session lock");
+      } finally {
+        release.resolve();
+      }
+    } else {
+      await start();
+    }
     await page.getByText("Travel settings", { exact: true }).waitFor();
     return page;
   }
