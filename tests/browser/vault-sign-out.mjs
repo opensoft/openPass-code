@@ -100,6 +100,7 @@ for (const initiator of ["personal", "shared"]) {
       const response = page.waitForResponse("**/v1/sign-out");
       try {
         const started = page.waitForRequest("**/v1/sign-out");
+        if (initiator === "personal") await page.click("#account-button");
         await page.locator("#sign-out").click();
         await started;
         for (const view of [page, peer]) {
@@ -150,6 +151,138 @@ for (const initiator of ["personal", "shared"]) {
   }
 }
 
+async function editBothVaults(personal, shared) {
+  const marker = randomBytes(24).toString("base64url");
+  await shared.click("#new-login");
+  await shared.fill("#title", "Shared test");
+  await shared.fill("#password", marker);
+  await personal.bringToFront();
+  await personal.click("#add");
+  await personal.fill("#title", "Personal test");
+  await personal.fill("#item-field-password", marker);
+  await personal.click("#choose-vault");
+  await personal.locator("#vaults-view[open]").waitFor();
+  assert.ok(await shared.inputValue("#password") === marker);
+  assert.ok(await personal.inputValue("#item-field-password") === marker);
+}
+
+test(engine + " locks both open vaults when the wall clock moves backwards during editing", {
+  timeout: 45_000,
+}, async t => {
+  const { context, origin } = await signOutFixture(t);
+  await context.clock.install();
+  const initial = Date.now();
+  await context.clock.setFixedTime(initial);
+  const { personal, shared } = await openVaults(context, origin);
+  await editBothVaults(personal, shared);
+  const pages = [personal, shared];
+  const focus = page => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  for (const page of pages) {
+    await focus(page);
+    assert.ok(await page.isVisible("#unlocked"));
+  }
+
+  await context.clock.setFixedTime(initial - 2000);
+  for (const page of pages) {
+    await focus(page);
+    assert.ok(await page.isVisible("#locked"));
+    assert.equal(await page.isVisible("#unlocked"), false);
+    assert.equal(await page.inputValue("#title"), "");
+    assert.equal(await page.locator("dialog[open]").count(), 0);
+  }
+  assert.equal(await personal.locator("#item-field-password").count(), 0);
+  assert.equal(await personal.textContent("#current-state"), "Locked");
+  assert.equal(await shared.inputValue("#password"), "");
+
+  await context.clock.setFixedTime(initial);
+  assert.equal((await context.request.get(origin + "/v1/session")).status(), 200);
+  for (const page of pages) {
+    await focus(page);
+    assert.ok(await page.isVisible("#locked"), "Correcting the clock must not unlock a vault");
+  }
+});
+
+test(engine + " retires open Personal and Shared views after a fresh sign-in in another tab", {
+  timeout: 45_000,
+}, async t => {
+  const { context, origin } = await signOutFixture(t);
+  const replacement = await context.newPage();
+  await replacement.goto(origin);
+  await replacement.locator("#sign-in-link").waitFor();
+  const { personal, shared } = await openVaults(context, origin);
+  await editBothVaults(personal, shared);
+  const before = await (await context.request.get(origin + "/v1/session")).json();
+  await replacement.bringToFront();
+  await replacement.click("#sign-in-link");
+  await replacement.locator("#locked").waitFor();
+  const after = await (await context.request.get(origin + "/v1/session")).json();
+  assert.ok(after.csrf !== before.csrf, "Expected a separate sign-in");
+  assert.deepEqual(after.account, before.account);
+  for (const page of [personal, shared]) {
+    await page.locator("#sign-in-link").waitFor();
+    assert.equal(await page.isVisible("#unlocked"), false);
+    assert.equal(await page.locator("dialog[open]").count(), 0);
+    assert.equal(await page.inputValue("#title"), "");
+  }
+  assert.equal(await personal.locator("#item-field-password").count(), 0);
+  assert.equal(await personal.textContent("#account-name"), "");
+  assert.equal(await personal.isVisible("#current-vault"), false);
+  assert.equal(await shared.inputValue("#password"), "");
+  assert.equal(await shared.locator("#vault option").count(), 0);
+  assert.ok((await (await context.request.get(origin + "/v1/session")).json()).csrf === after.csrf,
+    "Clearing an old tab must preserve the new session");
+  assert.equal(await replacement.isVisible("#locked"), true);
+});
+
+test(engine + " detects a replaced session on both vault polls without a tab notice", {
+  timeout: 45_000,
+}, async t => {
+  const { context, origin } = await signOutFixture(t);
+  await context.clock.install();
+  const { personal, shared } = await openVaults(context, origin);
+  // Finish a new provider sign-in without executing the landing page script.
+  const before = await (await context.request.get(origin + "/v1/session")).json();
+  assert.equal((await context.request.get(origin + "/auth/login")).status(), 200);
+  const after = await (await context.request.get(origin + "/v1/session")).json();
+  assert.ok(after.csrf !== before.csrf);
+  const polls = [personal.waitForResponse("**/v1/travel"), shared.waitForResponse("**/v1/shared-vaults/*")];
+  await context.clock.fastForward(31_000);
+  assert.deepEqual((await Promise.all(polls)).map(reply => reply.status()), [401, 401]);
+  for (const page of [personal, shared]) {
+    await page.locator("#sign-in-link").waitFor();
+    assert.equal(await page.isVisible("#unlocked"), false);
+  }
+  assert.ok((await (await context.request.get(origin + "/v1/session")).json()).csrf === after.csrf);
+});
+
+for (const view of ["personal", "shared"]) {
+  test(engine + " discards a late " + view + " session response after a fresh sign-in", {
+    timeout: 45_000,
+  }, async t => {
+    const { context, origin } = await signOutFixture(t);
+    const owner = await openPersonal(context, origin);
+    const peer = await context.newPage();
+    const read = await holdRequest(peer, origin + "/v1/session");
+    await peer.goto(view === "shared" ? origin + "/shared/" : origin, { waitUntil: "commit" });
+    const pending = await read.promise;
+    const response = await pending.fetch();
+    assert.equal(response.status(), 200);
+    const replacement = await context.newPage();
+    await replacement.goto(origin + "/auth/login");
+    await replacement.locator("#locked").waitFor();
+    await owner.locator("#sign-in-link").waitFor();
+    await pending.fulfill({ response });
+    await peer.locator("#sign-in-link").waitFor();
+    await peer.evaluate(async path => { await import(path); },
+      view === "shared" ? "/assets/shared-page.mjs" : "/assets/vault.mjs");
+    assert.equal(await peer.isVisible("#locked"), false);
+    assert.equal(await peer.isVisible("#unlocked"), false);
+    assert.equal(await peer.locator("#vault option").count(), 0);
+    assert.equal(await peer.locator("#account-name:not(:empty)").count(), 0);
+    assert.equal((await context.request.get(origin + "/v1/session")).status(), 200);
+  });
+}
+
 async function holdRequest(page, path) {
   const pending = Promise.withResolvers();
   await page.route(path, route => pending.resolve(route), { times: 1 });
@@ -184,6 +317,7 @@ for (const [view, path] of [
       assert.equal(response.status(), 200);
       const signingOut = await holdRequest(owner, origin + "/v1/sign-out");
       await owner.bringToFront();
+      await owner.click("#account-button");
       await owner.locator("#sign-out").click();
       const post = await signingOut.promise;
       await assertSignOutState(peer, false);

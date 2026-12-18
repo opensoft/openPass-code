@@ -15,6 +15,8 @@ const status = message => { byId("status").textContent = message; };
 const changes = new BroadcastChannel("openpass-offline-vault");
 let key;
 let profile;
+// Only in memory. Neither the offline copy nor a tab notice carries a session proof.
+let sessionProof;
 let selected;
 let epoch = 0;
 let busy = false;
@@ -33,6 +35,7 @@ class DeviceRemovedError extends Error {}
 function clearEditor() {
   selected = undefined;
   byId("editor").reset();
+  byId("editor-title").textContent = "Item";
   byId("offline-visible-fields").replaceChildren();
   byId("offline-protected-fields").replaceChildren();
   byId("editor").hidden = true;
@@ -45,6 +48,7 @@ function lock() {
   epoch++;
   key = undefined;
   profile = undefined;
+  sessionProof = undefined;
   wasOffline = false;
   clearInterval(deviceCheck);
   clearEditor();
@@ -52,6 +56,7 @@ function lock() {
   byId("passphrase").removeAttribute("aria-invalid");
   byId("items").replaceChildren();
   byId("drafts").replaceChildren();
+  byId("expiry").textContent = "";
   byId("unlocked").hidden = true;
   byId("locked").hidden = false;
 }
@@ -333,13 +338,20 @@ async function itemButton(row, draft, snapshot, vaultKey) {
   return li;
 }
 
-async function checkOpenDevice() {
-  if (!profile || !checkLock() || !navigator.onLine) return;
+async function checkOpenDevice(sessionNotice = false) {
+  if (!profile || !checkLock()) return;
   const snapshot = profile;
   const opened = epoch;
   try {
-    const online = await checkConnection(snapshot);
-    if (!online || opened !== epoch) return;
+    // A tab can miss a sign-in notice, and the local vault may be reachable
+    // even when navigator.onLine is false. Ask the service about this session.
+    const online = await checkConnection(snapshot, sessionProof);
+    if (opened !== epoch) return;
+    if (!online) {
+      if (sessionNotice) startLocked(true);
+      return;
+    }
+    if (!sessionProof) return startLocked(true);
     const authorized = sameVault(snapshot.vault, online.vault) &&
       await checkOfflineDevice(snapshot.vault.id, snapshot.device);
     if (!authorized && opened === epoch) await suspendAndLock();
@@ -347,6 +359,7 @@ async function checkOpenDevice() {
     if (opened !== epoch) return;
     if (travelDenied(error)) await lockForTravel(error.policy);
     else if (signInRequired(error)) await suspendAndLock().catch(() => status("Offline browser storage is unavailable."));
+    else if (sessionNotice) startLocked(true);
   }
 }
 
@@ -428,6 +441,7 @@ byId("offline-unlock").onsubmit = run(async active => {
     const cached = await readOffline();
     const online = await checkConnection(cached);
     if (!active()) return;
+    sessionProof = online?.csrf;
     const vault = online ? online.vault : cached?.vault;
 
     await suspendOutdatedSnapshot(cached, online);
@@ -578,10 +592,11 @@ byId("sync").onclick = run(async active => {
   const vaultKey = key;
   await offlineExclusive(async () => {
     const snapshot = await readOffline();
-    const online = await checkConnection(profile);
+    const online = await checkConnection(profile, sessionProof);
     if (!active()) return;
     requireCurrent(snapshot);
     if (!online) throw new AccessError("Connect to the vault service to sync. Local edits are still stored.");
+    if (!sessionProof) return startLocked(true);
     if (!sameVault(snapshot.vault, online.vault)) {
       throw new OfflineRequestError(403);
     }
@@ -629,7 +644,10 @@ byId("recover").onclick = run(async active => {
 
 
 changes.onmessage = event => {
-  if (event.data?.type === "travel") {
+  if (event.data === "session-opened") {
+    if (profile && sessionProof) void checkOpenDevice(true);
+    else startLocked(!byId("unlocked").hidden);
+  } else if (event.data?.type === "travel") {
     const { vaultId, generation, restricted } = event.data;
     const policy = { vaultId, generation, restricted };
     if (vaultId && (!profile || travelExcludes(profile, policy))) {

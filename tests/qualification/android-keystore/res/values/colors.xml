@@ -1,0 +1,24 @@
+<resources>
+    <color name="opc_paper">#F3F7F6</color>
+    <color name="opc_surface">#FFFFFF</color>
+    <color name="opc_ink">#122F2C</color>
+    <color name="opc_muted">#465F5C</color>
+    <color name="opc_accent">#076354</color>
+    <color name="opc_on_accent">#FFFFFF</color>
+    <color name="opc_tint">#DDF4EB</color>
+    <color name="opc_edge">#CFDFD9</color>
+    <color name="opc_warning">#8E4807</color>
+    <color name="opc_amber">#FFF0D8</color>
+    <color name="opc_error">#9F2C35</color>
+    <color name="opc_rose">#FFE5E6</color>
+    <color name="opc_brand">#065D51</color>
+    <style name="OpenPassKeyCheckTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/opc_accent</item>
+        <item name="android:windowBackground">@color/opc_paper</item>
+        <item name="android:navigationBarColor">@color/opc_paper</item>
+        <item name="android:statusBarColor">@color/opc_paper</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

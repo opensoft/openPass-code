@@ -55,7 +55,7 @@ async function launchTestBrowser(t, engine) {
 async function restoreLoopbackOnlineState(page) {
   return page.evaluate(async () => {
     if (navigator.onLine) return false;
-    // An isolated Windows guest can keep reporting offline after loopback traffic resumes.
+    // An isolated browser can keep reporting offline after loopback traffic resumes.
     const response = await fetch("/v1/session", { cache: "no-store", signal: AbortSignal.timeout(4000) });
     if (!response.ok && response.status !== 401 && response.status !== 403) {
       throw new Error("The loopback vault did not respond to the reconnect fixture.");
@@ -152,12 +152,15 @@ async function verifyOnlineVault(page, loginOrigin) {
   const saveItem = page.getByRole("button", { name: "Save item" });
   const revisedPassword = randomBytes(24).toString("base64url");
   async function writeVersion(control, previousVersion) {
-    const response = page.waitForResponse(reply => {
-      const request = reply.request();
-      return request.method() === "PUT" && /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(reply.url()).pathname);
-    });
-    await activate(page, control);
-    const reply = await response;
+    // A lock can hide the editor during keyboard navigation. Arm the listener only at submission.
+    await tabTo(page, control);
+    const [reply] = await Promise.all([
+      page.waitForResponse(candidate => {
+        const request = candidate.request();
+        return request.method() === "PUT" && /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(candidate.url()).pathname);
+      }),
+      page.keyboard.press("Enter"),
+    ]);
     assert.ok(reply.ok(), "the vault must accept the version write");
     const payload = reply.request().postDataJSON();
     assert.equal(payload.expectedVersion, previousVersion);
@@ -239,6 +242,20 @@ async function verifyOnlineVault(page, loginOrigin) {
 
   await page.setViewportSize({ width: 320, height: 750 });
   await scan(page, "narrow vault");
+  const accountMenu = page.getByRole("button", { name: "Account menu", exact: true });
+  await activate(page, accountMenu);
+  await scan(page, "personal account menu");
+  await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
+  await page.getByRole("dialog", { name: "Vaults" }).waitFor();
+  await scan(page, "Personal organization picker");
+  await page.keyboard.press("Escape");
+  await assertFocus(accountMenu);
+  await activate(page, accountMenu);
+  await activate(page, page.getByRole("button", { name: "Account", exact: true }));
+  await page.getByRole("dialog", { name: "Account" }).waitFor();
+  await scan(page, "personal account details");
+  await activate(page, page.getByRole("button", { name: "Close account" }));
+  await assertFocus(accountMenu);
   await assertReflow(page);
   const lock = page.getByRole("button", { name: "Lock vault" });
   assert.ok((await lock.boundingBox()).height >= 44);
@@ -600,6 +617,19 @@ async function reconnectOfflinePage(page) {
   }
 }
 
+async function expectSessionOffline(page) {
+  // Drop any loopback hint only after the browser really loses access.
+  assert.ok(await page.evaluate(() => fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+  await page.evaluate(() => Reflect.deleteProperty(navigator, "onLine"));
+  await page.waitForFunction(() => !navigator.onLine);
+}
+
+async function expectSessionOnline(page) {
+  await restoreLoopbackOnlineState(page);
+  await page.waitForFunction(() => navigator.onLine);
+  assert.equal(await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 200);
+}
+
 async function verifyMissedReconnect(page, draft, snapshot) {
   await page.addInitScript(() => {
     window.addEventListener("online", event => event.stopImmediatePropagation(), { capture: true });
@@ -607,16 +637,14 @@ async function verifyMissedReconnect(page, draft, snapshot) {
   await page.clock.install();
   await page.context().setOffline(true);
   await page.reload();
-  assert.ok(await page.evaluate(async () => !navigator.onLine &&
-    await fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+  await expectSessionOffline(page);
   await unlock(page);
   await draft.click();
   await page.getByRole("button", { name: "Show password", exact: true }).click();
   const revealed = page.getByLabel("Password", { exact: true });
   assert.ok(await revealed.inputValue() === password, "The authorized offline edit kept its password");
   await page.context().setOffline(false);
-  await page.waitForFunction(() => navigator.onLine);
-  assert.equal(await page.evaluate(async () => (await fetch("/v1/session", { cache: "no-store" })).status), 200);
+  await expectSessionOnline(page);
   assert.ok(await revealed.isVisible(), "The password is still visible before the periodic check");
   await page.clock.fastForward(30_000);
   await page.locator("#offline-unlock").waitFor();
@@ -630,10 +658,10 @@ async function verifyMissedReconnect(page, draft, snapshot) {
 
   // With the notification still blocked, Sync must lock before it can write.
   await page.context().setOffline(true);
-  await page.waitForFunction(() => !navigator.onLine);
+  await expectSessionOffline(page);
   await draft.click();
   await page.context().setOffline(false);
-  await page.waitForFunction(() => navigator.onLine);
+  await expectSessionOnline(page);
   let attemptedWrites = 0;
   const countWrite = request => { if (request.method() === "PUT") attemptedWrites++; };
   page.on("request", countWrite);
@@ -1002,7 +1030,7 @@ async function createOfflineDraft(context) {
 async function changeVaultPassphrase(page, next) {
   await page.goto(origin);
   await unlock(page);
-  await activate(page, page.getByText("Change vault passphrase", { exact: true }));
+  await activate(page, page.locator("#vault-key-settings").getByText("Change vault passphrase", { exact: true }));
   await enterText(page, page.locator("#rotation-current"), passphrase);
   await enterText(page, page.locator("#rotation-next"), next);
   await enterText(page, page.locator("#rotation-confirmation"), next);
@@ -1136,6 +1164,7 @@ async function verifyIdleLockAndSignOut(context, page, value) {
     assert.equal(await peer.locator("#protected-fields dd").count(), 0);
 
     await unlock(peer, false, value);
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Sign out", exact: true }));
     await page.getByText("Signed out of openPass.", { exact: true }).waitFor();
     await peer.getByRole("link", { name: "Sign in", exact: true }).waitFor();
@@ -1425,7 +1454,24 @@ async function verifyTravel(issuer, now) {
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
     await page.goto(origin);
-    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    const start = () => activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    if (subject === "travel-administrator") {
+      // Hold startup between reading travel policy and establishing the locked view.
+      const release = Promise.withResolvers();
+      await page.route("**/v1/vault", async route => {
+        await release.promise;
+        await route.continue();
+      }, { times: 1 });
+      try {
+        await Promise.all([page.waitForRequest("**/v1/vault"), start()]);
+        assert.equal(await page.locator("#travel-settings").isVisible(), false,
+          "Travel settings must wait for the initial session lock");
+      } finally {
+        release.resolve();
+      }
+    } else {
+      await start();
+    }
     await page.getByText("Travel settings", { exact: true }).waitFor();
     return page;
   }
@@ -1754,7 +1800,11 @@ async function verifySharedVaults(issuer, now, dbPath) {
     const page = await context.newPage();
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
-    if (!guest) await activate(page, page.getByRole("link", { name: "Shared vaults", exact: true }));
+    if (!guest) {
+      await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+      await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
+      await activate(page, page.getByRole("link", { name: "Shared vaults", exact: true }));
+    }
     await page.waitForURL("**/shared/");
     await page.getByRole("heading", { name: "Shared vaults", exact: true }).waitFor();
     return page;
@@ -2031,7 +2081,10 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     const page = await context.newPage();
     await page.goto(origin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
     await page.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
     return page;
   }
 
@@ -2125,7 +2178,10 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     const openedTab = recipientContext.waitForEvent("page");
     await activate(receiving, receiving.getByRole("link", { name: "Sign in in a new tab" }));
     const login = await openedTab;
+    await activate(login, login.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(login, login.getByRole("button", { name: "Vaults", exact: true }));
     await login.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+    await login.keyboard.press("Escape");
     await receiving.bringToFront();
     await activate(receiving, receiving.getByRole("button", { name: "Reveal shared login" }));
     await receiving.getByRole("heading", { name: originalTitle, exact: true }).waitFor();
@@ -2551,10 +2607,10 @@ async function verifySharedDisconnect(page, vault, revealSavedLogin) {
       await page.getByRole("button", { name: "Edit shared login", exact: true }).click();
       await page.locator("#password").fill(randomBytes(24).toString("base64url"));
     }
+    assert.equal(await page.evaluate(() => navigator.onLine), true);
     await page.context().setOffline(true);
     try {
-      await page.waitForFunction(() => !navigator.onLine);
-      assert.ok(await page.evaluate(() => fetch("/v1/session", { cache: "no-store" }).then(() => false, () => true)));
+      await expectSessionOffline(page);
       if (editing) {
         assert.ok(await page.locator("#password").inputValue());
         await page.keyboard.press("Tab");
@@ -2577,7 +2633,7 @@ async function verifySharedDisconnect(page, vault, revealSavedLogin) {
     } finally {
       await page.context().setOffline(false);
     }
-    await page.waitForFunction(() => navigator.onLine);
+    await expectSessionOnline(page);
     await openSharedVault(page, vault);
     await revealSavedLogin();
   }
@@ -2632,15 +2688,19 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
     await shared.locator("#secret").waitFor();
     assert.ok(await shared.locator("#revealed").textContent() === password);
   }
+  // Register before the application. Deliver the synthetic interruption
+  // during unlock, then suppress the browser's real offline notifications.
   await shared.addInitScript(() => {
     window.addEventListener("offline", event => {
-      if (!navigator.onLine) event.stopImmediatePropagation();
+      if (event.isTrusted) event.stopImmediatePropagation();
     }, { capture: true });
   });
   await shared.clock.install({ time: new Date(expires - 60_000) });
   await shared.goto(vaultOrigin + "/shared/");
   const sharedVault = await createSharedVault(shared);
   await verifyInterruptedUnlock(shared, sharedVault);
+  // Start the missed-event scenario only after testing delivery during unlock.
+  await expectSessionOnline(shared);
   await openSharedVault(shared, sharedVault);
   await activate(shared, shared.getByRole("button", { name: "New shared login", exact: true }));
   await enterText(shared, shared.getByLabel("Title", { exact: true }), "Shared expiry fixture");
@@ -2715,6 +2775,8 @@ test("standalone " + chromiumClient + " family invitations and organizer control
     const page = await context.newPage();
     await page.goto(familyOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     await activate(page, page.getByRole("link", { name: "Family", exact: true }));
     return { page, unexpected };
   }
@@ -2802,6 +2864,8 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await once(vault, "listening");
     browser = await launchTestBrowser(t, offlineBrowser);
     const admin = await signIn("test-admin");
+    await activate(admin, admin.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(admin, admin.getByRole("button", { name: "Vaults", exact: true }));
     await activate(admin, admin.getByRole("link", { name: "Shared vaults", exact: true }));
     const sharedVault = await createSharedVault(admin);
     await openSharedVault(admin, sharedVault);
@@ -2813,6 +2877,8 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await activate(admin, admin.getByRole("button", { name: "Save shared login" }));
     await admin.getByText("Shared login saved.").waitFor();
     await activate(admin, admin.getByRole("link", { name: "Personal vault", exact: true }));
+    await activate(admin, admin.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(admin, admin.getByRole("button", { name: "Account", exact: true }));
     await activate(admin, admin.getByRole("link", { name: "Organization", exact: true }));
 
     await enterText(admin, admin.getByRole("textbox", { name: "Group ID", exact: true }), "qa-readers");
@@ -2829,6 +2895,8 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
 
     const user = await signIn(member);
     await user.clock.install();
+    await activate(user, user.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(user, user.getByRole("button", { name: "Vaults", exact: true }));
     await activate(user, user.getByRole("link", { name: "Shared vaults", exact: true }));
     await openSharedVault(user, sharedVault);
     await activate(user, user.getByRole("button", { name: "Policy test login" }));
@@ -2865,6 +2933,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
 
     const account = await admin.context().newPage();
     await account.goto(policyOrigin);
+    await activate(account, account.getByRole("button", { name: "Account menu", exact: true }));
     await activate(account, account.getByRole("button", { name: "Sign out", exact: true }));
     await admin.getByText("Signed out of openPass.").waitFor();
     assert.equal(await admin.locator("#managed-vaults").textContent(), "");
@@ -3107,7 +3176,10 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
     await page.goto(vaultOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await activate(page, page.getByRole("link", { name: label, exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     await page.getByRole("link", { name: "Family benefit", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
     return page;
   }
 
@@ -3137,11 +3209,15 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
     await personal.getByRole("heading", { name: item, exact: true }).waitFor();
 
     const worker = await signIn("Work SSO");
+    await activate(worker, worker.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(worker, worker.getByRole("button", { name: "Account", exact: true }));
     await activate(worker, worker.getByRole("link", { name: "Family benefit", exact: true }));
     await activate(worker, worker.getByRole("button", { name: "Offer family benefit" }));
     await worker.getByText("Family benefit offered.", { exact: false }).waitFor();
     assert.equal(await worker.getByRole("button", { name: "Accept family benefit" }).isVisible(), false);
 
+    await activate(personal, personal.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(personal, personal.getByRole("button", { name: "Account", exact: true }));
     await activate(personal, personal.getByRole("link", { name: "Family benefit", exact: true }));
     await personal.getByRole("link", { name: "Manage family" }).waitFor();
     await assertReflow(personal);
@@ -3161,6 +3237,7 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
     await personal.getByText("Family benefit ended.", { exact: true }).waitFor();
     const otherTab = await personal.context().newPage();
     await otherTab.goto(vaultOrigin);
+    await activate(otherTab, otherTab.getByRole("button", { name: "Account menu", exact: true }));
     await activate(otherTab, otherTab.getByRole("button", { name: "Sign out", exact: true }));
     await personal.getByText("Sign in to view this benefit.", { exact: true }).waitFor();
     assert.deepEqual(unexpected, []);
@@ -3354,6 +3431,8 @@ test("standalone " + chromiumClient + " opens an eligible agent sign-in page onl
     const page = await context.newPage();
     await page.goto(vaultOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     const handoff = page.getByRole("link", { name: "Browser sign-in requests" });
     await handoff.waitFor();
     await activate(page, handoff);
@@ -3438,6 +3517,8 @@ test("standalone " + chromiumClient + " administrator approves and revokes a par
     const page = await context.newPage();
     await page.goto(vaultOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     const organization = page.getByRole("link", { name: "Organization", exact: true });
     await organization.waitFor();
     await activate(page, organization);
@@ -3959,7 +4040,10 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
       recipientPage.setDefaultTimeout(8000);
       await recipientPage.goto(origin);
       await recipientPage.getByRole("link", { name: "Sign in", exact: true }).click();
+      await activate(recipientPage, recipientPage.getByRole("button", { name: "Account menu", exact: true }));
+      await activate(recipientPage, recipientPage.getByRole("button", { name: "Vaults", exact: true }));
       await recipientPage.getByRole("link", { name: "Shared vaults", exact: true }).waitFor();
+      await recipientPage.keyboard.press("Escape");
       await recipientPage.goto(shareUrl);
       const delivery = recipientPage.waitForResponse(response =>
         new URL(response.url()).pathname === "/v1/item-links/" + linkId + "/open" && response.ok());
@@ -3994,15 +4078,16 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await section.getByText("Continue in openWallet to sign in.", { exact: true }).waitFor();
     assert.deepEqual(handoffOutcomes, ["handed-off"]);
     const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
-    const expiringResponse = page.waitForResponse(response => response.url().endsWith("/wallet-passkey/lookup"));
     await page.route(lookupPath, async route => {
       const reply = await route.fetch();
       const answer = await reply.json();
       assert.equal(answer.status, "available");
       await route.fulfill({ response: reply, json: { ...answer, expiresInMs: 4000 } });
     }, { times: 1 });
-    await activate(page, refreshWallet);
-    await expiringResponse;
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/wallet-passkey/lookup")),
+      activate(page, refreshWallet),
+    ]);
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await continueInWallet.isVisible(), true);
     const beforeExpiry = requestedItems.length;
@@ -4010,37 +4095,47 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     assert.equal(await continueInWallet.isVisible(), false);
     assert.equal(requestedItems.length, beforeExpiry);
 
-    async function bufferAvailableLookup() {
-      let replyReady, deliver;
-      const buffered = new Promise(resolve => { replyReady = resolve; });
-      const gate = new Promise(resolve => { deliver = resolve; });
+    async function duringAvailableLookup(change) {
+      const buffered = Promise.withResolvers();
+      const gate = Promise.withResolvers();
       const path = "/items/" + selectedItem + "/wallet-passkey/lookup";
       await page.route("**" + path, async route => {
-        const reply = await route.fetch();
-        assert.equal((await reply.json()).status, "available");
-        replyReady();
-        await gate;
+        let reply;
+        try {
+          reply = await route.fetch();
+          assert.equal((await reply.json()).status, "available");
+        } catch (error) {
+          buffered.reject(error);
+          await route.abort().catch(() => {});
+          return;
+        }
+        buffered.resolve();
+        await gate.promise;
         await route.fulfill({ response: reply });
       }, { times: 1 });
+      // Start observing the response deadline before activating the control.
+      // A missed refresh must also end the wait for the intercepted request.
       const lateReply = page.waitForResponse(response => response.url().endsWith(path));
-      return { buffered, deliver, async settled() {
-        await (await lateReply).finished();
-        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      } };
+      const ready = Promise.race([
+        buffered.promise,
+        lateReply.then(() => assert.fail("Wallet response arrived before the lookup was buffered")),
+      ]);
+      try {
+        await Promise.all([ready, activate(page, refreshWallet)]);
+        await change();
+      } finally {
+        gate.resolve();
+      }
+      await (await lateReply).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     }
-    const offlineReply = await bufferAvailableLookup();
-    await activate(page, refreshWallet);
-    await offlineReply.buffered;
-    try {
+    await duringAvailableLookup(async () => {
       await page.evaluate(() => {
         Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
         window.dispatchEvent(new Event("offline"));
       });
       await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
-    } finally {
-      offlineReply.deliver();
-    }
-    await offlineReply.settled();
+    });
     await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
     assert.equal(await continueInWallet.isVisible(), false);
     await page.evaluate(() => Reflect.deleteProperty(navigator, "onLine"));
@@ -4050,16 +4145,10 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await continueInWallet.isVisible(), true);
 
-    const previousItemReply = await bufferAvailableLookup();
-    await activate(page, refreshWallet);
-    await previousItemReply.buffered;
-    try {
+    await duringAvailableLookup(async () => {
       await activate(page, page.getByRole("button", { name: "Unselected login", exact: true }));
       await assertWalletAnnouncement("Check in openWallet");
-    } finally {
-      previousItemReply.deliver();
-    }
-    await previousItemReply.settled();
+    });
     await assertWalletAnnouncement("Check in openWallet");
     assert.equal(await continueInWallet.isVisible(), false);
     await activate(page, page.getByRole("button", { name: "Lookup fixture", exact: true }));

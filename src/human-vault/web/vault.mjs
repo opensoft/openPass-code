@@ -49,6 +49,7 @@ let replacingKit = false;
 const savedKitActivationKey = "openpass-saved-kit-activation";
 const savedKitActivationMs = 10 * 60_000;
 let travel;
+let sessionReady = false;
 let travelClosed = false;
 let travelPoll;
 let travelRead = 0;
@@ -56,9 +57,9 @@ const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     sessionEnded();
   } else if (reason === "background") {
-    if (csrf) lockWithMessage("Vault locked in the background.", false);
+    if (csrf) lockWithMessage("Vault locked in the background.", { restoreFocus: false });
   } else {
-    lockWithMessage("Vault locked after inactivity.");
+    lockWithMessage("Vault locked after inactivity.", { keepVerification: true });
   }
 }, () => {
   if (busy) return false;
@@ -97,9 +98,9 @@ async function disableOfflineUnlock() {
 
 async function api(path, { method = "GET", payload, timeoutMs = 15_000 } = {}) {
   const headers = {};
-  if (method !== "GET") headers["x-csrf-token"] = csrf;
+  if (csrf) headers["x-csrf-token"] = csrf;
   if (payload !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, keepalive: path === "/v1/sign-out", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
+  const response = await fetch(path, { method, headers, redirect: "error", keepalive: path === "/v1/sign-out", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
     body: payload === undefined ? undefined : JSON.stringify(payload) });
 
   if (response.status === 401 || (response.status === 403 && ["/v1/session", "/v1/vault"].includes(path))) {
@@ -155,13 +156,81 @@ function clearEditor() {
   editing = undefined;
 }
 
-function lock() {
+const accountButton = byId("account-button");
+const accountPanel = byId("account-panel");
+
+function showAccount(open) {
+  accountPanel.hidden = !open;
+  accountButton.setAttribute("aria-expanded", String(open));
+}
+
+accountButton.onclick = () => showAccount(accountPanel.hidden);
+document.addEventListener("click", event => {
+  if (!accountPanel.hidden && !accountButton.contains(event.target)) showAccount(false);
+});
+document.addEventListener("focusin", event => {
+  if (!accountPanel.hidden && !byId("account").contains(event.target)) showAccount(false);
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !accountPanel.hidden) {
+    showAccount(false);
+    accountButton.focus();
+  }
+});
+
+function openAccountView(view) {
+  if (!csrf) return;
+  // Native dialogs restore focus to their opener. The menu item disappears.
+  if (!accountPanel.hidden) accountButton.focus();
+  showAccount(false);
+  if (view === "profile-view") {
+    byId("profile-devices").hidden = !key || byId("device-settings").hidden;
+    byId("profile-password").hidden = !key || byId("vault-key-settings").hidden;
+  }
+  byId(view).showModal();
+}
+
+function openVaultSettings(id) {
+  byId("profile-view").close();
+  const section = byId(id);
+  if (!key || !autoLock.check() || section.hidden) return;
+  section.open = true;
+  section.querySelector("summary").focus();
+  section.scrollIntoView({ block: "start" });
+}
+
+byId("vaults-button").onclick = byId("choose-vault").onclick = () => openAccountView("vaults-view");
+byId("profile-button").onclick = () => openAccountView("profile-view");
+byId("profile-devices").onclick = () => openVaultSettings("device-settings");
+byId("profile-password").onclick = () => openVaultSettings("vault-key-settings");
+
+function showCurrentVault(unlocked) {
+  byId("current-vault").hidden = !csrf || !vault || travelClosed;
+  byId("current-state").textContent = unlocked ? "Unlocked" : "Locked";
+  byId("unlock-current").hidden = unlocked;
+  byId("lock").hidden = !unlocked;
+}
+
+byId("unlock-current").onclick = () => {
+  if (!csrf || !vault || travelClosed || busy || key || !autoLock.check()) return;
+  const device = byId("device-unlock");
+  if (!byId("device-options").hidden && !device.hidden) {
+    device.click();
+  } else {
+    byId("passphrase").focus();
+  }
+};
+
+function lock({ deviceFailure, keepVerification = false } = {}) {
+  showAccount(false);
+  byId("vaults-view").close();
+  byId("profile-view").close();
   clearTimeout(searchAnnouncementTimer);
   byId("search-announcement").textContent = "";
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
   key = undefined;
-  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed);
+  devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
   entries = [];
   selected = undefined;
@@ -188,7 +257,7 @@ function lock() {
   applyFilters({ query: "", tag: "", mode: "items" });
   concealDetail();
   byId("unlocked").hidden = true;
-  byId("lock").hidden = true;
+  showCurrentVault(false);
   byId("locked").hidden = !csrf || travelClosed;
   byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
@@ -201,11 +270,14 @@ function signedOut({ preserveCheckout = false } = {}) {
   clearInterval(travelPoll);
   travelRead++;
   travel = undefined;
+  sessionReady = false;
   travelClosed = false;
   travelControls.render(undefined);
   csrf = undefined;
   deviceAccess = false;
   byId("vault-account").textContent = "";
+  byId("profile-name").textContent = "";
+  byId("account-name").textContent = "";
   sessionExpires = undefined;
   vault = undefined;
   recoveryControls.clear();
@@ -295,7 +367,7 @@ async function applyTravel(policy, read, announce) {
   const changed = travel && (travel.generation !== policy.generation || travel.restricted !== policy.restricted);
   const wasClosed = travelClosed;
   travel = policy;
-  travelControls.render(policy);
+  if (sessionReady) travelControls.render(policy);
 
   if (policy.restricted || changed) closeForTravel();
   const notify = changed || (policy.restricted && !wasClosed);
@@ -344,7 +416,9 @@ async function handleTravelDenial(error) {
 }
 
 function observeTravel() {
-  if (!csrf || !navigator.onLine) return;
+  // A local vault can remain reachable while the browser reports offline.
+  // Let the service confirm a signed-in session or report its retirement.
+  if (!csrf) return;
   const session = csrf;
   void refreshTravel().catch(async error => {
     if (csrf !== session || !(error instanceof RequestError)) return;
@@ -828,8 +902,8 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
   return true;
 }
 
-function lockWithMessage(message, restoreFocus = true) {
-  lock();
+function lockWithMessage(message, { restoreFocus = true, ...options } = {}) {
+  lock(options);
   checkout = undefined;
   clearCheckout();
   renderCheckout();
@@ -837,14 +911,14 @@ function lockWithMessage(message, restoreFocus = true) {
   if (restoreFocus) byId(deviceAccess ? "unlock-heading" : "passphrase").focus();
 }
 
-byId("lock").onclick = () => lockWithMessage("Vault locked.");
+byId("lock").onclick = () => lockWithMessage("Vault locked.", { keepVerification: true });
 const openSession = installSignOut({
   channel: vaultChanges,
   request: () => api("/v1/sign-out", { method: "POST" }),
   clear: signedOut,
-  signedIn: () => Boolean(csrf),
+  sessionProof: () => csrf,
 });
-window.addEventListener("pagehide", lock);
+window.addEventListener("pagehide", () => lock());
 window.addEventListener("online", observeTravel);
 window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
 byId("search").oninput = renderList;
@@ -996,11 +1070,17 @@ async function showUnlocked(active, unlocked, device) {
   byId("unlocked").hidden = false;
   byId("vault-key-settings").hidden = !vault.key.rotation;
   renderKitSettings();
-  byId("lock").hidden = false;
+  showCurrentVault(true);
   autoLock.start();
   extensionUnlock = crypto.randomUUID();
   announceExtensionState();
-  byId(checkout ? "checkout-context" : "search").focus();
+  // In Android WebView an editable focus reopens the keyboard and hides the lock control.
+  if (!checkout && globalThis.openPassDevice) {
+    byId("choose-vault").focus();
+    window.scrollTo(0, 0);
+  } else {
+    byId(checkout ? "checkout-context" : "search").focus();
+  }
   await resumeKitActivation(active);
 }
 
@@ -1289,7 +1369,7 @@ async function publishVaultRecovery(active, replacement) {
   if (active()) {
     vault = updated;
     configureUnlock();
-    lockWithMessage("Vault recovered. Unlock with your new passphrase.", false);
+    lockWithMessage("Vault recovered. Unlock with your new passphrase.", { restoreFocus: false });
     focusUnlockFeedback(byId("passphrase"));
   }
 }
@@ -1712,8 +1792,7 @@ if (location.origin === extensionDemoOrigin && window === window.top) {
 
 let checkoutExpired = false;
 const pendingCheckout = checkoutRequest(() => { checkoutExpired = true; });
-await openSession(async active => {
-  const session = await api("/v1/session");
+await openSession(() => api("/v1/session"), async (active, session) => {
   if (!active()) return;
   if (session.sharedGuest) {
     location.replace("/shared/");
@@ -1721,7 +1800,12 @@ await openSession(async active => {
   }
   csrf = session.csrf;
   deviceAccess = session.trustedDevices === true;
-  if (session.account) byId("vault-account").textContent = "Signed in as " + session.account.subject + " · " + session.account.tenant;
+  if (session.account) {
+    const username = session.account.username || session.account.subject;
+    byId("account-name").textContent = username;
+    byId("profile-name").textContent = username;
+    byId("vault-account").textContent = "Signed in as " + username + " · " + session.account.tenant;
+  }
   sessionExpires = session.expires;
   if (session.browserOfflineAccessDisabled === true) await disableOfflineUnlock().catch(() => {});
   if (!active()) return;
@@ -1750,7 +1834,12 @@ await openSession(async active => {
     }
   }
   lock();
-  if (autoLock.setAccessDeadline(session.expires)) travelPoll = setInterval(observeTravel, 30_000);
+  if (autoLock.setAccessDeadline(session.expires)) {
+    // The initial lock invalidates pending work, including a managed member lookup.
+    sessionReady = true;
+    travelControls.render(travel);
+    travelPoll = setInterval(observeTravel, 30_000);
+  }
 }, error => {
   const needsSignIn = error instanceof RequestError && error.statusCode === 401;
   signedOut({ preserveCheckout: needsSignIn });

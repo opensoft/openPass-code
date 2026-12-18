@@ -56,7 +56,8 @@ encrypted login records, search, reveal, edit, trash, and version restore
 without openWallet. See [standalone vault setup](docs/standalone-vault.md) and
 [onboarding and support](docs/standalone-support.md). Open the standalone desktop vault on [Windows](docs/windows-desktop.md) or [Linux](docs/linux-desktop.md). For the Home Screen web app, see [mobile vault setup](docs/mobile-vault.md). Use the
 [release assurance runbook](docs/release-assurance.md) to prepare evidence
-for an independent reviewer.
+for an independent reviewer. See the [alpha upgrade rehearsal and client
+matrix](docs/standalone-vault.md#upgrade-from-v020-alpha) before changing an existing installation.
 
 On macOS, build and open the [standalone desktop app bundle](docs/macos-desktop.md).
 

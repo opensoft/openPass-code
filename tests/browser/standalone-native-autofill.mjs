@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
+import { activateEmergencyKit, recoverWithKit } from "../fixtures/desktop-app.mjs";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
@@ -692,6 +693,94 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return chooseFromToolbar();
   }
 
+  async function retireSession(replacement, popup, code, next) {
+    const { pending, confirm } = diagnostic.recovery;
+    const policy = vaultOrigin + "/v1/travel";
+    if (confirm) {
+      // Keep the popup actionable even on a slow runner. Its own access check
+      // must reject the click independently of the periodic check.
+      await vaultPage.route(policy, route => route.abort("internetdisconnected"));
+      await recoverWithKit(replacement, code, next);
+      const [response] = await Promise.all([
+        vaultPage.waitForResponse(r => r.url() === vaultOrigin + "/v1/session" && r.request().method() === "GET"),
+        popup.click(pending === "update" ? "#save" : "#fill"),
+      ]);
+      assert.equal(response.status(), 401);
+      diagnostic.log("The stale " + pending + " click was rejected by its own session check.");
+    } else {
+      // Exercise the real periodic check without reloading the original vault.
+      await Promise.all([
+        vaultPage.waitForResponse(response => response.url() === policy &&
+          response.request().method() === "GET" && response.status() === 401, { timeout: 45_000 }),
+        recoverWithKit(replacement, code, next),
+      ]);
+    }
+    await vaultPage.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+  }
+
+  async function verifyPopupRetirement() {
+    const { pending } = diagnostic.recovery;
+    // Recover through a second browser so the original native popup stays focused.
+    const peer = await chromium.launch({ channel: "chromium", headless: true });
+    try {
+      async function signInProfile() {
+        const page = await peer.newPage({ ignoreHTTPSErrors: true });
+        page.setDefaultTimeout(8000);
+        await page.goto(vaultOrigin);
+        await page.getByRole("link", { name: "Sign in", exact: true }).click();
+        await page.locator("#passphrase").waitFor();
+        return page;
+      }
+      // Keep the kit download outside the native toolbar profile. Recover
+      // from a new context that has never had the prior vault key.
+      const owner = await signInProfile();
+      await owner.locator("#passphrase").fill(diagnostic.passphrase);
+      await owner.locator("#unlock").click();
+      await owner.locator("#unlocked").waitFor();
+      const code = await activateEmergencyKit(owner, diagnostic.passphrase);
+      await owner.close();
+      const replacement = await signInProfile();
+
+      await site.reload();
+      const proposed = randomBytes(24).toString("base64url");
+      const popup = pending === "update" ? await openCaptureReview(proposed, "Update login") : await chooseFromToolbar();
+      assert.equal(await popup.evaluate(username => document.body.innerText.includes(username), testAccount), true);
+      const next = randomBytes(24).toString("base64url");
+      const badge = () => worker.evaluate(() => chrome.action.getBadgeText({}));
+      await waitFor(badge, text => text === "ON", "The original vault must signal its unlocked state");
+      await retireSession(replacement, popup, code, next);
+      const after = await waitFor(() => popup.state(), view => view.vaultState === "Signed out",
+        "Recovery did not retire the original toolbar session");
+      assert.equal(after.choose || after.fill || after.picker, false);
+      assert.equal(await popup.evaluate(username =>
+        document.querySelector("#confirmation").hidden && !document.body.textContent.includes(username) &&
+        !document.querySelector("#fill-items").childElementCount && !document.querySelector("#search-logins").value,
+      testAccount), true, "Clear pending confirmation and picker data on session loss");
+      await waitFor(badge, text => text === "", "Recovery did not clear the toolbar badge");
+      if (pending === "update") {
+        assert.ok(await site.inputValue("#account") === testAccount && await site.inputValue("#secret") === proposed);
+        assert.equal(await site.evaluate(() => window.activity.submissions), 0);
+      } else {
+        await assertUnfilled();
+      }
+      assert.equal(writes, 0);
+      await closePopup(popup);
+
+      await replacement.locator("#passphrase").fill(next);
+      await replacement.locator("#unlock").click();
+      await replacement.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true }).click();
+      await diagnostic.outage?.verifyLookup(replacement);
+      await readLoginRevisions(replacement);
+      await replacement.getByRole("button", { name: "Show password", exact: true }).click();
+      await replacement.getByRole("button", { name: "Hide password", exact: true }).waitFor();
+      assert.ok(await replacement.textContent("#protected-fields dd") === diagnostic.currentSecret,
+        "The original revision 2 password must survive recovery");
+      diagnostic.log("Peer recovery cleared pending " + pending + " and the badge without a write or submission. Revision 2 survived.");
+    } finally {
+      await peer.close();
+    }
+  }
+
   async function answerEdgePermission(decision) {
     const { processId } = await getEdgeDesktop();
     const command = await worker.evaluate(async () =>
@@ -848,6 +937,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       await closePopup(saved);
       assert.equal(writes, 0, "Autofill must not attempt a write");
       diagnostic.log("The native popup autofilled the exact captured revision 2 login without submitting the form.");
+      if (diagnostic.recovery) await verifyPopupRetirement();
       return;
     }
 
@@ -1057,7 +1147,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 }
 
 async function runNativePopup(t, {
-  capture = false, keyboard = false, nativePermission = false, speech = false, walletOffline = false,
+  capture = false, keyboard = false, nativePermission = false, speech = false, walletOffline = false, recovery,
 } = {}) {
   if (speech) assert.ok(await countSpeechMarker("ready"), "NVDA marker probe did not initialize");
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
@@ -1197,7 +1287,7 @@ async function runNativePopup(t, {
     }
     const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, outage, passphrase,
+      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, outage, passphrase, recovery,
       log: value => t.diagnostic(value),
     });
     if (outage) {
@@ -1221,11 +1311,16 @@ test("Chromium native popup, toolbar fallback, and autofill invalidation", { tim
   t => runNativePopup(t));
 if (!legacyChrome) {
   test("Native popup saves, updates, locks and fills with an enrolled wallet offline", { timeout: 120_000 },
-    t => runNativePopup(t, { capture: true, walletOffline: true }));
+    t => runNativePopup(t, { capture: true, walletOffline: true,
+      recovery: installedEdge || braveExecutable ? undefined : { pending: "update" } }));
 }
 if (!legacyChrome && !installedEdge && !braveExecutable) {
   test("Chromium native save and update require confirmation and fill without openWallet", { timeout: 120_000 },
-    t => runNativePopup(t, { capture: true }));
+    t => runNativePopup(t, { capture: true, recovery: { pending: "fill" } }));
+  test("Chromium refuses a stale update after recovery without openWallet", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true, recovery: { pending: "update", confirm: true } }));
+  test("Chromium refuses stale autofill after recovery with an enrolled wallet offline", { timeout: 120_000 },
+    t => runNativePopup(t, { capture: true, walletOffline: true, recovery: { pending: "fill", confirm: true } }));
 }
 if (braveExecutable) {
   test("Brave native save and update each accept one keyboard confirmation", { timeout: 120_000 },

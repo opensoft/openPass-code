@@ -13,20 +13,95 @@
 
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
-  <header><div><strong>openPass</strong><span>Personal vault</span></div>
-    <nav aria-label="Help"><a class="primary" href="/help/">Help and support</a></nav>
+  <header class="personal-header">
+    <div class="wordmark"><strong>openPass</strong><small>by Opensoft</small></div>
+    <a class="vault-help" href="/help/" aria-label="Help and support">Help</a>
     <nav id="session-actions" aria-label="Session" hidden>
-
-      <a class="primary" id="organization-link" href="/organization/" hidden>Organization</a>
-      <a class="primary" id="family-link" href="/family/" hidden>Family</a>
-      <a class="primary" id="browser-handoff-link" href="/browser-handoff/" hidden>Browser sign-in requests</a>
-      <a class="primary" id="family-benefit-link" href="/family/benefit/" hidden>Family benefit</a>
-      <a class="primary" href="/shared/">Shared vaults</a>
-      <a class="primary" href="/offline/">Offline vault</a>
-      <button id="lock" type="button">Lock vault</button>
-      <button id="sign-out" type="button">Sign out</button>
+      <div id="account">
+        <button id="account-button" type="button" aria-label="Account menu" aria-expanded="false" aria-controls="account-panel">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <div id="account-panel" hidden>
+          <strong id="account-name" dir="auto"></strong>
+          <button id="vaults-button" type="button" aria-haspopup="dialog"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4"/><path d="M12 8V6m4 6h2m-6 4v2m-4-6H6"/></svg>Vaults</button>
+          <a href="/offline/"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 3 18 18M4 15a4 4 0 0 1 2-7l1-2m3-2a7 7 0 0 1 9 6 4 4 0 0 1 2 6M5 17h12"/></svg>Offline Mode</a>
+          <button id="profile-button" type="button" aria-haspopup="dialog"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/></svg>Account</button>
+          <button id="sign-out" type="button"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m0-8h11m-4-4 4 4-4 4"/></svg>Sign out</button>
+        </div>
+      </div>
     </nav>
   </header>
+  <section id="qualification" aria-label="Device qualification" hidden>
+    <div class="verification-inner">
+      <strong id="qualification-state">Device not tested</strong>
+      <a href="openpass-local://device-security/check-phone" id="qualify-device">Qualify device</a>
+    </div>
+  </section>
+  <section id="verification" aria-label="Device verification" hidden>
+    <div class="verification-inner">
+      <div class="verification-copy">
+        <strong id="verification-state" role="status" aria-atomic="true"></strong>
+        <span id="verification-detail"></span>
+      </div>
+      <div class="verification-actions">
+        <button type="button" id="verification-help" aria-haspopup="dialog">Explain</button>
+        <button type="button" id="verification-action" hidden>Verify device</button>
+      </div>
+    </div>
+  </section>
+  <section id="current-vault" aria-label="Current vault" hidden>
+    <div class="current-inner">
+      <button id="choose-vault" type="button" aria-haspopup="dialog" aria-label="Personal, choose vault"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4"/><path d="M12 8V6m4 6h2m-6 4v2m-4-6H6"/></svg>Personal<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
+      <div class="vault-access">
+        <span id="current-state">Locked</span>
+        <button id="unlock-current" type="button" aria-label="Unlock vault" aria-describedby="current-state" title="Unlock vault"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M12 15v2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg></button>
+        <button id="lock" type="button" aria-label="Lock vault" aria-describedby="current-state" title="Lock vault" hidden><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M12 15v2"/><path d="M7 10V7a5 5 0 0 1 10 0"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <dialog class="account-view" id="vaults-view" aria-labelledby="vaults-title">
+    <form method="dialog">
+      <button class="view-close" aria-label="Close vaults" autofocus>×</button>
+      <h2 id="vaults-title">Vaults</h2>
+      <ul class="vault-list">
+        <li><button class="vault-choice" aria-current="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4"/><path d="M12 8V6m4 6h2m-6 4v2m-4-6H6"/></svg>Personal <span><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>Selected</span></button></li>
+      </ul>
+      <button class="vault-add" type="button" disabled aria-describedby="vault-limit"><span aria-hidden="true">+</span> Add vault</button>
+      <p id="vault-limit">Personal is your only organization for now. Additional organizations are coming in a future release.</p>
+      <a class="account-link" href="/shared/">Shared vaults</a>
+    </form>
+  </dialog>
+  <dialog class="account-view" id="profile-view" aria-labelledby="profile-title">
+    <form method="dialog">
+      <button class="view-close" aria-label="Close account" autofocus>×</button>
+      <h2 id="profile-title">Account</h2>
+      <dl>
+        <dt>Signed in as</dt><dd id="profile-name" dir="auto"></dd>
+        <dt>Current organization</dt><dd>Personal</dd>
+      </dl>
+      <div id="phone-security" hidden>
+        <h3>Device security</h3>
+        <p id="phone-check-help">Run local hardware checks with temporary keys. Leaving this screen locks an open vault. Your enrollment stays unchanged.</p>
+        <a href="openpass-local://device-security/check-phone" aria-describedby="phone-check-help">Qualify device</a>
+      </div>
+      <button id="profile-devices" class="account-link" type="button" hidden>Manage trusted devices</button>
+      <button id="profile-password" class="account-link" type="button" hidden>Change vault passphrase</button>
+      <div class="account-links">
+          <a id="organization-link" href="/organization/" hidden>Organization</a>
+          <a id="family-link" href="/family/" hidden>Family</a>
+          <a id="browser-handoff-link" href="/browser-handoff/" hidden>Browser sign-in requests</a>
+          <a id="family-benefit-link" href="/family/benefit/" hidden>Family benefit</a>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="verification-dialog" aria-labelledby="verification-title" aria-describedby="verification-explanation">
+    <button id="verification-close" type="button" aria-label="Close explanation" autofocus>×</button>
+    <h2 id="verification-title">Device verification</h2>
+    <p id="verification-explanation"></p>
+    <ol id="verification-tips"></ol>
+  </dialog>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
     <output id="wallet-passkey-announcement" aria-live="polite" aria-atomic="true"></output>
@@ -63,7 +138,7 @@
       <p id="unlock-help"></p>
       <div id="device-options" hidden>
         <button type="button" class="primary" id="device-unlock" hidden>Unlock with this device</button>
-        <p id="device-hint"></p>
+        <p><output id="device-hint"></output></p>
         <button type="button" id="ask-device" hidden>Ask another device to approve</button>
       </div>
       <form id="unlock-form">
@@ -94,6 +169,13 @@
         <label>Device name<input id="device-label" autocomplete="off" maxlength="48" required></label>
         <button type="submit">Verify this device</button>
       </form>
+      <form id="approve-this-device" hidden>
+        <p id="this-device-name" tabindex="-1"></p>
+        <p>Enter the passphrase you use to unlock this vault. Approval expires three minutes after you start setup.</p>
+        <label>Vault passphrase to approve this device<input id="this-device-passphrase" type="password" maxlength="256" autocomplete="off" required aria-describedby="this-device-message"></label>
+        <p id="this-device-message" role="alert"></p>
+        <button type="submit" class="primary">Approve this device</button>
+      </form>
       <div id="pairing" hidden>
         <p id="pair-guide"></p><output id="pair-code" aria-live="polite"></output>
         <button type="button" id="pair-check">Check approval</button>
@@ -106,15 +188,21 @@
 
       <details id="device-settings" hidden>
         <summary>Trusted devices</summary>
-        <p>Unlock online with a biometric or device PIN. Your vault still locks after five minutes. Recovery and changes to key protection retire device access.</p>
-        <button type="button" id="add-device" hidden>Trust this device</button>
-        <button type="button" id="list-devices">Refresh devices</button>
-        <ul id="device-list"></ul>
+        <p id="device-help">Unlock online with a biometric or device PIN.</p>
+        <p>Your vault locks after five minutes of inactivity. Recovery and changes to key protection retire device access.</p>
+        <div class="actions">
+          <button type="button" id="add-device" hidden>Trust this device</button>
+          <button type="button" id="list-devices" aria-controls="device-list">Refresh devices</button>
+        </div>
+        <output id="device-refresh-status" aria-live="polite" aria-atomic="true"></output>
+        <ul id="device-list" aria-label="Trusted devices"></ul>
+        <p id="device-refreshed" hidden>Last refreshed <time id="device-refresh-time"></time></p>
         <div id="confirm-removal" hidden>
           <p id="removal-label"></p>
           <button type="button" id="remove-confirm">Remove device and end sessions</button>
           <button type="button" id="remove-cancel">Keep device</button>
         </div>
+        <h2 class="device-pair-title">Approve another device</h2>
         <form id="find-pair">
           <label>Code from the other device<input id="pair-input" autocomplete="off" maxlength="12" required></label>
           <button type="submit">Review request</button>

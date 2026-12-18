@@ -273,6 +273,7 @@ async function verifyAndroidRecovery(original, replacement) {
 
 async function verifyAndroidSignOut(page) {
   await checkAndroidAccess(page, 200);
+  await page.locator("#account-button").tap();
   await confirmAndroidAction(page, "Sign out", "/v1/sign-out");
   await page.getByText("Signed out of openPass.", { exact: true }).waitFor();
   await checkAndroidSignedOut(page);
@@ -289,10 +290,12 @@ async function unlock(page, passphrase) {
 
 // Hold the test server's original response while the other profile acts.
 // The browser sends its own request. The test never copies authentication headers.
-function pauseResponses(vault, path, beforeSend) {
+function pauseResponses(vault, path, beforeSend, expectedStatuses) {
   const failure = Promise.withResolvers();
+  const statuses = [];
   async function waitForChange(request, response, body) {
-    assert.equal(response.statusCode, 200);
+    assert.equal(response.statusCode, expectedStatuses[statuses.length]);
+    statuses.push(response.statusCode);
     await beforeSend(request.url, body);
   }
   const intercept = (request, response) => {
@@ -304,17 +307,17 @@ function pauseResponses(vault, path, beforeSend) {
     };
   };
   vault.prependListener("request", intercept);
-  return { failed: failure.promise, stop: () => vault.off("request", intercept) };
+  return { statuses, failed: failure.promise, stop: () => vault.off("request", intercept) };
 }
 
-async function expectBlockedExport(page, platform, vault, path, handler, message) {
+async function expectBlockedExport(page, platform, vault, path, handler, message, expectedStatuses = [200, 200]) {
   const input = page.locator("#" + platform + "-autofill-passphrase");
   await input.fill(randomBytes(24).toString("base64url"));
   const downloads = [];
   const remember = download => downloads.push(download.suggestedFilename());
   // Exclude the other profile's list refresh and the extra tab used for sign-in.
   await page.setExtraHTTPHeaders({ "x-openpass-test-page": "export" });
-  const gate = pauseResponses(vault, path, handler);
+  const gate = pauseResponses(vault, path, handler, expectedStatuses);
   page.on("download", remember);
   try {
     const submit = async () => {
@@ -324,8 +327,17 @@ async function expectBlockedExport(page, platform, vault, path, handler, message
         return text === expected || text.startsWith("Encrypted login downloaded");
       }, message);
     };
-    await Promise.race([gate.failed, submit()]);
+    // A replacement session can close the old view before the held response
+    // is released. Watch for downloads until the browser receives it, too.
+    const held = page.waitForResponse(response => {
+      const request = response.request();
+      return response.status() === 200 && request.method() === "GET" &&
+        request.headers()["x-openpass-test-page"] === "export" && path.test(new URL(request.url()).pathname);
+    });
+    const [response] = await Promise.race([gate.failed, Promise.all([held, submit()])]);
+    await response.finished();
     assert.equal(await page.locator("#status").textContent(), message);
+    assert.deepEqual(gate.statuses, expectedStatuses);
     assert.deepEqual(downloads, []);
     assert.equal(await input.inputValue(), "");
   } finally {
@@ -359,12 +371,12 @@ async function verifyConcurrentEdit(page, editor, vault, platform, previousVersi
   return password;
 }
 
-async function verifySessionChange(page, vault, platform, change, message) {
+async function verifySessionChange(page, vault, platform, change, message, expectedStatuses) {
   let reads = 0;
   const holdFirstSession = async () => {
     if (++reads === 1) await change();
   };
-  await expectBlockedExport(page, platform, vault, /^\/v1\/session$/u, holdFirstSession, message);
+  await expectBlockedExport(page, platform, vault, /^\/v1\/session$/u, holdFirstSession, message, expectedStatuses);
   assert.equal(reads, 2);
 }
 
@@ -523,10 +535,12 @@ for (const disconnected of [false, true]) {
         try {
           await signIn.goto(origin + "/auth/login");
           await signIn.locator("#passphrase").waitFor();
+          // The old tab must fail its bound recheck before the held success can return.
+          await editor.locator("#sign-in-link").waitFor();
         } finally {
           await signIn.close();
         }
-      }, "Your session ended. Sign in again to unlock your vault.");
+      }, "This tab could not confirm its session. Reload to check the current account.", [200, 401]);
       await editor.locator("#sign-in-link").waitFor();
       assert.equal(await editor.locator("#unlocked").isVisible(), false);
       testCase.diagnostic("Permission withdrawal and a changed session each blocked the download");

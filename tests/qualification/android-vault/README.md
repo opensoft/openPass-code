@@ -27,10 +27,27 @@ Web Crypto code. A placeholder activity replaces the provider browser.
 Instrumentation delivers explicit intents and serves synthetic HTTP responses
 inside the test WebView. Cancellation and a wrong path must cause no redemption.
 The accepted return must redeem once with the initiating challenge, reach
-the locked vault and offer the passphrase fallback. A generated passphrase
-opens an encrypted item summary. Switching away must clear the page and
-returning must show a locked vault with no item or passphrase displayed.
-Signing out ends the synthetic session.
+the locked vault and offer the passphrase fallback.
+
+The probe sends Android touch events to visible controls in the WebView.
+It checks the device explanation, signed-in name, menu order, Account
+dialog and Personal selection. Personal must stay locked when selected,
+and Add vault must be disabled. Both tapping the field and tapping the
+closed padlock must bring up the keyboard with the input and Unlock
+button in view. The probe submits from the padlock flow with the keyboard
+still up. On success Personal must take focus, Android must dismiss the
+keyboard and the WebView must return to full height. The probe taps Lock
+without scrolling. Lock must clear the item list and the passphrase.
+Reopening must show the same synthetic item. Passphrase access alone
+must leave the device unverified.
+
+Rotation and continuous foldable display changes must preserve the
+unlocked view. If Android hides the page during a fold or unfold,
+the probe checks at that event that the vault locks and clears its
+contents. It then requires a fresh passphrase to see the item again.
+Switching away must also clear the vault. Returning must show a locked
+vault with no item or passphrase displayed. Signing out from the menu
+must end the synthetic session and clear the displayed identity.
 
 Require a zero exit code and `result=PASS`. This test leaves verified App Links,
 actual provider sign-in, hardware-backed enrollment and biometric or device PIN

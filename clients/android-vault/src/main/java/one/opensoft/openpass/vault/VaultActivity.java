@@ -2,18 +2,23 @@ package one.opensoft.openpass.vault;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.SystemClock;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
+import androidx.core.view.WindowCompat;
 import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -30,6 +35,8 @@ public final class VaultActivity extends Activity {
     private static final String RETURN = ORIGIN + "/auth/android/return#";
     private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG |
         BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+    // Android 12 can run on a device upgraded from a pre-KeyMint release.
+    private static final int KEYSTORE_ECDH_VERSION = 100;
     private WebView view;
     private CancellationSignal pending;
     private Login login;
@@ -37,10 +44,13 @@ public final class VaultActivity extends Activity {
     private boolean reloadWhenVisible;
 
     private record Reply(String request, JavaScriptReplyProxy target) {
-        void send(JSONObject value) {
+        void send(JSONObject value) { send(value, null); }
+
+        void send(JSONObject value, String unavailable) {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
-                target.postMessage(new JSONObject().put("request", request).put("value", value).toString());
+                target.postMessage(new JSONObject().put("request", request).put("value", value)
+                    .put("unavailable", unavailable).toString());
             } catch (Exception ignored) { /* Navigated or closed. No retry. */ }
         }
     }
@@ -55,14 +65,9 @@ public final class VaultActivity extends Activity {
             setContentView(unavailable);
             return;
         }
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         view = new WebView(this);
         view.setSaveEnabled(false);
-        view.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars()
-                | android.view.WindowInsets.Type.displayCutout() | android.view.WindowInsets.Type.ime());
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
-        });
         view.setImportantForAutofill(WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         WebSettings settings = view.getSettings();
         enableVaultModules(settings);
@@ -71,9 +76,18 @@ public final class VaultActivity extends Activity {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        PhoneCheckMenu.install(view, ORIGIN);
         view.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView browser, WebResourceRequest request) {
                 Uri uri = request.getUrl();
+                if (PhoneCheckMenu.LINK.equals(uri.toString())) {
+                    if (foreground && pending == null && login == null && !isFinishing() &&
+                            HOME.equals(browser.getUrl()) && request.isForMainFrame() &&
+                            request.hasGesture() && !request.isRedirect() && "GET".equals(request.getMethod())) {
+                        startActivity(new Intent(VaultActivity.this, one.opensoft.openpass.keycheck.KeyCheck.class));
+                    }
+                    return true;
+                }
                 return !request.isForMainFrame() || !uri.toString().startsWith(HOME) ||
                     uri.getPath() == null || uri.getPath().startsWith("/auth/");
             }
@@ -87,6 +101,13 @@ public final class VaultActivity extends Activity {
                 });
         }
         setContentView(view);
+        // Resize the WebView itself so focused controls can scroll above the keyboard.
+        findViewById(android.R.id.content).setOnApplyWindowInsetsListener((parent, insets) -> {
+            int types = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime();
+            Insets safe = insets.getInsets(types);
+            parent.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return new WindowInsets.Builder(insets).setInsets(types, Insets.NONE).build();
+        });
         view.loadUrl(HOME);
     }
 
@@ -116,12 +137,23 @@ public final class VaultActivity extends Activity {
                     .addCategory(Intent.CATEGORY_BROWSABLE));
                 return;
             }
+            // Keep sign-in and local key cleanup independent of enrollment capability.
+            // No value means older vault pages also hide the local device actions.
+            if (!"forget".equals(action) && !getPackageManager().hasSystemFeature(
+                    PackageManager.FEATURE_HARDWARE_KEYSTORE, KEYSTORE_ECDH_VERSION)) {
+                reply.send(null, "hardware");
+                return;
+            }
             if (getSystemService(BiometricManager.class).canAuthenticate(AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
                 throw new SecurityException();
             }
             DeviceKeys keys = new DeviceKeys(this, request.getString("scope"));
             switch (action) {
-                case "lookup" -> reply.send(keys.lookup());
+                case "lookup" -> reply.send(keys.lookup().put("verifyOnly", true));
+                case "verifyOnly" -> {
+                    keys.check(request.getString("id"));
+                    verify(keys, request.getString("nonce"), null, reply);
+                }
                 case "create" -> reply.send(keys.create());
                 case "verify" -> {
                     keys.check(request.getString("id"));
@@ -143,8 +175,15 @@ public final class VaultActivity extends Activity {
         Signature operation = keys.begin();
         CancellationSignal signal = new CancellationSignal();
         BiometricPrompt prompt = new BiometricPrompt.Builder(this)
-            .setTitle(getString(R.string.verify)).setAllowedAuthenticators(AUTH).build();
+            .setTitle(getString(peer == null ? R.string.verify_only : R.string.verify))
+            .setAllowedAuthenticators(AUTH).build();
         pending = signal;
+        view.postDelayed(() -> {
+            if (pending == signal) {
+                pending = null;
+                signal.cancel();
+            }
+        }, 90_000);
         try {
             prompt.authenticate(new BiometricPrompt.CryptoObject(operation), signal, getMainExecutor(),
                 new BiometricPrompt.AuthenticationCallback() {
@@ -156,7 +195,8 @@ public final class VaultActivity extends Activity {
                                 result.getCryptoObject().getSignature() != operation || !HOME.equals(view.getUrl())) {
                                 throw new SecurityException();
                             }
-                            reply.send(keys.finish(operation, nonce, peer));
+                            reply.send(peer == null ? keys.verifyOnly(operation, nonce) :
+                                keys.finish(operation, nonce, peer));
                         } catch (Exception denied) { reply.send(null); }
                     }
                     @Override public void onAuthenticationError(int code, CharSequence message) {
@@ -167,6 +207,15 @@ public final class VaultActivity extends Activity {
         } catch (RuntimeException refused) {
             pending = null;
             throw refused;
+        }
+    }
+
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        // Reflow the existing page on display changes. A real stop still clears it.
+        if (view != null) {
+            findViewById(android.R.id.content).requestApplyInsets();
+            view.invalidate();
         }
     }
 

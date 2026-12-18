@@ -1,0 +1,6 @@
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/opc_brand"/>
+    <foreground>
+        <inset android:inset="24%" android:drawable="@drawable/opc_mark"/>
+    </foreground>
+</adaptive-icon>

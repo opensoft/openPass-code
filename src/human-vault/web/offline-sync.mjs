@@ -41,22 +41,22 @@ async function request(path, { method = "GET", body, csrf, proof, vault } = {}) 
   return response.json();
 }
 
-export function readTravelPolicy() {
-  return request("/v1/travel");
+export function readTravelPolicy(csrf) {
+  return request("/v1/travel", { csrf });
 }
 
-export async function checkConnection(snapshot) {
+export async function checkConnection(snapshot, csrf) {
   let session;
   try {
-    session = await request("/v1/session");
+    session = await request("/v1/session", { csrf });
   } catch (error) {
     if (error instanceof OfflineRequestError && error.status === null) return null;
     throw error;
   }
   if (session.browserOfflineAccessDisabled === true) throw new OfflineAccessDisabledError();
-  const travel = await readTravelPolicy();
+  const travel = await readTravelPolicy(session.csrf);
   if (travel.restricted || travelExcludes(snapshot, travel)) throw new TravelAccessError(travel);
-  return { csrf: session.csrf, travel, vault: await request("/v1/vault") };
+  return { csrf: session.csrf, travel, vault: await request("/v1/vault", { csrf: session.csrf }) };
 }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

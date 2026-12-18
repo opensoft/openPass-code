@@ -1,22 +1,27 @@
 import { openVaultMaterial } from "./crypto.mjs";
 import { approveDevice, confirmAgreement, openDevice, pairingCode, signRemoval } from "./device-crypto.mjs";
+import { deviceStatus } from "./device-status.mjs";
 
+const accessCheckMs = 15_000;
 const el = id => document.getElementById(id);
 const bridge = globalThis.openPassDevice;
 const calls = new Map();
+class UnsupportedHardware extends Error {}
+const hardwareHint = "Trusted-device unlock is unavailable because this phone lacks the required secure hardware. Use your vault passphrase.";
 if (bridge) bridge.onmessage = ({ data }) => {
-  const { request, value } = JSON.parse(data);
-  calls.get(request)?.(value);
+  const { request, value, unavailable } = JSON.parse(data);
+  calls.get(request)?.(value, unavailable);
 };
 
 function native(action, input = {}, timeout = 90_000) {
   const request = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => calls.get(request)?.(), timeout);
-    calls.set(request, value => {
+    calls.set(request, (value, unavailable) => {
       clearTimeout(timer);
       calls.delete(request);
-      if (value) resolve(value);
+      if (unavailable === "hardware") reject(new UnsupportedHardware());
+      else if (value) resolve(value);
       else reject(new Error("Device verification unavailable"));
     });
     try { bridge.postMessage(JSON.stringify({ action, request, ...input })); }
@@ -24,8 +29,15 @@ function native(action, input = {}, timeout = 90_000) {
   });
 }
 
+function matchesProof(pair, proven) {
+  return ["scope", "id", "label", "signing", "agreement", "ticket", "expires"]
+    .every(field => pair[field] === proven?.[field]);
+}
+
 export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
+  const verification = deviceStatus();
+  const defaultHelp = el("device-help").textContent;
   let enabled = false;
   let version = 0;
   let scope;
@@ -33,15 +45,34 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   let candidate;
   let pending;
   let approval;
+  let localExpiry;
   let watching;
+  let checkedDevice;
+  let monitor = 0;
+  function stopChecks() {
+    monitor++;
+    checkedDevice = undefined;
+    clearTimeout(watching);
+    watching = undefined;
+  }
   let unlocking = false;
+  const refreshButton = el("list-devices");
+  const refreshStatus = el("device-refresh-status");
+  const refreshTime = el("device-refresh-time");
+  const inventory = el("device-list");
+  let feedbackTimer;
   let removing;
   function cancelRemoval() {
     removing = undefined;
+    inventory.after(el("confirm-removal"));
     el("confirm-removal").hidden = true;
     el("removal-label").textContent = "";
   }
-  el("remove-cancel").onclick = cancelRemoval;
+  el("remove-cancel").onclick = () => {
+    const button = el("confirm-removal").closest("li")?.querySelector("button");
+    cancelRemoval();
+    button?.focus();
+  };
   el("remove-confirm").onclick = run(async active => {
     const id = removing;
     cancelRemoval();
@@ -62,11 +93,17 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       } catch { status("Sign-in expired or was cancelled. Start sign-in again from this app."); }
     };
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden && currentVault()) lock("Vault locked in the background.", false);
+      if (document.hidden && currentVault()) lock("Vault locked in the background.", { restoreFocus: false });
     });
   }
 
   function resetPairing() {
+    clearTimeout(localExpiry);
+    el("this-device-name").textContent = "";
+    el("this-device-message").textContent = "";
+    el("approve-this-device").reset();
+    el("approve-this-device").hidden = true;
+    if (currentKey() && enabled) el("device-settings").hidden = false;
     if (pending) post("cancel", { ticket: pending.ticket }).catch(() => {});
     pending = undefined;
     approval = undefined;
@@ -77,10 +114,11 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     for (const id of ["pairing", "device-request", "approve-pair"]) el(id).hidden = true;
   }
 
-  function reset() {
+  function reset(continuing) {
     version++;
-    clearInterval(watching);
-    watching = undefined;
+    if (continuing) verification.rechecking();
+    else verification.reset();
+    stopChecks();
     unlocking = false;
     cancelRemoval();
     local = undefined;
@@ -88,7 +126,11 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     if (currentVault()) for (const cancel of calls.values()) cancel();
     resetPairing();
     el("device-settings").open = false;
-    el("device-list").replaceChildren();
+    inventory.replaceChildren();
+    clearFeedback();
+    refreshTime.textContent = "";
+    refreshTime.removeAttribute("datetime");
+    el("device-refreshed").hidden = true;
     for (const id of ["device-unlock", "ask-device", "add-device", "device-options", "device-settings"]) el(id).hidden = true;
   }
 
@@ -108,55 +150,206 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     status("Device removed. Rotate the vault data key separately if you suspect exposure.");
   }
 
-  function showDevices(devices) {
-    el("device-list").replaceChildren(...devices.map(({ id, label, enrolled, used }) => {
-      const row = document.createElement("li");
-      const button = document.createElement("button");
-      row.append(label + " · Enrolled " + new Date(enrolled).toLocaleString() +
-        (used ? " · Last used " + new Date(used).toLocaleString() : " · Never used"));
-      button.type = "button";
-      button.textContent = "Remove";
-      button.setAttribute("aria-label", "Remove " + label);
-      button.onclick = () => {
-        removing = id;
-        el("removal-label").textContent = "Remove “" + label + "” and end its sessions? Existing copies cannot be erased remotely.";
-        el("confirm-removal").hidden = false;
-        el("remove-cancel").focus();
-      };
-      row.append(button);
-      return row;
-    }));
+  function deviceDate(list, name, value) {
+    const caption = document.createElement("dt");
+    const detail = document.createElement("dd");
+    caption.textContent = name;
+    detail.textContent = value ? new Date(value).toLocaleString() : "Never used";
+    list.append(caption, detail);
   }
 
-  async function refresh(active) {
+  function deviceCard({ id, label, enrolled, used }, index) {
+    const card = document.createElement("li");
+    const title = document.createElement("h2");
+    title.id = "trusted-device-" + index;
+    title.textContent = label;
+    card.setAttribute("aria-labelledby", title.id);
+    card.append(title);
+    if (id === local?.id) {
+      const current = document.createElement("span");
+      current.textContent = "This device";
+      card.append(current);
+    }
+    const details = document.createElement("dl");
+    deviceDate(details, "Enrolled", enrolled);
+    deviceDate(details, "Last used", used);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Remove";
+    button.setAttribute("aria-label", "Remove " + label);
+    button.onclick = () => {
+      removing = id;
+      card.append(el("confirm-removal"));
+      el("removal-label").textContent = "Remove “" + label + "” and end its sessions? Existing copies cannot be erased remotely.";
+      el("confirm-removal").hidden = false;
+      el("remove-cancel").focus();
+    };
+    card.append(details, button);
+    return card;
+  }
+
+  function clearFeedback() {
+    clearTimeout(feedbackTimer);
+    refreshButton.disabled = false;
+    refreshButton.removeAttribute("aria-busy");
+    refreshButton.textContent = "Refresh devices";
+    refreshStatus.textContent = "";
+  }
+
+  function showDevices(devices, requestedAt) {
+    cancelRemoval();
+    inventory.replaceChildren(...devices.map(deviceCard));
+    const now = new Date();
+    refreshTime.dateTime = now.toISOString();
+    refreshTime.textContent = now.toLocaleString();
+    el("device-refreshed").hidden = false;
+    const count = devices.length + (devices.length === 1 ? " trusted device" : " trusted devices");
+    const summary = devices.length ? count : "No trusted devices";
+    clearTimeout(feedbackTimer);
+    if (requestedAt === undefined) {
+      clearFeedback();
+      refreshStatus.textContent = summary;
+      return;
+    }
+    // Keep fast responses perceptible without delaying the list or other vault actions.
+    feedbackTimer = setTimeout(() => {
+      clearFeedback();
+      refreshStatus.textContent = "Devices refreshed. " + count + ".";
+      feedbackTimer = setTimeout(() => { refreshStatus.textContent = summary; }, 5000);
+    }, Math.max(0, 400 - (performance.now() - requestedAt)));
+  }
+
+  function showRegistration(device) {
+    if (!currentKey() && device.verifyOnly) verification.show("registered", verifyLocked);
+    else verification.show(currentKey() ? "passphrase" : "ready");
+  }
+
+  async function refresh(active, requestedAt) {
     const started = ++version;
-    if (!enabled || !navigator.onLine || !currentVault()?.key.rotation) return;
+    if (!enabled || !navigator.onLine || !currentVault()?.key.rotation) {
+      if (requestedAt !== undefined) throw new Error("Refresh unavailable");
+      return;
+    }
     const result = await post("list");
     if (!active() || started !== version) return;
     scope = result.scope;
-    const found = bridge && await native("lookup", { scope }).catch(() => null);
+    let unsupported = false;
+    const found = bridge && await native("lookup", { scope }).catch(error => {
+      unsupported = error instanceof UnsupportedHardware;
+      return null;
+    });
     if (!active() || started !== version) return;
     local = found?.id && result.devices.some(d => d.eligible && d.id === found.id) ? { ...found, scope } : undefined;
     el("device-unlock").hidden = !local;
-    el("device-hint").textContent = local ? "Or use your vault passphrase." :
-      found ? "You can request approval from another unlocked device on this account." : unavailable;
+    const fallback = unsupported ? hardwareHint : unavailable;
+    el("device-help").textContent = unsupported ? hardwareHint : defaultHelp;
+    const requestHint = found ? "You can request approval from another unlocked device on this account." : fallback;
+    el("device-hint").textContent = local ? "Or use your vault passphrase." : requestHint;
     el("ask-device").hidden = el("add-device").hidden = !found || Boolean(local);
     el("device-settings").hidden = !currentKey();
-    if (currentKey()) showDevices(result.devices);
+    if (currentKey()) showDevices(result.devices, requestedAt);
+    if (bridge && watching === undefined && !unlocking && !pending) {
+      if (unsupported) verification.show("hardware");
+      else if (!found) reportFailure("failed");
+      else if (!local) verification.show("unenrolled");
+      else showRegistration(local);
+    }
     return local;
   }
 
-  function configure(allowed) {
-    reset();
+  function configure(allowed, failure, keepVerification = false) {
+    // Only a manual or idle lock may carry a checked device into the locked view.
+    // Retire the old monitor and its responses before starting a new check.
+    const resume = keepVerification && allowed && !failure && navigator.onLine &&
+      !document.hidden && currentVault()?.key.rotation && checkedDevice;
+    reset(resume);
     enabled = allowed;
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-options").hidden = false;
     el("device-hint").textContent = unavailable;
+    if (resume) {
+      local = resume;
+      scope = resume.scope;
+      void monitorDevice(() => !currentKey(), resume, "check", true);
+      return;
+    }
+    // A successful inventory read cannot undo a failed access check.
+    // Keep the reason visible until the user retries or connectivity returns.
+    if (failure) reportFailure(failure);
+    else verifyRegistration();
+  }
+
+  function verificationFailure(error) {
+    if (error instanceof UnsupportedHardware) return "hardware";
+    if (!navigator.onLine || error?.name === "TimeoutError" || error instanceof TypeError ||
+        error?.statusCode >= 500) return "network";
+    if (error?.statusCode === 403) return "denied";
+    return "failed";
+  }
+
+  function reportFailure(reason) {
+    if (!currentKey() && (reason === "denied" || reason === "network")) {
+      // A late inventory response must not revive an obsolete unlock action.
+      version++;
+      local = undefined;
+      el("device-unlock").hidden = true;
+      el("device-hint").textContent = reason === "network"
+        ? "Reconnect to verify this device. Your vault will stay locked until you unlock it."
+        : "Check this device again or unlock with your vault passphrase.";
+    }
+    verification.show(reason, verifyRegistration);
+  }
+
+  function verifyRegistration(event) {
+    if (!enabled || unlocking || watching !== undefined) return;
+    if (bridge) {
+      if (!navigator.onLine) {
+        reportFailure("network");
+        if (event) verification.openHelp();
+        return;
+      }
+      if (event && !currentKey()) status("");
+      verification.show("checking");
+    }
     const expected = version + 1;
     void refresh(() => true).catch(error => {
-      if (version === expected && error?.statusCode === 401) signedOut();
+      if (version !== expected) return;
+      if (error?.statusCode === 401) return signedOut();
+      if (bridge) reportFailure(verificationFailure(error));
     });
   }
+
+  // This path deliberately has no peer, shared secret, vault envelope or unlock callback.
+  const verifyLocked = run(async active => {
+    const device = local;
+    if (!device?.verifyOnly || currentKey() || !enabled || pending || unlocking) return;
+    if (!navigator.onLine) return reportFailure("network");
+    stopChecks();
+    const current = () => active() && local === device && !currentKey() && navigator.onLine;
+    unlocking = true;
+    verification.show("checking");
+    try {
+      const challenge = await post("verify", { id: device.id });
+      if (!current()) return;
+      const { proof } = await native("verifyOnly", {
+        id: device.id, scope: device.scope, nonce: challenge.nonce,
+      });
+      if (!current()) return;
+      const result = await post("confirm", { ticket: challenge.ticket, proof });
+      if (!current()) return;
+      if (result.scope !== device.scope) throw new Error("Verification scope changed");
+      await monitorDevice(active, device, "observe");
+    } catch (error) {
+      if (active()) {
+        const reason = verificationFailure(error);
+        if (reason === "failed" && local === device) verification.show(reason, verifyLocked);
+        else reportFailure(reason);
+      }
+      throw error;
+    } finally {
+      if (active()) unlocking = false;
+    }
+  }, denied);
 
   async function unlock(active) {
     const device = local;
@@ -180,21 +373,32 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   el("device-unlock").onclick = run(async active => {
     const device = local;
     if (!navigator.onLine || !device) return status(unavailable);
+    stopChecks();
     // Invalidate the entire attempt on disconnect, including the final access
     // check while the view is being prepared and periodic checks haven't started.
     unlocking = true;
+    verification.show("checking");
     try {
       const result = await unlock(active);
-      if (!result) return;
+      if (!result) {
+        if (active()) reportFailure("failed");
+        return;
+      }
       result.raw.fill(0);
       if (active() && local === device && navigator.onLine) await unlocked(active, result.key, device);
+    } catch (error) {
+      if (active()) reportFailure(verificationFailure(error));
+      throw error;
     } finally {
-      unlocking = false;
+      if (active()) unlocking = false;
     }
   }, denied);
 
   function request() {
+    if (el("add-device").hidden) return;
     resetPairing();
+    verification.reset();
+    el("device-settings").hidden = true;
     el("device-request").hidden = false;
     el("device-enroll").hidden = false;
     el("device-label").focus();
@@ -205,7 +409,36 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     resetPairing();
     lock("Device request cancelled.");
   };
-  el("list-devices").onclick = run(refresh, unavailable);
+  const failedRefresh = "Could not refresh devices. Check your connection and try again.";
+  refreshButton.onclick = run(async active => {
+    clearFeedback();
+    cancelRemoval();
+    refreshButton.disabled = true;
+    refreshButton.setAttribute("aria-busy", "true");
+    refreshButton.textContent = "Refreshing…";
+    refreshStatus.textContent = "Checking trusted devices…";
+    try {
+      await refresh(active, performance.now());
+    } catch (error) {
+      if (active()) {
+        clearFeedback();
+        refreshStatus.textContent = failedRefresh;
+      }
+      throw error;
+    }
+  }, failedRefresh);
+
+  function showLocalApproval(pair) {
+    el("this-device-name").textContent = "Allow “" + pair.label + "” to unlock this vault with a fingerprint or device PIN?";
+    el("approve-this-device").hidden = false;
+    el("this-device-name").focus();
+    localExpiry = setTimeout(() => {
+      if (pending !== pair) return;
+      resetPairing();
+      status("Device approval expired. Choose Trust this device to start again.");
+      el("add-device").focus();
+    }, Math.max(0, pair.expires - Date.now()));
+  }
 
   async function review(pair, entered) {
     const code = await pairingCode(pair);
@@ -220,7 +453,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
 
   el("device-enroll").onsubmit = run(async active => {
     const label = el("device-label").value.trim();
-    if (!label || !scope || local) return;
+    if (!label || !scope || local || el("add-device").hidden) return;
     const device = await native("create", { scope });
     if (!active()) return;
     const { id, signing, agreement } = device;
@@ -229,22 +462,24 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         pair.signing !== signing || pair.agreement !== agreement) return;
     const { proof, shared } = await native("verify", { scope, id, peer, nonce });
     const confirmation = await confirmAgreement(shared, nonce);
-    const code = await pairingCode(pair);
     if (!active()) return;
-    await post("prove", { ticket: pair.ticket, proof, confirmation });
-    if (!active()) {
+    const receipt = await post("prove", { ticket: pair.ticket, proof, confirmation });
+    if (!active() || !matchesProof(pair, receipt.pair)) {
       post("cancel", { ticket: pair.ticket }).catch(() => {});
+      if (active()) throw new Error("Device request changed");
       return;
     }
     pending = pair;
     candidate = device;
     el("device-enroll").hidden = true;
+    if (currentKey()) return showLocalApproval(pair);
+
+    const code = await pairingCode(pair);
+    if (!active() || pending !== pair) return;
     el("pair-code").textContent = code;
-    el("pair-guide").textContent = currentKey() ? "Confirm this code in Trusted devices below." :
+    el("pair-guide").textContent =
       "On an unlocked device using the same sign-in provider, enter this code in Trusted devices within three minutes.";
     el("pairing").hidden = false;
-    el("pair-check").hidden = Boolean(currentKey());
-    if (currentKey()) await review(pair, code);
   }, retry);
 
   el("pair-check").onclick = run(async active => {
@@ -256,63 +491,143 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     }
     pending = undefined;
     resetPairing();
+    showRegistration(result);
     el("device-unlock").focus();
     status("Device approved. Verify locally to unlock.");
   }, retry);
   el("find-pair").onsubmit = run(async active => {
+    if (pending || !el("device-request").hidden) return;
     const code = el("pair-input").value.trim();
     const { pair } = await post("inspect", { code });
     if (active()) await review(pair, code);
   }, retry);
+  // Local consent is only for the exact request this unlocked app just proved.
+  // Requests looked up by code always need the separate comparison and checkbox.
+  el("approve-this-device").onsubmit = run(async active => {
+    const pair = pending;
+    if (!pair || !currentKey() || local || pair.id !== candidate?.id || pair.scope !== scope ||
+        el("approve-this-device").hidden || pair.expires <= Date.now()) return;
+    const input = el("this-device-passphrase");
+    const passphrase = input.value;
+    input.value = "";
+    el("this-device-message").textContent = "";
+    const vault = currentVault();
+    const valid = () => active() && pending === pair && pair.expires > Date.now();
+    let raw;
+    try {
+      raw = await openVaultMaterial(vault.id, vault.key, passphrase);
+    } catch {
+      if (valid()) {
+        el("this-device-message").textContent = "Check your vault passphrase and try again.";
+        input.focus();
+      }
+      return;
+    }
+    await grant(active, valid, pair, vault, raw);
+  }, "Could not approve this device. Start a new request.");
+
   el("approve-pair").onsubmit = run(async active => {
     const pair = approval;
-    if (!pair || !el("approve-check").checked) return;
+    if (!pair || pending || !el("approve-check").checked) return;
     const passphrase = el("approval-secret").value;
     el("approve-pair").reset();
     const vault = currentVault();
     const raw = local ? (await unlock(active))?.raw : await openVaultMaterial(vault.id, vault.key, passphrase);
-    if (!raw) return;
-    try {
-      if (!active() || approval !== pair) return;
-      const signed = await approveDevice(vault, currentKey(), raw, pair);
-      if (!active() || approval !== pair) return;
-      await post("approve", signed);
-      if (!active()) return;
-      pending = undefined;
-      resetPairing();
-      await refresh(active);
-      if (active()) status("Device approved. Local verification is required each time you unlock.");
-    } finally { raw.fill(0); }
+    if (raw) await grant(active, () => active() && approval === pair, pair, vault, raw);
   }, "Could not approve this device. Check your verification and request a fresh code.");
+
+  async function grant(active, valid, pair, vault, raw) {
+    try {
+      if (!valid()) return;
+      const signed = await approveDevice(vault, currentKey(), raw, pair);
+      if (!valid()) return;
+      await post("approve", signed);
+    } finally { raw.fill(0); }
+    if (!valid()) return;
+    pending = undefined;
+    resetPairing();
+    await refresh(active);
+    if (active()) status("Device approved. Local verification is required each time you unlock.");
+  }
 
   window.addEventListener("offline", () => {
     if (unlocking || watching !== undefined) {
       lock("Connection lost. Device unlock requires an online check.");
     } else if (enabled && bridge && !currentKey()) {
       configure(true);
+    } else if (enabled && bridge && !pending) {
+      version++;
+      clearFeedback();
+      reportFailure("network");
     }
   });
 
   window.addEventListener("online", () => {
-    if (enabled && bridge && !currentKey()) configure(true);
+    if (!enabled || !bridge) return;
+    if (!currentKey()) configure(true);
+    else if (!pending) verifyRegistration();
   });
+
+  async function monitorDevice(active, device, action, resuming = false) {
+    stopChecks();
+    const started = monitor;
+    const current = () => active() && started === monitor;
+    const check = async () => {
+      const result = await post(action, { id: device.id });
+      if (result.scope !== device.scope) throw new Error("Device no longer trusted");
+    };
+    const schedule = () => {
+      // Only retain public lookup metadata. Every unlock still needs a new challenge.
+      if (action === "check") {
+        const { id, scope, verifyOnly, signing, agreement } = device;
+        checkedDevice = { id, scope, verifyOnly, signing, agreement };
+      }
+      if (resuming) {
+        el("device-unlock").hidden = false;
+        el("device-hint").textContent = "Or use your vault passphrase.";
+      }
+      watching = setTimeout(recheck, accessCheckMs);
+      verification.verified(recheck, accessCheckMs);
+    };
+    async function recheck() {
+      if (!current()) return;
+      clearTimeout(watching);
+      verification.rechecking();
+      try {
+        await check();
+        if (current()) schedule();
+      } catch (error) {
+        if (!current()) return;
+        if (error?.statusCode === 401) return signedOut();
+        const deviceFailure = verificationFailure(error);
+        const message = deviceFailure === "network" ? "Connection lost. Device unlock requires an online check."
+          : "Device access ended. Unlock again.";
+        lock(message, { deviceFailure });
+      }
+    }
+    // A lock has already cleared the vault. Handle denial like a scheduled
+    // recheck, without waiting for or reusing any earlier unlock operation.
+    if (resuming) return recheck();
+    await check();
+    if (current()) schedule();
+  }
 
   async function opened(active, device) {
     resetPairing();
+    stopChecks();
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-settings").hidden = false;
     if (device) {
-      const check = async () => {
-        const result = await post("check", { id: device.id });
-        if (result.scope !== device.scope) throw new Error("Device no longer trusted");
-      };
-      await check();
+      await monitorDevice(active, device, "check");
       if (!active()) return;
-      watching = setInterval(() => {
-        if (active()) check().catch(() => { if (active()) lock("Device access ended. Unlock again."); });
-      }, 15_000);
+    } else if (bridge) {
+      verification.show("passphrase");
     }
-    void refresh(active).catch(() => {});
+    void refresh(active).catch(error => {
+      if (bridge && active() && !device && watching === undefined) {
+        verification.show(verificationFailure(error), verifyRegistration);
+      }
+    });
   }
   return { configure, opened };
 }

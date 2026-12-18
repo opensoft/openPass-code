@@ -11,7 +11,7 @@ type Pair = Device & { scope: string; ticket: string; expires: number };
 type Envelope = { ephemeral: string; iv: string; data: string };
 type Enrollment = { pair: Pair; wrap: Envelope; signature: string };
 type Pending = {
-  session: Authority; travel: number; pair: Pair; phase: "enroll" | "waiting" | "unlock" | "remove";
+  session: Authority; travel: number; pair: Pair; phase: "enroll" | "waiting" | "unlock" | "verify" | "remove";
   nonce: string; expires: number; confirmation?: Buffer;
 };
 type Context = {
@@ -23,6 +23,25 @@ type Context = {
 const token = () => randomBytes(32).toString("base64url");
 const digest = (data: unknown[]) => createHash("sha256").update(JSON.stringify(data)).digest("base64url");
 const refuse = (): never => { throw new Problem(403); };
+
+// Keep proof receipts private and tied to the live session object. Only
+// session.device may satisfy the post-unlock check or authorize key use.
+const verified = new WeakMap<Authority, { id: string; enrollment: string; travel: number }>();
+
+// For session isolation and revocation only.
+export function boundDevice(session: Authority) {
+  return session.device ?? verified.get(session)?.id;
+}
+
+export function clearDeviceBinding(session: Authority) {
+  delete session.device;
+  verified.delete(session);
+}
+
+function requireSameDevice(session: Authority, id: string) {
+  const bound = boundDevice(session);
+  if (bound && bound !== id) refuse();
+}
 
 function binary(value: unknown, length: number) {
   if (typeof value !== "string") throw new Problem(400);
@@ -48,8 +67,11 @@ function point(value: unknown) {
 }
 
 function checkSignature(challenge: Pending, proof: unknown) {
+  // A signature collected by the verification-only prompt cannot authorize
+  // an unlock, even if the caller substitutes an unlock nonce.
+  const message = challenge.phase === "verify" ? "openpass-verify-only-v1:" + challenge.nonce : challenge.nonce;
   if (typeof proof !== "string" || !/^[A-Za-z0-9_-]{10,96}$/.test(proof) ||
-      !verify("sha256", Buffer.from(challenge.nonce), point(challenge.pair.signing), Buffer.from(proof, "base64url"))) refuse();
+      !verify("sha256", Buffer.from(message), point(challenge.pair.signing), Buffer.from(proof, "base64url"))) refuse();
 }
 
 function binding(p: Pair) {
@@ -60,6 +82,7 @@ export const deviceFields = {
   list: [], enroll: ["id", "label", "signing", "agreement"], prove: ["ticket", "proof", "confirmation"],
   inspect: ["code"], approve: ["ticket", "ephemeral", "iv", "data", "signature"],
   cancel: ["ticket"], unlock: ["id"], finish: ["ticket", "proof"],
+  verify: ["id"], confirm: ["ticket", "proof"], observe: ["id"],
   retire: ["id"], remove: ["ticket", "signature"], check: ["id"],
 } as const;
 
@@ -158,7 +181,7 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     }
     if (action === "approve") {
       const { pair, session: target } = take("waiting", false);
-      if (target.device && target.device !== pair.id) return refuse();
+      requireSameDevice(target, pair.id);
       const wrap = { ephemeral: binary(body.ephemeral, 65), iv: binary(body.iv, 12), data: binary(body.data, 48) };
       point(wrap.ephemeral);
       const signature = binary(body.signature, 64);
@@ -170,6 +193,27 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       target.device = pair.id;
       return finish(pair.id);
     }
+    if (action === "verify") {
+      const { pair } = device(deviceId(body.id));
+      const { ticket, nonce } = issue("verify", pair);
+      return finish(pair.id, { ticket, nonce });
+    }
+    if (action === "confirm") {
+      const p = take("verify");
+      const { pair } = device(p.pair.id);
+      if (pair.ticket !== p.pair.ticket) return refuse();
+      requireSameDevice(session, pair.id);
+      checkSignature(p, body.proof);
+      const receipt = finish(pair.id, { scope });
+      verified.set(session, { id: pair.id, enrollment: pair.ticket, travel: ctx.travel });
+      return receipt;
+    }
+    if (action === "observe") {
+      const id = deviceId(body.id);
+      const prior = verified.get(session);
+      if (prior?.id !== id || prior.travel !== ctx.travel || device(id).pair.ticket !== prior.enrollment) return refuse();
+      return { scope };
+    }
     if (action === "unlock") {
       const { pair, wrap } = device(deviceId(body.id));
       const { ticket, nonce } = issue("unlock", pair);
@@ -178,7 +222,8 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     if (action === "finish") {
       const p = take("unlock");
       const entry = device(p.pair.id);
-      if (entry.pair.ticket !== p.pair.ticket || (session.device && session.device !== p.pair.id)) return refuse();
+      if (entry.pair.ticket !== p.pair.ticket) return refuse();
+      requireSameDevice(session, p.pair.id);
       checkSignature(p, body.proof);
       db.prepare("UPDATE vault_trusted_devices SET used = ? WHERE id = ?").run(now, p.pair.id);
       session.device = p.pair.id;

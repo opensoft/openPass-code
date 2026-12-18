@@ -4,6 +4,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
+import { activate, assertFocus, enterText } from "./browser-accessibility.mjs";
 
 async function devToolsPort(profile) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -50,14 +51,23 @@ export async function activateEmergencyKit(page, passphrase) {
   await page.locator("#kit-settings > summary").click();
   await page.locator("#kit-form").getByLabel("Current vault passphrase", { exact: true }).fill(passphrase);
   await page.getByRole("button", { name: "Generate emergency kit" }).click();
-  const downloading = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download emergency kit" }).click();
+  await assertFocus(page.getByRole("button", { name: "View recovery code" }));
+  // Observe both operations immediately so a failed download cannot reject
+  // outside the test and leave its loopback server running into the next case.
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    activate(page, page.getByRole("button", { name: "Download emergency kit" })),
+  ]);
   const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(
-    await readFile(await (await downloading).path(), "utf8"),
+    await readFile(await download.path(), "utf8"),
   )?.[1];
   assert.ok(code);
-  await page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." }).check();
-  await page.getByRole("button", { name: "Activate saved kit" }).click();
+  const saved = page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." });
+  await assertFocus(saved);
+  assert.equal(await saved.isChecked(), false);
+  await page.keyboard.press("Space");
+  assert.equal(await saved.isChecked(), true);
+  await activate(page, page.getByRole("button", { name: "Activate saved kit" }));
   await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
   return code;
 }
@@ -70,6 +80,57 @@ export async function recoverWithKit(page, code, newPassphrase) {
   await recovery.getByLabel("Repeat new vault passphrase", { exact: true }).fill(newPassphrase);
   await page.getByRole("button", { name: "Recover vault", exact: true }).click();
   await page.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+}
+
+export async function selectPersonal(page, expectedState) {
+  const menu = page.getByRole("button", { name: "Account menu", exact: true });
+  await activate(page, menu);
+  assert.equal(await page.innerText("#account-name"), "operator-synthetic");
+  await activate(page, page.getByRole("button", { name: "Vaults", exact: true }));
+  const picker = page.getByRole("dialog", { name: "Vaults" });
+  await picker.waitFor();
+  const selected = picker.locator('li [aria-current="true"]');
+  assert.equal(await picker.locator("li").count(), 1);
+  assert.match(await selected.innerText(), /Personal/);
+  assert.equal(await picker.getByRole("button", { name: "Add vault" }).isDisabled(), true);
+  await activate(page, selected);
+  await picker.waitFor({ state: "hidden" });
+  await assertFocus(menu);
+  assert.equal(await page.innerText("#current-state"), expectedState);
+  assert.equal(await page.isVisible("#unlocked"), expectedState === "Unlocked");
+}
+
+// Keep the original session open with protected content behind the picker.
+// Recovery must clear the current document even if its owner never reloads.
+export async function openPickerBeforeRecovery(page, passphrase, title, password) {
+  await enterText(page, page.getByLabel("Vault passphrase", { exact: true }), passphrase);
+  await activate(page, page.getByRole("button", { name: "Unlock", exact: true }));
+  await activate(page, page.getByRole("button", { name: title, exact: true }));
+  await activate(page, page.getByRole("button", { name: "Show password", exact: true }));
+  await page.getByRole("button", { name: "Hide password", exact: true }).waitFor();
+  await activate(page, page.getByRole("button", { name: "Personal, choose vault" }));
+  await page.getByRole("dialog", { name: "Vaults" }).waitFor();
+  assert.equal(await page.textContent("#profile-name"), "operator-synthetic");
+  assert.ok(await page.textContent("#protected-fields dd") === password,
+    "The original vault should still hold the saved password before recovery");
+}
+
+export async function checkRecoveryWhileOpen(page) {
+  const endpoint = new URL("/v1/travel", page.url()).href;
+  const [check] = await Promise.all([
+    page.waitForResponse(r => r.url() === endpoint && r.request().method() === "GET"),
+    page.clock.fastForward(30_001),
+  ]);
+  assert.equal(check.status(), 401);
+  await page.getByText("Your session ended. Sign in again to unlock your vault.", { exact: true }).waitFor();
+  await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(await page.locator("dialog[open], #items button, #protected-fields dd").count(), 0);
+  for (const id of ["account-name", "profile-name", "vault-account"]) {
+    assert.equal(await page.textContent("#" + id), "");
+  }
+  for (const id of ["current-vault", "session-actions", "locked", "unlocked"]) {
+    assert.equal(await page.isVisible("#" + id), false);
+  }
 }
 
 async function reloadAndCheckSession(page, expected) {
@@ -110,9 +171,15 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   await page.locator("#empty-results").filter({ hasText: /^No matching items\.$/ }).waitFor();
   await search.fill(client);
   await login(page).waitFor();
+  await selectPersonal(page, "Unlocked");
+  await login(page).waitFor();
   await page.getByRole("button", { name: "Lock vault", exact: true }).click();
   await passphraseInput(page).waitFor();
   assert.equal(await login(page).isVisible(), false);
+  await selectPersonal(page, "Locked");
+  await page.getByRole("button", { name: "Unlock vault", exact: true }).click();
+  await assertFocus(passphraseInput(page));
+  assert.equal(await passphraseInput(page).inputValue(), "");
   await unlock(page, passphrase);
   await login(page).waitFor();
   t.diagnostic("The " + client + " signed in, saved and found the login, locked, and unlocked independently");
@@ -121,10 +188,22 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   const replacement = await launch("replacement");
   await signIn(replacement);
   await passphraseInput(replacement).waitFor();
+  await page.clock.install();
   await reloadAndCheckSession(page, 200);
   await passphraseInput(page).waitFor();
 
+  await openPickerBeforeRecovery(page, passphrase, title, password);
+  if (!outage.adapter) {
+    // No default network route can leave the browser reporting offline even
+    // while the signed-in vault and its policy endpoint are reachable.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+    });
+    assert.equal(await page.evaluate(() => navigator.onLine), false);
+  }
   await recoverWithKit(replacement, code, newPassphrase);
+  await checkRecoveryWhileOpen(page);
+  t.diagnostic("Recovery closed the open Personal picker and cleared the original identity and password before reload");
   await reloadAndCheckSession(page, 401);
   await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
   assert.equal(await passphraseInput(page).isVisible(), false);
@@ -141,6 +220,7 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   await replacement.getByRole("button", { name: "Hide password", exact: true }).waitFor();
   assert.ok(await replacement.locator("#protected-fields dd").textContent() === password,
     "Recovery must preserve the exact saved password");
+  await replacement.click("#account-button");
   await replacement.getByRole("button", { name: "Sign out", exact: true }).click();
   await replacement.getByRole("link", { name: "Sign in", exact: true }).waitFor();
   await replacement.reload();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { X509Certificate } from "node:crypto";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createFixtureTls } from "./tls.ts";
 
 test("loopback certificates tolerate brief clock rollback without broadening trust", async () => {
@@ -22,4 +23,18 @@ test("loopback certificates tolerate brief clock rollback without broadening tru
     assert.equal(Boolean(leaf.checkHost("vault.qa.example.test")), profile === "oidc");
     assert.equal(leaf.checkHost("unrelated.example.test"), undefined);
   }
+});
+
+test("OpenSSL loopback fixtures work without a machine configuration", async t => {
+  const previous = process.env.OPENSSL_CONF;
+  t.after(() => {
+    if (previous === undefined) delete process.env.OPENSSL_CONF;
+    else process.env.OPENSSL_CONF = previous;
+  });
+  process.env.OPENSSL_CONF = fileURLToPath(new URL("./absent-openssl.cnf", import.meta.url));
+  const { cert } = await createFixtureTls("status");
+  const leaf = new X509Certificate(cert);
+  assert.equal(leaf.ca, false);
+  assert.equal(leaf.checkIP("127.0.0.1"), "127.0.0.1");
+  assert.equal(leaf.checkHost("unrelated.example.test"), undefined);
 });

@@ -23,7 +23,7 @@ type ProviderBinding = { issuer: string; subject: string };
 export type SignInPolicy = { allowPrimary: boolean; bindings: ProviderBinding[] };
 type SignInAccount = Omit<Actor, "issuer"> & { signIn?: SignInPolicy };
 export type Renewal = { expires: number; refresh: () => Promise<number>; pending?: Promise<void> };
-type OpenSession = (actor: Actor, tokenExpires: number, now: number, binding: string, assuranceUntil: number, renewal?: Renewal) => { setCookie: string };
+type OpenSession = (actor: Actor, tokenExpires: number, now: number, binding: string, assuranceUntil: number, renewal?: Renewal, username?: string) => { setCookie: string };
 type Provider = AdditionalVaultProvider & { callbackPath: string };
 
 const primaryId = "primary";
@@ -151,10 +151,13 @@ export function createVaultSignIn(options: {
       requireVaultAssurance(payload, allowedAcr, now);
       const binding = createHash("sha256").update(JSON.stringify([provider.id, issuer, clientId, payload.sub])).digest("base64url");
       const assuranceUntil = allowedAcr ? (Number(payload.auth_time) + vaultAuthenticationMaxAgeSeconds) * 1000 : Infinity;
-      return { actor, expires: payload.exp! * 1000, now, binding, assuranceUntil };
+      // Only a display label. Account selection always uses the configured subject binding.
+      const username = [payload.preferred_username, payload.name].find((value): value is string =>
+        typeof value === "string" && value.length <= 128 && Boolean(value.trim()) && !/[\p{Cc}\p{Bidi_Control}]/u.test(value));
+      return { actor, expires: payload.exp! * 1000, now, binding, assuranceUntil, username: username?.trim() };
     }
     const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, async (token, nonce, renew, appChallenge) => {
-      const { actor, expires, now, binding, assuranceUntil } = await verify(token, nonce, true);
+      const { actor, expires, now, binding, assuranceUntil, username } = await verify(token, nonce, true);
       const renewal = renew && { expires, async refresh() {
         const assertion = await renew();
         try {
@@ -166,7 +169,7 @@ export function createVaultSignIn(options: {
           throw new Problem(401);
         }
       } };
-      const open = () => openSession(actor, expires, clock(), binding, assuranceUntil, renewal);
+      const open = () => openSession(actor, expires, clock(), binding, assuranceUntil, renewal, username);
       if (!appChallenge) return open();
       for (const [code, entry] of returns) if (entry.until <= now) returns.delete(code);
       if (!options.android || returns.size >= 128) throw new Problem(403);

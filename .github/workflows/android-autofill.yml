@@ -19,6 +19,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Test device qualification, cancellation and cleanup rules
+        working-directory: tests/qualification/android-keystore
+        shell: bash
+        run: |
+          classes="$(mktemp -d)"
+          javac --release 11 -encoding UTF-8 -d "$classes" \
+            src/one/opensoft/openpass/keycheck/CheckReport.java tests/CheckReportTest.java
+          java -cp "$classes" one.opensoft.openpass.keycheck.CheckReportTest
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: '8.13'
@@ -27,6 +35,26 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;35.0.0'
       - name: Build and lint the unsigned trusted-device vault for vault.invalid
         run: gradle --no-daemon -p clients/android-vault assembleRelease lintRelease
+      - name: Verify Key Check stays private in the built vault
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import xml.etree.ElementTree as ET
+
+          apk, = Path("clients/android-vault/build/outputs/apk/release").glob("*-unsigned.apk")
+          analyzer = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools/latest/bin/apkanalyzer"
+          manifest = ET.fromstring(subprocess.check_output([analyzer, "manifest", "print", apk]))
+          android = "{http://schemas.android.com/apk/res/android}"
+          name = "one.opensoft.openpass.keycheck.KeyCheck"
+          matches = [a for a in manifest.findall("application/activity") if a.get(android + "name") == name]
+          if len(matches) != 1 or matches[0].get(android + "exported") != "false":
+              raise SystemExit("Expected one private Key Check activity in the vault APK")
+          if matches[0].find("intent-filter") is not None or any(
+              alias.get(android + "targetActivity") == name for alias in manifest.findall("application/activity-alias")
+          ):
+              raise SystemExit("Key Check must only be opened directly from the vault")
       - name: Build and lint the Android provider
         run: gradle --no-daemon -p clients/android lintDebug assembleDebug lintRelease assembleRelease
       - name: Test bounded transfer reads

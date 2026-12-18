@@ -18,7 +18,7 @@ import { eventSubscribers } from "./reporting-config.ts";
 import type { EventSubscriber } from "./reporting-config.ts";
 import { directoryPolicy, directoryState } from "./directory.ts";
 import type { DirectoryConnector } from "./directory.ts";
-import { deviceFields } from "./trusted-devices.ts";
+import { boundDevice, clearDeviceBinding, deviceFields } from "./trusted-devices.ts";
 import { createVaultSignIn } from "./sign-in.ts";
 import type { QaProfile } from "./qa-profile.ts";
 import type { AdditionalVaultProvider, Renewal, VaultOidc } from "./sign-in.ts";
@@ -60,6 +60,7 @@ export interface VaultServerOptions {
 }
 
 interface Session {
+  username?: string;
   binding: string;
   assuranceUntil: number;
   device?: string;
@@ -131,6 +132,7 @@ const assetTypes = {
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
   "/assets/android-return.mjs": ["android-return.mjs", "text/javascript"],
+  "/assets/device-status.mjs": ["device-status.mjs", "text/javascript"],
   "/assets/device-controls.mjs": ["device-controls.mjs", "text/javascript"],
   "/assets/device-crypto.mjs": ["device-crypto.mjs", "text/javascript"],
   "/assets/vault.mjs": ["vault.mjs", "text/javascript"],
@@ -275,7 +277,7 @@ export function createVaultServer(options: VaultServerOptions) {
     accounts: options.accounts, clock, fetch: options.oidcFetch,
     renewPrimarySession: options.qa?.renew,
     android: Boolean(certificate),
-    openSession(actor, tokenExpires, now, binding, assuranceUntil, renewal) {
+    openSession(actor, tokenExpires, now, binding, assuranceUntil, renewal, username) {
       const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
       const epoch = accountEpoch(actor);
       if (tokenExpires <= now || expires <= now || epoch === undefined) throw new Problem(401);
@@ -284,7 +286,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       if (sessions.size >= 128) throw new Problem(503);
       const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, epoch, binding, assuranceUntil, renewal, csrf: randomBytes(32).toString("base64url") });
+      sessions.set(id, { actor, expires, epoch, binding, assuranceUntil, renewal, username, csrf: randomBytes(32).toString("base64url") });
       return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
     },
   });
@@ -410,11 +412,15 @@ export function createVaultServer(options: VaultServerOptions) {
     return { id, session };
   }
 
-  function requireCsrf(request: IncomingMessage, session: Session) {
+  function checkSessionProof(request: IncomingMessage, session: Session) {
     const proof = request.headers["x-csrf-token"];
-    if (request.headers.origin !== options.origin || typeof proof !== "string" || proof.length !== 43 ||
+    // A loaded tab can still hold the previous session after another tab signs in.
+    // Initial reads have only the cookie. Bound reads must match both.
+    const read = request.method === "GET";
+    if (read && proof === undefined) return;
+    if ((!read && request.headers.origin !== options.origin) || typeof proof !== "string" || proof.length !== 43 ||
         !codePattern.test(proof) || !timingSafeEqual(Buffer.from(proof), Buffer.from(session.csrf))) {
-      throw new Problem(403);
+      throw new Problem(read ? 401 : 403);
     }
   }
 
@@ -619,10 +625,10 @@ export function createVaultServer(options: VaultServerOptions) {
   function retireDeviceSessions(access: AuthorizedSession) {
     const { issuer, tenant, subject } = access.session.actor;
     for (const [id, session] of sessions) {
-      if (session.device && session.actor.subject === subject && session.actor.tenant === tenant &&
+      if (boundDevice(session) && session.actor.subject === subject && session.actor.tenant === tenant &&
           session.actor.issuer === issuer && session !== access.session) sessions.delete(id);
     }
-    delete access.session.device;
+    clearDeviceBinding(access.session);
   }
 
   async function serveRotation(request: IncomingMessage, response: ServerResponse, vault: string,
@@ -669,7 +675,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const key = db.completeRecovery(access.session.actor, id, keyGeneration(expectedGeneration), next,
       encoded(kitSignature, 64), encoded(vaultSignature, 64), audit.requestId,
       approval === undefined ? undefined : uuid(approval));
-    delete access.session.device;
+    clearDeviceBinding(access.session);
     revokePeerSessions(access);
     return sendJson(response, 200, presentVault(access.session.actor, { id, key }));
   }
@@ -975,7 +981,7 @@ export function createVaultServer(options: VaultServerOptions) {
           return false;
         },
         revoke(device) {
-          for (const [id, session] of sessions) if (session.device === device) sessions.delete(id);
+          for (const [id, session] of sessions) if (boundDevice(session) === device) sessions.delete(id);
         },
       }, operation, body));
     }
@@ -1017,7 +1023,7 @@ export function createVaultServer(options: VaultServerOptions) {
         const personalTransfer = regularAccount(actor) && !activeAccount(actor)?.managedTravel &&
           !configuredOrganization(actor);
         return sendJson(response, 200, { csrf, expires,
-          account: { subject: actor.subject, tenant: actor.tenant },
+          account: { subject: actor.subject, tenant: actor.tenant, username: access.session.username },
           ...(certificate && regularAccount(actor) && { trustedDevices: true }),
           ...(sharedGuest(actor) && { sharedGuest: true }),
           ...(!browserOfflineAccess && { browserOfflineAccessDisabled: true }),
@@ -1227,7 +1233,7 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       const access = currentSession(request);
       audit.actor = access.session.actor;
-      if (request.method !== "GET") requireCsrf(request, access.session);
+      checkSessionProof(request, access.session);
       const renewal = access.session.renewal;
       if (renewal && renewal.expires <= clock() && !(request.method === "POST" && path === "/v1/sign-out")) {
         await renewIfNeeded(access, renewal);

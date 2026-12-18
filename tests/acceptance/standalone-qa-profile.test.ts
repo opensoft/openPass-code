@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,6 +21,8 @@ const policy = { ...listener, issuer, clientId, renew: true };
 const oidc = { issuer, clientId, authorizationEndpoint: issuer + "/protocol/openid-connect/auth",
   tokenEndpoint: issuer + "/protocol/openid-connect/token" };
 const config = { ...listener, oidc };
+const androidCertificate = Array(32).fill("AB").join(":");
+const association = "/.well-known/assetlinks.json";
 
 test("only a matching operator profile permits the hosted vault", () => {
   const local = { origin: "https://127.0.0.1:8443" };
@@ -66,6 +69,10 @@ test("QA help works before sign-in, with exact browser binding and no token exch
   const transport = trustedLoopbackFetch(tls.cert, [base]);
   const request = (path: string, host = new URL(origin).host) => transport(base + path, { headers: { host } });
   assert.match(await (await request("/")).text(), /href="\/help\/"/);
+  // An approved listener alone must not enable the native return channel.
+  for (const path of [association, "/auth/android/finish", "/auth/android/return"]) {
+    assert.equal((await request(path)).status, 401);
+  }
   const signedOut = await request("/help/");
   assert.equal(signedOut.status, 200);
   assert.equal(signedOut.headers.get("set-cookie"), null);
@@ -208,6 +215,7 @@ test("the packaged vault requires the separate QA profile before listening", { t
   const file = join(directory, "vault.json"), profile = join(directory, "operator.json");
   const jwks = { keys: fixture.operatorJwks.keys.map(({ kid, kty, crv, x, y }) => ({ kid, kty, crv, x, y })) };
   const settings = { ...listener, listenPort: port, certificatePath, privateKeyPath, dbPath: join(directory, "test.sqlite"),
+    trustedAndroidCertificate: androidCertificate,
     oidc: { ...oidc, jwks }, accounts: [{ subject: fixture.ids.operatorSubject, tenant: "qa-test" }] };
   await writeFile(certificatePath, tls.cert);
   await writeFile(privateKeyPath, tls.key, { mode: 0o600 });
@@ -223,6 +231,11 @@ test("the packaged vault requires the separate QA profile before listening", { t
   const refused = launch(false);
   const [exit] = await once(refused, "close");
   assert.equal(exit, 1);
+  // A malformed fingerprint must fail before the server starts.
+  await writeFile(file, JSON.stringify({ ...settings, trustedAndroidCertificate: "AB:CD" }));
+  const [invalidExit] = await once(launch(true), "close");
+  assert.equal(invalidExit, 1);
+  await writeFile(file, JSON.stringify(settings));
   const app = launch(true);
   try {
     const [line] = await Promise.race([once(app.stdout, "data"), once(app.stderr, "data")]);
@@ -231,7 +244,23 @@ test("the packaged vault requires the separate QA profile before listening", { t
     const get = trustedLoopbackFetch(tls.cert, [local]);
     const headers = { host: new URL(origin).host };
     assert.equal((await get(local + "/help/", { headers })).status, 200);
+    const links = await get(local + association, { headers, redirect: "error" });
+    assert.equal(links.status, 200);
+    assert.match(links.headers.get("content-type") ?? "", /^application\/json(?:;|$)/);
+    assert.equal(links.headers.get("set-cookie"), null);
+    assert.deepEqual(await links.json(), [{
+      relation: ["delegate_permission/common.handle_all_urls"],
+      target: { namespace: "android_app", package_name: "one.opensoft.openpass.vault",
+        sha256_cert_fingerprints: [androidCertificate] },
+    }]);
+    assert.equal((await get(local + association, { headers: { host: "127.0.0.2" } })).status, 400);
+    for (const path of ["/auth/android/finish", "/auth/android/return", "/assets/device-controls.mjs", "/assets/android-return.mjs"]) {
+      const response = await get(local + path, { headers, redirect: "error" });
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get("set-cookie"), null);
+    }
     assert.equal((await get(local + "/v1/session", { headers })).status, 401);
+    assert.equal((await get(local + "/v1/vault", { headers })).status, 401);
   } finally {
     if (app.exitCode === null && app.signalCode === null) {
       const done = once(app, "close");
@@ -239,6 +268,67 @@ test("the packaged vault requires the separate QA profile before listening", { t
       await done;
     }
   }
+});
+
+test("Android QA sign-in renews only the app session and cannot reuse the browser return", async t => {
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  let now = start;
+  const clock = () => now;
+  const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture(clock)]);
+  const local = "https://127.0.0.1:" + port;
+  const host = new URL(origin).host;
+  let nonce = "";
+  const grants: string[] = [];
+  const vault = createVaultServer({ origin, qa: vaultListener(config, policy, "1").qa, oidc, tls, clock,
+    trustedAndroidCertificate: androidCertificate, dbPath: ":memory:", jwks: keys.operatorJwks,
+    accounts: [{ subject: keys.ids.operatorSubject, tenant: "qa-test" }],
+    oidcFetch: async (url, init) => {
+      assert.equal(String(url), oidc.tokenEndpoint);
+      const form = new URLSearchParams(init?.body as URLSearchParams);
+      grants.push(form.get("grant_type")!);
+      if (grants.length > 1) assert.equal(form.get("refresh_token"), "fixture-1");
+      return Response.json({ id_token: await keys.signOperator({ iss: issuer, aud: clientId, nonce }),
+        refresh_token: "fixture-" + grants.length });
+    } });
+  vault.listen(port, "127.0.0.1");
+  t.after(() => closeHttpsServer(vault));
+  await once(vault, "listening");
+  const send = trustedLoopbackFetch(tls.cert, [local]);
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const begin = await send(local + "/auth/android/start/" + challenge, { headers: { host } });
+  const query = new URL(begin.headers.get("location")!).searchParams;
+  nonce = query.get("nonce")!;
+  const browser = begin.headers.getSetCookie()[0]!.split(";", 1)[0]!;
+  const callback = await send(local + "/auth/callback?code=test&state=" + query.get("state"),
+    { headers: { host, cookie: browser } });
+  assert.equal(callback.status, 303);
+  assert.ok(!callback.headers.getSetCookie().some(value => value.startsWith("__Host-openpass-vault=")));
+  const target = new URL(callback.headers.get("location")!, origin);
+  assert.equal(target.origin + target.pathname + target.search, origin + "/auth/android/finish");
+  assert.match(target.hash, /^#[a-zA-Z0-9_-]{43}$/);
+  const redeem = () => send(local + "/auth/android/redeem", { method: "POST",
+    headers: { host, origin, "content-type": "application/json" },
+    body: JSON.stringify({ code: target.hash.slice(1), verifier }) });
+  const app = await redeem();
+  assert.equal(app.status, 200);
+  const appSession = app.headers.getSetCookie().find(value => value.startsWith("__Host-openpass-vault="));
+  assert.ok(appSession);
+  const cookie = appSession.split(";", 1)[0]!;
+  assert.equal((await redeem()).status, 401);
+  const session = (value: string) => send(local + "/v1/session", { headers: { host, cookie: value } });
+  assert.equal((await session(browser)).status, 401);
+  const first = await (await session(cookie)).json() as { expires: number; trustedDevices: boolean };
+  assert.equal(first.trustedDevices, true);
+  assert.equal(first.expires, start + 86_400_000);
+  assert.deepEqual(grants, ["authorization_code"]);
+  now += 301_000;
+  assert.deepEqual(await (await session(cookie)).json(), first);
+  assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
+  assert.equal((await session(browser)).status, 401);
+  now = first.expires;
+  assert.equal((await session(cookie)).status, 401);
+  assert.equal(grants.length, 2);
 });
 
 async function verifySessionExpiry(t: TestContext, recentAuth: boolean) {

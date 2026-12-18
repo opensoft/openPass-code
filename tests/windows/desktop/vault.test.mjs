@@ -11,6 +11,7 @@ import { chromium } from "playwright";
 import { prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
+import { checkRecoveryWhileOpen, openPickerBeforeRecovery, selectPersonal } from "../../fixtures/desktop-app.mjs";
 import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
@@ -166,10 +167,17 @@ for (const throughLauncher of [false, true]) {
       const saved = page.getByRole("button", { name: title, exact: true });
       await saved.waitFor();
 
+      await selectPersonal(page, "Unlocked");
+      await saved.waitFor();
       await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
       await assertFocus(passphraseField(page));
       await expectLiveStatus(page, "Vault locked.");
       assert.equal(await saved.isVisible(), false);
+      await selectPersonal(page, "Locked");
+      await activate(page, page.getByRole("button", { name: "Unlock vault", exact: true }));
+      await assertFocus(passphraseField(page));
+      assert.equal(await passphraseField(page).inputValue(), "");
+      assert.equal(await page.locator("#items button, #protected-fields dd").count(), 0);
       await unlock(page, passphrase);
       await saved.waitFor();
       await activate(page, page.locator("#kit-settings > summary").filter({ hasText: "Emergency kit" }));
@@ -191,7 +199,9 @@ for (const throughLauncher of [false, true]) {
       const replacement = await openApp("replacement");
       if (!throughLauncher) {
         await passphraseField(replacement).waitFor();
+        await page.clock.install();
         await checkOriginalProfile(page, 200);
+        await openPickerBeforeRecovery(page, passphrase, title, fixturePassword);
       }
       await activate(replacement, replacement.locator("#passphrase-help > summary").filter({ hasText: "Forgot your vault passphrase?" }));
       const recoveryForm = replacement.locator("#recovery-form");
@@ -203,6 +213,8 @@ for (const throughLauncher of [false, true]) {
       await expectLiveStatus(replacement, "Vault recovered. Unlock with your new passphrase.");
       await assertFocus(passphraseField(replacement));
       if (!throughLauncher) {
+        await checkRecoveryWhileOpen(page);
+        testCase.diagnostic("Recovery closed the open Personal picker and cleared the original identity and password before reload");
         await checkOriginalProfile(page, 401);
         testCase.diagnostic("Original Edge profile stayed signed in after peer sign-in and lost access on recovery");
       }
@@ -220,10 +232,14 @@ for (const throughLauncher of [false, true]) {
       await passwordVisible.waitFor();
       assert.ok(await replacement.locator("#protected-fields dd").textContent() === fixturePassword,
         "Recovery must preserve the exact saved password");
+      await activate(replacement, replacement.getByRole("button", { name: "Account menu", exact: true }));
       await activate(replacement, replacement.getByRole("button", { name: "Sign out", exact: true }));
       await expectLiveStatus(replacement, "Signed out of openPass.");
       const signIn = replacement.getByRole("link", { name: "Sign in", exact: true });
       await assertFocus(signIn);
+      assert.equal(await replacement.isVisible("#current-vault"), false);
+      assert.equal(await replacement.textContent("#account-name"), "");
+      assert.equal(await replacement.textContent("#profile-name"), "");
       assert.equal(await replacement.locator("#protected-fields dd").count(), 0);
       assert.equal(await replacement.locator("#items button").count(), 0);
       await replacement.reload();
