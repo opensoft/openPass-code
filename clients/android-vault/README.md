@@ -45,10 +45,15 @@ partial proof to the vault page. Device removal still ends access online.
    applies. The web service serves the app association at
    `/.well-known/assetlinks.json`. Check that the ingress does not override it.
 3. Verify the app link for `one.opensoft.openpass.vault` and the exact host
-   before enrolling a disposable account. Sign in using the system browser.
-   Select **Continue in openPass** within a minute. If the association or
-   pending request is missing, restart sign-in from the app. Do not copy a
-   return URL or disable link verification.
+   before enrolling a disposable account. Tap **Sign in** once. With Android
+   Auth Tab, complete the provider prompt if requested. The tab should close
+   and return to locked Personal without a second browser choice or a
+   **Continue in openPass** step. Check that cancelling leaves Personal
+   locked and that only an explicit retry starts a fresh request.
+   On browsers without Auth Tab, use **Continue in openPass** within a
+   minute to follow the verified App Link. If association fails or the
+   request expires, restart from the app. Never copy a return URL or
+   disable link verification.
 4. With a disposable unlocked vault, open **Trusted devices**, choose
    **Trust this device**, name the phone and verify locally. Check its name,
    enter the vault passphrase and choose **Approve this device** within three
@@ -86,10 +91,17 @@ partial proof to the vault page. Device removal still ends access online.
 
 ## Security boundaries
 
-The Android app presents only the configured origin. Provider pages run in
-the external browser. The callback yields a 60-second, single-use code bound
-to the initiating app's in-memory verifier. No session cookie is copied between
-apps. WebView messages require the allowed HTTPS origin, main frame and exact
+The WebView presents only the configured vault origin. AndroidX Browser
+opens the configured provider (including Keycloak) in a browser-owned
+[Auth Tab](https://developer.chrome.com/docs/android/custom-tabs/guide-auth-tab).
+The tab captures the exact HTTPS host and `/auth/android/finish` path after
+the server handles the provider callback. The existing verified
+`/auth/android/return` App Link is reserved for the browser fallback.
+A failed or cancelled result never starts another browser automatically.
+
+Each attempt lasts at most five minutes. The returned fragment carries a
+single-use code valid for at most 60 seconds and bound to that attempt's
+in-memory verifier. No session cookie is copied between apps. WebView messages require the allowed HTTPS origin, main frame and exact
 personal vault page. Backgrounding invalidates the vault view.
 
 In native mode the platform creates two non-exportable P-256 keys per scope. The signing key

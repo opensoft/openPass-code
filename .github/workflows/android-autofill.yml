@@ -33,6 +33,14 @@ jobs:
           state="$(mktemp -d)"
           java -cp "$classes" one.opensoft.openpass.keycheck.QualificationStoreTest write "$state"
           java -cp "$classes" one.opensoft.openpass.keycheck.QualificationStoreTest restore "$state"
+      - name: Test the Android Auth Tab and App Link return boundaries
+        shell: bash
+        run: |
+          classes="$(mktemp -d)"
+          javac --release 17 -encoding UTF-8 -d "$classes" \
+            clients/android-vault/src/main/java/one/opensoft/openpass/vault/SignInReturn.java \
+            tests/qualification/android-vault/SignInReturnTest.java
+          java -cp "$classes" one.opensoft.openpass.vault.SignInReturnTest
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: '8.13'

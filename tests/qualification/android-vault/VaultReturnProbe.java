@@ -31,6 +31,15 @@ public final class VaultReturnProbe extends Instrumentation {
     private static final String START = HOME + "auth/android/start/";
     private static final String PLACEHOLDER = "android.app.Activity";
     private final ArrayBlockingQueue<String> launches = new ArrayBlockingQueue<>(4);
+    // AndroidX constants mirrored here because the standalone test APK compiles against android.jar.
+    private static final int VERIFICATION_FAILED = 2;
+    private static final int VERIFICATION_TIMED_OUT = 3;
+    private static final String AUTH_EXTRA = "androidx.browser.auth.extra.";
+    private static final String FINISH = HOME + "auth/android/finish#";
+    private static final String CODE = "r".repeat(43);
+    private volatile boolean useAuthTab;
+    private volatile int browserResult;
+    private volatile String browserReturn;
     private final Bundle results = new Bundle();
     private Activity activity;
     private WebView view;
@@ -74,7 +83,7 @@ public final class VaultReturnProbe extends Instrumentation {
         js("document.getElementById('status').textContent = ''; document.getElementById('sign-in-link').click()");
         String url = launches.poll(5, TimeUnit.SECONDS);
         require(url != null && url.startsWith(START));
-        until("document.hidden");
+        if (!useAuthTab) until("document.hidden");
         String challenge = url.substring(START.length());
         require(challenge.matches("[a-zA-Z0-9_-]{43}"));
         return challenge;
@@ -142,9 +151,25 @@ public final class VaultReturnProbe extends Instrumentation {
                 if (intent.getComponent() != null) return null;
                 if (!Intent.ACTION_VIEW.equals(intent.getAction()) || !intent.hasCategory(Intent.CATEGORY_BROWSABLE))
                     return new ActivityResult(Activity.RESULT_CANCELED, null);
-                launches.offer(intent.getDataString());
-                intent.setClassName(getContext().getPackageName(), PLACEHOLDER);
+                String url = intent.getDataString();
+                if (url == null || !url.startsWith(START) ||
+                    !url.substring(START.length()).matches("[a-zA-Z0-9_-]{43}") ||
+                    !intent.getBooleanExtra(AUTH_EXTRA + "LAUNCH_AUTH_TAB", false) ||
+                    !"vault.invalid".equals(intent.getStringExtra(AUTH_EXTRA + "HTTPS_REDIRECT_HOST")) ||
+                    !"/auth/android/finish".equals(intent.getStringExtra(AUTH_EXTRA + "HTTPS_REDIRECT_PATH")) ||
+                    intent.hasExtra(AUTH_EXTRA + "REDIRECT_SCHEME")) {
+                    return new ActivityResult(Activity.RESULT_CANCELED, null);
+                }
+                launches.offer(url);
+                intent.setPackage(null);
                 intent.setData(null);
+                if (useAuthTab) {
+                    view.evaluateJavascript("window.expectedChallenge='" + url.substring(START.length()) + "'", null);
+                    intent.setClassName(getContext().getPackageName(), getContext().getPackageName() + ".AuthTabFixture")
+                        .putExtra("fixtureResult", browserResult).putExtra("fixtureReturn", browserReturn);
+                } else {
+                    intent.setClassName(getContext().getPackageName(), PLACEHOLDER);
+                }
                 return null;
             }
         });
@@ -161,30 +186,69 @@ public final class VaultReturnProbe extends Instrumentation {
         results.putString("signout", "menu sign-out cleared the account and current vault");
     }
 
-    private void checkReturns() throws Exception {
-        stage = "cancel";
-        String first = startLogin();
-        deliver(null);
-        until("document.getElementById('status').textContent.includes('cancelled') && !sessionStorage.returned");
-        require("true".equals(js("!sessionStorage.attempts")));
-        stage = "mismatched return";
-        String second = startLogin();
-        require(!first.equals(second));
-        require("true".equals(js("!document.getElementById('status').textContent.includes('cancelled')")));
-        deliver(HOME + "auth/android/other#" + "r".repeat(43));
+    private String authAttempt(int result, String uri) throws Exception {
+        useAuthTab = true;
+        browserResult = result;
+        browserReturn = uri;
+        return startLogin();
+    }
+
+    private void expectDenied() throws Exception {
         until("!document.hidden && document.getElementById('status').textContent.includes('cancelled') && !sessionStorage.returned");
         require("true".equals(js("!sessionStorage.attempts")));
-        results.putString("denied", "cancellation and wrong return path required fresh attempts");
-        stage = "correct return";
-        String third = startLogin();
-        require(!first.equals(third) && !second.equals(third));
-        js("window.expectedChallenge='" + third + "'");
-        deliver(HOME + "auth/android/return#" + "r".repeat(43));
+        require(launches.isEmpty());
+    }
+
+    private void checkReturns() throws Exception {
+        stage = "Auth Tab cancellation";
+        String first = authAttempt(Activity.RESULT_CANCELED, FINISH + CODE);
+        expectDenied();
+        stage = "Auth Tab domain verification failure";
+        String second = authAttempt(VERIFICATION_FAILED, FINISH + CODE);
+        expectDenied();
+        require(!first.equals(second));
+        stage = "Auth Tab domain verification timeout";
+        authAttempt(VERIFICATION_TIMED_OUT, FINISH + CODE);
+        expectDenied();
+        stage = "wrong Auth Tab origin";
+        authAttempt(Activity.RESULT_OK, "https://other.invalid/auth/android/finish#" + CODE);
+        expectDenied();
+        stage = "wrong Auth Tab path";
+        authAttempt(Activity.RESULT_OK, HOME + "auth/android/return#" + CODE);
+        expectDenied();
+        stage = "mismatched App Link";
+        useAuthTab = false;
+        startLogin();
+        deliver(HOME + "auth/android/other#" + CODE);
+        expectDenied();
+        results.putString("denied", "cancel, failed association, foreign host and wrong return paths never redeemed");
+
+        stage = "correct App Link fallback";
+        String fallback = startLogin();
+        js("window.expectedChallenge='" + fallback + "'");
+        deliver(HOME + "auth/android/return#" + CODE);
+        expectLockedReturn();
+        results.putString("link", "legacy browser returned to the locked synthetic account");
+        openMenu();
+        tap("#sign-out");
+        until("!document.getElementById('sign-in').hidden && !sessionStorage.returned");
+        js("sessionStorage.removeItem('attempts')");
+
+        stage = "direct Auth Tab completion";
+        String challenge = authAttempt(Activity.RESULT_OK, FINISH + CODE);
+        require(!challenge.equals(fallback) && !challenge.equals(first));
+        expectLockedReturn();
+        require(launches.isEmpty());
+        results.putString("return", "one Auth Tab launch and redemption, bound to the initiating challenge");
+    }
+
+    private void expectLockedReturn() throws Exception {
+        String channel = stage;
+        stage = channel + " / waiting for redemption";
         until("sessionStorage.returned === 'yes'");
-        stage = "locked after return";
+        stage = channel + " / checking locked vault";
         until("window.enumerated && !document.getElementById('locked').hidden && document.getElementById('unlocked').hidden");
         until("sessionStorage.attempts === '1' && document.getElementById('vault-account').textContent.includes('Jordan Lee')");
-        results.putString("return", "verified per-attempt challenge and returned to the locked synthetic account");
     }
 
     private void checkFallback() throws Exception {
@@ -293,6 +357,11 @@ public final class VaultReturnProbe extends Instrumentation {
     }
 
     private void checkKeyboard(String selector, boolean submit) throws Exception {
+        // Directly dispatched test touches can reach the WebView before Android
+        // has restored window focus after a browser activity. Wait for real focus.
+        stage = "window focus before keyboard " + selector;
+        until("document.hasFocus() && !document.hidden");
+        waitForIdleSync();
         int[] frame = new int[3]; // original height, IME height, space between WebView and IME
         runOnMainSync(() -> frame[0] = view.getHeight());
         tap(selector);
@@ -311,6 +380,11 @@ public final class VaultReturnProbe extends Instrumentation {
             SystemClock.sleep(100);
         } while (SystemClock.elapsedRealtime() < end);
         results.putString("layout", "keyboard height " + frame[1] + ", gap above keyboard " + frame[2]);
+        if (frame[1] <= 0) {
+            runOnMainSync(() -> results.putString("focus", "window " + view.hasWindowFocus()
+                + " view " + view.hasFocus() + " attached " + view.isAttachedToWindow()
+                + " served " + activity.getSystemService(android.view.inputmethod.InputMethodManager.class).isActive(view)));
+        }
         require(frame[1] > 0 && frame[2] >= 0);
         stage = "input and Unlock visible together";
         until("document.activeElement.id === 'passphrase' && ['passphrase','unlock'].every(id => {"

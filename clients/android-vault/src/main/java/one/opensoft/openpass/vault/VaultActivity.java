@@ -1,6 +1,5 @@
 package one.opensoft.openpass.vault;
 
-import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -18,6 +17,10 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
+import androidx.activity.ComponentActivity;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.browser.auth.AuthTabIntent;
+import androidx.browser.customtabs.CustomTabsClient;
 import androidx.core.view.WindowCompat;
 import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebViewCompat;
@@ -26,13 +29,15 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.Signature;
+import java.util.List;
 import java.util.Set;
 import org.json.JSONObject;
 
-public final class VaultActivity extends Activity {
+public final class VaultActivity extends ComponentActivity {
     private static final String ORIGIN = BuildConfig.VAULT_ORIGIN;
     private static final String HOME = ORIGIN + "/";
-    private static final String RETURN = ORIGIN + "/auth/android/return#";
+    private final ActivityResultLauncher<Intent> authTab =
+        AuthTabIntent.registerActivityResultLauncher(this, this::onAuthResult);
     private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG |
         BiometricManager.Authenticators.DEVICE_CREDENTIAL;
     // Android 12 can run on a device upgraded from a pre-KeyMint release.
@@ -41,6 +46,7 @@ public final class VaultActivity extends Activity {
     private CancellationSignal pending;
     private CompatibilityFlow compatibility;
     private Login login;
+    private final Runnable expireLogin = () -> finishLogin(null, false);
     private boolean foreground;
     private boolean reloadWhenVisible;
 
@@ -55,7 +61,7 @@ public final class VaultActivity extends Activity {
             } catch (Exception ignored) { /* Navigated or closed. No retry. */ }
         }
     }
-    private record Login(String verifier, long expires, Reply reply) {}
+    private record Login(String verifier, long expires, Reply reply, boolean allowAppLink) {}
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -136,9 +142,7 @@ public final class VaultActivity extends Activity {
                 String verifier = DeviceKeys.encode(bytes);
                 String challenge = DeviceKeys.encode(MessageDigest.getInstance("SHA-256")
                     .digest(verifier.getBytes(StandardCharsets.US_ASCII)));
-                login = new Login(verifier, SystemClock.elapsedRealtime() + 300_000, reply);
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ORIGIN + "/auth/android/start/" + challenge))
-                    .addCategory(Intent.CATEGORY_BROWSABLE));
+                startLogin(verifier, challenge, reply);
                 return;
             }
             boolean standard = getPackageManager().hasSystemFeature(
@@ -184,7 +188,10 @@ public final class VaultActivity extends Activity {
                 default -> reply.send(null);
             }
         } catch (Exception unavailable) {
-            if (login != null && login.reply() == reply) login = null;
+            if (login != null && login.reply() == reply) {
+                view.removeCallbacks(expireLogin);
+                login = null;
+            }
             if (reply != null) reply.send(null);
         }
     }
@@ -237,17 +244,57 @@ public final class VaultActivity extends Activity {
         }
     }
 
+    private void startLogin(String verifier, String challenge, Reply reply) {
+        // Keep the user's default Custom Tabs browser. When Android would show
+        // a chooser, prefer a known provider instead of picking the first handler.
+        String provider = CustomTabsClient.getPackageName(this, List.of(
+            "com.android.chrome", "com.sec.android.app.sbrowser"));
+        boolean supportsAuth = provider != null && CustomTabsClient.isAuthTabSupported(this, provider);
+        Login attempt = new Login(verifier, SystemClock.elapsedRealtime() + SignInReturn.TIMEOUT_MS,
+            reply, !supportsAuth);
+        login = attempt;
+        // Don't keep a stalled browser request after the page's bridge timeout.
+        view.postDelayed(expireLogin, SignInReturn.TIMEOUT_MS);
+        AuthTabIntent tab = new AuthTabIntent.Builder().build();
+        tab.intent.addCategory(Intent.CATEGORY_BROWSABLE);
+        if (provider != null) tab.intent.setPackage(provider);
+        // Capture the existing HTTPS finish redirect, before the browser
+        // renders the manual "Continue" page. The server still verifies PKCE.
+        tab.launch(authTab, Uri.parse(ORIGIN + "/auth/android/start/" + challenge),
+            Uri.parse(ORIGIN).getHost(), SignInReturn.FINISH);
+    }
+
+    private void onAuthResult(AuthTabIntent.AuthResult result) {
+        // Closing a fallback Custom Tab for an App Link can deliver
+        // RESULT_CANCELED before onNewIntent. Let the link arrive before
+        // onResume decides whether the fallback really was abandoned.
+        if (result.resultCode == AuthTabIntent.RESULT_CANCELED && login != null && login.allowAppLink()) return;
+        Uri uri = result.resultCode == AuthTabIntent.RESULT_OK ? result.resultUri : null;
+        finishLogin(uri == null ? null : uri.toString(), false);
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Only the Custom Tabs fallback can use the existing verified App Link.
+        // An unrelated intent must not replace a pending Auth Tab result.
+        if (login != null && login.allowAppLink() && Intent.ACTION_VIEW.equals(intent.getAction())) {
+            finishLogin(intent.getDataString(), true);
+        }
+    }
+
+    private void finishLogin(String uri, boolean viaAppLink) {
         Login attempt = login;
-        if (attempt == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if (attempt == null) return;
         login = null;
-        String uri = intent.getDataString();
+        if (view != null) view.removeCallbacks(expireLogin);
         try {
-            if (SystemClock.elapsedRealtime() >= attempt.expires() || uri == null || !uri.startsWith(RETURN) ||
-                !uri.substring(RETURN.length()).matches("[a-zA-Z0-9_-]{43}")) throw new SecurityException();
-            attempt.reply().send(new JSONObject().put("code", uri.substring(RETURN.length()))
-                .put("verifier", attempt.verifier()));
+            String code = SignInReturn.code(ORIGIN, uri, viaAppLink, attempt.expires(),
+                SystemClock.elapsedRealtime());
+            if (code == null || view == null || !HOME.equals(view.getUrl()) || isFinishing()) {
+                attempt.reply().send(null);
+                return;
+            }
+            attempt.reply().send(new JSONObject().put("code", code).put("verifier", attempt.verifier()));
         } catch (Exception denied) { attempt.reply().send(null); }
     }
 
@@ -262,10 +309,7 @@ public final class VaultActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (login != null) {
-            login.reply().send(null);
-            login = null;
-        }
+        if (login != null && login.allowAppLink()) finishLogin(null, false);
     }
 
     @Override protected void onStop() {
@@ -282,7 +326,10 @@ public final class VaultActivity extends Activity {
 
     @Override protected void onDestroy() {
         login = null;
-        if (view != null) view.destroy();
+        if (view != null) {
+            view.removeCallbacks(expireLogin);
+            view.destroy();
+        }
         super.onDestroy();
     }
 }
