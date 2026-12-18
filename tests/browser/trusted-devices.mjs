@@ -1824,6 +1824,60 @@ test("Personal organization menu and lock controls at phone width", { timeout: 6
 
 for (const outage of [false, true]) {
   const mode = outage ? "unreachable" : "absent";
+  test("Android ignores a timed-out verification during a fresh retry with openWallet " + mode,
+    { timeout: 50_000 }, async t => {
+      const fixture = await deviceFixture(t, outage);
+      const { phone } = await approveLockedPhone(fixture);
+      await phone.clock.install();
+      await phone.reload();
+      const bar = phone.locator("#verification");
+      await bar.getByText("Device registered", { exact: true }).waitFor();
+      const verify = bar.getByRole("button", { name: "Verify device", exact: true });
+      const actions = [];
+      phone.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (path.startsWith("/v1/trusted-devices/")) actions.push(path.split("/").pop());
+      });
+      // Delay only the simulated phone's signed replies. Keep the real request
+      // IDs, timeout, challenge handling and HTTPS service in the loop.
+      await phone.evaluate(() => {
+        const send = window.simulateDevice;
+        window.pendingProofs = [];
+        window.simulateDevice = async message => {
+          const result = await send(message);
+          if (message.action === "verifyOnly") {
+            await new Promise(resolve => window.pendingProofs.push(resolve));
+          }
+          return result;
+        };
+      });
+      await verify.click();
+      await phone.waitForFunction(() => window.pendingProofs.length === 1);
+      await phone.clock.fastForward(90_001);
+      await bar.getByText("Verification incomplete", { exact: true }).waitFor();
+      assert.equal(await bar.getAttribute("data-tone"), "bad");
+      assert.equal(await phone.isVisible("#locked"), true);
+      assert.deepEqual(actions, ["verify"]);
+
+      await verify.click();
+      await phone.waitForFunction(() => window.pendingProofs.length === 2);
+      await phone.evaluate(() => window.pendingProofs.shift()());
+      assert.equal(await phone.innerText("#verification-state"), "Checking device…");
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.deepEqual(actions, ["verify", "verify"]);
+      await phone.evaluate(() => window.pendingProofs.shift()());
+      await bar.getByText("Device verified", { exact: true }).waitFor();
+      await assertVerifiedLock(phone);
+      assert.deepEqual(actions, ["verify", "verify", "confirm", "observe"]);
+
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, fixture.password);
+      assert.equal(actions.filter(action => action === "finish").length, 1);
+      await fixture.outage?.verifyLookup(phone);
+      assert.deepEqual(fixture.failures, []);
+    });
+
   test("Android verifies a locked device without key release with openWallet " + mode, { timeout: 70_000 }, async t => {
     const { owner: page, password, secret, failures } = await deviceFixture(t, outage);
     await page.setViewportSize({ width: 360, height: 800 });

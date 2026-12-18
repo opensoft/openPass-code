@@ -215,7 +215,16 @@ test("standalone device enrollment, SSO return, local unwrap, isolation and life
   await provider.op("verify", target, 403);
   await browser.op("observe", target, 403);
   const locked = await session(await login());
+  const expiredProof = await locked.op("verify", target);
+  const lateProof = device.verifyOnly(String(expiredProof.nonce));
+  // The second challenge is still valid on the first one's expiry boundary.
+  now += 1;
   const probe = await locked.op("verify", target);
+  now += 89_999;
+  await locked.op("confirm", { ticket: expiredProof.ticket, proof: lateProof }, 403);
+  await locked.op("observe", target, 403);
+  await locked.op("check", target, 403);
+  assert.equal((await locked.op("list")).devices[0].used, null);
   assert.deepEqual(Object.keys(probe).sort((a, b) => a.localeCompare(b)), ["nonce", "ticket"]);
   const statement = { ticket: probe.ticket, proof: device.verifyOnly(String(probe.nonce)) };
   await locked.op("finish", statement, 403);
