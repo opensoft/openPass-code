@@ -398,6 +398,29 @@ async function approveLockedPhone({ owner, newPage, origin, secret }) {
   return { phone, external, remove };
 }
 
+async function removeLockedPhone(owner, phone, remove, poll) {
+  await remove.click();
+  await owner.click("#remove-confirm");
+  await owner.getByText(/Device removed/).waitFor();
+  await remove.waitFor({ state: "detached" });
+  const [revoked] = await Promise.all([
+    phone.waitForResponse("**/v1/trusted-devices/" + poll),
+    phone.clock.fastForward(15_100),
+  ]);
+  assert.equal(await sessionStatus(phone), 401, "Removing a verified phone must retire its session");
+  assert.equal(revoked.status(), 401);
+  await phone.waitForSelector("#sign-in-link");
+  assert.equal(await phone.isVisible("#verification"), false);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  assert.deepEqual(await signInAndListDevices(phone), []);
+  await phone.getByText("Device not registered", { exact: true }).waitFor();
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.isVisible("#locked"), true);
+  assert.equal(await sessionStatus(owner), 200);
+  await owner.click("#lock");
+}
+
 async function verifyRegisteredPhone(phone) {
   const bar = phone.locator("#verification");
   await bar.getByText("Device registered", { exact: true }).waitFor();
@@ -1029,30 +1052,48 @@ for (const offline of [false, true]) {
       });
       await phone.clock.install();
       await verifyRegisteredPhone(phone);
-      await remove.click();
-      await owner.click("#remove-confirm");
-      await owner.getByText(/Device removed/).waitFor();
-      await remove.waitFor({ state: "detached" });
-      const [revoked] = await Promise.all([
-        phone.waitForResponse("**/v1/trusted-devices/observe"),
-        phone.clock.fastForward(15_100),
-      ]);
-      assert.equal(await sessionStatus(phone), 401, "Removing a verified phone must retire its fresh session");
-      assert.equal(revoked.status(), 401);
-      assert.deepEqual(operations, ["verify", "confirm", "observe", "observe"]);
-      await phone.waitForSelector("#sign-in-link");
-      assert.equal(await phone.isVisible("#verification"), false);
-      assert.equal(await phone.isVisible("#device-unlock"), false);
-      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
-      assert.deepEqual(await signInAndListDevices(phone), []);
-      await phone.getByText("Device not registered", { exact: true }).waitFor();
-      assert.equal(await phone.isVisible("#device-unlock"), false);
-      assert.equal(await phone.isVisible("#locked"), true);
-      assert.equal(await sessionStatus(owner), 200);
-      await owner.click("#lock");
+      await removeLockedPhone(owner, phone, remove, "observe");
+      assert.deepEqual(operations, ["verify", "confirm", "observe", "observe", "list"]);
       await owner.fill("#passphrase", secret);
       await owner.click("#unlock");
       await checkSavedLogin(owner, password);
+      assert.deepEqual(failures, []);
+    });
+
+  test("Android removal after relocking Personal without a recovery kit and openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 50_000 }, async t => {
+      const fixture = await deviceFixture(t, offline);
+      const { owner, password, secret, failures, outage } = fixture;
+      const { phone, remove } = await approveLockedPhone(fixture);
+      await phone.clock.install();
+      await phone.click("#device-unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      await phone.click("#lock");
+      await assertVerifiedLock(phone);
+      await removeLockedPhone(owner, phone, remove, "check");
+
+      // SSO restored the account session. Neither phone approval nor a kit remains.
+      await phone.click("#passphrase-help > summary");
+      await phone.waitForSelector("#no-recovery-kit");
+      assert.equal(await phone.isVisible("#recovery-form"), false);
+      await phone.fill("#passphrase", randomUUID());
+      await phone.click("#unlock");
+      await phone.waitForSelector('#passphrase[aria-invalid="true"]');
+      assert.equal(await phone.inputValue("#passphrase"), "");
+      assert.equal(await phone.isVisible("#locked"), true);
+      assert.equal(await phone.isVisible("#confirmation"), false);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      outage?.assertNoFurtherRequests();
+
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      await phone.click("#lock");
+      await phone.getByText("Device not registered", { exact: true }).waitFor();
+      assert.equal(await phone.isVisible("#device-unlock"), false);
+      assert.equal(await phone.getAttribute("#verification", "data-tone"), "bad");
       assert.deepEqual(failures, []);
     });
 
