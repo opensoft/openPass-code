@@ -4061,15 +4061,16 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await section.getByText("Continue in openWallet to sign in.", { exact: true }).waitFor();
     assert.deepEqual(handoffOutcomes, ["handed-off"]);
     const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
-    const expiringResponse = page.waitForResponse(response => response.url().endsWith("/wallet-passkey/lookup"));
     await page.route(lookupPath, async route => {
       const reply = await route.fetch();
       const answer = await reply.json();
       assert.equal(answer.status, "available");
       await route.fulfill({ response: reply, json: { ...answer, expiresInMs: 4000 } });
     }, { times: 1 });
-    await activate(page, refreshWallet);
-    await expiringResponse;
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/wallet-passkey/lookup")),
+      activate(page, refreshWallet),
+    ]);
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await continueInWallet.isVisible(), true);
     const beforeExpiry = requestedItems.length;
@@ -4077,37 +4078,47 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     assert.equal(await continueInWallet.isVisible(), false);
     assert.equal(requestedItems.length, beforeExpiry);
 
-    async function bufferAvailableLookup() {
-      let replyReady, deliver;
-      const buffered = new Promise(resolve => { replyReady = resolve; });
-      const gate = new Promise(resolve => { deliver = resolve; });
+    async function duringAvailableLookup(change) {
+      const buffered = Promise.withResolvers();
+      const gate = Promise.withResolvers();
       const path = "/items/" + selectedItem + "/wallet-passkey/lookup";
       await page.route("**" + path, async route => {
-        const reply = await route.fetch();
-        assert.equal((await reply.json()).status, "available");
-        replyReady();
-        await gate;
+        let reply;
+        try {
+          reply = await route.fetch();
+          assert.equal((await reply.json()).status, "available");
+        } catch (error) {
+          buffered.reject(error);
+          await route.abort().catch(() => {});
+          return;
+        }
+        buffered.resolve();
+        await gate.promise;
         await route.fulfill({ response: reply });
       }, { times: 1 });
+      // Start observing the response deadline before activating the control.
+      // A missed refresh must also end the wait for the intercepted request.
       const lateReply = page.waitForResponse(response => response.url().endsWith(path));
-      return { buffered, deliver, async settled() {
-        await (await lateReply).finished();
-        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      } };
+      const ready = Promise.race([
+        buffered.promise,
+        lateReply.then(() => assert.fail("Wallet response arrived before the lookup was buffered")),
+      ]);
+      try {
+        await Promise.all([ready, activate(page, refreshWallet)]);
+        await change();
+      } finally {
+        gate.resolve();
+      }
+      await (await lateReply).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     }
-    const offlineReply = await bufferAvailableLookup();
-    await activate(page, refreshWallet);
-    await offlineReply.buffered;
-    try {
+    await duringAvailableLookup(async () => {
       await page.evaluate(() => {
         Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
         window.dispatchEvent(new Event("offline"));
       });
       await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
-    } finally {
-      offlineReply.deliver();
-    }
-    await offlineReply.settled();
+    });
     await assertWalletAnnouncement("Passkey linked · OpenWallet unavailable");
     assert.equal(await continueInWallet.isVisible(), false);
     await page.evaluate(() => Reflect.deleteProperty(navigator, "onLine"));
@@ -4117,16 +4128,10 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await assertWalletAnnouncement("Passkey in openWallet");
     assert.equal(await continueInWallet.isVisible(), true);
 
-    const previousItemReply = await bufferAvailableLookup();
-    await activate(page, refreshWallet);
-    await previousItemReply.buffered;
-    try {
+    await duringAvailableLookup(async () => {
       await activate(page, page.getByRole("button", { name: "Unselected login", exact: true }));
       await assertWalletAnnouncement("Check in openWallet");
-    } finally {
-      previousItemReply.deliver();
-    }
-    await previousItemReply.settled();
+    });
     await assertWalletAnnouncement("Check in openWallet");
     assert.equal(await continueInWallet.isVisible(), false);
     await activate(page, page.getByRole("button", { name: "Lookup fixture", exact: true }));
