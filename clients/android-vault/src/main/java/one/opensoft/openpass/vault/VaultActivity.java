@@ -46,7 +46,7 @@ public final class VaultActivity extends ComponentActivity {
     private CancellationSignal pending;
     private CompatibilityFlow compatibility;
     private Login login;
-    private final Runnable expireLogin = () -> finishLogin(null, false);
+    private final Runnable expireLogin = () -> failLogin("expired");
     private boolean foreground;
     private boolean reloadWhenVisible;
 
@@ -188,11 +188,8 @@ public final class VaultActivity extends ComponentActivity {
                 default -> reply.send(null);
             }
         } catch (Exception unavailable) {
-            if (login != null && login.reply() == reply) {
-                view.removeCallbacks(expireLogin);
-                login = null;
-            }
-            if (reply != null) reply.send(null);
+            if (login != null && login.reply() == reply) failLogin("browser");
+            else if (reply != null) reply.send(null);
         }
     }
 
@@ -268,9 +265,17 @@ public final class VaultActivity extends ComponentActivity {
         // Closing a fallback Custom Tab for an App Link can deliver
         // RESULT_CANCELED before onNewIntent. Let the link arrive before
         // onResume decides whether the fallback really was abandoned.
-        if (result.resultCode == AuthTabIntent.RESULT_CANCELED && login != null && login.allowAppLink()) return;
-        Uri uri = result.resultCode == AuthTabIntent.RESULT_OK ? result.resultUri : null;
-        finishLogin(uri == null ? null : uri.toString(), false);
+        if (login == null) return;
+        switch (result.resultCode) {
+            case AuthTabIntent.RESULT_CANCELED -> {
+                if (!login.allowAppLink()) failLogin("cancelled");
+            }
+            case AuthTabIntent.RESULT_VERIFICATION_FAILED -> failLogin("link");
+            case AuthTabIntent.RESULT_VERIFICATION_TIMED_OUT -> failLogin("link-timeout");
+            case AuthTabIntent.RESULT_OK -> finishLogin(
+                result.resultUri == null ? null : result.resultUri.toString(), false);
+            case AuthTabIntent.RESULT_UNKNOWN_CODE -> failLogin("response");
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -282,20 +287,31 @@ public final class VaultActivity extends ComponentActivity {
         }
     }
 
-    private void finishLogin(String uri, boolean viaAppLink) {
+    private Login takeLogin() {
         Login attempt = login;
-        if (attempt == null) return;
         login = null;
         if (view != null) view.removeCallbacks(expireLogin);
+        return attempt;
+    }
+
+    // Only fixed status names cross the bridge. Never expose a failed redirect.
+    private void failLogin(String reason) {
+        Login attempt = takeLogin();
+        if (attempt != null) attempt.reply().send(null, reason);
+    }
+
+    private void finishLogin(String uri, boolean viaAppLink) {
+        Login attempt = takeLogin();
+        if (attempt == null) return;
         try {
-            String code = SignInReturn.code(ORIGIN, uri, viaAppLink, attempt.expires(),
-                SystemClock.elapsedRealtime());
+            long now = SystemClock.elapsedRealtime();
+            String code = SignInReturn.code(ORIGIN, uri, viaAppLink, attempt.expires(), now);
             if (code == null || view == null || !HOME.equals(view.getUrl()) || isFinishing()) {
-                attempt.reply().send(null);
+                attempt.reply().send(null, now >= attempt.expires() ? "expired" : "response");
                 return;
             }
             attempt.reply().send(new JSONObject().put("code", code).put("verifier", attempt.verifier()));
-        } catch (Exception denied) { attempt.reply().send(null); }
+        } catch (Exception denied) { attempt.reply().send(null, "response"); }
     }
 
     @Override protected void onStart() {
@@ -309,7 +325,7 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (login != null && login.allowAppLink()) finishLogin(null, false);
+        if (login != null && login.allowAppLink()) failLogin("cancelled");
     }
 
     @Override protected void onStop() {

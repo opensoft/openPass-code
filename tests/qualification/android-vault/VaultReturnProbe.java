@@ -80,10 +80,20 @@ public final class VaultReturnProbe extends Instrumentation {
     }
 
     private String startLogin() throws Exception {
-        js("document.getElementById('status').textContent = ''; document.getElementById('sign-in-link').click()");
+        String action = stage;
+        stage = action + " / awaiting foreground";
+        // The first touch can give a newly opened WebView focus.
+        until("!document.hidden");
+        waitForIdleSync();
+        tap("#sign-in-link");
+        stage = action + " / awaiting browser";
         String url = launches.poll(5, TimeUnit.SECONDS);
         require(url != null && url.startsWith(START));
-        if (!useAuthTab) until("document.hidden");
+        if (!useAuthTab) {
+            stage = action + " / awaiting background";
+            until("document.hidden");
+        }
+        stage = action;
         String challenge = url.substring(START.length());
         require(challenge.matches("[a-zA-Z0-9_-]{43}"));
         return challenge;
@@ -193,8 +203,14 @@ public final class VaultReturnProbe extends Instrumentation {
         return startLogin();
     }
 
-    private void expectDenied() throws Exception {
-        until("!document.hidden && document.getElementById('status').textContent.includes('cancelled') && !sessionStorage.returned");
+    private void expectDenied(String notice) throws Exception {
+        String action = stage;
+        stage = action + " / awaiting retry";
+        until("!document.hidden && document.getElementById('status').textContent.length > 0"
+            + " && !document.getElementById('sign-in-link').hasAttribute('aria-disabled') && !sessionStorage.returned");
+        stage = action + " / checking notice";
+        require("true".equals(js("document.getElementById('status').textContent.startsWith('" + notice + "')")));
+        stage = action + " / no automatic retry";
         require("true".equals(js("!sessionStorage.attempts")));
         require(launches.isEmpty());
     }
@@ -202,26 +218,34 @@ public final class VaultReturnProbe extends Instrumentation {
     private void checkReturns() throws Exception {
         stage = "Auth Tab cancellation";
         String first = authAttempt(Activity.RESULT_CANCELED, FINISH + CODE);
-        expectDenied();
+        expectDenied("Sign-in cancelled.");
         stage = "Auth Tab domain verification failure";
         String second = authAttempt(VERIFICATION_FAILED, FINISH + CODE);
-        expectDenied();
+        expectDenied("The browser could not verify the openPass link.");
         require(!first.equals(second));
         stage = "Auth Tab domain verification timeout";
         authAttempt(VERIFICATION_TIMED_OUT, FINISH + CODE);
-        expectDenied();
+        expectDenied("The browser timed out verifying the openPass link.");
         stage = "wrong Auth Tab origin";
         authAttempt(Activity.RESULT_OK, "https://other.invalid/auth/android/finish#" + CODE);
-        expectDenied();
+        expectDenied("openPass could not confirm the sign-in response.");
         stage = "wrong Auth Tab path";
         authAttempt(Activity.RESULT_OK, HOME + "auth/android/return#" + CODE);
-        expectDenied();
-        stage = "mismatched App Link";
+        expectDenied("openPass could not confirm the sign-in response.");
+        stage = "unknown Auth Tab result";
+        authAttempt(999, FINISH + CODE);
+        expectDenied("openPass could not confirm the sign-in response.");
+        stage = "fallback cancellation";
         useAuthTab = false;
         startLogin();
+        deliver(null);
+        expectDenied("Sign-in cancelled.");
+        stage = "mismatched App Link";
+        startLogin();
         deliver(HOME + "auth/android/other#" + CODE);
-        expectDenied();
-        results.putString("denied", "cancel, failed association, foreign host and wrong return paths never redeemed");
+        expectDenied("openPass could not confirm the sign-in response.");
+        results.putString("denied", "distinct notices, explicit retry and no redemption for cancelled flows,"
+            + " failed or timed-out association and invalid returns");
 
         stage = "correct App Link fallback";
         String fallback = startLogin();

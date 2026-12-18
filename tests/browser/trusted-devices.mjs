@@ -923,6 +923,59 @@ async function verifyRetiredPhone(phone) {
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
 }
 
+test("Android explains browser sign-in failures and waits for an explicit retry", { timeout: 30_000 }, async t => {
+  const { newPage, errors } = await renewableVault(t, {
+    trustedAndroidCertificate: Array(32).fill("BA").join(":"),
+  });
+  const phone = await newPage();
+  const exchanges = [];
+  phone.on("request", request => {
+    if (new URL(request.url()).pathname === "/auth/android/redeem") exchanges.push(request.method());
+  });
+  await phone.addInitScript(() => {
+    window.loginStarts = 0;
+    window.openPassDevice = {
+      postMessage(input) {
+        const { request, action } = JSON.parse(input);
+        if (action !== "login") throw new Error("Unexpected device operation");
+        window.loginStarts++;
+        const unavailable = window.loginFailure;
+        if (unavailable === "silent") return;
+        this.onmessage({ data: JSON.stringify({ request, unavailable }) });
+      },
+    };
+  });
+  await phone.clock.install();
+  await phone.goto(qaOrigin);
+  const link = phone.locator("#sign-in-link");
+  let attempts = 0;
+  for (const [reason, notice] of [
+    ["cancelled", "Sign-in cancelled. Tap Sign in to try again."],
+    ["link", "The browser could not verify the openPass link. If this continues, contact support."],
+    ["link-timeout", "The browser timed out verifying the openPass link. Check your connection and try again."],
+    ["response", "openPass could not confirm the sign-in response. Start sign-in again from this app."],
+    ["browser", "Could not open a browser. Check that a browser is enabled and try again."],
+    ["expired", "Sign-in expired. Tap Sign in to start again."],
+    ["silent", "Sign-in expired. Tap Sign in to start again."],
+  ]) {
+    await phone.evaluate(value => { window.loginFailure = value; }, reason);
+    await link.press("Enter");
+    if (reason === "silent") {
+      assert.equal(await link.getAttribute("aria-disabled"), "true");
+      await phone.clock.fastForward(300_001);
+    }
+    await phone.waitForFunction(() => document.getElementById("status").textContent.length > 0);
+    assert.equal(await phone.innerText("#status"), notice);
+    assert.equal(await link.getAttribute("aria-disabled"), null);
+    assert.equal(await link.innerText(), "Sign in");
+    assert.equal(await phone.evaluate(() => window.loginStarts), ++attempts);
+    assert.equal(await phone.isVisible("#locked"), false);
+    assert.equal(await phone.isVisible("#unlocked"), false);
+    assert.deepEqual(exchanges, []);
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("Android keeps one sign-in pending until the app finishes the provider return", { timeout: 30_000 }, async t => {
   const { newPage, errors } = await renewableVault(t, {
     trustedAndroidCertificate: Array(32).fill("BA").join(":"),
