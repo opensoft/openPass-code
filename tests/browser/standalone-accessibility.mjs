@@ -152,12 +152,15 @@ async function verifyOnlineVault(page, loginOrigin) {
   const saveItem = page.getByRole("button", { name: "Save item" });
   const revisedPassword = randomBytes(24).toString("base64url");
   async function writeVersion(control, previousVersion) {
-    const response = page.waitForResponse(reply => {
-      const request = reply.request();
-      return request.method() === "PUT" && /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(reply.url()).pathname);
-    });
-    await activate(page, control);
-    const reply = await response;
+    // A lock can hide the editor during keyboard navigation. Arm the listener only at submission.
+    await tabTo(page, control);
+    const [reply] = await Promise.all([
+      page.waitForResponse(candidate => {
+        const request = candidate.request();
+        return request.method() === "PUT" && /^\/v1\/vault\/[^/]+\/items\/[^/]+$/.test(new URL(candidate.url()).pathname);
+      }),
+      page.keyboard.press("Enter"),
+    ]);
     assert.ok(reply.ok(), "the vault must accept the version write");
     const payload = reply.request().postDataJSON();
     assert.equal(payload.expectedVersion, previousVersion);
