@@ -235,11 +235,17 @@ public final class VaultReturnProbe extends Instrumentation {
         js("sessionStorage.removeItem('attempts')");
 
         stage = "direct Auth Tab completion";
+        js("window.holdReturn = true");
         String challenge = authAttempt(Activity.RESULT_OK, FINISH + CODE);
         require(!challenge.equals(fallback) && !challenge.equals(first));
+        stage = "repeat tap while sign-in is finishing";
+        until("typeof window.finishReturn === 'function' && document.hasFocus()"
+            + " && document.getElementById('sign-in-link').getAttribute('aria-disabled') === 'true'");
+        tap("#sign-in-link");
+        js("window.finishReturn()");
         expectLockedReturn();
         require(launches.isEmpty());
-        results.putString("return", "one Auth Tab launch and redemption, bound to the initiating challenge");
+        results.putString("return", "one Auth Tab launch and redemption despite a repeat tap, bound to the initiating challenge");
     }
 
     private void expectLockedReturn() throws Exception {

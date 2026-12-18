@@ -83,14 +83,30 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   const retry = "The device request could not be confirmed. Start a new request.";
 
   if (bridge) {
-    el("sign-in-link").onclick = async event => {
+    const signIn = el("sign-in-link");
+    const signInLabel = signIn.textContent;
+    signIn.onclick = async event => {
       event.preventDefault();
-      if (calls.size) return;
+      // The native call ends before redemption. Keep the same button busy
+      // until the signed-in page replaces this one or a retry is possible.
+      if (calls.size || signIn.getAttribute("aria-disabled") === "true") return;
+      signIn.setAttribute("aria-disabled", "true");
+      signIn.textContent = "Signing in…";
+      status("");
+      let returned = false;
       try {
         const response = await native("login", {}, 300_000);
+        returned = true;
+        status("Finishing sign-in…");
         await api("/auth/android/redeem", { method: "POST", payload: response });
         location.replace("/");
-      } catch { status("Sign-in expired or was cancelled. Start sign-in again from this app."); }
+      } catch (error) {
+        signIn.textContent = signInLabel;
+        signIn.removeAttribute("aria-disabled");
+        if (!returned) status("Sign-in expired or was cancelled. Start sign-in again from this app.");
+        else if (error?.statusCode === 401) status("Sign-in is no longer valid. Start sign-in again from this app.");
+        else status("Could not finish sign-in. Check your connection and try again.");
+      }
     };
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && currentVault()) lock("Vault locked in the background.", { restoreFocus: false });

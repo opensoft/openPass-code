@@ -922,6 +922,56 @@ async function verifyRetiredPhone(phone) {
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
 }
 
+test("Android keeps one sign-in pending until the app finishes the provider return", { timeout: 30_000 }, async t => {
+  const { newPage, errors } = await renewableVault(t, {
+    trustedAndroidCertificate: Array(32).fill("BA").join(":"),
+  });
+  const phone = await newPage();
+  // Only a synthetic return. Stop before sending it to the local service.
+  await phone.addInitScript(() => {
+    window.loginStarts = 0;
+    window.openPassDevice = {
+      postMessage(input) {
+        const { action, request } = JSON.parse(input);
+        if (action !== "login") throw new Error("Unexpected device operation");
+        window.loginStarts++;
+        const value = window.loginStarts <= 2 ? { code: "fixture", verifier: "fixture" } : null;
+        this.onmessage({ data: JSON.stringify({ request, value }) });
+      },
+    };
+  });
+  const pending = Promise.withResolvers();
+  await phone.route("**/auth/android/redeem", pending.resolve, { times: 1 });
+  await phone.goto(qaOrigin);
+  const link = phone.locator("#sign-in-link");
+  await link.click();
+  const exchange = await pending.promise;
+  // Even programmatic activation must respect the busy state.
+  await link.evaluate(element => element.click());
+  assert.equal(await phone.evaluate(() => window.loginStarts), 1);
+  assert.equal(await link.getAttribute("aria-disabled"), "true");
+  assert.equal(await link.innerText(), "Signing in…");
+  assert.equal(await phone.innerText("#status"), "Finishing sign-in…");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  await exchange.fulfill({ status: 503, json: {} });
+  await phone.getByText("Could not finish sign-in. Check your connection and try again.", { exact: true }).waitFor();
+  assert.equal(await link.getAttribute("aria-disabled"), null);
+  assert.equal(await link.innerText(), "Sign in");
+  assert.equal(await phone.evaluate(() => window.loginStarts), 1);
+  await phone.route("**/auth/android/redeem", route => route.fulfill({ status: 401, json: {} }), { times: 1 });
+  await link.press("Enter");
+  await phone.getByText("Sign-in is no longer valid. Start sign-in again from this app.", { exact: true }).waitFor();
+  assert.equal(await phone.evaluate(() => window.loginStarts), 2);
+  assert.equal(await link.getAttribute("aria-disabled"), null);
+  await link.press("Enter");
+  await phone.getByText(/Sign-in expired or was cancelled/).waitFor();
+  assert.equal(await phone.evaluate(() => window.loginStarts), 3);
+  assert.equal(await link.getAttribute("aria-disabled"), null);
+  assert.equal(await phone.isVisible("#locked"), false);
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.deepEqual(errors, []);
+});
+
 test("Trusted device refresh feedback and per-device actions at phone width", { timeout: 60_000 }, async t => {
   const { owner, secret, failures } = await deviceFixture(t, false);
   await owner.setViewportSize({ width: 360, height: 800 });

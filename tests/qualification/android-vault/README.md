@@ -29,8 +29,10 @@ activity returns synthetic browser results. A placeholder exercises the
 legacy App Link on the stock emulator without an Auth Tab provider.
 Cancellation, failed domain verification and wrong origins or paths must
 cause no redemption. Both success paths must redeem once for the initiating
-challenge and return to a locked vault. The WebView serves only local
-fixtures. A real browser, domain association and Keycloak still require
+challenge and return to a locked vault. For the direct return, the
+fixture holds the response while the probe sends a second touch to the
+sign-in control. It checks that only one launch and one exchange occurred.
+The WebView serves only local fixtures. A real browser, domain association and Keycloak still require
 separate signed phone qualification.
 
 The probe sends Android touch events to visible controls in the WebView.

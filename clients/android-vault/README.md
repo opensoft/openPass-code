@@ -48,8 +48,11 @@ partial proof to the vault page. Device removal still ends access online.
    before enrolling a disposable account. Tap **Sign in** once. With Android
    Auth Tab, complete the provider prompt if requested. The tab should close
    and return to locked Personal without a second browser choice or a
-   **Continue in openPass** step. Check that cancelling leaves Personal
-   locked and that only an explicit retry starts a fresh request.
+   **Continue in openPass** step. The vault service supplies the sign-in
+   controls. Check the deployed page as well as the APK. During **Finishing
+   sign-in…**, another tap on **Signing in…** must leave the same request
+   pending. Cancellation or an expired response must restore **Sign in**
+   with Personal closed. Only an explicit retry starts a fresh request.
    On browsers without Auth Tab, use **Continue in openPass** within a
    minute to follow the verified App Link. If association fails or the
    request expires, restart from the app. Never copy a return URL or
