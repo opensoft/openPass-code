@@ -57,7 +57,7 @@ async function simulatePhone(page, login, missingHardware = false) {
 
 // Emulate only the Android intent boundary. The two browser contexts use
 // separate cookies and the actual issuer, callback, return page and redemption.
-async function signInPhone(newPage, origin, { missingHardware = false, provider } = {}) {
+async function signInPhone(newPage, origin, { missingHardware = false, provider, authTab = false } = {}) {
   const phone = await newPage();
   const external = await newPage();
   let attempt = 0;
@@ -66,8 +66,20 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider 
     if (++attempt === 1) return null;
     const verifier = randomBytes(32).toString("base64url");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
+    // Auth Tab delivers the callback's HTTPS redirect directly. Do not read the
+    // fallback page's link or pass any provider session to the simulated phone.
+    const callback = authTab && external.waitForResponse(response =>
+      response.url().startsWith(origin + "/auth/callback?"));
     await external.goto(origin + "/auth/android/start/" + challenge);
     if (provider) await external.getByRole("link", { name: provider, exact: true }).click();
+    if (callback) {
+      const response = await callback;
+      assert.equal(response.status(), 303);
+      const target = new URL(await response.headerValue("location"), origin);
+      assert.equal(target.origin + target.pathname + target.search, origin + "/auth/android/finish");
+      assert.match(target.hash, /^#[a-zA-Z0-9_-]{43}$/);
+      return { code: target.hash.slice(1), verifier };
+    }
     const link = external.getByRole("link", { name: "Continue in openPass" });
     await link.waitFor();
     assert.equal(external.url(), origin + "/auth/android/finish");
@@ -376,13 +388,13 @@ async function checkSavedLogin(page, password) {
 
 // A passphrase-only browser can authorize the first phone without becoming
 // a trusted device itself. Keep this profile separate from the Android bridge.
-async function approveLockedPhone({ owner, newPage, origin, secret }) {
+async function approveLockedPhone({ owner, newPage, origin, secret }, options) {
   await owner.fill("#passphrase", secret);
   await owner.click("#unlock");
   await owner.click("#device-settings summary");
   assert.equal(await owner.evaluate(() => typeof window.openPassDevice), "undefined");
   assert.equal(await owner.isVisible("#add-device"), false);
-  const { phone, external } = await signInPhone(newPage, origin);
+  const { phone, external, cancelVerification } = await signInPhone(newPage, origin, options);
   const label = "Phone approved on the web";
   await phone.click("#ask-device");
   await phone.fill("#device-label", label);
@@ -397,7 +409,22 @@ async function approveLockedPhone({ owner, newPage, origin, secret }) {
   assert.equal(await phone.isVisible("#unlocked"), false);
   assert.equal(await phone.inputValue("#passphrase"), "");
   const remove = owner.getByRole("button", { name: "Remove " + label, exact: true });
-  return { phone, external, remove };
+  return { phone, external, remove, cancelVerification };
+}
+
+// Read the server inventory through the owner's independent browser. An idle
+// phone must not update its last-unlock time through a verification poll.
+async function registeredPhone(owner) {
+  const [inventory] = await Promise.all([
+    owner.waitForResponse("**/v1/trusted-devices/list"),
+    owner.click("#list-devices"),
+  ]);
+  assert.equal(inventory.status(), 200);
+  const { devices } = await inventory.json();
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].eligible, true);
+  assert.ok(Number.isSafeInteger(devices[0].used));
+  return devices[0];
 }
 
 async function removeLockedPhone(owner, phone, remove, poll) {
@@ -1059,6 +1086,60 @@ for (const offline of [false, true]) {
       await owner.fill("#passphrase", secret);
       await owner.click("#unlock");
       await checkSavedLogin(owner, password);
+      assert.deepEqual(failures, []);
+    });
+
+  test("Android Auth Tab return, idle verification and fresh unlock with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
+      const fixture = await deviceFixture(t, offline);
+      const { owner, password, failures, outage } = fixture;
+      const { phone, remove, cancelVerification } = await approveLockedPhone(fixture, { authTab: true });
+      await phone.clock.install();
+      await verifyRegisteredPhone(phone);
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      const before = await registeredPhone(owner);
+      const actions = [];
+      phone.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (path.startsWith("/v1/trusted-devices/")) actions.push(path.split("/").pop());
+      });
+
+      await phone.clock.fastForward(301_000);
+      await phone.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
+      await assertVerifiedLock(phone);
+      const [poll] = await Promise.all([
+        phone.waitForResponse("**/v1/trusted-devices/check"),
+        phone.clock.fastForward(15_100),
+      ]);
+      assert.equal(poll.status(), 200);
+      await assertVerifiedLock(phone);
+      assert.ok(actions.length >= 2 && actions.every(action => action === "check"));
+      assert.deepEqual(await registeredPhone(owner), before);
+
+      cancelVerification();
+      await phone.click("#unlock-current");
+      await phone.getByText("Verification incomplete", { exact: true }).waitFor();
+      // The idle lock retains the previous check. Cancelling a new local
+      // authentication leaves verification incomplete and releases no key.
+      assert.equal(await phone.isVisible("#locked"), true);
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.equal(await phone.getAttribute("#verification", "data-tone"), "bad");
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.equal(actions.includes("finish"), false);
+      assert.deepEqual(await registeredPhone(owner), before);
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      assert.deepEqual(actions.filter(action => ["unlock", "finish"].includes(action)), ["unlock", "unlock", "finish"]);
+      const after = await registeredPhone(owner);
+      assert.deepEqual(after, { ...before, used: after.used });
+      assert.ok(after.used > before.used);
+
+      await phone.click("#lock");
+      await assertVerifiedLock(phone);
+      await removeLockedPhone(owner, phone, remove, "check");
       assert.deepEqual(failures, []);
     });
 
