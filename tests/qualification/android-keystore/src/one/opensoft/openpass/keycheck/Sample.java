@@ -30,6 +30,8 @@ final class Sample {
     private static final String AGREEMENT = "keycheck.synthetic.agree";
     private final SecureRandom random = new SecureRandom();
     private byte[] iv, sealed, digest;
+    private byte[] ours, peer;
+    private static final byte[] TEST = "openpass-qualification-v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
 
     private KeyStore store() throws Exception {
         KeyStore ks = KeyStore.getInstance(STORE);
@@ -39,7 +41,7 @@ final class Sample {
 
     void clear() throws Exception {
         for (byte[] b : new byte[][] {iv, sealed, digest}) if (b != null) Arrays.fill(b, (byte) 0);
-        iv = sealed = digest = null;
+        iv = sealed = digest = ours = peer = null;
         KeyStore ks = store();
         boolean clean = true;
         for (String alias : new String[] {AES, EC, AGREEMENT}) {
@@ -140,6 +142,24 @@ final class Sample {
         return c;
     }
 
+    // Exercise the same binding, sealing and exchange as compatibility enrollment.
+    // Retain only public points, sealed data and a digest of the expected test secret.
+    void encryptAgreement(Cipher c) throws Exception {
+        KeyPair device = WrappedAgreement.generate();
+        KeyPair remote = WrappedAgreement.generate();
+        ours = WrappedAgreement.point(device.getPublic());
+        peer = WrappedAgreement.point(remote.getPublic());
+        KeyAgreement expected = KeyAgreement.getInstance("ECDH");
+        expected.init(remote.getPrivate());
+        expected.doPhase(device.getPublic(), true);
+        byte[] left = expected.generateSecret();
+        try {
+            digest = MessageDigest.getInstance("SHA-256").digest(left);
+            sealed = WrappedAgreement.seal(c, device, TEST);
+            iv = c.getIV();
+        } finally { Arrays.fill(left, (byte) 0); }
+    }
+
     void encrypt(Cipher c) throws Exception {
         byte[] data = new byte[32];
         random.nextBytes(data);
@@ -158,7 +178,7 @@ final class Sample {
     boolean refusedWithoutPrompt() throws Exception {
         Cipher c = cipher(false);
         try {
-            byte[] data = c.doFinal(sealed);
+            byte[] data = openSample(c);
             Arrays.fill(data, (byte) 0);
             return false;
         } catch (javax.crypto.BadPaddingException | javax.crypto.IllegalBlockSizeException ex) {
@@ -167,13 +187,17 @@ final class Sample {
     }
 
     void decrypt(Cipher c) throws Exception {
-        byte[] data = c.doFinal(sealed);
+        byte[] data = openSample(c);
         try {
             if (!MessageDigest.isEqual(digest, MessageDigest.getInstance("SHA-256").digest(data)))
                 throw new GeneralSecurityException();
         } finally {
             Arrays.fill(data, (byte) 0);
         }
+    }
+
+    private byte[] openSample(Cipher c) throws Exception {
+        return ours == null ? c.doFinal(sealed) : WrappedAgreement.exchange(c, sealed, TEST, ours, peer);
     }
 
     Signature signer() throws Exception {

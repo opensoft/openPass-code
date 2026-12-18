@@ -8,7 +8,7 @@ screen is also available as a private activity in the integrated Android Vault Q
 ## From openPass Vault
 
 Sign in to the Android **openPass Vault** app. You can leave the vault locked.
-Tap the profile icon, then **Account → Device security → Check this phone**.
+Tap the profile icon, then **Account → Device security → Qualify device**.
 Opening the checker locks an open vault. Check the phone as below, then
 tap **Clear and exit** to return. The hosted web shortcut and Autofill
 provider do not contain this Android screen.
@@ -16,7 +16,8 @@ provider do not contain this Android screen.
 ## Check a phone
 
 1. Open **openPass Key Check** and tap **Check phone**. Keep the app in front.
-   The phone tries hardware-backed P-256 key agreement with a local test peer.
+   The phone checks native P-256 agreement or selects the compatibility
+   diagnostic for Keystore feature versions 40–99.
 2. Tap **Encrypt sample** and authenticate when Android asks. The app also
    attempts to decrypt without another prompt. That attempt must be refused.
 3. Tap **Test Cancel**. Keep your finger off the sensor and tap **Cancel** on
@@ -36,7 +37,7 @@ start over. If cleanup fails, retry **Clear and exit**.
 
 | Result | What it establishes |
 | --- | --- |
-| Key agreement | A nonexportable hardware-backed P-256 ECDH key and a local peer computed the same shared secret. |
+| Key agreement | The phone matched a local P-256 peer using native protected agreement or, in compatibility mode, a temporary software agreement key sealed with a hardware-backed AES key. |
 | Encryption | AES-256-GCM required authentication on the tested path. Decryption without a prompt was refused, cancellation kept the sample closed, and authenticated decryption matched. |
 | Digital signing | A biometric-authorized P-256 ECDSA signature verified on the original random challenge and rejected altered data. |
 
@@ -45,11 +46,11 @@ operation to complete. **Skipped** means a prerequisite was missing.
 **Unavailable** means the device could not establish the required capability or
 protection. **Failed** means the check could not verify an expected result.
 
-A phone with passing encryption and signing but unavailable ECDH is a candidate
-for further compatibility work. Use the vault passphrase where trusted unlock
-is unavailable. No result enables unlock or establishes support for enrollment,
-remote attestation, PIN, online authorization, revocation or vault recovery.
-Results describe this phone and software version only.
+For compatibility mode, passing encryption and signing alone is insufficient.
+The diagnostic must also match the local peer using the sealed agreement key.
+Qualification describes this installation and protection method. It grants
+no device approval and does not test online authorization, remote attestation,
+PIN access, revocation or recovery. Use the passphrase if trust is unavailable.
 
 The app uses fresh random samples and three dedicated `keycheck.synthetic.*`
 aliases. It checks local Android Keystore metadata for TEE or StrongBox.
@@ -80,16 +81,31 @@ and signer fingerprint printed by the build. A differently signed build cannot
 update an installed copy with the same ID. For managed devices use approved
 distribution. Keep signing continuity in mind before distributing updates.
 
-Run the state and report tests with the JDK alone. These exercise full,
-partial, skipped, failed and out-of-order results, including cleanup before
-share. They do not exercise device hardware.
+Run the report, sealed agreement and restart tests with the JDK alone.
+The write and restore steps run in separate processes. These checks exercise
+state handling and a synthetic peer. Hardware enforcement needs a real phone.
 
 ```sh
-javac --release 11 -encoding UTF-8 -d /path/to/test-classes \
-  src/one/opensoft/openpass/keycheck/CheckReport.java tests/CheckReportTest.java
-java -cp /path/to/test-classes one.opensoft.openpass.keycheck.CheckReportTest
+classes="$(mktemp -d)"
+src=src/one/opensoft/openpass/keycheck
+javac --release 11 -encoding UTF-8 -d "$classes" \
+  "$src/CheckReport.java" "$src/WrappedAgreement.java" "$src/QualificationStore.java" \
+  tests/CheckReportTest.java tests/WrappedAgreementTest.java tests/QualificationStoreTest.java
+java -cp "$classes" one.opensoft.openpass.keycheck.CheckReportTest
+java -cp "$classes" one.opensoft.openpass.keycheck.WrappedAgreementTest
+state="$(mktemp -d)"
+java -cp "$classes" one.opensoft.openpass.keycheck.QualificationStoreTest write "$state"
+java -cp "$classes" one.opensoft.openpass.keycheck.QualificationStoreTest restore "$state"
 ```
 
 ## Android Vault integration
 
-The Android Vault Gradle build includes the library as a private activity with no launcher or external intent filter. Choose **Qualify device** on the sign-in or vault page or under **Account → Device security**. Starting a check locks an open vault. Only a process-local compatibility hint is available to the top-level vault page. It grants no authority.
+The Android Vault Gradle build includes the library as a private activity
+with no launcher or external intent filter. Choose **Qualify device** on the
+sign-in or vault page or under **Account → Device security**. Opening it
+locks an open vault. Only the configured top-level vault page can display
+the local status. A completed check with confirmed test-key removal saves
+a four-byte success marker for the current check format and protection method
+in Android’s no-backup directory. Starting a retest clears the marker.
+Restoring it never replays the completion animation. No report, biometric
+data, credential, identifier or authorization is saved in the marker.

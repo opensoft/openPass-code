@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.Context;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -16,12 +17,15 @@ import android.os.CancellationSignal;
 import android.view.WindowInsetsController;
 import android.widget.Toast;
 
+import java.io.IOException;
+import java.util.function.Consumer;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import one.opensoft.openpass.keycheck.CheckReport.Protection;
 import one.opensoft.openpass.keycheck.CheckReport.Step;
+import one.opensoft.openpass.keycheck.QualificationStore.Method;
 
 public final class KeyCheck extends Activity {
     private static final int STRONG = BiometricManager.Authenticators.BIOMETRIC_STRONG;
@@ -29,14 +33,43 @@ public final class KeyCheck extends Activity {
     private final Sample sample = new Sample();
     private CheckView screen;
     private CheckReport report;
-    // A display hint for this process only. No account or authorization information.
+    // Only a newly completed run can request the return animation.
     private static final CheckReport.ReturnHint hint = new CheckReport.ReturnHint();
-    public static String localStatus() { return hint.status(); }
+
+    private static Method method(Context context) {
+        PackageManager pm = context.getPackageManager();
+        if (pm.hasSystemFeature(PackageManager.FEATURE_HARDWARE_KEYSTORE, 100)) return Method.NATIVE;
+        return pm.hasSystemFeature(PackageManager.FEATURE_HARDWARE_KEYSTORE, 40)
+            ? Method.COMPATIBILITY : Method.UNSUPPORTED;
+    }
+
+    private static QualificationStore store(Context context) throws IOException {
+        java.io.File directory = context.getNoBackupFilesDir();
+        if (directory == null) throw new IOException();
+        return new QualificationStore(directory, method(context));
+    }
+
+    // The report screen always describes this run, never a previously saved success.
+    static String localStatus() { return hint.status(); }
+
+    public static void readLocalStatus(Context context, Consumer<String> receive) {
+        Context app = context.getApplicationContext();
+        WORK.execute(() -> {
+            boolean passed = false;
+            try { passed = store(app).passed(); }
+            catch (IOException | SecurityException unavailable) { /* No durable result. */ }
+            String restored = passed ? "qualified" : "unchecked";
+            app.getMainExecutor().execute(() ->
+                receive.accept("unchecked".equals(hint.status()) ? restored : hint.status()));
+        });
+    }
+
     public static boolean takeHighlight() { return hint.takeHighlight(); }
     private AlertDialog notice;
     private CancellationSignal prompt;
     private String model, androidVersion, keystore = "Unknown";
     private boolean active, interrupted, started;
+    private boolean compatibility;
     private int token;
 
     @Override public void onCreate(Bundle state) {
@@ -47,8 +80,9 @@ public final class KeyCheck extends Activity {
         boolean night = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         model = Build.MANUFACTURER + " " + Build.MODEL;
+        compatibility = method(this) == Method.COMPATIBILITY;
         androidVersion = "Android " + Build.VERSION.RELEASE;
-        screen = new CheckView(this, model + "  ·  " + androidVersion,
+        screen = new CheckView(this, model + "  ·  " + androidVersion, compatibility,
                 () -> cleanup(true, false), this::inspect);
         getWindow().getInsetsController().setSystemBarsAppearance(night ? 0 : bars, bars);
     }
@@ -110,18 +144,35 @@ public final class KeyCheck extends Activity {
                     if (close) { report = null; finish(); return; }
                     if (finishRun) {
                         report.keysRemoved();
-                        boolean hardware = getPackageManager().hasSystemFeature(
-                            PackageManager.FEATURE_HARDWARE_KEYSTORE, 100);
-                        hint.complete(report, hardware);
+                        hint.complete(report, method(this) == Method.NATIVE);
                     } else report = null;
                     started = false;
-                    offer(interrupted ? R.string.opc_reset : 0);
-                    if (finishRun && "qualified".equals(localStatus())) showQualified();
+                    // Keep the busy screen until persistence finishes. Done may be
+                    // followed immediately by a force-stop or a phone restart.
+                    if (finishRun && "qualified".equals(hint.status())) rememberSuccess(report, id);
+                    else offer(interrupted ? R.string.opc_reset : 0);
                     interrupted = false;
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> { if (current(id)) screen.cleanupError(); });
             }
+        });
+    }
+
+    private void rememberSuccess(CheckReport completed, int id) {
+        WORK.execute(() -> {
+            try {
+                store(this).record(completed);
+            } catch (IOException | SecurityException unavailable) {
+                runOnUiThread(() -> {
+                    if (current(id)) Toast.makeText(this, R.string.opc_not_saved, Toast.LENGTH_LONG).show();
+                });
+            }
+            runOnUiThread(() -> {
+                if (!current(id)) return;
+                offer(0);
+                showQualified();
+            });
         });
     }
 
@@ -157,13 +208,23 @@ public final class KeyCheck extends Activity {
         String description = getString(status);
         int id = ++token;
         WORK.execute(() -> {
+            try {
+                store(this).begin();
+            } catch (IOException | SecurityException unavailable) {
+                runOnUiThread(() -> {
+                    if (!current(id)) return;
+                    started = false;
+                    offer(R.string.opc_cannot_reset);
+                });
+                return;
+            }
             // A missing capability never skips a different, independent check.
-            Protection agreement = probe(sample::testAgreement);
+            Protection agreement = compatibility ? Protection.SKIPPED : probe(sample::testAgreement);
             Protection aes = available ? probe(sample::prepareAes) : Protection.SKIPPED;
             Protection signing = available ? probe(sample::prepareSigning) : Protection.SKIPPED;
             runOnUiThread(() -> {
                 if (!current(id)) return;
-                report = new CheckReport(agreement, aes, signing, description);
+                report = new CheckReport(agreement, aes, signing, description, compatibility);
                 offer(0);
             });
         });
@@ -241,7 +302,8 @@ public final class KeyCheck extends Activity {
         WORK.execute(() -> {
             try {
                 if (step == Step.ENCRYPT) {
-                    sample.encrypt(obj.getCipher());
+                    if (compatibility) sample.encryptAgreement(obj.getCipher());
+                    else sample.encrypt(obj.getCipher());
                     if (!sample.refusedWithoutPrompt()) throw new SecurityException();
                 } else if (step == Step.DECRYPT) sample.decrypt(obj.getCipher());
                 else if (step == Step.SIGN) sample.signAndVerify(obj.getSignature());
@@ -273,8 +335,8 @@ public final class KeyCheck extends Activity {
 
     private void showQualified() {
         notice = new AlertDialog.Builder(this)
-            .setTitle(R.string.opc_qualified)
-            .setMessage(R.string.opc_qualified_message)
+            .setTitle(compatibility ? R.string.opc_compat_pass : R.string.opc_qualified)
+            .setMessage(compatibility ? R.string.opc_compat_finish : R.string.opc_qualified_message)
             .setNegativeButton(R.string.opc_send_report, (dialog, which) -> preview())
             .setPositiveButton(R.string.opc_done, (dialog, which) -> finish())
             .show();

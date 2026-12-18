@@ -7,19 +7,29 @@ device trust. Only the dedicated vault app supplies the Android key interface.
 
 ### Device support
 
-Android 12 or later supports the standalone passphrase flow. The native app
-also checks for hardware-backed ECDH key agreement before offering local
-device trust. Android reports that capability through
-[FEATURE_HARDWARE_KEYSTORE version 100 or later](https://developer.android.com/reference/android/content/pm/PackageManager#FEATURE_HARDWARE_KEYSTORE).
-An OS update alone does not guarantee that the device has this hardware.
-The app still checks user verification and the protection of each generated
-key. It never substitutes software keys.
+Android 12 and later support the standalone passphrase flow. Device trust
+requires additional hardware. The app checks the Android Keystore feature
+version and the protections on the actual keys.
 
-On a phone without this capability, sign in and check the explanation on the
-lock screen. Unlock with the vault passphrase and open **Trusted devices**.
-Check that inventory and approval for another device remain available, while
-local enrollment and local PIN or biometric unlock are absent. Lock again
-and verify passphrase access. No local pairing request should be issued.
+- **Native mode** uses hardware-backed P-256 agreement on version 100 or
+  later. A failure in this path does not trigger compatibility enrollment.
+- **Compatibility mode** is opt-in for new enrollments on versions 40–99.
+  The phone needs separate hardware-protected AES-256-GCM and P-256 signing
+  keys. Each operation requires a strong biometric enforced by the hardware.
+  A PIN cannot substitute. One prompt verifies the phone while Personal
+  stays locked. Unlock requires both a signature and a second prompt to
+  access the sealed agreement key, together with current server approval.
+- **Passphrase access** remains available when a phone lacks the required
+  protection or the owner declines compatibility mode. Check that inventory
+  and approval for another supported phone still work.
+
+Compatibility mode exposes the separate P-256 agreement private key briefly
+in app memory during creation and use. Native agreement keeps that key in
+secure hardware. The app explains this trade-off before enrollment.
+Compatibility mode seals the key at rest with authenticated data covering
+the scope, registration and both public keys. It keeps the signing and AES
+keys in the TEE or StrongBox. Cancelling either unlock prompt releases no
+partial proof to the vault page. Device removal still ends access online.
 
 ## Build and qualify
 
@@ -60,6 +70,20 @@ and verify passphrase access. No local pairing request should be issued.
    Use only synthetic data for evidence. Recovery, kit and key changes retire
    device trust. Retire the disposable enrollments after qualification.
 
+### Qualification after a restart
+
+1. On a signed QA 8 installation, run **Qualify device** once. QA 7 has no
+   saved result to migrate. Complete the check and confirm test-key cleanup.
+2. Force-stop and reopen the app. Then reboot and reopen it. Each time
+   confirm the qualification label remains, the success animation stays
+   quiet and the vault still requires a fresh unlock.
+3. Start a new check, interrupt it and reopen the app. Confirm the label
+   resets without removing enrollment. Complete a new check to restore it.
+4. Verify while locked. Cancel the second compatibility unlock prompt and
+   check Personal stays locked. Retry both prompts, then remove the device
+   from another client. Confirm a new sign-in offers passphrase access only,
+   regardless of the local qualification label.
+
 ## Security boundaries
 
 The Android app presents only the configured origin. Provider pages run in
@@ -68,7 +92,7 @@ to the initiating app's in-memory verifier. No session cookie is copied between
 apps. WebView messages require the allowed HTTPS origin, main frame and exact
 personal vault page. Backgrounding invalidates the vault view.
 
-The platform creates two non-exportable P-256 keys per scope. The signing key
+In native mode the platform creates two non-exportable P-256 keys per scope. The signing key
 requires Android user verification for each operation. The app performs key
 agreement only inside the matching successful prompt callback. Android checks
 hardware-backed storage locally. The service verifies cryptographic possession

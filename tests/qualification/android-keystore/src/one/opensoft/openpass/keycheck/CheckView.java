@@ -20,6 +20,7 @@ import one.opensoft.openpass.keycheck.CheckReport.Step;
 /** The screen can only display results. All biometric prompts and keys stay in the check. */
 final class CheckView {
     private final Activity app;
+    private final boolean compatibility;
     private final ScrollView page;
     private final LinearLayout progress;
     private final TextView stepLabel, title, hint, section, footer;
@@ -32,8 +33,9 @@ final class CheckView {
     private final int[] tips = {R.string.opc_intro, R.string.opc_encrypt_hint, R.string.opc_cancel_hint,
         R.string.opc_decrypt_hint, R.string.opc_sign_hint};
 
-    CheckView(Activity app, String device, Runnable close, Runnable repeat) {
+    CheckView(Activity app, String device, boolean compatibility, Runnable close, Runnable repeat) {
         this.app = app;
+        this.compatibility = compatibility;
         page = new ScrollView(app);
         page.setFitsSystemWindows(true);
         page.setBackgroundColor(color(R.color.opc_paper));
@@ -87,7 +89,9 @@ final class CheckView {
         LinearLayout card = box(body, true, 8);
         card.setBackground(shape(R.color.opc_surface, 18, true));
         card.setPadding(dp(14), dp(3), dp(14), dp(3));
-        agreement = new Row(card, R.drawable.opc_exchange, R.string.opc_agreement, R.string.opc_agreement_help);
+        agreement = new Row(card, R.drawable.opc_exchange,
+            compatibility ? R.string.opc_compat_agreement : R.string.opc_agreement,
+            compatibility ? R.string.opc_compat_exchange : R.string.opc_agreement_help);
         divider(card);
         encryption = new Row(card, R.drawable.opc_lock, R.string.opc_encryption, R.string.opc_encryption_help);
         divider(card);
@@ -230,7 +234,10 @@ final class CheckView {
             for (Row row : new Row[]{agreement, encryption, signing}) row.set(Status.WAITING, row.help);
             return;
         }
-        agreement.show(report.exchangeResult(), report.agreement, R.string.opc_agreement_ok, agreement.help);
+        if (report.compatibility) {
+            agreement.show(report.exchangeResult(), report.aes, R.string.opc_compat_exchange_ok,
+                R.string.opc_compat_exchange);
+        } else agreement.show(report.exchangeResult(), report.agreement, R.string.opc_agreement_ok, agreement.help);
         encryption.show(report.encryptionResult(), report.aes, R.string.opc_decrypt_ok,
             report.cancelled() ? R.string.opc_cancel_ok : report.encrypted() ? R.string.opc_encrypted : encryption.help);
         signing.show(report.signingResult(), report.signing, R.string.opc_sign_ok, signing.help);
@@ -297,8 +304,10 @@ final class CheckView {
             title.setText(report.aes == Protection.SKIPPED || report.passed() == 0
                     ? app.getString(R.string.opc_not_ready)
                     : app.getString(R.string.opc_pass_count, report.passed()));
-            if ("qualified".equals(KeyCheck.localStatus())) title.setText(R.string.opc_qualified);
-            if (report.aes == Protection.SKIPPED) hint.setText(report.biometric);
+            if ("qualified".equals(KeyCheck.localStatus()))
+                title.setText(report.compatibility ? R.string.opc_compat_pass : R.string.opc_qualified);
+            if (report.compatibility && "qualified".equals(KeyCheck.localStatus())) hint.setText(R.string.opc_compat_finish);
+            else if (report.aes == Protection.SKIPPED) hint.setText(report.biometric);
             else if (report.passed() == 3) hint.setText("qualified".equals(KeyCheck.localStatus())
                 ? R.string.opc_all_passed : R.string.opc_old_keystore);
             else if (report.encryptionResult() == Status.PASSED && report.signingResult() == Status.PASSED)
@@ -308,6 +317,12 @@ final class CheckView {
         } else {
             title.setText(running ? titles[step.ordinal()] : R.string.opc_title);
             hint.setText(message != 0 ? message : tips[step.ordinal()]);
+            if (report == null && compatibility && message == 0) {
+                title.setText(R.string.opc_compat_intro_title);
+                hint.setText(R.string.opc_compat_intro);
+            }
+            if (report != null && report.compatibility && step == Step.ENCRYPT && message == 0)
+                hint.setText(R.string.opc_compat_step);
             footer.setText(R.string.opc_privacy);
         }
         primary.setText(done ? R.string.opc_review : actions[step.ordinal()]);
