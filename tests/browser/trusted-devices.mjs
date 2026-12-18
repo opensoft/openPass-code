@@ -61,6 +61,7 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider,
   const phone = await newPage();
   const external = await newPage();
   let attempt = 0;
+  let authCallback = authTab ? "/auth/callback" : null;
   await phone.goto(origin);
   const cancelVerification = await simulatePhone(phone, async () => {
     if (++attempt === 1) return null;
@@ -68,8 +69,8 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider,
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     // Auth Tab delivers the callback's HTTPS redirect directly. Do not read the
     // fallback page's link or pass any provider session to the simulated phone.
-    const callback = authTab && external.waitForResponse(response =>
-      response.url().startsWith(origin + "/auth/callback?"));
+    const callback = authCallback && external.waitForResponse(response =>
+      response.url().startsWith(origin + authCallback + "?"));
     await external.goto(origin + "/auth/android/start/" + challenge);
     if (provider) await external.getByRole("link", { name: provider, exact: true }).click();
     if (callback) {
@@ -100,7 +101,7 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider,
   assert.equal(await phone.isVisible("#device-unlock"), false);
   await external.goto(origin);
   await external.waitForSelector("#sign-in-link");
-  return { phone, external, cancelVerification };
+  return { phone, external, cancelVerification, useAuthTab(path) { authCallback = path; } };
 }
 
 // The native bridge still signs in when hardware key agreement is unavailable.
@@ -1676,6 +1677,63 @@ for (const offline of [false, true]) {
       await outage?.verifyLookup(phone);
       assert.deepEqual(failures, []);
       t.diagnostic("Suspension rejected the pending proof and new sign-in. Reactivation did not reinstate trust.");
+    });
+
+  test("Android keeps the enrolled phone across a service restart and switch to Auth Tab with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 65_000 }, async t => {
+      const { newPage, origin, owner, secret, password, failures, outage, restart } =
+        await deviceFixture(t, offline, { configured: true });
+      // Enroll through the App Link flow. Retain this phone's keys and the same Work binding.
+      const { phone, external, useAuthTab, cancelVerification } =
+        await signInPhone(newPage, origin, { provider: "Work" });
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await enrollAndVerify(phone, "Existing phone", secret, password, outage);
+      await phone.click("#device-unlock");
+      await phone.click("#device-settings > summary");
+      const before = await registeredPhone(phone);
+      await phone.click("#lock");
+      await phone.waitForSelector("#locked");
+
+      await restart("original");
+      assert.equal(await sessionStatus(phone), 401);
+      assert.equal(await sessionStatus(owner), 401);
+      useAuthTab("/auth/callback/work");
+      const redeemed = [];
+      const changes = [];
+      phone.on("request", request => {
+        const path = new URL(request.url()).pathname;
+        if (path === "/auth/android/redeem") redeemed.push(request.method());
+        if (path.startsWith("/v1/trusted-devices/")) changes.push(path.split("/").pop());
+      });
+      assert.deepEqual(await signInAndListDevices(phone), [before]);
+      assert.deepEqual(redeemed, ["POST"]);
+      await phone.waitForSelector("#device-unlock");
+      assert.equal(await phone.inputValue("#passphrase"), "");
+      await external.goto(origin);
+      await external.waitForSelector("#sign-in-link");
+      await verifyRegisteredPhone(phone);
+      assert.equal(changes.includes("unlock"), false);
+
+      cancelVerification();
+      await phone.click("#unlock-current");
+      await phone.getByText("Verification incomplete", { exact: true }).waitFor();
+      assert.equal(await phone.isVisible("#locked"), true);
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      assert.equal(changes.includes("finish"), false);
+      await phone.click("#unlock-current");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      await phone.click("#device-settings > summary");
+      const after = await registeredPhone(phone);
+      assert.deepEqual(after, { ...before, used: after.used });
+      assert.ok(after.used > before.used);
+      assert.deepEqual(changes.filter(action => ["enroll", "approve", "unlock", "finish"].includes(action)),
+        ["unlock", "unlock", "finish"]);
+      assert.deepEqual(redeemed, ["POST"]);
+      await phone.click("#lock");
+      await assertVerifiedLock(phone);
+      assert.deepEqual(failures, []);
     });
 
   test("Android device trust after replacing an SSO binding with openWallet " + (offline ? "unreachable" : "absent"),
