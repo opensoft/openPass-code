@@ -257,6 +257,8 @@ async function approveThisPhone(page, secret) {
   await page.getByLabel("Vault passphrase to approve this device", { exact: true }).waitFor();
   assert.equal(await page.getByLabel("Vault passphrase", { exact: true }).count(), 1);
   assert.match(await page.innerText("#this-device-name"), /First phone/);
+  assert.doesNotMatch(await page.innerText("#this-device-name"), /device PIN/i);
+  assert.match(await page.textContent("#device-help"), /Compatibility mode requires two biometric confirmations/);
   assert.equal(await page.innerText("#pair-code"), "");
   for (const selector of ["#pairing", "#find-pair", "#approve-pair", "#approve-check"]) {
     assert.equal(await page.isVisible(selector), false);
@@ -2030,6 +2032,14 @@ test("Android qualification pulses five times only on a fresh successful return"
   await send("highlight");
   assert.equal(await count(), 0);
   assert.equal(await label.textContent(), "Device qualified");
+  assert.equal(await page.isVisible("#locked"), true);
+  assert.equal(await page.isVisible("#unlocked"), false);
+  // A restored result arrives after the private storage read, with no fresh-run signal.
+  await page.reload();
+  await page.waitForSelector("#locked");
+  await send("qualified");
+  assert.equal(await label.textContent(), "Device qualified");
+  assert.equal(await count(), 0);
   assert.equal(await page.isVisible("#locked"), true);
   assert.equal(await page.isVisible("#unlocked"), false);
   await page.emulateMedia({ reducedMotion: "reduce" });

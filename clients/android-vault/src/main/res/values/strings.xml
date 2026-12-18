@@ -3,4 +3,10 @@
     <string name="verify">Verify access to your openPass vault</string>
     <string name="unavailable">Update Android System WebView or sign in from your browser to use the vault passphrase.</string>
     <string name="verify_only">Verify this device only</string>
+    <string name="compat_title">Use compatibility mode?</string>
+    <string name="compat_consent">This phone protects encryption and signing keys in secure hardware. During an unlock, openPass briefly handles a separate agreement key in app memory. A compromised app could expose it.\n\nUse a strong biometric twice and stay online to unlock. Your phone PIN alone cannot unlock this vault. Keep your vault passphrase available. You can cancel and continue with your passphrase.</string>
+    <string name="compat_continue">Use compatibility mode</string>
+    <string name="compat_setup">Protect the device key for openPass</string>
+    <string name="compat_sign">1 of 2 · Confirm this device</string>
+    <string name="compat_open">2 of 2 · Open the protected agreement key</string>
 </resources>

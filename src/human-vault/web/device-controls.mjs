@@ -429,7 +429,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   }, failedRefresh);
 
   function showLocalApproval(pair) {
-    el("this-device-name").textContent = "Allow “" + pair.label + "” to unlock this vault with a fingerprint or device PIN?";
+    el("this-device-name").textContent = "Allow “" + pair.label + "” to unlock this vault after you confirm on the phone?";
     el("approve-this-device").hidden = false;
     el("this-device-name").focus();
     localExpiry = setTimeout(() => {

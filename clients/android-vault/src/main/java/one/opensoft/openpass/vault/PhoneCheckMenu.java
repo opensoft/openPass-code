@@ -22,11 +22,14 @@ final class PhoneCheckMenu {
                     (origin.equals(source.toString()) || home.equals(source.toString())) &&
                     "status".equals(message.getData()) &&
                     WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-                    target.postMessage(KeyCheck.localStatus());
-                    // Consume even with animation disabled, so a later reload never replays it.
-                    if (KeyCheck.takeHighlight() && ValueAnimator.areAnimatorsEnabled()) {
-                        target.postMessage("highlight");
-                    }
+                    KeyCheck.readLocalStatus(browser.getContext(), status -> {
+                        if (!browser.isAttachedToWindow() || !home.equals(browser.getUrl())) return;
+                        target.postMessage(status);
+                        // Consume even with animation disabled. Restoring a result never sets this flag.
+                        if (KeyCheck.takeHighlight() && ValueAnimator.areAnimatorsEnabled()) {
+                            target.postMessage("highlight");
+                        }
+                    });
                 }
             });
     }

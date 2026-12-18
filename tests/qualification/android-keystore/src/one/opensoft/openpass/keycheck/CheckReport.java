@@ -17,11 +17,18 @@ final class CheckReport {
 
     final Protection agreement, aes, signing;
     final String biometric;
+    final boolean compatibility;
     private Step step;
     private boolean encrypted, cancelled, decrypted, signed, signFailed, clean, retry;
     private Step failedAesStep;
 
     CheckReport(Protection agreement, Protection aes, Protection signing, String biometric) {
+        this(agreement, aes, signing, biometric, false);
+    }
+
+    CheckReport(Protection agreement, Protection aes, Protection signing, String biometric, boolean compatibility) {
+        if (compatibility && agreement != Protection.SKIPPED) throw new IllegalArgumentException();
+        this.compatibility = compatibility;
         this.agreement = agreement;
         this.aes = aes;
         this.signing = signing;
@@ -34,7 +41,7 @@ final class CheckReport {
     boolean completed() { return step == Step.FINISH && clean; }
     // Only a complete run with confirmed key cleanup can report qualification.
     boolean qualifies(boolean supportsAgreement) {
-        return completed() && supportsAgreement && passed() == 3;
+        return completed() && (compatibility ? !supportsAgreement : supportsAgreement) && passed() == 3;
     }
     // Only this display hint survives a return to the vault. No samples or account details.
     static final class ReturnHint {
@@ -112,6 +119,7 @@ final class CheckReport {
     }
 
     Status exchangeResult() {
+        if (compatibility) return encryptionResult();
         if (agreement == Protection.MISMATCH) return Status.FAILED;
         return agreement.ready() ? Status.PASSED : Status.UNAVAILABLE;
     }
@@ -137,7 +145,8 @@ final class CheckReport {
         if (!completed()) throw new IllegalStateException();
         return "openPass Key Check " + appVersion + "\n" + model + " • " + androidVersion
             + "\nHardware Keystore: " + keystore
-            + "\n\nP-256 ECDH: " + exchangeResult() + " (" + agreement.label + ")"
+            + (compatibility ? "\n\nCompatibility mode · AES-protected P-256 agreement: " + exchangeResult()
+                             : "\n\nP-256 ECDH: " + exchangeResult() + " (" + agreement.label + ")")
             + "\nAES-256-GCM: " + encryptionResult() + " (" + aes.label + ")"
             + "\nP-256 ECDSA: " + signingResult() + " (" + signing.label + ")"
             + "\n\n" + (aes == Protection.SKIPPED ? biometric : "Strong biometrics: " + biometric)

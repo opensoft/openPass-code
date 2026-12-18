@@ -39,6 +39,7 @@ public final class VaultActivity extends Activity {
     private static final int KEYSTORE_ECDH_VERSION = 100;
     private WebView view;
     private CancellationSignal pending;
+    private CompatibilityFlow compatibility;
     private Login login;
     private boolean foreground;
     private boolean reloadWhenVisible;
@@ -78,10 +79,13 @@ public final class VaultActivity extends Activity {
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         PhoneCheckMenu.install(view, ORIGIN);
         view.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView browser, String url, android.graphics.Bitmap icon) {
+                if (compatibility != null) compatibility.cancel();
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView browser, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 if (PhoneCheckMenu.LINK.equals(uri.toString())) {
-                    if (foreground && pending == null && login == null && !isFinishing() &&
+                    if (foreground && pending == null && compatibility == null && login == null && !isFinishing() &&
                             HOME.equals(browser.getUrl()) && request.isForMainFrame() &&
                             request.hasGesture() && !request.isRedirect() && "GET".equals(request.getMethod())) {
                         startActivity(new Intent(VaultActivity.this, one.opensoft.openpass.keycheck.KeyCheck.class));
@@ -125,7 +129,7 @@ public final class VaultActivity extends Activity {
             JSONObject request = new JSONObject(input);
             reply = new Reply(request.getString("request"), target);
             String action = request.getString("action");
-            if (pending != null) throw new SecurityException();
+            if (pending != null || compatibility != null || login != null) throw new SecurityException();
             if ("login".equals(action)) {
                 byte[] bytes = new byte[32];
                 new SecureRandom().nextBytes(bytes);
@@ -137,11 +141,25 @@ public final class VaultActivity extends Activity {
                     .addCategory(Intent.CATEGORY_BROWSABLE));
                 return;
             }
-            // Keep sign-in and local key cleanup independent of enrollment capability.
-            // No value means older vault pages also hide the local device actions.
-            if (!"forget".equals(action) && !getPackageManager().hasSystemFeature(
-                    PackageManager.FEATURE_HARDWARE_KEYSTORE, KEYSTORE_ECDH_VERSION)) {
-                reply.send(null, "hardware");
+            boolean standard = getPackageManager().hasSystemFeature(
+                PackageManager.FEATURE_HARDWARE_KEYSTORE, KEYSTORE_ECDH_VERSION);
+            String scope = request.getString("scope");
+            boolean hasCompat = getSharedPreferences("openpass-compat-v1", MODE_PRIVATE).contains(scope);
+            if (hasCompat || (!standard && !"forget".equals(action))) {
+                // Never downgrade on a failed standard operation or replace an existing binding.
+                if (!"forget".equals(action) && !getPackageManager().hasSystemFeature(
+                        PackageManager.FEATURE_HARDWARE_KEYSTORE, 40)) {
+                    reply.send(null, "hardware");
+                    return;
+                }
+                CompatibilityKeys compatKeys = new CompatibilityKeys(this, scope);
+                Reply current = reply;
+                compatibility = new CompatibilityFlow(this, () -> foreground && HOME.equals(view.getUrl()),
+                    compatKeys, value -> {
+                        compatibility = null;
+                        if (foreground && HOME.equals(view.getUrl())) current.send(value);
+                    });
+                compatibility.start(action, request);
                 return;
             }
             if (getSystemService(BiometricManager.class).canAuthenticate(AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
@@ -252,6 +270,7 @@ public final class VaultActivity extends Activity {
 
     @Override protected void onStop() {
         foreground = false;
+        if (compatibility != null) compatibility.cancel();
         if (pending != null) pending.cancel();
         pending = null;
         if (view != null && login == null) {
