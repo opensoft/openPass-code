@@ -165,10 +165,11 @@ function renderResults() {
 async function showPicker(explicit = false) {
   if (fetchingPicker) return;
   fetchingPicker = true;
+  // Do not offer a second click while the initial picker is loading.
+  $("choose").hidden = true;
   try {
     picker = { ...await call("picker"), explicit };
     clearReview();
-    $("choose").hidden = true;
     selectedId = picker.selected ?? (picker.items.length === 1 ? picker.items[0].id : undefined);
     $("search-logins").value = "";
     renderResults();
@@ -177,6 +178,7 @@ async function showPicker(explicit = false) {
     if (explicit || !firefox) $("search-logins").focus();
   } finally {
     fetchingPicker = false;
+    $("choose").hidden = !view?.canFill || Boolean(view.offer || picker);
   }
 }
 

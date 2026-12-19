@@ -417,11 +417,20 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.ok(box, "The field control must be laid out beside the password field");
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
-  async function openNativeFieldPicker() {
+  async function clickInlineSuggestion() {
+    await inline.waitFor();
+    await site.locator("#account").click();
+    const suggestions = site.locator("[data-openpass-suggestions]");
+    await suggestions.waitFor();
+    const list = await suggestions.boundingBox();
+    assert.ok(list, "The matching login must appear below the approved form");
+    await site.mouse.click(list.x + list.width / 2, list.y + list.height - 24);
+  }
+  async function openNativeFieldPicker(activate = clickFieldControl) {
     const attempts = installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (installedEdge) await assertUnfilled();
-      await clickFieldControl();
+      await activate();
       try {
         const popup = await attachPopup();
         await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
@@ -997,15 +1006,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
 
     await site.reload();
-    await inline.waitFor();
-    await site.locator("#account").click();
-    const suggestions = site.locator("[data-openpass-suggestions]");
-    await suggestions.waitFor();
-    const list = await suggestions.boundingBox();
-    assert.ok(list, "The matching login must appear below the approved form");
-    await site.mouse.click(list.x + list.width / 2, list.y + list.height - 24);
-    popup = await attachPopup();
-    await waitFor(() => popup.state(), state => state.fill, "The inline choice did not open the native picker");
+    popup = await openNativeFieldPicker(clickInlineSuggestion);
     await assertUnfilled();
     await popup.click("#fill");
     await expectFilled(popup);
