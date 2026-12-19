@@ -101,6 +101,21 @@ check on the existing page, separate verification while locked and an
 explicit unlock before last use changes. The other registered client
 must still be able to open the same version 1 password.
 
+## Unsigned vault build checks
+
+After `gradle -p clients/android-vault assembleRelease`, run the following
+from the code root with the Android SDK and Java configured as above.
+
+```sh
+python3 tests/qualification/android-vault/check_build.py -v
+```
+
+The Android job checks the single unsigned release APK. It checks alignment,
+the vault package and release flags, private Key Check activity and the
+compiled exclusions for cloud backup and device transfer. The tests also
+cover incomplete exclusions and ambiguous compiled resources. This step
+does not sign the app, verify its signer or exercise an Android transfer.
+
 ## Signed vault package checks
 
 Set `ANDROID_HOME` and `JAVA_HOME` as above. With Android SDK Command-line

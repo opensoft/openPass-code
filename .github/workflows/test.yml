@@ -170,6 +170,11 @@ jobs:
       - name: Verify Android sign-in and trusted-device flows with a simulated bridge
         run: node --test tests/browser/trusted-devices.mjs
 
+      - name: Verify phone approval from Firefox with a simulated Android client
+        env:
+          OPENPASS_TEST_APPROVAL_BROWSER: firefox
+        run: node --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^Trusted device review " tests/browser/trusted-devices.mjs
+
       - name: Verify incident recovery and sign-out in Chromium
         run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
 
@@ -222,6 +227,14 @@ jobs:
         env:
           OPENPASS_TEST_EDGE: "1"
         run: npm run test:chromium-native
+
+      - name: Install Chromium for the simulated Android client
+        run: node node_modules/playwright/cli.js install --no-shell chromium
+
+      - name: Verify phone approval from Microsoft Edge with a simulated Android client
+        env:
+          OPENPASS_TEST_APPROVAL_BROWSER: msedge
+        run: node --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^Trusted device review " tests/browser/trusted-devices.mjs
 
       - name: Verify wallet handoff and standalone fallback in Microsoft Edge
         env:

@@ -1,4 +1,4 @@
-"""Inspect a signed openPass Vault APK offline. No device, sign-in or signing key needed."""
+"""Inspect the vault packaging offline. The command-line check also requires a valid signature."""
 import os
 from pathlib import Path
 import re
@@ -56,26 +56,38 @@ def check_exclusions(policy):
                 f"Incomplete {channel.tag} exclusions")
 
 
-def check_package(apk):
-    sdk = Path(os.environ["ANDROID_HOME"])
-    tools = sdk / "build-tools/35.0.0"
-    cmdline = sdk / "cmdline-tools/latest"
-    exe = ".exe" if os.name == "nt" else ""
-    java = Path(os.environ["JAVA_HOME"]) / "bin" / ("java" + exe)
+EXE = ".exe" if os.name == "nt" else ""
 
-    def run(*args):
-        return subprocess.check_output(args, encoding="utf-8", timeout=60)
+
+def java():
+    return Path(os.environ["JAVA_HOME"]) / "bin" / ("java" + EXE)
+
+
+def tools():
+    return Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
+
+
+def run(*args):
+    return subprocess.check_output(args, encoding="utf-8", timeout=60)
+
+
+def check_built_apk(apk):
+    cmdline = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools/latest"
 
     def xml(*args):
-        return ET.fromstring(run(java, f"-Dcom.android.sdklib.toolsdir={cmdline}", "-cp",
+        return ET.fromstring(run(java(), f"-Dcom.android.sdklib.toolsdir={cmdline}", "-cp",
                                  cmdline / "lib/apkanalyzer-classpath.jar",
                                  "com.android.tools.apk.analyzer.ApkAnalyzerCli", *args, apk))
 
-    run(java, "-jar", tools / "lib/apksigner.jar", "verify", apk)
-    run(tools / ("zipalign" + exe), "-c", "-P", "16", "4", apk)
+    run(tools() / ("zipalign" + EXE), "-c", "-P", "16", "4", apk)
     reference = check_manifest(xml("manifest", "print"))
-    resources = run(tools / ("aapt2" + exe), "dump", "resources", apk)
+    resources = run(tools() / ("aapt2" + EXE), "dump", "resources", apk)
     check_exclusions(xml("resources", "xml", "--file", extraction_path(reference, resources)))
+
+
+def check_package(apk):
+    run(java(), "-jar", tools() / "lib/apksigner.jar", "verify", apk)
+    check_built_apk(apk)
     print("Signed vault APK passed signature, alignment, private Key Check and backup policy checks.")
 
 
