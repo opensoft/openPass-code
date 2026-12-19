@@ -596,6 +596,110 @@ function managedDirectory(tls, origin) {
   };
 }
 
+// Write policy through another signed-in client. The phone sees only the
+// real service responses, never the administrator's session or UI.
+async function travelController(fixture, admin) {
+  const { owner, newPage, issuer, origin, subject } = fixture;
+  const controller = admin ? await newPage() : owner;
+  if (admin) {
+    issuer.setClaims({ sub: admin.subject, exp: Math.floor(Date.now() / 1000) + 900 });
+    await controller.goto(origin + "/auth/login");
+    await controller.waitForSelector("#locked");
+    issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900 });
+  }
+  await controller.click("#travel-settings > summary");
+  if (admin) await controller.click("#admin-travel > summary");
+  const button = on => controller.getByRole("button", {
+    name: "Turn " + (on ? "on" : "off") + (admin ? " managed travel for " + subject : " personal travel"),
+    exact: true,
+  });
+  await button(true).waitFor();
+  return async enabled => {
+    if (enabled) controller.once("dialog", dialog => dialog.accept());
+    await button(enabled).click();
+    await button(!enabled).waitFor();
+  };
+}
+
+async function checkTravelClosed(phone) {
+  await phone.waitForSelector("#travel-blocked");
+  for (const id of ["current-vault", "unlocked", "locked", "passphrase", "verification", "device-unlock"]) {
+    assert.equal(await phone.isVisible("#" + id), false, id + " shown during travel");
+  }
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+}
+
+async function refreshPhonePolicy(phone) {
+  // Use the normal page restoration hook instead of waiting for the 30-second poll.
+  const [status] = await Promise.all([
+    phone.waitForResponse("**/v1/travel"),
+    phone.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))),
+  ]);
+  assert.equal(status.status(), 200);
+}
+
+async function restrictDuringRequest(phone, restrict, step, begin) {
+  const path = "**/v1/trusted-devices/" + step;
+  const release = Promise.withResolvers();
+  await phone.route(path, async route => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  let request;
+  try {
+    [request] = await Promise.all([phone.waitForRequest(path), begin()]);
+    await restrict(true);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await request.response()).status(), 423);
+}
+
+async function cacheTravelLogin(phone, { origin, secret }) {
+  const copy = await phone.context().newPage();
+  copy.setDefaultTimeout(7_500);
+  try {
+    await copy.goto(origin + "/offline/");
+    await copy.fill("#passphrase", secret);
+    await copy.getByRole("button", { name: "Enable offline access" }).click();
+    await copy.waitForSelector("#unlocked");
+    await copy.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    const count = await copy.evaluate(async () => {
+      const { readOffline } = await import("/assets/offline-cache.mjs");
+      return (await readOffline()).rows.length;
+    });
+    assert.equal(count, 1);
+  } finally {
+    await copy.close();
+  }
+}
+
+async function restrictDuringRecheck(phone, restrict, step, { password, outage }) {
+  if (step === "check") {
+    await phone.clock.install();
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+  }
+  await restrict(true);
+  // The denial must retire cached data even if the policy refresh fails.
+  await phone.route("**/v1/travel", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  const [denied, refresh] = await Promise.all([
+    phone.waitForResponse("**/v1/trusted-devices/" + step),
+    phone.waitForResponse("**/v1/travel"),
+    step === "check" ? phone.clock.fastForward(15_100)
+      : phone.getByRole("button", { name: "Reverify", exact: true }).click(),
+  ]);
+  assert.equal(denied.status(), 423);
+  assert.equal(refresh.status(), 503);
+  if (step === "check") {
+    await phone.waitForFunction(async () => {
+      const { readOffline } = await import("/assets/offline-cache.mjs");
+      return await readOffline() === undefined;
+    });
+  }
+}
+
 async function suspendDuringVerification(phone, directory) {
   // Hold the signed finish request until the directory has revoked access.
   await phone.route("**/v1/trusted-devices/finish", async route => {
@@ -668,7 +772,7 @@ async function returnThroughWork(phone) {
   return devices[0].eligible;
 }
 
-async function deviceFixture(t, offline, { managed = false, configured = false, username, second, fixtureTls, channel = "chromium" } = {}) {
+async function deviceFixture(t, offline, { managed = false, configured = false, username, second, managedTravel, fixtureTls, channel = "chromium" } = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), fixtureTls ?? createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -683,7 +787,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   }
   const { restart, database } = await startDeviceVault(t, port, {
     origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
-    accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", ...directory?.member }, ...(second ? [second] : [])],
+    accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", managedTravel, ...directory?.member }, ...(second ? [second] : [])],
     directories: directory?.connectors,
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     trustedAndroidCertificate: Array(32).fill("BA").join(":"),
@@ -710,7 +814,8 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   const { secret, password } = await createPersonalLogin(owner);
   await owner.reload();
   await owner.waitForSelector("#locked");
-  return { owner, newPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database, fixturePin: pin };
+  return { owner, newPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database,
+    subject: keys.ids.operatorSubject, fixturePin: pin };
 }
 
 async function createPersonalLogin(owner) {
@@ -1742,6 +1847,50 @@ for (const offline of [false, true]) {
       await checkSavedLogin(owner, password);
       assert.deepEqual(failures, []);
     });
+
+  for (const step of ["finish", "observe", "check", "list", "late reply"]) {
+    test("Android travel restriction during " + step + " with openWallet " + (offline ? "unreachable" : "absent"),
+      { timeout: 60_000 }, async t => {
+        const organization = "team";
+        const admin = step === "observe" || step === "check"
+          ? { subject: "travel-admin", tenant: "synthetic", managedTravel: { organization, role: "administrator" } }
+          : undefined;
+        const fixture = await deviceFixture(t, offline, {
+          second: admin, managedTravel: admin && { organization, role: "member" },
+        });
+        const { password, failures, outage } = fixture;
+        const { phone } = await approveLockedPhone(fixture, { authTab: true });
+        if (step === "check") await cacheTravelLogin(phone, fixture);
+        await verifyRegisteredPhone(phone);
+        const restrict = await travelController(fixture, admin);
+        if (step === "finish") {
+          await restrictDuringRequest(phone, restrict, step, () => phone.click("#device-unlock"));
+        } else if (step === "list") {
+          await restrictDuringRequest(phone, restrict, step, async () => {
+            await phone.fill("#passphrase", fixture.secret);
+            await phone.click("#unlock");
+            await checkSavedLogin(phone, password);
+            await outage?.verifyLookup(phone);
+          });
+        } else if (step === "late reply") {
+          await holdAccessCheck(phone, "device-unlock", 2);
+          await restrict(true);
+          await refreshPhonePolicy(phone);
+        } else {
+          await restrictDuringRecheck(phone, restrict, step, fixture);
+        }
+        await checkTravelClosed(phone);
+        await restrict(false);
+        await refreshPhonePolicy(phone);
+        await phone.waitForSelector("#device-unlock");
+        if (step === "late reply") await releaseAccessCheck(phone);
+        await verifyRegisteredPhone(phone);
+        await phone.click("#device-unlock");
+        await checkSavedLogin(phone, password);
+        await outage?.verifyLookup(phone);
+        assert.deepEqual(failures, []);
+      });
+  }
 
   test("Android device wrap retirement on passphrase change with openWallet " + (offline ? "unreachable" : "absent"),
     { timeout: 60_000 }, async t => {

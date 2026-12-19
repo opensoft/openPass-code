@@ -45,7 +45,7 @@ function matchesProof(pair, proven) {
     .every(field => pair[field] === proven?.[field]);
 }
 
-export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut }) {
+export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut, travelDenied }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
   const verification = deviceStatus();
   const defaultHelp = el("device-help").textContent;
@@ -331,6 +331,18 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     verification.show(reason, verifyRegistration);
   }
 
+  // These inventory reads run outside the UI action handler. A policy
+  // denial must still close Personal and retire its offline copy.
+  function refreshInBackground(active, onFailure) {
+    const expected = version + 1;
+    void refresh(active).catch(error => {
+      if (!active() || version !== expected) return;
+      if (error?.statusCode === 401) return signedOut();
+      if (error?.statusCode === 423) return travelDenied(error);
+      onFailure(error);
+    });
+  }
+
   function verifyRegistration(event) {
     if (!enabled || unlocking || watching !== undefined) return;
     if (bridge) {
@@ -342,10 +354,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       if (event && !currentKey()) status("");
       verification.show("checking");
     }
-    const expected = version + 1;
-    void refresh(() => true).catch(error => {
-      if (version !== expected) return;
-      if (error?.statusCode === 401) return signedOut();
+    refreshInBackground(() => true, error => {
       if (bridge) reportFailure(verificationFailure(error));
     });
   }
@@ -661,6 +670,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       } catch (error) {
         if (!current()) return;
         if (error?.statusCode === 401) return signedOut();
+        if (error?.statusCode === 423) return travelDenied(error);
         const deviceFailure = verificationFailure(error);
         const message = deviceFailure === "network" ? "Connection lost. Device unlock requires an online check."
           : "Device access ended. Unlock again.";
@@ -685,8 +695,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     } else if (bridge) {
       verification.show("passphrase");
     }
-    void refresh(active).catch(error => {
-      if (bridge && active() && !device && watching === undefined) {
+    refreshInBackground(active, error => {
+      if (bridge && !device && watching === undefined) {
         verification.show(verificationFailure(error), verifyRegistration);
       }
     });
