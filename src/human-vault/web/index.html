@@ -205,8 +205,9 @@
         </div>
         <h2 class="device-pair-title">Approve another device</h2>
         <form id="find-pair">
-          <label>Code from the other device<input id="pair-input" autocomplete="off" maxlength="12" required></label>
+          <label>Code from the other device<input id="pair-input" autocomplete="off" maxlength="12" required aria-describedby="review-status"></label>
           <button type="submit">Review request</button>
+          <output id="review-status" aria-atomic="true"></output>
         </form>
         <form id="approve-pair" hidden>
           <p id="approve-name"></p>

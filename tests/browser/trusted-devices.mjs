@@ -302,7 +302,7 @@ async function approveThisPhone(page, secret) {
   page.off("request", approvals);
 }
 
-async function approve(page, secret, code, expectedLabel) {
+async function reviewPhone(page, secret, code, expectedLabel) {
   assert.match(code, /^[a-zA-Z0-9_-]{12}$/);
   await page.fill("#pair-input", code);
   await page.click("#find-pair button");
@@ -316,6 +316,10 @@ async function approve(page, secret, code, expectedLabel) {
   assert.equal(await page.isVisible("#approve-check"), true);
   assert.equal(await page.locator("#approve-check").evaluate(input => input.required), true);
   await page.check("#approve-check");
+}
+
+async function approve(page, secret, code, expectedLabel) {
+  await reviewPhone(page, secret, code, expectedLabel);
   await page.click("#approve-pair button");
   await page.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
 }
@@ -676,7 +680,6 @@ async function cacheTravelLogin(phone, { origin, secret }) {
 
 async function restrictDuringRecheck(phone, restrict, step, { password, outage }) {
   if (step === "check") {
-    await phone.clock.install();
     await phone.click("#device-unlock");
     await checkSavedLogin(phone, password);
     await outage?.verifyLookup(phone);
@@ -1203,19 +1206,173 @@ test("Android keeps approval feedback and Verify device in view on a short scree
   assert.deepEqual(failures, []);
 });
 
+async function requestRemoteApproval({ newPage, origin }, label) {
+  const { phone } = await signInPhone(newPage, origin, { authTab: true, touch: true });
+  await phone.setViewportSize({ width: 320, height: 568 });
+  await phone.tap("#ask-device");
+  await phone.fill("#device-label", label);
+  await phone.tap("#device-enroll button");
+  await phone.waitForSelector("#pair-code");
+  return phone;
+}
+
+async function expectClosedReview(owner) {
+  assert.equal(await owner.isVisible("#approve-pair"), false, "The old review must close");
+  assert.ok(!await owner.inputValue("#approval-secret"), "Clear the passphrase on the old review");
+  assert.equal(await owner.isChecked("#approve-check"), false);
+  assert.ok(!await owner.textContent("#approve-name"), "Clear the previous device and code");
+}
+
+async function changeDuringReview(owner, oldCode, newCode) {
+  // Hold the real inspection response until the next code has been entered.
+  await owner.evaluate(() => {
+    const form = document.getElementById("find-pair");
+    const handler = form.onsubmit;
+    form.onsubmit = event => {
+      form.onsubmit = handler;
+      window.reviewDone = handler(event);
+    };
+    const send = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (args[0] === "/v1/trusted-devices/inspect" && response.ok) {
+        window.fetch = send;
+        await new Promise(resolve => { window.finishReview = resolve; });
+      }
+      return response;
+    };
+  });
+  await owner.fill("#pair-input", oldCode);
+  await owner.click("#find-pair button");
+  await owner.waitForFunction(() => typeof window.finishReview === "function");
+  await owner.fill("#pair-input", newCode);
+  await owner.evaluate(async () => {
+    window.finishReview();
+    await window.reviewDone;
+    delete window.finishReview;
+    delete window.reviewDone;
+  });
+  await expectClosedReview(owner);
+}
+
+const realReviewTime = process.env.OPENPASS_TEST_APPROVAL_REALTIME === "1";
+
+async function waitForExpiry(owner) {
+  if (!realReviewTime) await owner.clock.fastForward(181_000);
+  await owner.locator("#review-status").filter({ hasText: "expired" }).waitFor({
+    timeout: realReviewTime ? 185_000 : 5_000,
+  });
+  assert.equal(await owner.locator("#pair-input:focus").count(), 1);
+  // Return the approver to service time for a new request.
+  if (!realReviewTime) await owner.clock.setSystemTime(new Date());
+}
+
+async function openDeviceSettings(owner, secret) {
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await owner.click("#device-settings summary");
+}
+
+async function checkNewEnrollment(phone, { owner, password, outage, failures }) {
+  assert.deepEqual((await deviceInventory(owner)).map(d => [d.label, d.used]), [["Next phone", null]]);
+  await phone.tap("#pair-check");
+  await verifyRegisteredPhone(phone);
+  await phone.tap("#device-unlock");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  assert.deepEqual(failures, []);
+}
+
+async function checkApprovalChange(action, fixture, phone) {
+  const { owner, secret } = fixture;
+  const code = await phone.innerText("#pair-code");
+  if (action === "pending lookup") {
+    const next = await requestRemoteApproval(fixture, "Next phone");
+    await changeDuringReview(owner, code, await next.innerText("#pair-code"));
+    return next;
+  }
+  if (action === "expiry" && !realReviewTime) await owner.clock.install();
+  await reviewPhone(owner, secret, code, "First phone");
+  if (action === "code edit") {
+    const next = await requestRemoteApproval(fixture, "Next phone");
+    await owner.fill("#pair-input", await next.innerText("#pair-code"));
+    await expectClosedReview(owner);
+    return next;
+  }
+  if (action === "expiry") {
+    await waitForExpiry(owner);
+  } else {
+    const cancelled = phone.waitForResponse("**/v1/trusted-devices/cancel");
+    await phone.tap("#pair-cancel");
+    assert.equal((await cancelled).status(), 200);
+    const denied = owner.waitForResponse("**/v1/trusted-devices/approve");
+    await owner.click("#approve-pair button");
+    assert.equal((await denied).status(), 403);
+    await owner.locator("#review-status").filter({ hasText: "no longer available" }).waitFor();
+  }
+  await expectClosedReview(owner);
+  assert.ok(!await owner.inputValue("#pair-input"));
+  return requestRemoteApproval(fixture, "Next phone");
+}
+
+for (const offline of [false, true]) {
+  const wallet = offline ? "unreachable" : "absent";
+  test("Trusted device review in two owner windows with openWallet " + wallet, { timeout: 65_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const { owner, newPage, origin, secret } = fixture;
+    const other = await newPage();
+    await other.goto(origin);
+    await other.click("#sign-in-link");
+    const phone = await requestRemoteApproval(fixture, "Next phone");
+    const code = await phone.innerText("#pair-code");
+    const reviewers = [owner, other];
+    for (const page of reviewers) {
+      await openDeviceSettings(page, secret);
+      await reviewPhone(page, secret, code, "Next phone");
+    }
+    const results = await Promise.all(reviewers.map(async page => {
+      const decision = page.waitForResponse("**/v1/trusted-devices/approve");
+      await page.click("#approve-pair button");
+      return (await decision).status();
+    }));
+    assert.deepEqual([...results].sort(), [200, 403]);
+    const winner = reviewers[results.indexOf(200)];
+    const refused = reviewers[results.indexOf(403)];
+    await winner.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
+    await refused.locator("#review-status").filter({ hasText: "no longer available" }).waitFor();
+    for (const page of reviewers) await expectClosedReview(page);
+    await checkNewEnrollment(phone, fixture);
+  });
+
+  for (const action of ["code edit", "pending lookup", "expiry", "phone cancellation"]) {
+    test("Trusted device review after " + action + " with openWallet " + wallet,
+      { timeout: realReviewTime && action === "expiry" ? 245_000 : 65_000 }, async t => {
+        const fixture = await deviceFixture(t, offline);
+        const { owner, secret } = fixture;
+        await openDeviceSettings(owner, secret);
+        const decisions = [];
+        owner.on("response", response => {
+          if (response.url().endsWith("/trusted-devices/approve")) decisions.push(response.status());
+        });
+        const first = await requestRemoteApproval(fixture, "First phone");
+        const next = await checkApprovalChange(action, fixture, first);
+        const refused = action === "phone cancellation" ? [403] : [];
+        assert.deepEqual(decisions, refused);
+        assert.deepEqual(await deviceInventory(owner), []);
+        await approve(owner, secret, await next.innerText("#pair-code"), "Next phone");
+        assert.deepEqual(decisions, [...refused, 200]);
+        if (action !== "phone cancellation") await first.tap("#pair-check");
+        assert.equal(await first.isVisible("#device-unlock"), false);
+        assert.equal(await first.innerText("#current-state"), "Locked");
+        await checkNewEnrollment(next, fixture);
+      });
+  }
+}
+
 test("Android checks a delayed approval before asking for a replacement request", { timeout: 55_000 }, async t => {
   const { owner, origin, newPage, password, secret, failures } = await deviceFixture(t, false);
-  async function request(label) {
-    const { phone } = await signInPhone(newPage, origin, { authTab: true, touch: true });
-    await phone.setViewportSize({ width: 320, height: 568 });
-    await phone.tap("#ask-device");
-    await phone.fill("#device-label", label);
-    await phone.tap("#device-enroll button");
-    await phone.waitForSelector("#pair-code");
-    return phone;
-  }
-  const waiting = await request("Waiting phone");
-  const approved = await request("Approved phone");
+  const waiting = await requestRemoteApproval({ newPage, origin }, "Waiting phone");
+  const approved = await requestRemoteApproval({ newPage, origin }, "Approved phone");
   await owner.fill("#passphrase", secret);
   await owner.click("#unlock");
   await owner.click("#device-settings summary");
@@ -1860,7 +2017,12 @@ for (const offline of [false, true]) {
         });
         const { password, failures, outage } = fixture;
         const { phone } = await approveLockedPhone(fixture, { authTab: true });
-        if (step === "check") await cacheTravelLogin(phone, fixture);
+        if (step === "check") {
+          // The first verification starts a countdown. Its creation and
+          // cancellation must use the same clock when travel ends access.
+          await phone.clock.install();
+          await cacheTravelLogin(phone, fixture);
+        }
         await verifyRegisteredPhone(phone);
         const restrict = await travelController(fixture, admin);
         if (step === "finish") {
@@ -1884,6 +2046,7 @@ for (const offline of [false, true]) {
         await refreshPhonePolicy(phone);
         await phone.waitForSelector("#device-unlock");
         if (step === "late reply") await releaseAccessCheck(phone);
+        if (step === "check") await phone.clock.fastForward(1_100);
         await verifyRegisteredPhone(phone);
         await phone.click("#device-unlock");
         await checkSavedLogin(phone, password);

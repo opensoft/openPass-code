@@ -135,14 +135,13 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     if (currentKey() && enabled) el("device-settings").hidden = false;
     if (pending) post("cancel", { ticket: pending.ticket }).catch(() => {});
     pending = undefined;
-    approval = undefined;
+    clearReview();
     candidate = undefined;
     el("pair-code").textContent = "";
     el("pair-status").textContent = "";
     el("pair-check").removeAttribute("aria-busy");
-    el("approve-name").textContent = "";
-    for (const id of ["device-enroll", "find-pair", "approve-pair"]) el(id).reset();
-    for (const id of ["pairing", "device-request", "approve-pair"]) el(id).hidden = true;
+    for (const id of ["device-enroll", "find-pair"]) el(id).reset();
+    for (const id of ["pairing", "device-request"]) el(id).hidden = true;
   }
 
   function reset(continuing) {
@@ -480,14 +479,58 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     }, Math.max(0, pair.expires - Date.now()));
   }
 
-  async function review(pair, entered) {
+  const reviewCode = el("pair-input");
+  const reviewForm = el("approve-pair");
+  const expiredReview = "This request expired. Ask the other device for a new code.";
+  const endedReview = "This request is no longer available. Check Trusted devices or request a new code.";
+  let reviewVersion = 0;
+  let reviewExpiry;
+
+  // Consent and any passphrase belong to one reviewed request. Editing the
+  // code also retires an inspection that has not finished rendering yet.
+  function clearReview(message = "") {
+    reviewVersion++;
+    clearTimeout(reviewExpiry);
+    approval = undefined;
+    reviewForm.reset();
+    reviewForm.hidden = true;
+    el("approve-name").textContent = "";
+    el("review-status").textContent = message;
+  }
+  reviewCode.oninput = () => clearReview();
+
+  function endReview(message) {
+    const refocus = reviewForm.contains(document.activeElement);
+    clearReview(message);
+    reviewCode.value = "";
+    if (refocus) reviewCode.focus();
+  }
+
+  async function review(active) {
+    if (pending || !el("device-request").hidden) return;
+    clearReview();
+    const started = reviewVersion;
+    const entered = reviewCode.value.trim();
+    const current = () => active() && started === reviewVersion && reviewCode.value.trim() === entered;
+    let pair;
+    try {
+      ({ pair } = await post("inspect", { code: entered }));
+    } catch (error) {
+      if (error?.statusCode !== 403) throw error;
+      if (current()) endReview(endedReview);
+      return;
+    }
     const code = await pairingCode(pair);
+    if (!current()) return;
     if (code !== entered || pair.scope !== scope || !currentKey()) throw new Error("Request changed");
+    if (pair.expires <= Date.now()) return endReview(expiredReview);
     approval = pair;
-    el("approve-pair").reset();
+    reviewExpiry = setTimeout(() => {
+      if (approval === pair) endReview(expiredReview);
+    }, pair.expires - Date.now());
     el("approval-passphrase").hidden = Boolean(local);
     el("approve-name").textContent = "Trust “" + pair.label + "” with access to this vault? Verify code " + code + ".";
-    el("approve-pair").hidden = false;
+    reviewForm.hidden = false;
     el(local ? "approve-check" : "approval-secret").focus();
   }
 
@@ -566,12 +609,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       el("device-unlock").focus();
     }
   }, retry);
-  el("find-pair").onsubmit = run(async active => {
-    if (pending || !el("device-request").hidden) return;
-    const code = el("pair-input").value.trim();
-    const { pair } = await post("inspect", { code });
-    if (active()) await review(pair, code);
-  }, retry);
+  el("find-pair").onsubmit = run(review, retry);
   // Local consent is only for the exact request this unlocked app just proved.
   // Requests looked up by code always need the separate comparison and checkbox.
   el("approve-this-device").onsubmit = run(async active => {
@@ -597,14 +635,27 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     await grant(active, valid, pair, vault, raw);
   }, "Could not approve this device. Start a new request.");
 
-  el("approve-pair").onsubmit = run(async active => {
+  reviewForm.onsubmit = run(async active => {
     const pair = approval;
     if (!pair || pending || !el("approve-check").checked) return;
+    const valid = () => {
+      if (!active() || approval !== pair) return false;
+      if (pair.expires > Date.now()) return true;
+      endReview(expiredReview);
+      return false;
+    };
+    if (!valid()) return;
     const passphrase = el("approval-secret").value;
-    el("approve-pair").reset();
+    reviewForm.reset();
     const vault = currentVault();
     const raw = local ? (await unlock(active))?.raw : await openVaultMaterial(vault.id, vault.key, passphrase);
-    if (raw) await grant(active, () => active() && approval === pair, pair, vault, raw);
+    if (!raw) return;
+    try {
+      await grant(active, valid, pair, vault, raw);
+    } catch (error) {
+      if (error?.statusCode !== 403 || approval !== pair || !active()) throw error;
+      endReview(endedReview);
+    }
   }, "Could not approve this device. Check your verification and request a fresh code.");
 
   async function grant(active, valid, pair, vault, raw) {
