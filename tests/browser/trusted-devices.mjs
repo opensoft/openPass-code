@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { checkRecoveryWhileOpen, desktopSession, openPickerBeforeRecovery, recoverWithKit } from "../fixtures/desktop-app.mjs";
+import { linuxLauncher } from "../linux/desktop/launcher.mjs";
+import { windowsApproval } from "../windows/desktop/launcher-fixture.mjs";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
@@ -665,7 +668,7 @@ async function returnThroughWork(phone) {
   return devices[0].eligible;
 }
 
-async function deviceFixture(t, offline, { managed = false, configured = false, username, second, fixtureTls } = {}) {
+async function deviceFixture(t, offline, { managed = false, configured = false, username, second, fixtureTls, channel = "chromium" } = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), fixtureTls ?? createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -689,7 +692,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   await directory?.reconcile(1, true);
   const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
   const pin = createHash("sha256").update(spki).digest("base64");
-  const browser = await chromium.launch({ channel: "chromium", args: ["--ignore-certificate-errors-spki-list=" + pin] });
+  const browser = await chromium.launch({ channel, args: ["--ignore-certificate-errors-spki-list=" + pin] });
   t.after(() => browser.close());
   const failures = [];
   async function newPage(options) {
@@ -707,7 +710,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   const { secret, password } = await createPersonalLogin(owner);
   await owner.reload();
   await owner.waitForSelector("#locked");
-  return { owner, newPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database };
+  return { owner, newPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database, fixturePin: pin };
 }
 
 async function createPersonalLogin(owner) {
@@ -2622,3 +2625,104 @@ test("Android qualification pulses five times only on a fresh successful return"
   assert.equal(await label.textContent(), "Device qualified");
   assert.deepEqual(failures, []);
 });
+
+async function connectLoopbackClient(page) {
+  // A loopback-only runner has a real reachable vault but no default route.
+  // Set only the Chromium online signal. All requests still reach the server.
+  if (!await page.evaluate(() => navigator.onLine)) {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Network.enable");
+    await cdp.send("Network.overrideNetworkState", {
+      offline: false, connectionType: "wifi", latency: 1, downloadThroughput: -1, uploadThroughput: -1,
+    });
+    await page.waitForFunction(() => navigator.onLine);
+  }
+  return page;
+}
+
+async function startApprovalDesktop(t, fixture, windowsMode) {
+  const { origin, fixturePin, failures } = fixture;
+  const temp = await mkdtemp(join(tmpdir(), "openpass-desktop-approval-"));
+  const app = windowsMode ? windowsApproval(t, temp, fixture, windowsMode)
+    : desktopSession(linuxLauncher(temp, origin, fixturePin));
+  t.after(async () => {
+    try {
+      await app.close();
+    } finally {
+      await rm(temp, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  });
+  return async function signIn(role) {
+    const page = await connectLoopbackClient(await app.launch(role));
+    page.setDefaultTimeout(7_500);
+    page.on("pageerror", error => failures.push(error.name));
+    if (role === "approver") await page.clock.install();
+    await page.click("#sign-in-link");
+    await page.waitForSelector("#locked");
+    assert.equal(await page.evaluate(() => typeof window.openPassDevice), "undefined");
+    assert.equal(await page.isVisible("#device-unlock"), false);
+    return page;
+  };
+}
+
+// The Linux job provisions its Chromium wrapper. Windows app mode uses
+// disposable Edge profiles. Only an isolated runner may invoke the executable.
+const windowsMode = process.env.OPENPASS_TEST_WINDOWS_APPROVAL;
+const linuxApproval = process.env.OPENPASS_TEST_LINUX_APPROVAL === "1";
+if (linuxApproval || windowsMode) {
+  assert.equal(process.platform, windowsMode ? "win32" : "linux");
+  assert.ok(!(linuxApproval && windowsMode));
+  if (windowsMode) assert.ok(["edge", "launcher"].includes(windowsMode));
+  const desktop = windowsMode ? "Windows" : "Linux";
+  for (const offline of [false, true]) {
+    const status = offline ? "unreachable" : "absent";
+    test(desktop + " desktop approval and recovery during phone unlock with openWallet " + status, { timeout: 90_000 }, async t => {
+      const fixture = await deviceFixture(t, offline, { channel: windowsMode ? "msedge" : "chromium" });
+      const { owner, secret, password, failures, outage } = fixture;
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      const kit = await saveRecoveryCode(owner, secret);
+      await owner.click("#account-button");
+      await owner.click("#sign-out");
+      await owner.waitForSelector("#sign-in-link");
+
+      const signIn = await startApprovalDesktop(t, fixture, windowsMode);
+      const approver = await signIn("approver");
+      const newPage = async () => connectLoopbackClient(await fixture.newPage());
+      const { phone, remove } = await approveLockedPhone({ ...fixture, owner: approver, newPage });
+      await remove.waitFor();
+      await verifyRegisteredPhone(phone);
+      await phone.click("#device-unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      await phone.click("#lock");
+      await assertVerifiedLock(phone);
+
+      await approver.click("#lock");
+      await openPickerBeforeRecovery(approver, secret, "Device fixture", password);
+      await outage?.verifyLookup(approver);
+      const replacement = await signIn("recovery");
+      const next = randomUUID();
+      assert.equal(await sessionStatus(approver), 200);
+      await invalidateAfterFinish(phone, () => recoverWithKit(replacement, kit, next));
+      await checkRecoveryWhileOpen(approver);
+      await verifyRetiredPhone(phone);
+      assert.equal(await sessionStatus(approver), 401);
+      outage?.assertNoFurtherRequests();
+
+      await replacement.fill("#passphrase", secret);
+      await replacement.click("#unlock");
+      await replacement.waitForSelector('#passphrase[aria-invalid="true"]');
+      assert.equal(await replacement.locator("#items button, #protected-fields dd").count(), 0);
+      await replacement.fill("#passphrase", next);
+      await replacement.click("#unlock");
+      await replacement.click("#device-settings summary");
+      await replacement.getByText("No trusted devices", { exact: true }).waitFor();
+      assert.equal(await replacement.locator("#device-list li").count(), 0);
+      await checkSavedLogin(replacement, password);
+      await outage?.verifyLookup(replacement);
+      assert.deepEqual(failures, []);
+      t.diagnostic("Desktop recovery denied the delayed phone unlock and preserved the login at revision 1.");
+    });
+  }
+}

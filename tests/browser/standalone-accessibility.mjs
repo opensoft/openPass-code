@@ -7,6 +7,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { backup, DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import axe from "axe-core";
@@ -14,8 +15,8 @@ import { chromium, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../fixtures/browser-accessibility.mjs";
-import { exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
-import { createDesktopVaultFixture, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
+import { desktopSession, exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
+import { createDesktopVaultFixture, desktopFixturePin, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
@@ -3756,7 +3757,10 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
   }
 }
 
-test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed availability before linking and keeps passwords independent",
+const linuxWalletApp = process.env.OPENPASS_TEST_LINUX_WALLET_APP === "1";
+const lookupClient = linuxWalletApp ? "Linux desktop" : "standalone " + walletClient;
+
+test(lookupClient + " shows wallet-confirmed availability before linking and keeps passwords independent",
   { timeout: 70_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
@@ -3776,7 +3780,7 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
   let retired = false;
   let unsafeResponse = false;
   let lookupStatus;
-  let vault, browser, process, lines;
+  let vault, browser, desktop, process, lines;
   const calls = [];
   const walletValues = new Set();
   const handoffOutcomes = [];
@@ -3817,6 +3821,11 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
       "A wallet lifecycle scenario requires the pinned openWallet fixture");
     assert.ok(!rawProviderExpiry || OPENWALLET_FIXTURE_PYTHON,
       "Raw expiry qualification requires a pinned openWallet provider");
+    if (linuxWalletApp) {
+      assert.equal(globalThis.process.platform, "linux");
+      assert.ok(walletBrowser === "chromium" && !braveExecutable, "Linux desktop requires the Chromium launcher fixture");
+      assert.ok(OPENWALLET_FIXTURE_LIFECYCLE && rawProviderExpiry, "Use a provider lifecycle with unmodified expiry");
+    }
     if (OPENWALLET_FIXTURE_PYTHON && OPENWALLET_FIXTURE_ROOT) {
       const { spawn } = await import("node:child_process");
       const { createInterface } = await import("node:readline");
@@ -3876,15 +3885,32 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await launchTestBrowser(t, walletBrowser);
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    const viewport = { width: 320, height: 768 };
+    let context, page;
+    if (linuxWalletApp) {
+      // The app trusts the fixture through its Chromium pin. Playwright's
+      // intercepted route.fetch calls run in this separate Node test worker.
+      const roots = getCACertificates();
+      t.after(() => setDefaultCACertificates(roots));
+      setDefaultCACertificates([tls.cert]);
+      const { linuxLauncher } = await import("../linux/desktop/launcher.mjs");
+      desktop = desktopSession(linuxLauncher(temp, origin, desktopFixturePin(tls)));
+      page = await desktop.launch("holder");
+      context = page.context();
+      browser = context.browser();
+      await page.setViewportSize(viewport);
+      t.diagnostic("Linux app Chromium " + browser.version() + " / " + OPENWALLET_FIXTURE_LIFECYCLE);
+    } else {
+      browser = await launchTestBrowser(t, walletBrowser);
+      context = await browser.newContext({ ignoreHTTPSErrors: true, viewport });
+    }
     context.setDefaultTimeout(8000);
     await context.addInitScript(() => {
       // Android and the lookup server can disagree about wall-clock time.
       const wallClock = Date.now;
       Date.now = () => wallClock() - 10_000;
     });
-    const page = await context.newPage();
+    page ??= await context.newPage();
     const requestedItems = [];
     page.on("request", request => {
       const match = /\/items\/([^/]+)\/wallet-passkey\/lookup$/.exec(new URL(request.url()).pathname);
@@ -3969,21 +3995,9 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     }
     lookupStatus = undefined;
 
-    let notifyHeld, releaseHeld;
-    const held = new Promise(resolve => { notifyHeld = resolve; });
-    const released = new Promise(resolve => { releaseHeld = resolve; });
+    const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
     const lookupPath = "**/wallet-passkey/lookup";
-    async function holdLookup(route) {
-      const response = await route.fetch();
-      notifyHeld();
-      await released;
-      await route.fulfill({ response }).catch(() => {});
-    }
-    await page.route(lookupPath, holdLookup, { times: 1 });
-    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
-    await held;
-    await page.getByRole("button", { name: "Lock vault", exact: true }).click();
-    releaseHeld();
+    await duringAvailableLookup(() => page.getByRole("button", { name: "Lock vault", exact: true }).click());
     await page.locator("#locked").waitFor();
     assert.equal(await indicator.isVisible(), false);
     assert.equal(await announcement.textContent(), "");
@@ -4077,7 +4091,6 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await activate(page, continueInWallet);
     await section.getByText("Continue in openWallet to sign in.", { exact: true }).waitFor();
     assert.deepEqual(handoffOutcomes, ["handed-off"]);
-    const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
     await page.route(lookupPath, async route => {
       const reply = await route.fetch();
       const answer = await reply.json();
@@ -4193,9 +4206,11 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await assertReflow(page);
   } finally {
     process?.stdin.end();
-    await browser?.close();
+    if (desktop) await desktop.close();
+    else await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer.close();
-    await rm(temp, { recursive: true, force: true });
+    // Chromium can finish writing its profile after it closes the app window.
+    await rm(temp, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });

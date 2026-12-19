@@ -130,6 +130,7 @@ jobs:
           sudo install -m 0755 "$shim" /usr/local/bin/chromium
           trap 'sudo rm -f -- /usr/local/bin/chromium; rm -f -- "$shim"' EXIT
           xvfb-run -a node --test tests/linux/desktop/vault.test.mjs
+          OPENPASS_TEST_LINUX_APPROVAL=1 xvfb-run -a node --test --test-name-pattern="Linux desktop approval" tests/browser/trusted-devices.mjs
 
       - name: Test native Chromium popup and vault bridge recovery
         run: xvfb-run -a npm run test:chromium-native
@@ -296,6 +297,12 @@ jobs:
         env:
           OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
         run: node --test tests/windows/desktop/vault.test.mjs
+
+      - name: Verify Windows approval and recovery during a pending phone unlock
+        env:
+          OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
+          OPENPASS_TEST_WINDOWS_APPROVAL: launcher
+        run: node --test --test-name-pattern="Windows desktop approval" tests/browser/trusted-devices.mjs
 
       - name: Test the Firefox extension's native toolbar with the standalone vault
         run: node tests/windows/desktop/firefox-extension.mjs

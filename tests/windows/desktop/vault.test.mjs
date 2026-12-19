@@ -7,8 +7,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { chromium } from "playwright";
-import { prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
+import { edgeProfiles, prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
 import { checkRecoveryWhileOpen, openPickerBeforeRecovery, selectPersonal } from "../../fixtures/desktop-app.mjs";
@@ -77,25 +76,9 @@ for (const throughLauncher of [false, true]) {
     const temp = await mkdtemp(join(tempRoot, "openpass-windows-desktop-"));
     assert.equal(dirname(temp), tempRoot);
     const { origin, port, issuer, vault, fixturePin } = await createDesktopVaultFixture("windows-desktop", outage);
-    const contexts = [];
-    const unexpected = new Set();
-    const fixtureOrigins = new Set([origin, issuer.issuer]);
+    const profiles = edgeProfiles(origin, issuer.issuer, fixturePin);
+    const instrument = profile => profiles.open(profile, throughLauncher);
     let launchApp;
-    async function instrument(profile) {
-      const context = await chromium.launchPersistentContext(profile, {
-        channel: "msedge", headless: !throughLauncher, timeout: 12_000,
-        args: ["--no-first-run", "--ignore-certificate-errors-spki-list=" + fixturePin,
-          ...(throughLauncher ? [] : ["--app=" + origin + "/"])],
-      });
-      contexts.push(context);
-      context.setDefaultTimeout(8000);
-      // Keep the approved loopback redirects on Edge's native network path.
-      await context.route(url => !fixtureOrigins.has(url.origin), route => {
-        unexpected.add(new URL(route.request().url()).origin);
-        return route.abort();
-      });
-      return context;
-    }
 
     async function openApp(profile) {
       const window = launchApp ? await launchApp() : (await instrument(join(temp, profile))).pages()[0];
@@ -246,9 +229,9 @@ for (const throughLauncher of [false, true]) {
       await signIn.waitFor();
       assert.equal(await replacement.locator("#unlocked").isVisible(), false);
       testCase.diagnostic("Sign-out cleared the revealed password and persisted after reload");
-      assert.deepEqual([...unexpected], [], "Vault app requests must stay on the standalone vault and identity provider");
+      profiles.assertOrigins();
     } finally {
-      await Promise.all(contexts.map(context => context.close()));
+      await profiles.close();
       if (vault.listening) await closeHttpsServer(vault);
       await issuer.close();
       await rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
