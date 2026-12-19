@@ -217,12 +217,16 @@ public final class VaultReturnProbe extends Instrumentation {
             until("window.approvalFixture && !document.hidden && !!document.querySelector('#ask-device:not([hidden])')");
             tap("#ask-device");
             until("document.activeElement.id === 'device-label'");
+            stage = "wait for the device name keyboard";
+            waitForStableLayout(true);
             js("document.getElementById('device-label').value = 'Returning phone'");
             tap("#device-enroll button");
             until("document.getElementById('pair-code').textContent.length === 12");
+            stage = "wait for the device name keyboard to close";
+            waitForStableLayout(false);
             tap("#pair-check");
             stage = "another registered phone cannot satisfy the request";
-            until("document.getElementById('status').textContent.includes('No approval found') "
+            until("document.getElementById('pair-status').textContent.includes('No approval found') "
                 + "&& document.getElementById('device-unlock').hidden && !document.getElementById('locked').hidden");
             js("approvalFixture.approved = true; approvalFixture.before = approvalFixture.reads");
             tap("#pair-check");
@@ -234,6 +238,11 @@ public final class VaultReturnProbe extends Instrumentation {
                 + "&& document.getElementById('verification-action').getClientRects().length > 0 "
                 + "&& document.getElementById('device-unlock').getClientRects().length > 0");
             awaitFrame();
+            stage = "verification in view before any further scroll";
+            require("true".equals(js("document.activeElement.id === 'verification-action' "
+                + "&& ['verification-detail', 'verification-action'].every(id => {"
+                + "const r = document.getElementById(id).getBoundingClientRect();"
+                + "return r.top >= 0 && r.bottom <= innerHeight; })")));
             stage = "approval alone cannot verify or unlock";
             require("true".equals(js("approvalFixture.reads === approvalFixture.before + 1 && !approvalFixture.unexpected "
                 + "&& document.getElementById('current-state').innerText === 'Locked' "
@@ -521,17 +530,22 @@ public final class VaultReturnProbe extends Instrumentation {
             + "document.addEventListener('visibilitychange', recordFold)");
     }
 
-    private void waitForHandoffLayout() throws Exception {
-        // The cover and tablet windows can have different system bars. Take the
-        // keyboard baseline only after Android and the WebView agree on the size.
+    private void waitForStableLayout(boolean keyboardVisible) throws Exception {
+        // The keyboard and foldable displays both change the usable viewport.
+        // Wait until Android and the WebView agree before measuring tap targets.
         long end = SystemClock.elapsedRealtime() + 5000;
         int previous = -1;
         int matches = 0;
         while (SystemClock.elapsedRealtime() < end) {
             awaitFrame();
             int[] height = new int[1];
-            runOnMainSync(() -> height[0] = view.getHeight());
-            boolean ready = "true".equals(js("Math.abs(innerHeight * devicePixelRatio - " + height[0] + ") < 3"));
+            runOnMainSync(() -> {
+                if (view.getRootWindowInsets().isVisible(WindowInsets.Type.ime()) == keyboardVisible) {
+                    height[0] = view.getHeight();
+                }
+            });
+            boolean ready = height[0] > 0 && "true".equals(
+                js("Math.abs(innerHeight * devicePixelRatio - " + height[0] + ") < 3"));
             matches = ready && previous == height[0] ? matches + 1 : 0;
             if (matches >= 3) return;
             previous = height[0];
@@ -542,7 +556,7 @@ public final class VaultReturnProbe extends Instrumentation {
 
     private void checkHandoff(int oldWidth, String direction) throws Exception {
         until("window.displayMarker === true && !document.hidden && innerWidth !== " + oldWidth);
-        waitForHandoffLayout();
+        waitForStableLayout(false);
         require(!activity.isDestroyed() && !activity.isFinishing());
         js("document.removeEventListener('visibilitychange', recordFold)");
         if ("true".equals(js("window.hiddenDuringFold"))) {

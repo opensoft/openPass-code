@@ -138,6 +138,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     approval = undefined;
     candidate = undefined;
     el("pair-code").textContent = "";
+    el("pair-status").textContent = "";
+    el("pair-check").removeAttribute("aria-busy");
     el("approve-name").textContent = "";
     for (const id of ["device-enroll", "find-pair", "approve-pair"]) el(id).reset();
     for (const id of ["pairing", "device-request", "approve-pair"]) el(id).hidden = true;
@@ -511,18 +513,49 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el("pairing").hidden = false;
   }, retry);
 
+  // On short screens the global status is several screens above the request.
+  function pairingNotice(message) {
+    const notice = el("pair-status");
+    notice.textContent = message;
+    notice.scrollIntoView({ block: "nearest" });
+  }
+
   el("pair-check").onclick = run(async active => {
-    const result = await refresh(active);
-    if (!active()) return;
+    const pair = pending;
+    if (!pair) return;
+    const current = () => active() && pending === pair;
+    el("pair-check").setAttribute("aria-busy", "true");
+    pairingNotice("Checking approval…");
+    let result;
+    try {
+      result = await refresh(current);
+    } catch (error) {
+      if (!current()) return;
+      if (error?.statusCode === 401 || error?.statusCode === 423) throw error;
+      pairingNotice(verificationFailure(error) === "network"
+        ? "Could not check approval. Check your connection and try again."
+        : retry);
+      return;
+    } finally {
+      if (pending === pair) el("pair-check").removeAttribute("aria-busy");
+    }
+    if (!current()) return;
     if (!result || result.id !== candidate?.id) {
-      status("No approval found. Check the code or start a new request.");
+      pairingNotice(pair.expires <= Date.now()
+        ? "This request expired. Cancel it and start a new request."
+        : "No approval found yet. Approve this phone on your other device, then check again.");
       return;
     }
     pending = undefined;
     resetPairing();
     showRegistration(result);
-    el("device-unlock").focus();
-    status("Device approved. Verify locally to unlock.");
+    status("Device approved. Personal is still locked.");
+    if (result.verifyOnly) {
+      el("verification-action").focus({ preventScroll: true });
+      el("verification").scrollIntoView({ block: "nearest" });
+    } else {
+      el("device-unlock").focus();
+    }
   }, retry);
   el("find-pair").onsubmit = run(async active => {
     if (pending || !el("device-request").hidden) return;

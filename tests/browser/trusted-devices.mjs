@@ -507,6 +507,8 @@ async function approveReturningPhone(phone, fixture, previous, survivor) {
   assert.equal(await phone.isVisible("#device-request"), false);
   assert.equal(await phone.textContent("#pair-code"), "");
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  await inPhoneView(phone, "verification-detail");
+  await inPhoneView(phone, "verification-action");
   await verifyRegisteredPhone(phone);
   assert.deepEqual(await deviceInventory(owner), devices);
 
@@ -980,6 +982,111 @@ async function verifyRetiredPhone(phone) {
   assert.equal(await phone.isVisible("#recovery-form"), false);
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
 }
+
+// A rendered element can still be far outside a narrow WebView. Do not
+// use Playwright's automatic scrolling to locate the next action.
+async function inPhoneView(page, id) {
+  const onScreen = await page.locator("#" + id).evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth
+      && el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  });
+  assert.ok(onScreen, id + " should be visible without scrolling");
+}
+
+test("Android keeps approval feedback and Verify device in view on a short screen", { timeout: 50_000 }, async t => {
+  const { owner, newPage, origin, secret, failures } = await deviceFixture(t, false);
+  const { phone } = await signInPhone(newPage, origin, { authTab: true, touch: true });
+  await phone.setViewportSize({ width: 320, height: 568 });
+  await phone.tap("#ask-device");
+  await phone.fill("#device-label", "Short screen");
+  await phone.tap("#device-enroll button");
+  await phone.waitForSelector("#pair-code");
+  const code = await phone.innerText("#pair-code");
+  const list = "**/v1/trusted-devices/list";
+  await phone.tap("#pair-check");
+  await phone.getByText(/No approval found/).waitFor();
+  await inPhoneView(phone, "pair-check");
+  await inPhoneView(phone, "pair-status");
+
+  const pending = Promise.withResolvers();
+  await phone.route(list, route => pending.resolve(route), { times: 1 });
+  await phone.tap("#pair-check");
+  const delayed = await pending.promise;
+  try {
+    await inPhoneView(phone, "pair-status");
+    assert.equal(await phone.innerText("#pair-status"), "Checking approval…");
+    assert.equal(await phone.getAttribute("#pair-check", "aria-busy"), "true");
+  } finally {
+    await delayed.fulfill({ status: 503, json: {} });
+  }
+  await phone.getByText(/Could not check approval/).waitFor();
+  await inPhoneView(phone, "pair-check");
+  await inPhoneView(phone, "pair-status");
+  assert.equal(await phone.getAttribute("#pair-check", "aria-busy"), null);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.ok((await phone.innerText("#pair-code")) === code);
+
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await owner.click("#device-settings summary");
+  await approve(owner, secret, code, "Short screen");
+  await phone.tap("#pair-check");
+  await phone.getByText("Device registered", { exact: true }).waitFor();
+  await inPhoneView(phone, "verification-detail");
+  await inPhoneView(phone, "verification-action");
+  assert.equal(await phone.evaluate(() => document.activeElement.id), "verification-action");
+  assert.equal(await phone.textContent("#pair-status"), "");
+  assert.equal(await phone.textContent("#pair-code"), "");
+  assert.equal(await phone.innerText("#verification-state"), "Not verified");
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  assert.deepEqual((await deviceInventory(owner)).map(d => d.used), [null]);
+  assert.deepEqual(failures, []);
+});
+
+test("Android checks a delayed approval before asking for a replacement request", { timeout: 55_000 }, async t => {
+  const { owner, origin, newPage, password, secret, failures } = await deviceFixture(t, false);
+  async function request(label) {
+    const { phone } = await signInPhone(newPage, origin, { authTab: true, touch: true });
+    await phone.setViewportSize({ width: 320, height: 568 });
+    await phone.tap("#ask-device");
+    await phone.fill("#device-label", label);
+    await phone.tap("#device-enroll button");
+    await phone.waitForSelector("#pair-code");
+    return phone;
+  }
+  const waiting = await request("Waiting phone");
+  const approved = await request("Approved phone");
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await owner.click("#device-settings summary");
+  await approve(owner, secret, await approved.innerText("#pair-code"), "Approved phone");
+
+  // Only the clients advance past the three-minute request window. The
+  // service has already enrolled the approved phone, which must stay usable.
+  for (const page of [waiting, approved]) {
+    await page.clock.install();
+    await page.clock.fastForward(181_000);
+  }
+  await waiting.tap("#pair-check");
+  await waiting.getByText(/This request expired/).waitFor();
+  await inPhoneView(waiting, "pair-status");
+  assert.equal(await waiting.isVisible("#device-unlock"), false);
+  await waiting.tap("#pair-cancel");
+  await waiting.waitForSelector("#ask-device");
+  assert.equal(await waiting.textContent("#pair-status"), "");
+  assert.equal(await waiting.textContent("#pair-code"), "");
+
+  await approved.tap("#pair-check");
+  await approved.getByText("Device registered", { exact: true }).waitFor();
+  await inPhoneView(approved, "verification-action");
+  assert.equal(await approved.innerText("#current-state"), "Locked");
+  assert.deepEqual((await deviceInventory(owner)).map(d => [d.label, d.used]), [["Approved phone", null]]);
+  await approved.tap("#device-unlock");
+  await checkSavedLogin(approved, password);
+  assert.deepEqual(failures, []);
+});
 
 test("Android explains browser sign-in failures and waits for an explicit retry", { timeout: 30_000 }, async t => {
   const { newPage, errors } = await renewableVault(t, {
