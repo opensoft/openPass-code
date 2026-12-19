@@ -1707,16 +1707,33 @@ byId("history-button").onclick = run(async active => {
 
 function extensionState() {
   if (!csrf || sessionExpires <= Date.now()) return { mode: "signedOut" };
+  const account = byId("account-name").textContent;
   if (extensionUnlock && key && !travelClosed && autoLock.check()) {
-    return { mode: "unlocked", token: extensionUnlock };
+    return { mode: "unlocked", token: extensionUnlock, account };
   }
-  return { mode: "locked" };
+  return { mode: "locked", account };
 }
 
 function announceExtensionState() {
   if (location.origin === extensionDemoOrigin) {
     window.postMessage({ channel: "openpass-vault-state", state: extensionState() }, extensionDemoOrigin);
   }
+}
+
+function activePersonalItem(entry) {
+  return entry.envelope && !entry.archived && entry.summary;
+}
+
+function personalResult({ id, version, summary }) {
+  const item = { id, version, title: summary.title, kind: itemTypes[summary.type].label };
+  if (summary.type === "login") {
+    item.username = summary.username;
+    if (URL.canParse(summary.website)) {
+      const url = new URL(summary.website);
+      if (["https:", "http:"].includes(url.protocol)) item.site = url.origin;
+    }
+  }
+  return item;
 }
 
 function isMatchingLogin(entry, origin, username) {
@@ -1727,6 +1744,16 @@ function isMatchingLogin(entry, origin, username) {
 
 async function extensionRequest({ type, token, origin, item, credential, username }) {
   if (type === "state") return extensionState();
+  if (type === "navigate") {
+    if (!csrf || extensionState().mode === "signedOut") return false;
+    if (item === "sign-out") {
+      byId("sign-out").click();
+      return true;
+    }
+    if (item !== "account-view" && item !== "vaults") return false;
+    openAccountView(item === "account-view" ? "profile-view" : "vaults-view");
+    return true;
+  }
   if (type === "lock") {
     lockWithMessage("Vault locked.");
     return true;
@@ -1745,6 +1772,20 @@ async function extensionRequest({ type, token, origin, item, credential, usernam
     if (type === "verify") return true;
     const snapshots = await readEntries(active);
     if (!active()) return null;
+    if (type === "directory") {
+      // Return display metadata only. No secret, free-form fields or full URLs.
+      return snapshots.filter(activePersonalItem).map(personalResult);
+    }
+    if (type === "show-item") {
+      const current = snapshots.find(entry => activePersonalItem(entry) &&
+        entry.id === item?.id && entry.version === item.version);
+      if (!current || !byId("item-form").hidden || document.querySelector("dialog[open]")) return false;
+      entries = snapshots;
+      clearHealthReport();
+      renderTags();
+      select(current, { focus: true });
+      return true;
+    }
     if (type === "matches") {
       return snapshots.filter(entry => isMatchingLogin(entry, origin, username))
         .map(({ id, version, summary }) => ({ id, version, title: summary.title, username: summary.username }));

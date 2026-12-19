@@ -8,6 +8,7 @@ let view;
 let review;
 let picker;
 let selectedId;
+let directory;
 let firstView = true;
 let fetchingPicker = false;
 let refreshing = false;
@@ -38,10 +39,20 @@ function render(next) {
   const label = { signedOut: "Signed out", locked: "Vault locked", unlocked: "Vault unlocked" };
   view = next;
   $("state-label").textContent = label[next.state] ?? "Vault status unavailable";
-  $("lock-icon").textContent = next.state === "unlocked" ? "🔓" : "🔒";
+  const signedIn = next.state === "locked" || next.state === "unlocked";
+  $("profile").hidden = !signedIn;
+  $("profile-name").textContent = signedIn ? next.account || "Personal account" : "";
+  if (!signedIn) toggleProfile(false);
+  $("search-all").hidden = next.state !== "unlocked";
+  if (directory && (next.state !== "unlocked" || next.directory !== directory.id)) {
+    closeSearch();
+    showStatus("Personal changed. Unlock and search again.");
+  }
   $("vault-state").dataset.state = next.state;
   $("start").hidden = !label[next.state] || next.state === "unlocked";
-  $("start").textContent = next.state === "signedOut" ? "Sign in" : "Unlock";
+  $("start").toggleAttribute("data-locked", next.state === "locked");
+  $("start").setAttribute("aria-label", next.state === "signedOut" ? "Sign in" : "Unlock");
+  $("start-label").textContent = next.state === "signedOut" ? "Sign in" : "Unlock";
   $("lock").hidden = next.state !== "unlocked";
   $("site").hidden = !next.origin;
   $("manual").hidden = !next.formTools;
@@ -158,7 +169,7 @@ async function showPicker(explicit = false) {
     picker = { ...await call("picker"), explicit };
     clearReview();
     $("choose").hidden = true;
-    selectedId = picker.items.length === 1 ? picker.items[0].id : undefined;
+    selectedId = picker.selected ?? (picker.items.length === 1 ? picker.items[0].id : undefined);
     $("search-logins").value = "";
     renderResults();
     $("picker").hidden = false;
@@ -176,6 +187,7 @@ async function refresh() {
     windowId ??= (await extensionApi.windows.getCurrent()).id;
     const next = await call("view");
     render(next);
+    if (directory) return;
     const openOnFirstView = firstView && next.canFill;
     firstView = false;
     try {
@@ -236,7 +248,7 @@ function act(id, operation, pendingStatus = "") {
     if (pendingStatus) feedback.focus();
     setBusy(true);
     try {
-      const message = await operation();
+      const message = await operation(event);
       if (pendingStatus && message) showActionResult(feedback, message);
     } catch (error) { showStatus(error.message); }
     finally {
@@ -248,7 +260,103 @@ function act(id, operation, pendingStatus = "") {
 
 $("item").onchange = updateAction;
 $("search-logins").oninput = () => { if (picker) renderResults(); };
-act("start", () => call("open", { signIn: view?.state === "signedOut" }));
+function toggleProfile(open) {
+  $("profile-panel").hidden = !open;
+  $("profile-toggle").setAttribute("aria-expanded", String(open));
+}
+
+$("profile-toggle").onclick = () => toggleProfile($("profile-panel").hidden);
+for (const event of ["focusin", "click"]) {
+  document.addEventListener(event, e => {
+    if (!$("profile").contains(e.target)) toggleProfile(false);
+  });
+}
+for (const item of ["vaults", "account-view", "offline", "sign-out"]) {
+  act(item, async () => {
+    toggleProfile(false);
+    await call("navigate", { item });
+  });
+}
+
+function closeSearch() {
+  directory = undefined;
+  $("directory").hidden = true;
+  $("site-actions").hidden = false;
+  $("search-all").setAttribute("aria-expanded", "false");
+  $("query").value = "";
+  $("result-count").textContent = "";
+  $("directory-items").replaceChildren();
+}
+
+function directoryRow(item) {
+  const row = document.createElement("li");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.dataset.item = item.id;
+  const mark = document.createElement("span");
+  mark.className = "login-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = initial(item.title);
+  const summary = document.createElement("span");
+  for (const [style, text] of [["result-name", item.title],
+    ["result-account", [item.kind, item.username, item.site].filter(Boolean).join(" · ")]]) {
+    const line = document.createElement("span");
+    line.className = style;
+    line.textContent = text;
+    summary.append(line);
+  }
+  const action = document.createElement("span");
+  action.textContent = "Open in vault";
+  button.append(mark, summary, action);
+  row.append(button);
+  return row;
+}
+
+function filterDirectory() {
+  if (!directory) return;
+  const query = $("query").value.trim().toLowerCase();
+  const results = directory.items.filter(item => [item.title, item.username, item.site]
+    .some(text => text && text.toLowerCase().includes(query)));
+  $("directory-items").replaceChildren(...results.map(directoryRow));
+  $("result-count").textContent = results.length
+    ? results.length + (results.length === 1 ? " item in Personal" : " items in Personal")
+    : "No matching items in Personal.";
+}
+
+async function dismissSearch() {
+  closeSearch();
+  $("search-all").focus();
+  await call("close-search");
+}
+
+$("query").oninput = filterDirectory;
+act("search-all", async () => {
+  if (directory) return dismissSearch();
+  const result = await call("directory");
+  clearPicker();
+  directory = result;
+  $("site-actions").hidden = true;
+  $("directory").hidden = false;
+  $("search-all").setAttribute("aria-expanded", "true");
+  filterDirectory();
+  $("query").focus();
+});
+act("close-search", dismissSearch);
+act("directory-items", async event => {
+  const item = event.target.closest("button")?.dataset.item;
+  if (item && directory) await call("show-item", { item, directory: directory.id });
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (!$("profile-panel").hidden) {
+    toggleProfile(false);
+    $("profile-toggle").focus();
+  } else if (directory && !busy) {
+    void dismissSearch().catch(() => render({ state: "unknown" }));
+  } else return;
+  event.preventDefault();
+});
+act("start", () => call("open", { resume: true, signIn: view?.state === "signedOut" }));
 act("vault", () => call("open"));
 act("lock", async () => {
   await call("lock");

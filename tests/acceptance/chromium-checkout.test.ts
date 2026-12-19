@@ -56,6 +56,7 @@ test("checkout approval binds the vault tab and consumes one request for the sel
     tabs: {
       onRemoved: { addListener() {} },
       onUpdated: { addListener() {} },
+      onActivated: { addListener() {} },
       async create({ url, windowId }: { url: string; windowId: number }) {
         assert.equal(windowId, 1);
         const target = new URL(url);
@@ -176,6 +177,7 @@ test("Chrome site access commits the exact site approval after the popup closes"
       async get() { return { id: 7, url: activeUrl, active: true }; },
       onRemoved: { addListener() {} },
       onUpdated: { addListener() {} },
+      onActivated: { addListener() {} },
     },
     permissions: {
       async contains({ origins }: { origins: string[] }) { return allowed && origins[0] === host; },
