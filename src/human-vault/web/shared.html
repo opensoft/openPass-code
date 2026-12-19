@@ -27,9 +27,9 @@
       <form id="unlock-form">
         <label for="vault">Shared vault</label>
         <select id="vault" required></select>
-        <label>Shared vault unlock code<input id="unlock-code" type="password" autocomplete="off" required maxlength="64"></label>
+        <label>Shared vault unlock code<input id="unlock-code" type="password" disabled autocomplete="off" required maxlength="64"></label>
         <div class="actions">
-          <button id="open" class="primary" type="submit">Unlock shared vault</button>
+          <button id="open" class="primary" type="submit" disabled>Unlock shared vault</button>
           <button id="refresh" type="button">Refresh vault list</button>
         </div>
       </form>

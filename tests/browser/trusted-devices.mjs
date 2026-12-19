@@ -891,11 +891,29 @@ async function createSharedFixture(owner) {
 }
 
 async function checkSeparateSharedKey(phone, personalSecret, shared) {
+  // Hold the first list while the locked view renders, then make the owner retry.
+  const pending = Promise.withResolvers();
+  await phone.route("**/v1/shared-vaults", route => pending.resolve(route), { times: 1 });
   await phone.click("#account-button");
   await phone.click("#vaults-button");
   await phone.getByRole("link", { name: "Shared vaults", exact: true }).click();
-  await phone.waitForURL("**/shared/");
+  await phone.waitForURL("**/shared/", { waitUntil: "commit" });
+  const list = await pending.promise;
+  try {
+    await phone.waitForSelector("#locked");
+    assert.equal(await phone.locator("#vault option").count(), 0);
+    assert.equal(await phone.isDisabled("#unlock-code"), true, "Wait for the shared vault list before taking a code");
+    assert.equal(await phone.isDisabled("#open"), true);
+  } finally {
+    await list.fulfill({ status: 503, json: {} });
+  }
+  await phone.getByText("Could not load shared vaults.", { exact: true }).waitFor();
+  assert.equal(await phone.isDisabled("#unlock-code"), true);
+  assert.equal(await phone.isDisabled("#open"), true);
+  await phone.click("#refresh");
   await phone.waitForSelector("#unlock-code:enabled");
+  assert.ok(await phone.inputValue("#vault"));
+  assert.equal(await phone.isEnabled("#open"), true);
   assert.equal(await phone.inputValue("#unlock-code"), "");
   assert.equal(await phone.locator("#items button, #device-unlock").count(), 0);
   await phone.fill("#unlock-code", personalSecret);
