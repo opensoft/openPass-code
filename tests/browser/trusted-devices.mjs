@@ -57,8 +57,8 @@ async function simulatePhone(page, login, missingHardware = false) {
 
 // Emulate only the Android intent boundary. The two browser contexts use
 // separate cookies and the actual issuer, callback, return page and redemption.
-async function signInPhone(newPage, origin, { missingHardware = false, provider, authTab = false } = {}) {
-  const phone = await newPage();
+async function signInPhone(newPage, origin, { missingHardware = false, provider, authTab = false, touch = false } = {}) {
+  const phone = await newPage({ hasTouch: touch });
   const external = await newPage();
   let attempt = 0;
   let authCallback = authTab ? "/auth/callback" : null;
@@ -415,13 +415,17 @@ async function approveLockedPhone({ owner, newPage, origin, secret }, options) {
 
 // Read the server inventory through the owner's independent browser. An idle
 // phone must not update its last-unlock time through a verification poll.
-async function registeredPhone(owner) {
+async function deviceInventory(owner) {
   const [inventory] = await Promise.all([
     owner.waitForResponse("**/v1/trusted-devices/list"),
     owner.click("#list-devices"),
   ]);
   assert.equal(inventory.status(), 200);
-  const { devices } = await inventory.json();
+  return (await inventory.json()).devices;
+}
+
+async function registeredPhone(owner) {
+  const devices = await deviceInventory(owner);
   assert.equal(devices.length, 1);
   assert.equal(devices[0].eligible, true);
   assert.ok(Number.isSafeInteger(devices[0].used));
@@ -459,6 +463,60 @@ async function verifyRegisteredPhone(phone) {
   await bar.getByRole("button", { name: "Verify device", exact: true }).click();
   await bar.getByText("Device verified", { exact: true }).waitFor();
   await assertVerifiedLock(phone);
+}
+
+// Remote removal leaves the local device identifier on the phone. Follow
+// the same app through passphrase fallback and a fresh web approval.
+async function approveReturningPhone(phone, fixture, previous, survivor) {
+  const { owner, secret, password, outage } = fixture;
+  await phone.setViewportSize({ width: 360, height: 800 });
+  await phone.fill("#passphrase", secret);
+  await phone.tap("#unlock");
+  await checkSavedLogin(phone, password);
+  await phone.tap("#lock");
+  await phone.getByText("Device not registered", { exact: true }).waitFor();
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+
+  const label = "Returning phone";
+  await phone.tap("#ask-device");
+  await phone.fill("#device-label", label);
+  await phone.tap("#device-enroll button");
+  await phone.waitForSelector("#pair-code");
+  await owner.click("#device-settings summary");
+  await approve(owner, secret, await phone.innerText("#pair-code"), label);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+
+  // One tap must pick up the new approval on this document. No reload,
+  // automatic unlock or second confirmation should be necessary.
+  const originalPage = await phone.evaluateHandle(() => document);
+  const [result] = await Promise.all([
+    phone.waitForResponse("**/v1/trusted-devices/list"),
+    phone.tap("#pair-check"),
+  ]);
+  assert.equal(result.status(), 200);
+  const { devices } = await result.json();
+  assert.equal(devices.length, 2);
+  assert.deepEqual(devices.find(d => d.id === survivor.id), survivor);
+  const replacement = devices.find(d => d.id === previous.id);
+  assert.equal(replacement?.label, label);
+  assert.ok(replacement.enrolled > previous.enrolled && replacement.eligible);
+  assert.equal(replacement.used, null);
+  await phone.waitForSelector("#device-unlock");
+  assert.ok(await originalPage.evaluate(original => original === document));
+  await originalPage.dispose();
+  assert.equal(await phone.isVisible("#device-request"), false);
+  assert.equal(await phone.textContent("#pair-code"), "");
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  await verifyRegisteredPhone(phone);
+  assert.deepEqual(await deviceInventory(owner), devices);
+
+  await phone.tap("#device-unlock");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  const after = await deviceInventory(owner);
+  const used = after.find(d => d.id === replacement.id)?.used;
+  assert.ok(Number.isSafeInteger(used) && used >= replacement.enrolled);
+  assert.deepEqual(after, devices.map(d => d.id === replacement.id ? { ...d, used } : d));
 }
 
 async function webOwnerApprovesPhone(fixture) {
@@ -622,8 +680,8 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   const browser = await chromium.launch({ channel: "chromium", args: ["--ignore-certificate-errors-spki-list=" + pin] });
   t.after(() => browser.close());
   const failures = [];
-  async function newPage() {
-    const context = await browser.newContext();
+  async function newPage(options) {
+    const context = await browser.newContext(options);
     const page = await context.newPage();
     page.setDefaultTimeout(7_500);
     page.on("pageerror", error => failures.push(error.name));
@@ -1197,7 +1255,7 @@ for (const offline of [false, true]) {
     (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
       const fixture = await deviceFixture(t, offline);
       const { owner, newPage, origin, password, secret, failures, outage } = fixture;
-      const { phone, remove } = await approveLockedPhone(fixture, { authTab: true });
+      const { phone, remove } = await approveLockedPhone(fixture, { authTab: true, touch: true });
       const { phone: other } = await linkSecondPhone(owner, newPage, origin, secret);
 
       // A prior unlock must not carry over to the new Auth Tab session.
@@ -1215,13 +1273,17 @@ for (const offline of [false, true]) {
       await removeLockedPhone(owner, phone, remove, "observe", [survivor]);
       assert.equal(await phone.isVisible("#passphrase"), true);
 
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      await checkSavedLogin(owner, password);
+      const previous = devices.find(d => d.id !== survivor.id);
+      assert.ok(previous.used);
+      await approveReturningPhone(phone, fixture, previous, survivor);
+
       assert.equal(await sessionStatus(other), 200);
       await other.click("#device-unlock");
       await checkSavedLogin(other, password);
       await outage?.verifyLookup(other);
-      await owner.fill("#passphrase", secret);
-      await owner.click("#unlock");
-      await checkSavedLogin(owner, password);
       assert.deepEqual(failures, []);
     });
 
