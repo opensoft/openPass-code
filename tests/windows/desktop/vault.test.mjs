@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -7,13 +6,26 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { edgeProfiles, prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
+import { edgeProfiles, launchDesktop, prepareLauncher, requireDisposableRunner } from "./launcher-fixture.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../../fixtures/browser-accessibility.mjs";
 import { closeHttpsServer } from "../../fixtures/oidc-issuer.ts";
 import { checkRecoveryWhileOpen, openPickerBeforeRecovery, selectPersonal } from "../../fixtures/desktop-app.mjs";
 import { createDesktopVaultFixture, testVaultRecovery } from "../../fixtures/desktop-vault.mjs";
 
 const desktopLauncher = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
+
+test("Windows launcher startup failure survives a late window close",
+  { skip: process.platform !== "win32" || !desktopLauncher, timeout: 5_000 }, async () => {
+    requireDisposableRunner();
+    const window = Promise.withResolvers();
+    // An invalid path forces a synchronous spawn failure without starting a process.
+    try {
+      await assert.rejects(launchDesktop("\0", "https://127.0.0.1:8443", window.promise),
+        { code: "ERR_INVALID_ARG_VALUE" });
+    } finally {
+      window.reject(new Error("Window closed after launch failed"));
+    }
+  });
 
 test("the published Windows launcher opens Edge for the selected HTTPS loopback origin",
   { skip: process.platform !== "win32" || !desktopLauncher, timeout: 20_000 }, async () => {
@@ -36,11 +48,7 @@ test("the published Windows launcher opens Edge for the selected HTTPS loopback 
       const origin = "https://127.0.0.1:" + server.address().port;
       // Observe the browser starting TLS without changing Windows or Edge certificate trust.
       const connection = once(server, "tls-client-hello", { signal: AbortSignal.timeout(15_000) });
-      const launcher = spawn(resolve(desktopLauncher), ["--origin", origin], {
-        stdio: "ignore", windowsHide: true, signal: AbortSignal.timeout(10_000),
-      });
-      const launch = once(launcher, "exit").then(([code]) => assert.equal(code, 0, "The launcher must exit successfully"));
-      await Promise.all([launch, connection]);
+      await launchDesktop(desktopLauncher, origin, connection);
     } finally {
       for (const socket of sockets) socket.destroy();
       if (server.listening) await new Promise(resolve => server.close(resolve));

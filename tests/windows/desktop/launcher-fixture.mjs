@@ -13,6 +13,22 @@ export function requireDisposableRunner() {
     "Run the real launcher only on a GitHub-hosted Windows runner or in Windows Sandbox");
 }
 
+// Register the browser/TLS wait before launch. An async launch also turns a
+// synchronous spawn error into a rejection observed alongside that wait.
+export async function launchDesktop(executable, origin, ready) {
+  async function run() {
+    requireDisposableRunner();
+    const launcher = spawn(resolve(executable), ["--origin", origin], {
+      stdio: "ignore", windowsHide: true, signal: AbortSignal.timeout(10_000),
+    });
+    const [code] = await once(launcher, "exit");
+    assert.equal(code, 0, "The desktop launcher must exit successfully");
+  }
+
+  const [result] = await Promise.all([ready, run()]);
+  return result;
+}
+
 async function windowId(page) {
   const session = await page.context().newCDPSession(page);
   try {
@@ -43,12 +59,7 @@ export async function prepareLauncher(t, executable, origin, instrument) {
   assert.ok(initial, "Expected a control window for the new profile");
   return async () => {
     await context.clearCookies();
-    const opened = context.waitForEvent("page");
-    const launcher = spawn(resolve(executable), ["--origin", origin], {
-      stdio: "ignore", windowsHide: true, signal: AbortSignal.timeout(10_000),
-    });
-    const [page, [code]] = await Promise.all([opened, once(launcher, "exit")]);
-    assert.equal(code, 0, "The desktop launcher must exit successfully");
+    const page = await launchDesktop(executable, origin, context.waitForEvent("page"));
     await page.waitForURL(origin + "/");
     assert.notEqual(await windowId(page), await windowId(initial), "The executable must open a distinct Edge window");
     t.diagnostic("Published executable opened a separate Edge app window at the pinned loopback origin");
