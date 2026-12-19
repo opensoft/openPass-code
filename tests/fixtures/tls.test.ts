@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { X509Certificate } from "node:crypto";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createIdentityFixture } from "./identity.ts";
+import { startOidcIssuer, trustedLoopbackFetch } from "./oidc-issuer.ts";
+import { providerPasskeyInteraction } from "./provider-passkey.ts";
 import { createFixtureTls } from "./tls.ts";
 
 test("loopback certificates tolerate brief clock rollback without broadening trust", async () => {
@@ -37,4 +40,17 @@ test("OpenSSL loopback fixtures work without a machine configuration", async t =
   assert.equal(leaf.ca, false);
   assert.equal(leaf.checkIP("127.0.0.1"), "127.0.0.1");
   assert.equal(leaf.checkHost("unrelated.example.test"), undefined);
+});
+
+test("the vault reaches the interactive passkey provider at its localhost origin", async t => {
+  const tls = await createFixtureTls("oidc");
+  const issuer = await startOidcIssuer(tls, "https://127.0.0.1/auth/callback",
+    await createIdentityFixture(), undefined, providerPasskeyInteraction([]));
+  t.after(issuer.close);
+  assert.equal(new URL(issuer.issuer).hostname, "localhost");
+  const fetchProvider = trustedLoopbackFetch(tls.cert, [issuer.issuer]);
+  // A missing authorization query must reach the issuer and get its normal response.
+  const response = await fetchProvider(issuer.authorizationEndpoint);
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "invalid_request" });
 });
