@@ -28,7 +28,7 @@ def build_test(directory):
     classes = directory / "classes"
     classes.mkdir()
     run(JDK / ("javac" + EXE), "--release", "17", "-cp", PLATFORM, "-d", classes,
-        HERE / "VaultReturnProbe.java")
+        HERE / "VaultReturnProbe.java", HERE / "AuthTabFixture.java")
     run(JAVA, "-cp", TOOLS / "lib/d8.jar", "com.android.tools.r8.D8", "--min-api", "31",
         "--lib", PLATFORM, "--output", directory, *classes.rglob("*.class"))
     raw = directory / "instrumentation.apk"

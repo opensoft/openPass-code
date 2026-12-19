@@ -7,6 +7,15 @@ const el = id => document.getElementById(id);
 const bridge = globalThis.openPassDevice;
 const calls = new Map();
 class UnsupportedHardware extends Error {}
+class SignInFailure extends Error {}
+const signInNotices = new Map([
+  ["cancelled", "Sign-in cancelled. Tap Sign in to try again."],
+  ["link", "The browser could not verify the openPass link. If this continues, contact support."],
+  ["link-timeout", "The browser timed out verifying the openPass link. Check your connection and try again."],
+  ["response", "openPass could not confirm the sign-in response. Start sign-in again from this app."],
+  ["browser", "Could not open a browser. Check that a browser is enabled and try again."],
+  ["expired", "Sign-in expired. Tap Sign in to start again."],
+]);
 const hardwareHint = "Trusted-device unlock is unavailable because this phone lacks the required secure hardware. Use your vault passphrase.";
 if (bridge) bridge.onmessage = ({ data }) => {
   const { request, value, unavailable } = JSON.parse(data);
@@ -16,11 +25,13 @@ if (bridge) bridge.onmessage = ({ data }) => {
 function native(action, input = {}, timeout = 90_000) {
   const request = crypto.randomUUID();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => calls.get(request)?.(), timeout);
+    const timer = setTimeout(() => calls.get(request)?.(null, "expired"), timeout);
     calls.set(request, (value, unavailable) => {
       clearTimeout(timer);
       calls.delete(request);
-      if (unavailable === "hardware") reject(new UnsupportedHardware());
+      if (action === "login" && signInNotices.has(unavailable)) {
+        reject(new SignInFailure(signInNotices.get(unavailable)));
+      } else if (unavailable === "hardware") reject(new UnsupportedHardware());
       else if (value) resolve(value);
       else reject(new Error("Device verification unavailable"));
     });
@@ -83,14 +94,32 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   const retry = "The device request could not be confirmed. Start a new request.";
 
   if (bridge) {
-    el("sign-in-link").onclick = async event => {
+    const signIn = el("sign-in-link");
+    const signInLabel = signIn.textContent;
+    signIn.onclick = async event => {
       event.preventDefault();
-      if (calls.size) return;
+      // The native call ends before redemption. Keep the same button busy
+      // until the signed-in page replaces this one or a retry is possible.
+      if (calls.size || signIn.getAttribute("aria-disabled") === "true") return;
+      signIn.setAttribute("aria-disabled", "true");
+      signIn.textContent = "Signing in…";
+      status("");
+      let returned = false;
       try {
         const response = await native("login", {}, 300_000);
+        returned = true;
+        status("Finishing sign-in…");
         await api("/auth/android/redeem", { method: "POST", payload: response });
         location.replace("/");
-      } catch { status("Sign-in expired or was cancelled. Start sign-in again from this app."); }
+      } catch (error) {
+        signIn.textContent = signInLabel;
+        signIn.removeAttribute("aria-disabled");
+        if (error instanceof SignInFailure) status(error.message);
+        // Earlier app builds did not distinguish cancellation from expiry.
+        else if (!returned) status("Sign-in expired or was cancelled. Start sign-in again from this app.");
+        else if (error?.statusCode === 401) status("Sign-in is no longer valid. Start sign-in again from this app.");
+        else status("Could not finish sign-in. Check your connection and try again.");
+      }
     };
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && currentVault()) lock("Vault locked in the background.", { restoreFocus: false });
