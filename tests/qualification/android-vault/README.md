@@ -68,6 +68,39 @@ actual provider sign-in, hardware-backed enrollment and biometric or device PIN
 prompts for signed physical QA. It does not exercise the Home Screen client
 or Autofill service.
 
+## Android WebView with the standalone vault service
+
+Use this optional test to check desktop approval, removal and re-enrollment
+in an Android WebView. It serves the vault on loopback HTTPS. The owner,
+provider and second phone use separate local Chromium contexts. Android
+runs the real vault page and service requests with simulated device keys,
+user verification and Auth Tab callbacks. The test does not measure
+physical biometric or hardware enforcement.
+
+Use the Android prerequisites above, the Node version from `.node-version`,
+`npm ci` and Playwright Chromium. Start a fresh Android 14 Google APIs
+emulator under a dedicated ADB server on a nondefault port. Keep physical
+devices off that server and verify it lists only the emulator. From
+the code root, set the three values to match that running instance.
+
+```sh
+export ANDROID_ADB_SERVER_PORT=5687
+export OPENPASS_WEBVIEW_AVD=OpenPass_A03_Approval
+export OPENPASS_WEBVIEW_SERIAL=emulator-5682
+node --test --test-name-pattern="Android WebView checks remote approval" tests/browser/trusted-devices.mjs
+```
+
+The shell accepts only the generated loopback origin and trusts its
+disposable public certificate. Each case uses a fresh app signature.
+The runner removes its package and reverse port after each case. Discard
+the emulator afterward. Leave `OPENPASS_WEBVIEW_AVD` unset for regular
+browser runs.
+
+Both openWallet cases (absent and unreachable) require a single approval
+check on the existing page, separate verification while locked and an
+explicit unlock before last use changes. The other registered client
+must still be able to open the same version 1 password.
+
 ## Signed vault package checks
 
 Set `ANDROID_HOME` and `JAVA_HOME` as above. With Android SDK Command-line

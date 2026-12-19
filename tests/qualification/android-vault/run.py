@@ -24,16 +24,21 @@ def run(*args, **kwargs):
                           encoding="utf-8", errors="replace", **kwargs).stdout.strip()
 
 
-def build_test(directory):
+def compile_probe(directory, source, classes_to_build, *resources):
     classes = directory / "classes"
     classes.mkdir()
     run(JDK / ("javac" + EXE), "--release", "17", "-cp", PLATFORM, "-d", classes,
-        HERE / "VaultReturnProbe.java", HERE / "AuthTabFixture.java")
+        *classes_to_build)
     run(JAVA, "-cp", TOOLS / "lib/d8.jar", "com.android.tools.r8.D8", "--min-api", "31",
         "--lib", PLATFORM, "--output", directory, *classes.rglob("*.class"))
     raw = directory / "instrumentation.apk"
     run(TOOLS / ("aapt2" + EXE), "link", "-I", PLATFORM, "--manifest",
-        HERE / "AndroidManifest.xml", "-o", raw)
+        source / "AndroidManifest.xml", "-o", raw, *resources)
+    return raw
+
+
+def build_test(directory):
+    raw = compile_probe(directory, HERE, [HERE / "VaultReturnProbe.java", HERE / "AuthTabFixture.java"])
     web = ROOT / "src/human-vault/web"
     page = (web / "index.html").read_text(encoding="utf-8")
     entry = '<script type="module" src="/assets/vault.mjs"></script>'
@@ -61,7 +66,11 @@ def test_copies(directory):
     if f'package="{APP}"' not in manifest or re.findall(r':host\([^)]*\)="([^"]+)"', manifest) != ["vault.invalid"]:
         raise ValueError("Use the reserved vault.invalid build")
     probe = build_test(directory)
-    # A new unrelated key signs both disposable copies. The original APK stays unsigned.
+    return sign_copies(directory, [(APP, app), (APP + ".test", probe)])
+
+
+def sign_copies(directory, packages):
+    # A fresh signing identity is confined to the disposable copies.
     key = directory / "test.p12"
     env = dict(os.environ, OPENPASS_FIXTURE_PASS=secrets.token_hex(32))
     run(JDK / ("keytool" + EXE), "-genkeypair", "-keystore", key, "-storetype", "PKCS12",
@@ -70,7 +79,7 @@ def test_copies(directory):
         "-keyalg", "RSA", "-keysize", "2048", "-validity", "1", env=env)
     signer = (JAVA, "-jar", TOOLS / "lib/apksigner.jar")
     copies = {}
-    for package, source in [(APP, app), (APP + ".test", probe)]:
+    for package, source in packages:
         target = directory / (package + ".apk")
         run(*signer, "sign", "--ks", key, "--ks-pass", "env:OPENPASS_FIXTURE_PASS",
             "--out", target, source, env=env)
