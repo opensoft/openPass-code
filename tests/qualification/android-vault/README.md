@@ -67,3 +67,19 @@ Require a zero exit code and `result=PASS`. This test leaves verified App Links,
 actual provider sign-in, hardware-backed enrollment and biometric or device PIN
 prompts for signed physical QA. It does not exercise the Home Screen client
 or Autofill service.
+
+## Signed vault package checks
+
+Set `ANDROID_HOME` and `JAVA_HOME` as above. With Android SDK Command-line
+Tools installed under `cmdline-tools/latest`, check the signed APK before
+installation. Run this from the code root.
+
+```sh
+python3 tests/qualification/android-vault/check_package.py path/to/signed-vault.apk
+```
+
+The check verifies the signature and alignment, checks that Key Check is
+private and follows the compiled extraction rules to verify the cloud
+backup and device transfer exclusions. Compare the installed APK digest
+with the tested artifact separately. The check does not establish signer
+identity, exercise a real transfer or test hardware key protection.

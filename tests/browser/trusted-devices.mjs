@@ -14,20 +14,28 @@ import { restoreWithoutDeviceTrust } from "../fixtures/trusted-device-backup.mjs
 import { renewableVault, origin as qaOrigin } from "../fixtures/renewable-vault.mjs";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
 
-// Test-only substitute for the signed Android client. No provider in product JS.
-async function simulatePhone(page, login, missingHardware = false) {
+// DeviceKeys stores one identity per provider binding and vault generation.
+function simulatedIdentity() {
   const signing = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const exchange = createECDH("prime256v1");
   const device = { id: randomUUID(), agreement: exchange.generateKeys().toString("base64url"),
     signing: signing.publicKey.export({ type: "spki", format: "der" }).subarray(-65).toString("base64url") };
-  let enrolled;
+  return { device, signing, exchange };
+}
+
+// Test-only substitute for the signed Android client. No provider in product JS.
+async function simulatePhone(page, login, missingHardware = false) {
+  const identities = new Map();
   let cancel;
-  await page.exposeFunction("simulateDevice", ({ action, scope, peer, nonce }) => {
+  await page.exposeFunction("simulateDevice", ({ action, scope, id, peer, nonce }) => {
     if (action === "login") return login();
-    if (action === "create") enrolled = scope;
-    if (action === "lookup" || action === "create") return enrolled === scope ? device : {};
+    if (action === "create" && !identities.has(scope)) identities.set(scope, simulatedIdentity());
+    const identity = identities.get(scope);
+    if (action === "lookup" || action === "create") return identity?.device ?? {};
+    assert.ok(identity && identity.device.id === id);
+    if (action === "forget") return identities.delete(scope);
     assert.ok(action === "verify" || action === "verifyOnly");
-    assert.equal(scope, enrolled);
+    const { signing, exchange } = identity;
     if (cancel) { cancel = false; return null; }
     if (action === "verifyOnly") {
       assert.equal(peer, undefined);
@@ -854,14 +862,18 @@ async function assertVerifiedLock(phone) {
   assert.equal(await phone.innerText("#verification-action"), "Reverify");
 }
 
-async function enrollAndVerify(phone, label, secret, password, outage) {
-  await phone.click("#device-settings > summary");
-  await phone.waitForSelector("#add-device");
-  assert.equal(await phone.locator("#device-list li").count(), 0);
+async function approveLocalEnrollment(phone, label, secret) {
   await requestThisPhone(phone, label);
   await phone.fill("#this-device-passphrase", secret);
   await phone.click("#approve-this-device button");
   await phone.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
+}
+
+async function enrollAndVerify(phone, label, secret, password, outage) {
+  await phone.click("#device-settings > summary");
+  await phone.waitForSelector("#add-device");
+  assert.equal(await phone.locator("#device-list li").count(), 0);
+  await approveLocalEnrollment(phone, label, secret);
   assert.equal(await phone.locator("#device-list li").count(), 1);
   await phone.getByRole("button", { name: "Remove " + label, exact: true }).waitFor();
   await phone.click("#lock");
@@ -870,6 +882,42 @@ async function enrollAndVerify(phone, label, secret, password, outage) {
   await outage?.verifyLookup(phone);
   await phone.click("#lock");
   await phone.waitForSelector("#device-unlock");
+}
+
+// A new directory epoch or SSO binding needs its own approval. The owner
+// can still retire the previous enrollment without signing out the new one.
+async function reenrollAfterBindingChange(phone, secret, password, outage) {
+  await phone.click("#device-settings > summary");
+  const before = await deviceInventory(phone);
+  assert.equal(before.length, 1);
+  const [previous] = before;
+  assert.equal(previous.eligible, false);
+  assert.ok(previous.used);
+  await approveLocalEnrollment(phone, "Reapproved phone", secret);
+  const both = await deviceInventory(phone);
+  assert.equal(both.length, 2);
+  assert.deepEqual(both.find(device => device.id === previous.id), previous);
+  const replacement = both.find(device => device.id !== previous.id);
+  assert.equal(replacement?.label, "Reapproved phone");
+  assert.equal(replacement.eligible, true);
+  assert.equal(replacement.used, null);
+
+  await phone.getByRole("button", { name: "Remove " + previous.label, exact: true }).click();
+  const removed = phone.waitForResponse("**/v1/trusted-devices/remove");
+  await phone.click("#remove-confirm");
+  assert.equal((await removed).status(), 200);
+  await phone.getByText(/Device removed/).waitFor();
+  assert.equal(await sessionStatus(phone), 200);
+  assert.deepEqual(await deviceInventory(phone), [replacement]);
+
+  await phone.click("#lock");
+  await verifyRegisteredPhone(phone);
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  await phone.click("#device-settings > summary");
+  const used = await registeredPhone(phone);
+  assert.equal(used.id, replacement.id);
 }
 
 async function recoverOnReplacement(phone, code, oldSecret) {
@@ -1929,6 +1977,7 @@ for (const offline of [false, true]) {
       await phone.click("#unlock");
       await checkSavedLogin(phone, password);
       await outage?.verifyLookup(phone);
+      await reenrollAfterBindingChange(phone, secret, password, outage);
       assert.deepEqual(failures, []);
       t.diagnostic("Suspension rejected the pending proof and new sign-in. Reactivation did not reinstate trust.");
     });
@@ -2023,6 +2072,7 @@ for (const offline of [false, true]) {
       await phone.click("#unlock");
       await checkSavedLogin(phone, password);
       await outage?.verifyLookup(phone);
+      await reenrollAfterBindingChange(phone, secret, password, outage);
       assert.deepEqual(failures, []);
       t.diagnostic("A restart preserved trust. Removing the binding rejected the old subject and denied inherited trust.");
     });
