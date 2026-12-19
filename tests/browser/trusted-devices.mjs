@@ -428,7 +428,7 @@ async function registeredPhone(owner) {
   return devices[0];
 }
 
-async function removeLockedPhone(owner, phone, remove, poll) {
+async function removeLockedPhone(owner, phone, remove, poll, remaining = []) {
   await remove.click();
   await owner.click("#remove-confirm");
   await owner.getByText(/Device removed/).waitFor();
@@ -443,7 +443,7 @@ async function removeLockedPhone(owner, phone, remove, poll) {
   assert.equal(await phone.isVisible("#verification"), false);
   assert.equal(await phone.isVisible("#device-unlock"), false);
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
-  assert.deepEqual(await signInAndListDevices(phone), []);
+  assert.deepEqual(await signInAndListDevices(phone), remaining);
   await phone.getByText("Device not registered", { exact: true }).waitFor();
   assert.equal(await phone.isVisible("#device-unlock"), false);
   assert.equal(await phone.isVisible("#locked"), true);
@@ -848,13 +848,13 @@ async function recoverOnReplacement(phone, code, oldSecret) {
 }
 
 // The service has issued the device wrap, but the phone has not consumed it yet.
-async function linkSecondPhone(owner, newPage, origin) {
+async function linkSecondPhone(owner, newPage, origin, approvalSecret) {
   const { phone: other, external, cancelVerification } = await signInPhone(newPage, origin);
   await other.click("#ask-device");
   await other.fill("#device-label", "Second phone");
   await other.click("#device-enroll button");
   await other.waitForSelector("#pair-code");
-  await approve(owner, undefined, await other.innerText("#pair-code"), "Second phone");
+  await approve(owner, approvalSecret, await other.innerText("#pair-code"), "Second phone");
   await other.click("#pair-check");
   await other.waitForSelector("#device-unlock");
   return { phone: other, external, cancelVerification };
@@ -1187,6 +1187,38 @@ for (const offline of [false, true]) {
       await verifyRegisteredPhone(phone);
       await removeLockedPhone(owner, phone, remove, "observe");
       assert.deepEqual(operations, ["verify", "confirm", "observe", "observe", "list"]);
+      await owner.fill("#passphrase", secret);
+      await owner.click("#unlock");
+      await checkSavedLogin(owner, password);
+      assert.deepEqual(failures, []);
+    });
+
+  test("Android removal after fresh sign-in preserves the second phone with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
+      const fixture = await deviceFixture(t, offline);
+      const { owner, newPage, origin, password, secret, failures, outage } = fixture;
+      const { phone, remove } = await approveLockedPhone(fixture, { authTab: true });
+      const { phone: other } = await linkSecondPhone(owner, newPage, origin, secret);
+
+      // A prior unlock must not carry over to the new Auth Tab session.
+      await phone.click("#device-unlock");
+      await checkSavedLogin(phone, password);
+      await phone.click("#lock");
+      await assertVerifiedLock(phone);
+      await verifyDeviceSignOut(phone, origin);
+      const devices = await signInAndListDevices(phone);
+      assert.equal(devices.length, 2);
+      const survivor = devices.find(device => device.label === "Second phone");
+      assert.ok(survivor?.eligible);
+      await phone.clock.install();
+      await verifyRegisteredPhone(phone);
+      await removeLockedPhone(owner, phone, remove, "observe", [survivor]);
+      assert.equal(await phone.isVisible("#passphrase"), true);
+
+      assert.equal(await sessionStatus(other), 200);
+      await other.click("#device-unlock");
+      await checkSavedLogin(other, password);
+      await outage?.verifyLookup(other);
       await owner.fill("#passphrase", secret);
       await owner.click("#unlock");
       await checkSavedLogin(owner, password);
