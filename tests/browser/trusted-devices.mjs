@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chromium } from "playwright";
+import { chromium, firefox } from "playwright";
 import { checkRecoveryWhileOpen, desktopSession, openPickerBeforeRecovery, recoverWithKit } from "../fixtures/desktop-app.mjs";
 import { linuxLauncher } from "../linux/desktop/launcher.mjs";
 import { windowsApproval } from "../windows/desktop/launcher-fixture.mjs";
@@ -775,7 +775,22 @@ async function returnThroughWork(phone) {
   return devices[0].eligible;
 }
 
-async function deviceFixture(t, offline, { managed = false, configured = false, username, second, managedTravel, fixtureTls, channel = "chromium" } = {}) {
+// Use a separate browser for the owner while the Android bridge stays in
+// its Chromium context. The pairing code is the only input from the phone.
+async function approvalBrowser(t, engine, chromiumClient, pin) {
+  if (engine === "chromium") return chromiumClient;
+  assert.ok(["firefox", "msedge"].includes(engine), "Unsupported owner browser");
+  const browser = engine === "firefox"
+    ? await firefox.launch({ headless: true })
+    : await chromium.launch({ channel: "msedge", args: ["--ignore-certificate-errors-spki-list=" + pin] });
+  t.after(() => browser.close());
+  return browser;
+}
+
+async function deviceFixture(t, offline, {
+  managed = false, configured = false, username, second, managedTravel, fixtureTls,
+  channel = "chromium", ownerBrowser = "chromium",
+} = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), fixtureTls ?? createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
@@ -801,15 +816,30 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   const pin = createHash("sha256").update(spki).digest("base64");
   const browser = await chromium.launch({ channel, args: ["--ignore-certificate-errors-spki-list=" + pin] });
   t.after(() => browser.close());
+  const reviewer = await approvalBrowser(t, ownerBrowser, browser, pin);
+  if (reviewer !== browser) t.diagnostic("Owner " + ownerBrowser + " " + reviewer.version() + ", simulated Android Chromium " + browser.version());
   const failures = [];
-  async function newPage(options) {
-    const context = await browser.newContext(options);
+  async function newPage(options, client = browser) {
+    const context = await client.newContext(options);
     const page = await context.newPage();
     page.setDefaultTimeout(7_500);
     page.on("pageerror", error => failures.push(error.name));
     return page;
   }
-  const owner = await newPage();
+  async function newOwnerPage() {
+    if (ownerBrowser !== "firefox") return newPage({}, reviewer);
+    // Firefox lacks Chromium's per-fixture SPKI option. Only the two
+    // disposable HTTPS origins may load in this temporary context.
+    const page = await newPage({ ignoreHTTPSErrors: true }, reviewer);
+    const origins = new Set([origin, new URL(issuer.issuer).origin]);
+    await page.context().route("**/*", route => {
+      if (origins.has(new URL(route.request().url()).origin)) return route.continue();
+      failures.push("Unexpected owner origin");
+      return route.abort();
+    });
+    return page;
+  }
+  const owner = await newOwnerPage();
   await owner.goto(origin);
   await owner.click("#sign-in-link");
   if (work) await owner.getByRole("link", { name: "Primary sign-in", exact: true }).click();
@@ -817,7 +847,7 @@ async function deviceFixture(t, offline, { managed = false, configured = false, 
   const { secret, password } = await createPersonalLogin(owner);
   await owner.reload();
   await owner.waitForSelector("#locked");
-  return { owner, newPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database,
+  return { owner, newPage, newOwnerPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database,
     subject: keys.ids.operatorSubject, fixturePin: pin };
 }
 
@@ -1255,6 +1285,7 @@ async function changeDuringReview(owner, oldCode, newCode) {
   await expectClosedReview(owner);
 }
 
+const ownerBrowser = process.env.OPENPASS_TEST_APPROVAL_BROWSER ?? "chromium";
 const realReviewTime = process.env.OPENPASS_TEST_APPROVAL_REALTIME === "1";
 
 async function waitForExpiry(owner) {
@@ -1317,10 +1348,40 @@ async function checkApprovalChange(action, fixture, phone) {
 
 for (const offline of [false, true]) {
   const wallet = offline ? "unreachable" : "absent";
+  test("Trusted device review after locking the owner vault with openWallet " + wallet, { timeout: 65_000 }, async t => {
+    const fixture = await deviceFixture(t, offline, { ownerBrowser });
+    const { owner, secret, password } = fixture;
+    await openDeviceSettings(owner, secret);
+    const phone = await requestRemoteApproval(fixture, "Next phone");
+    const code = await phone.innerText("#pair-code");
+    let submissions = 0;
+    owner.on("request", request => {
+      if (request.url().endsWith("/trusted-devices/approve")) submissions++;
+    });
+    await reviewPhone(owner, secret, code, "Next phone");
+    await owner.getByRole("button", { name: "Lock vault", exact: true }).press("Enter");
+    await owner.waitForSelector("#locked");
+    await expectClosedReview(owner);
+    assert.ok(!await owner.inputValue("#pair-input"));
+    assert.equal(await owner.isVisible("#device-unlock"), false);
+    await phone.tap("#pair-check");
+    await phone.getByText(/No approval found/).waitFor();
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+
+    await openDeviceSettings(owner, secret);
+    await expectClosedReview(owner);
+    assert.deepEqual(await deviceInventory(owner), []);
+    assert.equal(submissions, 0);
+    await approve(owner, secret, code, "Next phone");
+    assert.equal(submissions, 1);
+    await checkNewEnrollment(phone, fixture);
+    await checkSavedLogin(owner, password);
+  });
+
   test("Trusted device review in two owner windows with openWallet " + wallet, { timeout: 65_000 }, async t => {
-    const fixture = await deviceFixture(t, offline);
-    const { owner, newPage, origin, secret } = fixture;
-    const other = await newPage();
+    const fixture = await deviceFixture(t, offline, { ownerBrowser });
+    const { owner, newOwnerPage, origin, secret } = fixture;
+    const other = await newOwnerPage();
     await other.goto(origin);
     await other.click("#sign-in-link");
     const phone = await requestRemoteApproval(fixture, "Next phone");
@@ -1347,7 +1408,7 @@ for (const offline of [false, true]) {
   for (const action of ["code edit", "pending lookup", "expiry", "phone cancellation"]) {
     test("Trusted device review after " + action + " with openWallet " + wallet,
       { timeout: realReviewTime && action === "expiry" ? 245_000 : 65_000 }, async t => {
-        const fixture = await deviceFixture(t, offline);
+        const fixture = await deviceFixture(t, offline, { ownerBrowser });
         const { owner, secret } = fixture;
         await openDeviceSettings(owner, secret);
         const decisions = [];
