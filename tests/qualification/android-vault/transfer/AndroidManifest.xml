@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.openpass.transfer">
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
+    <!-- This disposable control must restore its markers for the run to count. -->
+    <application android:allowBackup="true" android:usesCleartextTraffic="false" />
+    <instrumentation android:name=".TransferProbe" android:targetPackage="one.opensoft.openpass.vault" />
+    <instrumentation android:name=".TransferProbe$Control" android:targetPackage="test.openpass.transfer" />
+</manifest>

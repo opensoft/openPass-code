@@ -116,6 +116,38 @@ compiled exclusions for cloud backup and device transfer. The tests also
 cover incomplete exclusions and ambiguous compiled resources. This step
 does not sign the app, verify its signer or exercise an Android transfer.
 
+## Vault backup and device transfer on Android 14
+
+Use a **disposable** Android 14 Google APIs x86_64 AVD with no accounts,
+a name such as `OpenPass_A03_BackupTest`, and a separate ADB server on a
+nondefault port that sees only that emulator. The test installs disposable
+packages, initializes the emulator's device-transfer data, changes backup
+settings, and uninstalls and reinstalls both packages. Discard this AVD
+after each run, including any interrupted or failed run.
+
+Build the default unsigned `vault.invalid` APK as above. Wait for boot
+and Google Play services to finish starting. Set the ADB port to match
+that emulator. Verify that the local, Google backup and Google migration
+transports are listed. Start with the Google backup transport selected,
+Backup Manager disabled and no backup test settings.
+
+```sh
+export ANDROID_ADB_SERVER_PORT=5687
+adb -P "$ANDROID_ADB_SERVER_PORT" -s emulator-5682 shell bmgr list transports
+python3 tests/qualification/android-vault/test_backup_transport.py emulator-5682 OpenPass_A03_BackupTest
+```
+
+The test follows [Android's backup and device-transfer test procedure](https://developer.android.com/identity/data/testingbackup).
+A disposable signing identity lets instrumentation seed synthetic markers in
+the app root, files, database directory and shared preferences. The control
+package opts into backup and has no vault functions. Each round verifies
+both installed APKs, confirms the four markers in each app, checks the
+package results, then reinstalls and reads the markers again. Require a
+zero exit code and **control 4/4, vault 0/4** for both transports. A generic
+transport rejection without a fresh empty-data message fails the transfer
+check. This exercise covers an emulator. Physical migration and cloud
+restore remain separate.
+
 ## Signed vault package checks
 
 Set `ANDROID_HOME` and `JAVA_HOME` as above. With Android SDK Command-line
