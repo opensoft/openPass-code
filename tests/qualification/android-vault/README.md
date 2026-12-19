@@ -55,6 +55,14 @@ Switching away must also clear the vault. Returning must show a locked
 vault with no item or passphrase displayed. Signing out from the menu
 must end the synthetic session and clear the displayed identity.
 
+After sign-out, a separate offline WebView loads the same vault page with a
+synthetic device bridge and approval service. With only a different phone on
+the list, tapping Check approval must leave the request pending and Personal
+locked. After approval, one more touch must read the list once, clear the
+request and offer Verify device and Unlock with this device. Personal must
+remain locked and unverified. The test rejects any automatic verification,
+unlock or item read. The original activity retains its real hardware checks.
+
 Require a zero exit code and `result=PASS`. This test leaves verified App Links,
 actual provider sign-in, hardware-backed enrollment and biometric or device PIN
 prompts for signed physical QA. It does not exercise the Home Screen client

@@ -122,7 +122,7 @@ public final class VaultReturnProbe extends Instrumentation {
                 String url = request.getUrl().toString();
                 if (url.startsWith(HOME)) {
                     String file = url.equals(HOME) ? "index.html" : url.substring(HOME.length());
-                    if (file.matches("index\\.html|assets/[a-z0-9-]+\\.(mjs|js|css)")) {
+                    if (file.matches("(index|approval)\\.html|assets/[a-z0-9-]+\\.(mjs|js|css)")) {
                         String type = file.endsWith("html") ? "text/html" :
                             file.endsWith("css") ? "text/css" : "text/javascript";
                         try { return new WebResourceResponse(type, "utf-8", assets.open(file)); }
@@ -194,6 +194,60 @@ public final class VaultReturnProbe extends Instrumentation {
         until("document.querySelector('#current-vault').hidden && document.querySelector('#session-actions').hidden "
             + "&& ['account-name','profile-name','vault-account'].every(id => !document.getElementById(id).textContent)");
         results.putString("signout", "menu sign-out cleared the account and current vault");
+        checkApproval();
+    }
+
+    // A disposable WebView has no native bridge. Its local fixture models the
+    // returning phone separately from the real unsupported-hardware check.
+    private void checkApproval() throws Exception {
+        stage = "isolated approval page";
+        WebView original = view;
+        runOnMainSync(() -> {
+            view = new WebView(activity);
+            view.getSettings().setAllowFileAccess(false);
+            view.getSettings().setAllowContentAccess(false);
+            view.getSettings().setBlockNetworkLoads(true);
+            view.getSettings().setJavaScriptEnabled(true);
+            view.getSettings().setDomStorageEnabled(true);
+            view.setWebViewClient(original.getWebViewClient());
+            activity.setContentView(view);
+            view.loadUrl(HOME + "approval.html");
+        });
+        try {
+            until("window.approvalFixture && !document.hidden && !!document.querySelector('#ask-device:not([hidden])')");
+            tap("#ask-device");
+            until("document.activeElement.id === 'device-label'");
+            js("document.getElementById('device-label').value = 'Returning phone'");
+            tap("#device-enroll button");
+            until("document.getElementById('pair-code').textContent.length === 12");
+            tap("#pair-check");
+            stage = "another registered phone cannot satisfy the request";
+            until("document.getElementById('status').textContent.includes('No approval found') "
+                + "&& document.getElementById('device-unlock').hidden && !document.getElementById('locked').hidden");
+            js("approvalFixture.approved = true; approvalFixture.before = approvalFixture.reads");
+            tap("#pair-check");
+            stage = "one tap recognizes approval and clears the request";
+            until("document.getElementById('device-request').hidden && !document.getElementById('pair-code').textContent "
+                + "&& document.getElementById('verification-detail').textContent === 'Device registered' "
+                + "&& document.getElementById('verification-state').textContent === 'Not verified' "
+                + "&& document.getElementById('verification-action').innerText === 'Verify device' "
+                + "&& document.getElementById('verification-action').getClientRects().length > 0 "
+                + "&& document.getElementById('device-unlock').getClientRects().length > 0");
+            awaitFrame();
+            stage = "approval alone cannot verify or unlock";
+            require("true".equals(js("approvalFixture.reads === approvalFixture.before + 1 && !approvalFixture.unexpected "
+                + "&& document.getElementById('current-state').innerText === 'Locked' "
+                + "&& !document.getElementById('locked').hidden && document.getElementById('unlocked').hidden "
+                + "&& !document.getElementById('items').childElementCount")));
+            results.putString("approval", "synthetic approval recognized in one tap, unverified and locked");
+        } finally {
+            runOnMainSync(() -> {
+                WebView simulation = view;
+                view = original;
+                activity.setContentView(original);
+                simulation.destroy();
+            });
+        }
     }
 
     private String authAttempt(int result, String uri) throws Exception {

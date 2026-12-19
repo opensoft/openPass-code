@@ -41,8 +41,10 @@ def build_test(directory):
         raise ValueError("Expected the standalone vault entry point")
     with ZipFile(raw, "a", compression=ZIP_DEFLATED) as apk:
         apk.write(directory / "classes.dex", "classes.dex")
-        apk.writestr("assets/index.html", page.replace(entry, '<script src="/assets/fixture.js"></script>' + entry))
-        apk.write(HERE / "fixture.js", "assets/assets/fixture.js")
+        for name, script in [("index", "fixture"), ("approval", "approval")]:
+            tag = f'<script src="/assets/{script}.js"></script>'
+            apk.writestr(f"assets/{name}.html", page.replace(entry, tag + entry))
+            apk.write(HERE / f"{script}.js", f"assets/assets/{script}.js")
         apk.writestr("assets/assets/extension-binding.mjs", 'export const extensionId = "", vaultOrigin = null;')
         for asset in web.iterdir():
             if asset.suffix in {".mjs", ".css"} and asset.name != "extension-binding.mjs":
