@@ -3002,9 +3002,10 @@ test("standalone " + chromiumClient + " opens the same vault through approved SS
     const fallback = await openBrowser();
     await activate(fallback, fallback.getByRole("link", { name: "Work SSO" }));
     await fallback.getByRole("heading", { name: "Could not sign in" }).waitFor();
-    await activate(fallback, fallback.getByRole("link", { name: "Get help with sign-in" }));
-    await fallback.getByRole("heading", { name: "Trouble signing in" }).waitFor();
-    assert.equal(new URL(fallback.url()).hash, "#sign-in");
+    await readLocalHelp(fallback, vaultOrigin, "Get help with sign-in", async () => {
+      await expectHelpTarget(fallback, vaultOrigin, "sign-in", "Trouble signing in");
+      assert.equal(await fallback.evaluate(() => document.referrer), "");
+    });
     await fallback.goBack();
     await activate(fallback, fallback.getByRole("link", { name: "Choose a sign-in provider" }));
     await activate(fallback, fallback.getByRole("link", { name: "Primary sign-in", exact: true }));
@@ -3249,6 +3250,40 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
   }
 });
 
+async function readLocalHelp(page, origin, link, inspect) {
+  const traffic = [];
+  async function staticOnly(route) {
+    const request = route.request();
+    if (request.method() === "GET" && request.url() === origin + "/assets/vault.css" &&
+        request.resourceType() === "stylesheet") return route.continue();
+    if (request.method() === "GET" && request.url() === origin + "/help/" && request.isNavigationRequest()) {
+      traffic.push("guide");
+      return route.continue();
+    }
+    // An unexpected request may contain callback parameters. Do not print them.
+    traffic.push("unexpected request");
+    return route.abort();
+  }
+
+  const context = page.context();
+  await context.route("**/*", staticOnly);
+  try {
+    await activate(page, page.getByRole("link", { name: link, exact: true }));
+    await page.getByRole("heading", { name: "Help and support", exact: true }).waitFor();
+    await page.waitForLoadState();
+    assert.equal(await page.locator("form, input, script, iframe").count(), 0);
+    await inspect();
+    assert.deepEqual(traffic, ["guide"]);
+  } finally {
+    await context.unroute("**/*", staticOnly);
+  }
+}
+
+async function expectHelpTarget(page, origin, anchor, title) {
+  await page.waitForURL(origin + "/help/#" + anchor);
+  await page.getByRole("heading", { name: title, exact: true }).and(page.locator(":target")).waitFor();
+}
+
 async function checkSignInHelp(page, issuer, origin) {
   const link = name => page.getByRole("link", { name, exact: true });
   const apiFailure = await page.request.get(origin + "/auth/callback");
@@ -3278,11 +3313,11 @@ async function checkSignInHelp(page, issuer, origin) {
   await expectFailure(401);
   assert.equal(issuer.tokenAttempts.length, 0);
   await scan(page, "single provider sign-in help");
-  await activate(page, link("Get help with sign-in"));
-  await page.waitForURL(origin + "/help/#sign-in");
-  await page.getByRole("heading", { name: "Trouble signing in" }).waitFor();
-  assert.equal(await page.evaluate(() => document.referrer), "");
-  await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+  await readLocalHelp(page, origin, "Get help with sign-in", async () => {
+    await expectHelpTarget(page, origin, "sign-in", "Trouble signing in");
+    assert.equal(await page.evaluate(() => document.referrer), "");
+    await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+  });
   await activate(page, link("Open the vault"));
 
   issuer.setAuthorizationError(false);
@@ -3303,8 +3338,6 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
   let vault, browser;
   let publicNavigation = false;
   const unexpected = [];
-  const helpTraffic = [];
-  let readingHelp = false;
 
   try {
     issuer.setClaims({ sub: "onboarding-fixture" });
@@ -3322,7 +3355,6 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
     await context.route("**/*", async route => {
       const request = route.request();
       const url = new URL(request.url());
-      if (readingHelp && url.origin === vaultOrigin) helpTraffic.push([request.method(), url.pathname, url.search]);
       if ([vaultOrigin, issuer.issuer].includes(url.origin)) return route.continue();
       if (request.url() === publicIssues && request.isNavigationRequest()) {
         assert.equal(request.method(), "GET");
@@ -3337,18 +3369,15 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
     const page = await context.newPage();
     await page.goto(vaultOrigin);
     await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
-    readingHelp = true;
-    await activate(page, page.getByRole("link", { name: "Help and support" }));
-    await page.getByRole("heading", { name: "Set up your vault", exact: true }).waitFor();
-    await assertReflow(page);
-    await scan(page, "standalone help");
-    assert.equal(await page.locator("form, script, iframe").count(), 0);
-    assert.equal(publicNavigation, false);
-    await activate(page, page.getByRole("link", { name: "Contact support", exact: true }));
-    assert.equal(new URL(page.url()).hash, "#contact");
-    await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
-    assert.deepEqual(helpTraffic.filter(([, path]) => path !== "/assets/vault.css"), [["GET", "/help/", ""]]);
-    readingHelp = false;
+    await readLocalHelp(page, vaultOrigin, "Help and support", async () => {
+      await page.getByRole("heading", { name: "Set up your vault", exact: true }).waitFor();
+      await assertReflow(page);
+      await scan(page, "standalone help");
+      await activate(page, page.getByRole("link", { name: "Contact support", exact: true }));
+      await expectHelpTarget(page, vaultOrigin, "contact", "Contact support");
+      await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+      assert.equal(publicNavigation, false);
+    });
     await activate(page, page.getByRole("link", { name: "open the public GitHub issues", exact: true }));
     await page.waitForURL(publicIssues);
     assert.equal(publicNavigation, true);
@@ -3364,10 +3393,16 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
     await page.getByRole("heading", { name: item, exact: true }).waitFor();
     await outage.verifyLookup(page);
     await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
-    await activate(page, page.getByRole("link", { name: "Help and support" }));
-    await activate(page, page.getByRole("link", { name: "Recovery help", exact: true }));
-    await page.getByText(/previously activated emergency kit/).waitFor();
-    assert.equal(await page.getByText(item, { exact: true }).count(), 0);
+    await page.getByRole("heading", { name: "Unlock your vault" }).waitFor();
+    await readLocalHelp(page, vaultOrigin, "Help and support", async () => {
+      await activate(page, page.getByRole("link", { name: "Device help", exact: true }));
+      await expectHelpTarget(page, vaultOrigin, "device", "Why is Personal still locked?");
+      await page.getByText(/A green Device verified bar confirms/).waitFor();
+      await activate(page, page.getByRole("link", { name: "Recovery help", exact: true }));
+      await expectHelpTarget(page, vaultOrigin, "recovery", "Trouble unlocking");
+      await page.getByText(/previously activated emergency kit/).waitFor();
+      assert.equal(await page.getByText(item, { exact: true }).count(), 0);
+    });
     await activate(page, page.getByRole("link", { name: "Open the vault", exact: true }));
     await page.getByRole("heading", { name: "Unlock your vault", exact: true }).waitFor();
     await unlock(page);
