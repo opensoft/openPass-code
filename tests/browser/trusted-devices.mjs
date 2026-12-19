@@ -1303,6 +1303,51 @@ async function changeDuringReview(owner, oldCode, newCode) {
   await expectClosedReview(owner);
 }
 
+// Simulate transport failures only after the real service has approved the phone.
+async function submitApproval(page, form, outcome) {
+  // Start near expiry so the simulated reply stays within the 15 s HTTP timeout.
+  if (outcome === "late receipt") await page.clock.fastForward(172_000);
+  if (outcome === "refresh failure") {
+    await page.route("**/v1/trusted-devices/list", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  }
+  await page.evaluate(({ form, outcome }) => {
+    const target = document.querySelector(form);
+    const submit = target.onsubmit;
+    target.onsubmit = event => {
+      target.onsubmit = submit;
+      window.approvalDone = submit(event);
+    };
+    const send = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (args[0] === "/v1/trusted-devices/approve" && response.ok) {
+        window.fetch = send;
+        if (outcome === "late receipt" || outcome === "owner lock") {
+          await new Promise(resolve => { window.accepted = resolve; });
+        }
+        if (outcome === "lost receipt") throw new TypeError("Connection lost");
+      }
+      return response;
+    };
+  }, { form, outcome });
+  const [reply] = await Promise.all([
+    page.waitForResponse("**/v1/trusted-devices/approve"),
+    page.click(form + " button"),
+  ]);
+  assert.equal(reply.status(), 200);
+  if (outcome === "late receipt" || outcome === "owner lock") {
+    await page.waitForFunction(() => typeof window.accepted === "function");
+    if (outcome === "owner lock") await page.click("#lock");
+    else await page.clock.fastForward(10_000);
+    await page.evaluate(() => window.accepted());
+  }
+  await page.evaluate(async () => {
+    await window.approvalDone;
+    delete window.approvalDone;
+    delete window.accepted;
+  });
+}
+
 const ownerBrowser = process.env.OPENPASS_TEST_APPROVAL_BROWSER ?? "chromium";
 const realReviewTime = process.env.OPENPASS_TEST_APPROVAL_REALTIME === "1";
 
@@ -1366,6 +1411,62 @@ async function checkApprovalChange(action, fixture, phone) {
 
 for (const offline of [false, true]) {
   const wallet = offline ? "unreachable" : "absent";
+  for (const outcome of ["late receipt", "refresh failure", "lost receipt", "owner lock"]) {
+    test("Trusted device review with " + outcome + " and openWallet " + wallet, { timeout: 65_000 }, async t => {
+      const fixture = await deviceFixture(t, offline, { ownerBrowser });
+      const { owner, secret } = fixture;
+      if (outcome === "late receipt") await owner.clock.install();
+      await openDeviceSettings(owner, secret);
+      const phone = await requestRemoteApproval(fixture, "Next phone");
+      await reviewPhone(owner, secret, await phone.innerText("#pair-code"), "Next phone");
+      const submissions = [];
+      owner.on("request", req => {
+        if (req.url().endsWith("/trusted-devices/approve")) submissions.push(req.method());
+      });
+      await submitApproval(owner, "#approve-pair", outcome);
+      const message = await owner.innerText("#status");
+      assert.equal(await owner.innerText("#review-status"), "");
+      if (outcome === "owner lock") {
+        assert.equal(await owner.isVisible("#locked"), true);
+        assert.doesNotMatch(message, /approved|confirm approval/i);
+      } else if (outcome === "lost receipt") {
+        assert.match(message, /Could not confirm.*Refresh devices/);
+      } else {
+        assert.match(message, /^Device approved\./);
+      }
+      if (outcome === "refresh failure" || outcome === "lost receipt") {
+        assert.match(message, /Refresh devices/);
+        await owner.click("#list-devices");
+        await owner.getByRole("button", { name: "Remove Next phone", exact: true }).waitFor();
+      }
+      await expectClosedReview(owner);
+      assert.equal(await owner.inputValue("#pair-input"), "");
+      assert.equal(await phone.isVisible("#device-unlock"), false);
+      if (outcome === "owner lock") await openDeviceSettings(owner, secret);
+      await checkNewEnrollment(phone, fixture);
+      assert.deepEqual(submissions, ["POST"]);
+    });
+  }
+
+  test("Android receives late approval on the same phone with openWallet " + wallet, { timeout: 65_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const { phone } = await signInPhone(fixture.newPage, fixture.origin);
+    await phone.clock.install();
+    await openDeviceSettings(phone, fixture.secret);
+    await requestThisPhone(phone, "Local phone");
+    await phone.fill("#this-device-passphrase", fixture.secret);
+    await submitApproval(phone, "#approve-this-device", "late receipt");
+    assert.match(await phone.innerText("#status"), /^Device approved\./);
+    assert.equal(await phone.isVisible("#approve-this-device"), false);
+    assert.equal(await phone.locator("#device-list li").count(), 1);
+    await phone.click("#lock");
+    await verifyRegisteredPhone(phone);
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, fixture.password);
+    await fixture.outage?.verifyLookup(phone);
+    assert.deepEqual(fixture.failures, []);
+  });
+
   test("Trusted device review after locking the owner vault with openWallet " + wallet, { timeout: 65_000 }, async t => {
     const fixture = await deviceFixture(t, offline, { ownerBrowser });
     const { owner, secret, password } = fixture;

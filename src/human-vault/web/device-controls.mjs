@@ -649,26 +649,53 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     reviewForm.reset();
     const vault = currentVault();
     const raw = local ? (await unlock(active))?.raw : await openVaultMaterial(vault.id, vault.key, passphrase);
-    if (!raw) return;
-    try {
-      await grant(active, valid, pair, vault, raw);
-    } catch (error) {
-      if (error?.statusCode !== 403 || approval !== pair || !active()) throw error;
-      endReview(endedReview);
-    }
+    if (raw) await grant(active, valid, pair, vault, raw);
   }, "Could not approve this device. Check your verification and request a fresh code.");
 
   async function grant(active, valid, pair, vault, raw) {
+    let signed;
     try {
       if (!valid()) return;
-      const signed = await approveDevice(vault, currentKey(), raw, pair);
-      if (!valid()) return;
-      await post("approve", signed);
+      signed = await approveDevice(vault, currentKey(), raw, pair);
     } finally { raw.fill(0); }
     if (!valid()) return;
+
+    // The deadline limits submission. Only the service can tell whether a
+    // submitted approval succeeded. Never expire it while waiting for a reply.
+    const here = pending === pair;
+    const current = () => active() && (here ? pending : approval) === pair;
+    clearTimeout(here ? localExpiry : reviewExpiry);
+    try {
+      await post("approve", signed);
+    } catch (error) {
+      return approvalFailure(error, current, here);
+    }
+    if (!current()) return;
     pending = undefined;
     resetPairing();
-    await refresh(active);
+    await refreshAfterApproval(active);
+  }
+
+  function approvalFailure(error, current, here) {
+    if (error?.statusCode === 401 || error?.statusCode === 423) throw error;
+    if (!current()) return;
+    if (!here && error?.statusCode === 403) return endReview(endedReview);
+    resetPairing();
+    if (error?.statusCode < 500) throw error;
+    clearFeedback();
+    status("Could not confirm approval. Choose Refresh devices before starting another request.");
+  }
+
+  async function refreshAfterApproval(active) {
+    try {
+      await refresh(active);
+    } catch (error) {
+      if (error?.statusCode === 401 || error?.statusCode === 423) throw error;
+      if (!active()) return;
+      clearFeedback();
+      status("Device approved. Choose Refresh devices to update the list.");
+      return;
+    }
     if (active()) status("Device approved. Local verification is required each time you unlock.");
   }
 
