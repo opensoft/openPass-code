@@ -316,7 +316,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (edgeKey) {
         await site.bringToFront();
-        await site.locator("#account").click();
+        // A click now requests inline suggestions, consuming the one-shot
+        // historical response before the toolbar picker can read it.
+        await site.locator("#account").focus();
         await waitFor(() => site.evaluate(() => document.hasFocus() &&
           document.activeElement?.matches("#account")), Boolean, "The fixture login field must have desktop focus");
         assert.equal(await popupTarget(), null, "The native toolbar must start closed");
