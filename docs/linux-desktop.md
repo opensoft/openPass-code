@@ -29,6 +29,22 @@ Save, search, unlock, and recover items in the same vault UI. openWallet remains
 optional and retains passkey storage. Signed distribution, Linux system-wide
 autofill, and OS-backed unlock require separate qualification.
 
+## Test desktop approval with simulated phones
+
+On a disposable Linux runner, use the temporary Chromium wrapper from
+the [desktop launcher step](../.github/workflows/test.yml). Run this
+from the code root before removing the wrapper.
+
+```sh
+OPENPASS_TEST_LINUX_APPROVAL=1 xvfb-run -a node --test \
+  --test-name-pattern="Linux desktop approval" tests/browser/trusted-devices.mjs
+```
+
+Expect four passes across the [recovery and targeted removal scenarios](windows-desktop.md#approval-removal-and-recovery-during-phone-unlock).
+The Linux launcher opens the approving desktop in an isolated profile.
+Both scenarios use a disposable loopback service and run with openWallet
+absent and unreachable.
+
 ## Test the desktop handoff with openWallet
 
 Use a disposable Linux runner with a fresh home directory. Run the Linux

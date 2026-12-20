@@ -1117,8 +1117,8 @@ async function recoverOnReplacement(phone, code, oldSecret) {
 }
 
 // The service has issued the device wrap, but the phone has not consumed it yet.
-async function linkSecondPhone(owner, newPage, origin, approvalSecret) {
-  const { phone: other, external, cancelVerification } = await signInPhone(newPage, origin);
+async function linkSecondPhone(owner, newPage, origin, approvalSecret, options) {
+  const { phone: other, external, cancelVerification } = await signInPhone(newPage, origin, options);
   await other.click("#ask-device");
   await other.fill("#device-label", "Second phone");
   await other.click("#device-enroll button");
@@ -3168,6 +3168,16 @@ async function startApprovalDesktop(t, fixture, windowsMode) {
   };
 }
 
+async function approveFromDesktop(t, fixture, mode) {
+  const signIn = await startApprovalDesktop(t, fixture, mode);
+  const approver = await signIn("approver");
+  const newPage = async options => connectLoopbackClient(await fixture.newPage(options));
+  const { phone, remove } = await approveLockedPhone({ ...fixture, owner: approver, newPage });
+  await remove.waitFor();
+  await verifyRegisteredPhone(phone);
+  return { signIn, approver, newPage, phone };
+}
+
 // The Linux job provisions its Chromium wrapper. Windows app mode uses
 // disposable Edge profiles. Only an isolated runner may invoke the executable.
 const windowsMode = process.env.OPENPASS_TEST_WINDOWS_APPROVAL;
@@ -3189,12 +3199,7 @@ if (linuxApproval || windowsMode) {
       await owner.click("#sign-out");
       await owner.waitForSelector("#sign-in-link");
 
-      const signIn = await startApprovalDesktop(t, fixture, windowsMode);
-      const approver = await signIn("approver");
-      const newPage = async () => connectLoopbackClient(await fixture.newPage());
-      const { phone, remove } = await approveLockedPhone({ ...fixture, owner: approver, newPage });
-      await remove.waitFor();
-      await verifyRegisteredPhone(phone);
+      const { signIn, approver, phone } = await approveFromDesktop(t, fixture, windowsMode);
       await phone.click("#device-unlock");
       await checkSavedLogin(phone, password);
       await outage?.verifyLookup(phone);
@@ -3227,5 +3232,39 @@ if (linuxApproval || windowsMode) {
       assert.deepEqual(failures, []);
       t.diagnostic("Desktop recovery denied the delayed phone unlock and preserved the login at revision 1.");
     });
+
+    test(desktop + " desktop approval and targeted removal during phone unlock with openWallet " + status,
+      { timeout: 90_000 }, async t => {
+        const fixture = await deviceFixture(t, offline, { channel: windowsMode ? "msedge" : "chromium" });
+        const { origin, secret, password, failures, outage } = fixture;
+        const { approver, newPage, phone: survivor } = await approveFromDesktop(t, fixture, windowsMode);
+        const [first] = await deviceInventory(approver);
+        assert.equal(first.eligible, true);
+        assert.equal(first.used, null);
+        const { phone } = await linkSecondPhone(approver, newPage, origin, secret, { authTab: true });
+        await verifyRegisteredPhone(phone);
+        assert.equal((await deviceInventory(approver)).length, 2);
+
+        // Check the same session while the successful response is still held.
+        // The phone has had no chance to process a denial or clear its cookie.
+        await invalidateAfterFinish(phone, async () => {
+          assert.equal(await sessionStatus(phone), 200);
+          await removeSecondPhone(approver);
+          assert.equal(await sessionStatus(phone), 401);
+        });
+        assert.equal(await phone.isVisible("#verification"), false);
+        await verifyRetiredPhone(phone);
+        assert.equal(await sessionStatus(approver), 200);
+        assert.deepEqual(await deviceInventory(approver), [first]);
+        await checkSavedLogin(approver, password);
+        await outage?.verifyLookup(approver);
+
+        assert.equal(await sessionStatus(survivor), 200);
+        await survivor.click("#device-unlock");
+        await checkSavedLogin(survivor, password);
+        await outage?.verifyLookup(survivor);
+        assert.deepEqual(failures, []);
+        t.diagnostic("Removal denied the pending unlock. The desktop and other phone retained revision 1.");
+      });
   }
 }
