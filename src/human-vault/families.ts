@@ -139,5 +139,11 @@ export function families(db: DatabaseSync, clock: () => number, policy: FamilyPo
     });
   }
 
-  return { view, invite, change };
+  function activeFamily(actor: Actor) {
+    const scope = policy(actor);
+    if (!scope || (!scope.bootstrapOrganizer && !entry(actor, scope)?.role)) return null;
+    return scope.id;
+  }
+
+  return { view, invite, change, activeFamily };
 }

@@ -63,6 +63,51 @@ const cli = fileURLToPath(new URL("../../src/human-vault/backup-cli.ts", import.
 const run = (...args: string[]) => exec(process.execPath, [cli, ...args], { timeout: 15_000 });
 const sha256 = (value: Buffer) => createHash("sha256").update(value).digest("hex");
 
+test("membership discovery preserves independent Personal stores for an identical sign-in", async t => {
+  const actor = { issuer: "https://identity.example.test", tenant: "example", subject: "same-user" };
+  const item = randomUUID();
+  const secret = () => randomBytes(24).toString("base64url");
+  let active = false;
+
+  async function fixture(company: string) {
+    const store = openHumanVault(":memory:", Date.now, undefined, undefined, undefined, undefined,
+      () => active ? { id: "household", bootstrapOrganizer: true } : undefined,
+      () => active ? { id: company, role: "member", memberOf: ["studio"] } : undefined);
+    t.after(() => store.close());
+    const id = randomUUID();
+    const passphrase = secret();
+    const password = secret();
+    const { key, ...wrap } = await cryptoClient.createKey(id, passphrase);
+    store.createVault(actor, id, wrap, randomUUID());
+    for (const version of [1, 2]) {
+      const encrypted = await cryptoClient.sealLogin(key, id, item, version, {
+        title: "Test", website: "https://example.test", username: "test", password: version === 1 ? secret() : password,
+      });
+      store.put(actor, id, item, version - 1, encrypted, undefined, randomUUID());
+    }
+    const snapshot = () => sha256(Buffer.from(JSON.stringify([store.getVault(actor), store.history(actor, id, item)])));
+    const baseline = snapshot();
+    return { id, async verify(otherId: string) {
+      const directory = store.shared.directory(actor, () => store.family.activeFamily(actor));
+      assert.deepEqual(directory, { family: active ? "household" : null, shared: [],
+        businesses: active ? [{ id: company, vaults: [] }, { id: "studio", vaults: [] }] : [] });
+      assert.equal(snapshot(), baseline);
+      const unlocked = await cryptoClient.unlockKey(id, store.getVault(actor)!.key, passphrase);
+      const current = store.history(actor, id, item).find(record => record.version === 2)!;
+      const value = await cryptoClient.openItemSecret(unlocked, id, item, current, "login");
+      assert.ok(value.password === password);
+      assert.throws(() => store.history(actor, otherId, item));
+    } };
+  }
+
+  const first = await fixture("one");
+  const second = await fixture("two");
+  for (active of [false, true, false]) {
+    await first.verify(second.id);
+    await second.verify(first.id);
+  }
+});
+
 test("operator backup recovers a live standalone vault without restoring prior access", async t => {
   const temp = resolve(tmpdir());
   const directory = await mkdtemp(join(temp, "openpass-backup-test-"));

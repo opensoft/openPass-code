@@ -9,8 +9,8 @@ import { closeHttpsServer } from "../fixtures/oidc-issuer.ts";
 const engine = process.env.OPENPASS_TEST_WALLET_BROWSER ?? "chromium";
 assert.ok(["chromium", "msedge", "firefox", "webkit"].includes(engine));
 
-async function signOutFixture(t) {
-  const { origin, port, issuer, vault } = await createDesktopVaultFixture("sign-out", {});
+async function signOutFixture(t, memberships) {
+  const { origin, port, issuer, vault } = await createDesktopVaultFixture("sign-out", {}, memberships);
   t.after(issuer.close);
   vault.listen(port, "127.0.0.1");
   await once(vault, "listening");
@@ -52,6 +52,71 @@ async function openVaults(context, origin) {
   await shared.locator("#unlocked").waitFor();
   return { personal, shared };
 }
+
+test(engine + " vault picker groups memberships and switches to the exact locked vault", { timeout: 45_000 }, async t => {
+  const { context, origin } = await signOutFixture(t, {
+    family: { id: "household", bootstrapOrganizer: true },
+    organization: { id: "acme", role: "administrator", memberOf: ["studio"] },
+  });
+  const { personal, shared } = await openVaults(context, origin);
+  const id = await shared.inputValue("#vault");
+  await shared.close();
+  await personal.bringToFront();
+  await personal.setViewportSize({ width: 360, height: 740 });
+  await personal.locator("#choose-vault").click();
+  const panel = personal.getByRole("dialog", { name: "Vaults" });
+  await panel.getByText("Family · household").waitFor();
+  for (const id of ["acme", "studio"]) await panel.getByText("Business · " + id).waitFor();
+  assert.equal(await panel.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await panel.locator('[aria-current="true"]').click();
+  assert.equal(await personal.innerText("#current-state"), "Unlocked");
+  await personal.locator("#choose-vault").click();
+  await panel.getByRole("button", { name: "Shared vault · " + id.slice(-8) }).click();
+  await personal.waitForURL(origin + "/shared/");
+  await personal.locator("#unlock-code:enabled").waitFor();
+  assert.equal(await personal.inputValue("#vault"), id);
+  assert.equal(await personal.inputValue("#unlock-code"), "");
+  assert.equal(await personal.isHidden("#unlocked"), true);
+  await personal.locator("#vaults-button").click();
+  await panel.getByRole("button", { name: /Shared vault .*Selected/ }).waitFor();
+  await panel.getByRole("button", { name: /Personal/ }).click();
+  await personal.waitForURL(origin + "/");
+  await personal.locator("#passphrase").waitFor();
+  assert.equal(await personal.innerText("#current-state"), "Locked");
+  assert.equal(await personal.inputValue("#passphrase"), "");
+});
+
+test(engine + " vault picker rejects a lost destination instead of selecting another shared vault", async t => {
+  const { context, origin } = await signOutFixture(t);
+  const { personal, shared } = await openVaults(context, origin);
+  await shared.close();
+  await personal.goto(origin + "/shared/#vault=unavailable");
+  await personal.getByText("This vault is no longer available. Choose another vault.").waitFor();
+  assert.equal(await personal.locator("#vault option").count(), 1);
+  assert.equal(await personal.inputValue("#vault"), "");
+  assert.equal(await personal.isDisabled("#open"), true);
+  assert.equal(await personal.isDisabled("#unlock-code"), true);
+  assert.equal(await personal.isHidden("#unlocked"), true);
+});
+
+test(engine + " vault picker discards late membership data on lock", async t => {
+  const { context, origin } = await signOutFixture(t, { family: { id: "private-home", bootstrapOrganizer: true } });
+  const page = await openPersonal(context, origin);
+  const endpoint = origin + "/v1/vault-directory";
+  await page.route(endpoint, async route => {
+    const reply = await route.fetch();
+    assert.equal(reply.status(), 200);
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    await route.fulfill({ response: reply });
+  });
+  const response = page.waitForResponse(endpoint);
+  await page.locator("#choose-vault").click();
+  await (await response).finished();
+  await page.locator("#passphrase").waitFor();
+  assert.equal(await page.innerText("#current-state"), "Locked");
+  assert.equal(await page.isHidden("#vaults-view"), true);
+  assert.equal(await page.textContent("#vault-directory"), "");
+});
 
 for (const initiator of ["personal", "shared"]) {
   for (const outcome of ["confirmed", "unconfirmed", "interrupted", "storage failure", "combined failure"]) {
@@ -300,7 +365,7 @@ async function assertSignOutState(page, finished) {
 
 for (const [view, path] of [
   ["personal", "/v1/session"], ["personal", "/v1/travel"], ["personal", "/v1/vault"],
-  ["personal", "/v1/recovery-requests"], ["shared", "/v1/session"], ["shared", "/v1/shared-vaults"],
+  ["personal", "/v1/recovery-requests"], ["shared", "/v1/session"], ["shared", "/v1/vault-directory"],
 ]) {
   for (const timing of ["during", "after"]) {
     test(engine + " ignores " + view + " " + path + " received " + timing + " sign-out", {

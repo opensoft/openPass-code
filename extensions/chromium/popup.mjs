@@ -45,7 +45,8 @@ function render(next) {
   $("lock").hidden = next.state !== "unlocked";
   $("site").hidden = !next.origin;
   $("manual").hidden = !next.formTools;
-  $("site-tools").hidden = !next.origin;
+  $("choose-vault").hidden = !["locked", "unlocked"].includes(next.state);
+  $("site-tools").hidden = !next.origin && $("choose-vault").hidden;
   $("origin").textContent = next.origin ?? "";
   $("approval").setAttribute("aria-checked", String(Boolean(next.approved)));
   $("approval-state").textContent = next.approved ? "On" : "Off";
@@ -250,6 +251,11 @@ $("item").onchange = updateAction;
 $("search-logins").oninput = () => { if (picker) renderResults(); };
 act("start", () => call("open", { signIn: view?.state === "signedOut" }));
 act("vault", () => call("open"));
+act("choose-vault", async () => {
+  await call("choose-vault");
+  clearReview();
+  clearPicker();
+});
 act("lock", async () => {
   await call("lock");
   clearReview();

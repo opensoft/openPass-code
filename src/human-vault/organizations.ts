@@ -4,7 +4,12 @@ import { exact, record } from "../config/protected-file.ts";
 import type { MemberRole, SharedVaultRole } from "./shared-vaults.ts";
 import type { Actor } from "./store.ts";
 
-export type OrganizationScope = { id: string; role: "administrator" | "member" };
+// The primary role applies only to id. Extra memberships never grant administration.
+export type OrganizationScope = { id: string; role: "administrator" | "member"; memberOf?: string[] };
+
+function belongsTo(scope: OrganizationScope | undefined, id: string) {
+  return scope?.id === id || scope?.memberOf?.includes(id) === true;
+}
 export type OrganizationPolicy = (actor: Actor) => OrganizationScope | undefined;
 export type AccessLimit = "viewer" | "editor";
 type VaultPolicy = { organization: string; group: string; limit: AccessLimit };
@@ -16,11 +21,19 @@ export function isOrganizationId(value: unknown): value is string {
 export function organizationScope(value: unknown): OrganizationScope | undefined {
   if (value === undefined) return undefined;
   const scope = record(value);
-  exact(scope, ["id", "role"]);
+  const extra = Object.hasOwn(scope, "memberOf");
+  exact(scope, extra ? ["id", "role", "memberOf"] : ["id", "role"]);
   if (!isOrganizationId(scope.id) || (scope.role !== "administrator" && scope.role !== "member")) {
     throw new TypeError("Invalid vault organization scope");
   }
-  return { id: scope.id, role: scope.role };
+  const primary: OrganizationScope = { id: scope.id, role: scope.role };
+  if (!extra) return primary;
+  const ids = scope.memberOf;
+  if (!Array.isArray(ids) || ids.length > 16 || !ids.every(isOrganizationId) ||
+      new Set([scope.id, ...ids]).size !== ids.length + 1) {
+    throw new TypeError("Invalid additional organization memberships");
+  }
+  return { ...primary, memberOf: [...ids] };
 }
 
 export const organizationTables = [
@@ -82,7 +95,7 @@ export function organizations(db: DatabaseSync, clock: () => number, scope: Orga
   function effectiveRole(actor: Actor, vault: string, role: SharedVaultRole): SharedVaultRole | undefined {
     const required = vaultPolicy(actor, vault);
     if (!required) return role;
-    if (role === "guest" || scope(actor)?.id !== required.organization) return;
+    if (role === "guest" || !belongsTo(scope(actor), required.organization)) return;
     if (role === "owner") return role;
     const membership = db.prepare("SELECT 1 FROM vault_organization_members WHERE issuer = ? AND tenant = ? AND organization = ? AND group_id = ? AND subject = ?")
       .get(...tenantKey(actor), required.organization, required.group, actor.subject);
@@ -91,7 +104,7 @@ export function organizations(db: DatabaseSync, clock: () => number, scope: Orga
 
   function canGrant(actor: Actor, vault: string, role: SharedVaultRole) {
     const required = vaultPolicy(actor, vault);
-    return !required || (role !== "guest" && scope(actor)?.id === required.organization);
+    return !required || (role !== "guest" && belongsTo(scope(actor), required.organization));
   }
 
   function audit(actor: Actor, key: ReturnType<typeof adminKey>, request: string, action: string, group: string,
@@ -122,7 +135,7 @@ export function organizations(db: DatabaseSync, clock: () => number, scope: Orga
         ORDER BY v.id
       `).all(...key, actor.subject);
       return { organization: key[2], vaults, groups: groups.map(({ id }) => ({
-        id, members: memberships.filter(row => row.id === id && scope({ ...actor, subject: row.subject })?.id === key[2])
+        id, members: memberships.filter(row => row.id === id && belongsTo(scope({ ...actor, subject: row.subject }), key[2]))
           .map(row => row.subject),
       })) };
     });
@@ -147,7 +160,7 @@ export function organizations(db: DatabaseSync, clock: () => number, scope: Orga
       const key = adminKey(actor);
       requireGroup(key, group);
       if (active) {
-        if (scope({ ...actor, subject })?.id !== key[2]) throw new Problem(403);
+        if (!belongsTo(scope({ ...actor, subject }), key[2])) throw new Problem(403);
         db.prepare("INSERT OR IGNORE INTO vault_organization_members VALUES (?, ?, ?, ?, ?)").run(...key, group, subject);
       } else {
         const removed = db.prepare(`
@@ -185,5 +198,22 @@ export function organizations(db: DatabaseSync, clock: () => number, scope: Orga
     });
   }
 
-  return { view, addGroup, setMembership, setPolicy, effectiveRole, canGrant };
+  function directory(actor: Actor, visible: { id: string; role: SharedVaultRole }[]) {
+    const current = scope(actor);
+    const memberships = current ? [current.id, ...(current.memberOf ?? [])] : [];
+    const businesses = memberships.map(id => ({ id, vaults: [] as Array<{ id: string; role: SharedVaultRole; group: string }> }));
+    const shared = [];
+    for (const vault of visible) {
+      const policy = vaultPolicy(actor, vault.id);
+      if (policy) {
+        const business = businesses.find(entry => entry.id === policy.organization);
+        business?.vaults.push({ ...vault, group: policy.group });
+      } else {
+        shared.push(vault);
+      }
+    }
+    return { businesses, shared };
+  }
+
+  return { view, addGroup, setMembership, setPolicy, effectiveRole, canGrant, directory };
 }

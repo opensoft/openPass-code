@@ -85,6 +85,9 @@ test("standalone family membership binds invitations and current authority to co
   const view = "/v1/family";
   assert.equal((await request("/family/")).status, 200);
   await expectStatus(request(view), 401);
+  const picker = "/v1/vault-directory";
+  const standalone = { family: null, businesses: [], shared: [] };
+  await expectStatus(request(picker), 401);
   let admin = await signIn(organizer);
   let member = await signIn("member");
   const other = await signIn("other");
@@ -111,7 +114,11 @@ test("standalone family membership binds invitations and current authority to co
   const pending = await expectStatus(member.read(view), 200) as { invitation: { id: string }; members: object[] };
   assert.equal(pending.invitation.id, invitation.id);
   assert.deepEqual(pending.members, []);
+  assert.deepEqual(await expectStatus(member.read(picker), 200), standalone);
+  const household = { ...standalone, family: family.id };
+  assert.deepEqual(await expectStatus(admin.read(picker), 200), household);
   await expectStatus(member.mutate("accept", invitation), 200);
+  assert.deepEqual(await expectStatus(member.read(picker), 200), household);
   await expectStatus(member.mutate("accept", invitation), 409);
   await expectStatus(admin.mutate("promote", invitation), 200);
   const candidate = await expectStatus(member.mutate("invite", { subject: "candidate" }), 201) as { id: string };
@@ -129,6 +136,7 @@ test("standalone family membership binds invitations and current authority to co
   await expectStatus(member.mutate("invite", { subject: "other" }), 403);
   const removed = await expectStatus(member.read(view), 200) as { role: unknown; members: object[] };
   assert.equal(removed.role, null);
+  assert.deepEqual(await expectStatus(member.read(picker), 200), standalone);
   assert.deepEqual(removed.members, []);
   const personal = await expectStatus(member.read("/v1/vault"), 200) as { id: string };
   assert.equal(personal.id, vault);

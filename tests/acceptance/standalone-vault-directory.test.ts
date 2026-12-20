@@ -175,6 +175,7 @@ test("standalone directory reconciliation activates scoped users and revokes acc
   await sync(update(2, true, [group]), 409);
   await member.call("/v1/session", 401);
   await member.call("/v1/vault", 401);
+  await member.call("/v1/vault-directory", 401);
   await member.call("/v1/offline-devices/current", 401, "GET", undefined, proofHeaders);
   await signIn(subject, 401);
   assert.equal((await foreign.call<{ id: string }>("/v1/vault", 200)).id, foreignVault);

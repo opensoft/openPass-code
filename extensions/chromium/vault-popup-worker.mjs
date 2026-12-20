@@ -362,6 +362,18 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const boundVault = message.type === "save" ? review?.vault : message.type === "fill" ? picker?.vault : undefined;
     const vault = await freshVault(boundVault);
     const state = vault?.state?.mode ?? "signedOut";
+    if (message.type === "choose-vault") {
+      // Keep directory data in the authenticated vault tab.
+      const target = vault?.port.sender.tab;
+      if (!target || !["locked", "unlocked"].includes(state)) return asError("Open your vault and try again.");
+      review = undefined;
+      picker = undefined;
+      discard(tab?.id);
+      if (!await vaultCall(vault, "choose-vault")) return asError("Finish the current vault action and try again.");
+      await extensionApi.tabs.update(target.id, { active: true });
+      await extensionApi.windows.update(target.windowId, { focused: true });
+      return {};
+    }
     if (message.type === "open") {
       const signIn = message.signIn === true && state === "signedOut";
       const target = vaultOrigin + (signIn ? "/auth/login" : "/");

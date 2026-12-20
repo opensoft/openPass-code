@@ -893,9 +893,11 @@ async function createSharedFixture(owner) {
 async function checkSeparateSharedKey(phone, personalSecret, shared) {
   // Hold the first list while the locked view renders, then make the owner retry.
   const pending = Promise.withResolvers();
-  await phone.route("**/v1/shared-vaults", route => pending.resolve(route), { times: 1 });
   await phone.click("#account-button");
+  const directory = phone.waitForResponse("**/v1/vault-directory");
   await phone.click("#vaults-button");
+  await (await directory).finished();
+  await phone.route("**/v1/vault-directory", route => pending.resolve(route), { times: 1 });
   await phone.getByRole("link", { name: "Shared vaults", exact: true }).click();
   await phone.waitForURL("**/shared/", { waitUntil: "commit" });
   const list = await pending.promise;
