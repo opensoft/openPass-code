@@ -66,9 +66,9 @@ client. Existing web autofill uses the separate browser extension workflow.
 Signed installation and end-to-end Windows desktop qualification are tracked
 separately from the development build.
 
-## Approval and recovery during phone unlock
+## Approval, removal and recovery during phone unlock
 
-Run the two profile check from the code root on Windows after `npm ci`.
+Run the desktop approval checks from the code root on Windows after `npm ci`.
 Use a local test account with Edge installed. This test creates its own
 disposable vault and Edge app profiles.
 
@@ -88,8 +88,14 @@ profile performs recovery in both modes. Opening the executable twice
 would reuse the original profile and replace its sign-in. Keep the
 executable test on a disposable hosted runner or in Windows Sandbox.
 
-Both cases approve a simulated Android phone, open the test login and
-delay a second unlock while the other profile recovers the vault. The
-old desktop session and the delayed phone unlock must both lose access.
-The new passphrase must open the same login at revision 1 with no trusted
-devices. Run with openWallet absent and with lookup unreachable.
+Expect four passes, one per scenario with openWallet absent and again
+with its lookup unavailable. The tests use simulated Android phones.
+
+- **Recovery** uses a second desktop profile to recover the vault during
+  a phone unlock. The approving desktop and the phone must lose access.
+  The new passphrase must open the same login at revision 1 with no
+  trusted devices.
+- **Targeted removal** uses the approving desktop to remove one of two
+  phones while its successful unlock reply is delayed. Its session must
+  already be invalid before the reply reaches the app. The desktop and
+  the other phone must still open the original login at revision 1.
