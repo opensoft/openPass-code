@@ -883,7 +883,7 @@ async function verifyTravelPolicy(traveler: VaultClient, admin: VaultClient, oth
   assert.deepEqual(await personalOn.json(), expected);
   assert.deepEqual(await (await traveler.write(personal, "PUT", { enabled: true })).json(), expected);
   assert.equal((await traveler.get("/v1/session")).status, 200);
-  for (const path of [vaultPath, itemPath, itemPath + "/attachment/1", "/v1/recovery-requests", "/v1/offline-devices"]) {
+  for (const path of [vaultPath, itemPath, itemPath + "/attachment/1", "/v1/recovery-requests", "/v1/offline-devices", "/v1/vault-directory"]) {
     const denied = await traveler.get(path, scoped);
     assert.equal(denied.status, 423);
     assert.equal(denied.headers.get("x-openpass-travel-vault"), vault);

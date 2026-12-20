@@ -6,10 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { organizationScope } from "../../src/human-vault/organizations.ts";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+
+test("additional business memberships require distinct bounded IDs and confer no extra roles", () => {
+  const primary = { id: "one", role: "member" };
+  for (const memberOf of [["one"], ["two", "two"], ["Other"], [null], [{ id: "two", role: "administrator" }],
+    "two", Array.from({ length: 17 }, (_, i) => "id" + i)]) {
+    assert.throws(() => organizationScope({ ...primary, memberOf }), TypeError);
+  }
+});
 
 test("organization restrictions cap direct grants and apply to existing sessions within the configured scope", async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
@@ -23,6 +32,7 @@ test("organization restrictions cap direct grants and apply to existing sessions
   const server = createVaultServer({
     tls, origin, dbPath, oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
     accounts: [permission("owner", "administrator"), permission("admin", "administrator"), permission("member", "member"),
+      { subject: "multi", tenant: "tenant-a", organization: { id: "other", role: "member", memberOf: ["acme"] } },
       permission("viewer", "member"), permission("other-org", "administrator", "other"),
       permission("other-tenant", "administrator", "acme", "tenant-b"),
       { subject: "unconfigured", tenant: "tenant-a" }, { subject: "guest", tenant: "tenant-a", sharedGuest: true }],
@@ -65,6 +75,7 @@ test("organization restrictions cap direct grants and apply to existing sessions
   const admin = await signIn("admin");
   const member = await signIn("member");
   const viewer = await signIn("viewer");
+  const multi = await signIn("multi");
   const foreignOrg = await signIn("other-org");
   const foreignTenant = await signIn("other-tenant");
   const unconfigured = await signIn("unconfigured");
@@ -72,6 +83,12 @@ test("organization restrictions cap direct grants and apply to existing sessions
   assert.equal(owner.organizationAdmin, true);
   assert.equal(member.organizationAdmin, undefined);
   const organization = "/v1/organization";
+  const picker = "/v1/vault-directory";
+  await guest.request(picker, 403);
+  await multi.request(organization, 403);
+  assert.deepEqual(await multi.request(picker, 200), {
+    family: null, businesses: [{ id: "other", vaults: [] }, { id: "acme", vaults: [] }], shared: [],
+  });
   const shared = "/v1/shared-vaults";
   const id = randomUUID();
   const legacy = randomUUID();
@@ -120,6 +137,16 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await owner.request(rotationPath, 200, "PUT", replacement(1, []));
 
   await admin.request(organization + "/membership", 200, "PUT", payload("admin"));
+  const emptyCompany = { id: "acme", vaults: [] };
+  assert.deepEqual(await admin.request(picker, 200), { family: null, businesses: [emptyCompany], shared: [] });
+  await admin.request(organization + "/membership", 200, "PUT", payload("multi"));
+  await multi.request(vault, 403);
+  await owner.request(vault + "/members", 200, "PUT", { subject: "multi", role: "editor" });
+  const managed = { id: "acme", vaults: [{ id, role: "viewer", group }] };
+  assert.deepEqual(await multi.request(picker, 200), {
+    family: null, businesses: [{ id: "other", vaults: [] }, managed], shared: [],
+  });
+  assert.equal((await multi.request<{ role: string }>(vault, 200)).role, "viewer");
   await admin.request(vault, 403);
   await admin.request(vault + "/items", 403);
   for (const subject of ["member", "viewer"]) {
@@ -127,6 +154,8 @@ test("organization restrictions cap direct grants and apply to existing sessions
   }
   assert.equal((await member.request<{ role: string }>(vault, 200)).role, "viewer");
   assert.ok((await member.request<{ id: string; role: string }[]>(shared, 200)).some((row) => row.id === id && row.role === "viewer"));
+  const personalShares = [{ id: legacy, role: "editor" }];
+  assert.deepEqual(await member.request(picker, 200), { family: null, businesses: [managed], shared: personalShares });
   const sealed = { iv: encoded(12), data: encoded(32) };
   const write = { expectedVersion: 0, keyGeneration: 2, envelope: { summary: sealed, secret: sealed } };
   await member.request(item, 403, "PUT", write);
@@ -137,6 +166,7 @@ test("organization restrictions cap direct grants and apply to existing sessions
   const secondItem = vault + "/items/" + randomUUID();
   await member.request(secondItem, 201, "PUT", write);
   await admin.request(organization + "/membership", 200, "PUT", payload("member", false));
+  assert.deepEqual(await member.request(picker, 200), { family: null, businesses: [emptyCompany], shared: personalShares });
   await member.request(vault, 403);
   await member.request(vault + "/items", 403);
   await member.request(item, 403, "PUT", { ...write, expectedVersion: 1 });

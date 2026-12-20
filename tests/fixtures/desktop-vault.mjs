@@ -45,21 +45,21 @@ export function desktopFixturePin(tls) {
   return createHash("sha256").update(spki).digest("base64");
 }
 
-export async function createVaultTestHost(tenant, outage) {
+export async function createVaultTestHost(tenant, outage, { family, organization } = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
   const openVault = path => createVaultServer({
     origin, tls, dbPath: path, oidc: issuer, jwks: keys.operatorJwks,
     walletLookup: outage.adapter,
-    accounts: [{ subject: keys.ids.operatorSubject, tenant }],
+    accounts: [{ subject: keys.ids.operatorSubject, tenant, family, organization }],
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
   });
   const fixturePin = desktopFixturePin(tls);
   return { origin, port, issuer, fixturePin, openVault };
 }
 
-export async function createDesktopVaultFixture(tenant, outage) {
-  const { openVault, ...host } = await createVaultTestHost(tenant, outage);
+export async function createDesktopVaultFixture(tenant, outage, memberships) {
+  const { openVault, ...host } = await createVaultTestHost(tenant, outage, memberships);
   return { ...host, vault: openVault(":memory:") };
 }

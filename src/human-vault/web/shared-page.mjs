@@ -1,5 +1,6 @@
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from "./crypto.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
+import { createVaultPicker } from "./vault-picker.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 
 const byId = id => document.getElementById(id);
@@ -67,6 +68,8 @@ function resetRotation() {
 }
 
 function lock() {
+  directory.clear();
+  byId("vaults-view").close();
   epoch++;
   autoLock.stop({ keepAccessDeadline: Boolean(session) });
   clearInterval(accessTimer);
@@ -104,7 +107,9 @@ function lockWithMessage(message, restoreFocus = true) {
 function signedOut(message) {
   session = undefined;
   lock();
+  choices = [];
   byId("vault").replaceChildren();
+  byId("vaults-button").hidden = true;
   byId("sign-out").hidden = true;
   byId("sign-in").hidden = false;
   status(message);
@@ -154,22 +159,47 @@ function run(operation, failure) {
   };
 }
 
-const vaultLabel = ({ id, role }) => "Shared vault " + id.slice(-8) + " · " + role;
+const vaultLabel = ({ id, role, business, group }) => {
+  const scope = business ? business + " · " + group + " · " : "";
+  return scope + "Shared vault " + id.slice(-8) + " · " + role;
+};
+
+async function directoryChoices() {
+  const { businesses, shared } = await api("/v1/vault-directory");
+  return businesses.flatMap(business => business.vaults.map(vault =>
+    ({ ...vault, business: business.id }))).concat(shared);
+}
+
+let choices = [];
+function updateUnlockControls() {
+  const disabled = !byId("vault").value;
+  byId("open").disabled = disabled;
+  byId("unlock-code").disabled = disabled;
+}
+byId("vault").onchange = () => {
+  byId("unlock-code").value = "";
+  updateUnlockControls();
+};
 
 async function refreshVaults(active, preferred = byId("vault").value) {
-  const vaults = await api(basePath);
+  const vaults = await (session.sharedGuest ? api(basePath) : directoryChoices());
   if (!active()) return;
+  choices = vaults;
   const picker = byId("vault");
+  if (picker.value !== preferred) byId("unlock-code").value = "";
   picker.replaceChildren(...vaults.map(vault => new Option(vaultLabel(vault), vault.id)));
-  if (vaults.some(vault => vault.id === preferred)) picker.value = preferred;
-  byId("open").disabled = !vaults.length;
-  byId("unlock-code").disabled = !vaults.length;
+  if (preferred) picker.value = preferred;
+  if (preferred && !picker.value) {
+    byId("unlock-code").value = "";
+    status("This vault is no longer available. Choose another vault.");
+  }
+  updateUnlockControls();
   if (!vaults.length) status("No shared vaults are assigned to this account.");
 }
 
 function renderRole(role) {
   view.role = role;
-  byId("vault-title").textContent = vaultLabel(view);
+  byId("vault-title").textContent = vaultLabel({ ...choices.find(entry => entry.id === view.id), id: view.id, role });
   byId("membership").hidden = role !== "owner";
   if (role !== "owner") {
     byId("member-form").reset();
@@ -277,6 +307,30 @@ async function setMember(current, subject, role, active) {
   await loadMembers(current, active);
   if (active()) status(role === null ? "Member access removed." : "Member role saved.");
 }
+
+const directory = createVaultPicker({
+  api,
+  onError(error) {
+    if ([401, 403, 423].includes(error.code)) handleFailure(error, "Vault access changed.");
+  },
+  switchVault(id) {
+    if (busy || !session || !autoLock.check()) return;
+    lock();
+    if (id === null) {
+      location.assign("/");
+      return;
+    }
+    byId("vault").replaceChildren();
+    updateUnlockControls();
+    void run(active => refreshVaults(active, id), "Could not refresh the vault list.")();
+  },
+});
+
+byId("vaults-button").onclick = () => {
+  if (!session || session.sharedGuest || busy || !autoLock.check()) return;
+  byId("vaults-view").showModal();
+  void directory.load(view?.id ?? byId("vault").value);
+};
 
 byId("refresh").onclick = run(async active => refreshVaults(active), "Could not refresh the vault list.");
 
@@ -484,14 +538,17 @@ for (const type of ["click", "keydown", "input", "submit"]) {
   byId("unlocked").addEventListener(type, guardInteraction, { capture: true });
 }
 window.addEventListener("pagehide", lock);
+const destination = new URLSearchParams(location.hash.slice(1)).get("vault");
+if (destination !== null) history.replaceState(null, "", location.pathname);
 await openSession(() => api("/v1/session"), async (active, initial) => {
   if (!active()) return;
   session = initial;
   byId("personal").hidden = Boolean(session.sharedGuest);
+  byId("vaults-button").hidden = Boolean(session.sharedGuest);
   byId("creation").hidden = Boolean(session.sharedGuest);
   byId("sign-out").hidden = false;
   lock();
-  if (autoLock.setAccessDeadline(session.expires)) await refreshVaults(() => Boolean(session));
+  if (autoLock.setAccessDeadline(session.expires)) await refreshVaults(() => Boolean(session), destination);
 }, error => {
   if (error instanceof RequestError && error.code === 401) signedOut("");
   else if (session) handleFailure(error, "Could not load shared vaults.");

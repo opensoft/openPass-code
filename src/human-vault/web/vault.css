@@ -178,7 +178,13 @@ textarea { resize: vertical; }
 .account-view::backdrop { background: #071e1a99; }
 .account-view h2 { padding-top: .45rem; margin-bottom: 1.15rem; }
 .view-close { float: right; font-size: 1.55rem; line-height: 1; min-width: 44px; padding: 0; border: 0; border-radius: 50%; }
-.vault-list { padding: 0; list-style: none; }
+.vault-section { margin: 1rem 0; overflow-wrap: anywhere; }
+.vault-section h3 { font-size: 1rem; margin: 0 0 .5rem; }
+.vault-section p, #directory-status { font-size: .88rem; margin: .4rem 0; color: #465d56; }
+.vault-list { padding: 0; list-style: none; display: grid; gap: .45rem; margin: 0; }
+.vault-list li, .vault-choice strong { min-width: 0; }
+.vault-choice:not([aria-current]) { text-align: left; background: white; color: #193e36; border-color: #bed8ce; }
+.vault-choice:not([aria-current]):hover { background: #f3f7f4; }
 .vault-choice, .vault-add { width: 100%; padding: .85rem; flex-wrap: wrap; }
 .vault-choice { color: #094e40; background: #e2f4eb; border-color: #5f9e8b; }
 .vault-choice span { font-size: .84rem; margin-left: auto; gap: .25rem; }
