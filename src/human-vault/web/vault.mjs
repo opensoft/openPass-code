@@ -29,7 +29,7 @@ const status = message => { byId("status").textContent = message; };
 let csrf;
 let deviceAccess = false;
 const devices = deviceControls({ api, run, status, currentVault: () => vault, currentKey: () => key,
-  unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded });
+  unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded, travelDenied });
 let vault;
 let key;
 let entries = [];
@@ -415,6 +415,11 @@ async function handleTravelDenial(error) {
   }
 }
 
+async function travelDenied(error) {
+  await handleTravelDenial(error);
+  observeTravel();
+}
+
 function observeTravel() {
   // A local vault can remain reachable while the browser reports offline.
   // Let the service confirm a signed-in session or report its retirement.
@@ -442,8 +447,7 @@ function run(operation, failure) {
       if (error instanceof RequestError && error.statusCode === 401) {
         sessionEnded();
       } else if (error instanceof RequestError && error.statusCode === 423) {
-        await handleTravelDenial(error);
-        observeTravel();
+        await travelDenied(error);
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
       } else if (error instanceof AttachmentError || error instanceof OrganizationError) {

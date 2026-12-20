@@ -7,6 +7,12 @@ The deployment operator gives each user the exact HTTPS vault address, the accou
 3. Open **Emergency kit** while unlocked. Activate a kit and store its code outside the vault in a secure place. For managed recovery, use the household or organization approvals configured for the account.
 4. Sign out when leaving a shared browser. The standalone vault does not require an openWallet account. Passkey storage belongs to openWallet.
 
+### When Personal stays locked
+
+Choose **Help**, then **Device help**. Signing in identifies the account. On an approved phone, **Device verified** confirms the phone’s access and can stay green after the vault locks. Tap the lock beside Personal and follow the unlock prompt, or use the vault passphrase.
+
+If the phone is offline, reconnect and choose **Verify device** when offered. If the phone says **Device not registered**, check the account before asking another unlocked device to approve it. An operator can help with sign-in. Keep the vault passphrase and emergency kit private.
+
 ## Route requests
 
 | Problem | Route |

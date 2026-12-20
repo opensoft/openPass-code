@@ -18,7 +18,7 @@ async function devToolsPort(profile) {
   assert.fail("The launched Chromium app did not start");
 }
 
-export async function exerciseDesktopVault(t, { platform, origin, argsPath, startProfile, outage }) {
+export function desktopSession({ origin, argsPath, startProfile }) {
   const browsers = [];
   async function launch(role) {
     const profile = await startProfile(role);
@@ -36,14 +36,22 @@ export async function exerciseDesktopVault(t, { platform, origin, argsPath, star
     return window;
   }
 
-  try {
-    await exerciseClientRecovery(t, { client: platform + " desktop", launch, outage });
-  } finally {
+  async function close() {
     for (const browser of browsers) {
       const session = await browser.newBrowserCDPSession();
       await session.send("Browser.close");
       await browser.close();
     }
+  }
+  return { launch, close };
+}
+
+export async function exerciseDesktopVault(t, options) {
+  const { launch, close } = desktopSession(options);
+  try {
+    await exerciseClientRecovery(t, { client: options.platform + " desktop", launch, outage: options.outage });
+  } finally {
+    await close();
   }
 }
 

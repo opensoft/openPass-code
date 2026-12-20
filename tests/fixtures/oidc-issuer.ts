@@ -9,7 +9,7 @@ import type { JWTPayload } from "jose";
 import type { createIdentityFixture } from "./identity.ts";
 import { createFixtureTls } from "./tls.ts";
 
-const brokerHost = "127.0.0.1";
+const interactiveHost = "127.0.0.1";
 const issuerHost = "127.0.0.2";
 const authorizePath = "/authorize";
 const tokenPath = "/token";
@@ -47,6 +47,7 @@ export function trustedLoopbackFetch(cert: Buffer, origins: readonly string[]): 
     return new Promise<Response>((resolve, reject) => {
       const request = httpsRequest(target, {
         ca: cert, agent: false, method: options?.method, signal: options?.signal ?? undefined,
+        family: target.hostname === "localhost" ? 4 : undefined,
         headers: Object.fromEntries(headers),
       }, incoming => {
         const status = incoming.statusCode ?? 500;
@@ -227,7 +228,9 @@ export async function startOidcIssuer(
     }
   });
   const hostname = interaction ? "localhost" : issuerHost;
-  server.listen(0, hostname);
+  // Keep the WebAuthn origin on localhost. On IPv4-only runners listen("localhost")
+  // can pick ::1 while the HTTPS client resolves only 127.0.0.1.
+  server.listen(0, interaction ? interactiveHost : issuerHost);
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");

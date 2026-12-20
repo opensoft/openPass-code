@@ -7,6 +7,15 @@ const el = id => document.getElementById(id);
 const bridge = globalThis.openPassDevice;
 const calls = new Map();
 class UnsupportedHardware extends Error {}
+class SignInFailure extends Error {}
+const signInNotices = new Map([
+  ["cancelled", "Sign-in cancelled. Tap Sign in to try again."],
+  ["link", "The browser could not verify the openPass link. If this continues, contact support."],
+  ["link-timeout", "The browser timed out verifying the openPass link. Check your connection and try again."],
+  ["response", "openPass could not confirm the sign-in response. Start sign-in again from this app."],
+  ["browser", "Could not open a browser. Check that a browser is enabled and try again."],
+  ["expired", "Sign-in expired. Tap Sign in to start again."],
+]);
 const hardwareHint = "Trusted-device unlock is unavailable because this phone lacks the required secure hardware. Use your vault passphrase.";
 if (bridge) bridge.onmessage = ({ data }) => {
   const { request, value, unavailable } = JSON.parse(data);
@@ -16,11 +25,13 @@ if (bridge) bridge.onmessage = ({ data }) => {
 function native(action, input = {}, timeout = 90_000) {
   const request = crypto.randomUUID();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => calls.get(request)?.(), timeout);
+    const timer = setTimeout(() => calls.get(request)?.(null, "expired"), timeout);
     calls.set(request, (value, unavailable) => {
       clearTimeout(timer);
       calls.delete(request);
-      if (unavailable === "hardware") reject(new UnsupportedHardware());
+      if (action === "login" && signInNotices.has(unavailable)) {
+        reject(new SignInFailure(signInNotices.get(unavailable)));
+      } else if (unavailable === "hardware") reject(new UnsupportedHardware());
       else if (value) resolve(value);
       else reject(new Error("Device verification unavailable"));
     });
@@ -34,7 +45,7 @@ function matchesProof(pair, proven) {
     .every(field => pair[field] === proven?.[field]);
 }
 
-export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut }) {
+export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut, travelDenied }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
   const verification = deviceStatus();
   const defaultHelp = el("device-help").textContent;
@@ -83,14 +94,32 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   const retry = "The device request could not be confirmed. Start a new request.";
 
   if (bridge) {
-    el("sign-in-link").onclick = async event => {
+    const signIn = el("sign-in-link");
+    const signInLabel = signIn.textContent;
+    signIn.onclick = async event => {
       event.preventDefault();
-      if (calls.size) return;
+      // The native call ends before redemption. Keep the same button busy
+      // until the signed-in page replaces this one or a retry is possible.
+      if (calls.size || signIn.getAttribute("aria-disabled") === "true") return;
+      signIn.setAttribute("aria-disabled", "true");
+      signIn.textContent = "Signing in…";
+      status("");
+      let returned = false;
       try {
         const response = await native("login", {}, 300_000);
+        returned = true;
+        status("Finishing sign-in…");
         await api("/auth/android/redeem", { method: "POST", payload: response });
         location.replace("/");
-      } catch { status("Sign-in expired or was cancelled. Start sign-in again from this app."); }
+      } catch (error) {
+        signIn.textContent = signInLabel;
+        signIn.removeAttribute("aria-disabled");
+        if (error instanceof SignInFailure) status(error.message);
+        // Earlier app builds did not distinguish cancellation from expiry.
+        else if (!returned) status("Sign-in expired or was cancelled. Start sign-in again from this app.");
+        else if (error?.statusCode === 401) status("Sign-in is no longer valid. Start sign-in again from this app.");
+        else status("Could not finish sign-in. Check your connection and try again.");
+      }
     };
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && currentVault()) lock("Vault locked in the background.", { restoreFocus: false });
@@ -106,12 +135,13 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     if (currentKey() && enabled) el("device-settings").hidden = false;
     if (pending) post("cancel", { ticket: pending.ticket }).catch(() => {});
     pending = undefined;
-    approval = undefined;
+    clearReview();
     candidate = undefined;
     el("pair-code").textContent = "";
-    el("approve-name").textContent = "";
-    for (const id of ["device-enroll", "find-pair", "approve-pair"]) el(id).reset();
-    for (const id of ["pairing", "device-request", "approve-pair"]) el(id).hidden = true;
+    el("pair-status").textContent = "";
+    el("pair-check").removeAttribute("aria-busy");
+    for (const id of ["device-enroll", "find-pair"]) el(id).reset();
+    for (const id of ["pairing", "device-request"]) el(id).hidden = true;
   }
 
   function reset(continuing) {
@@ -300,6 +330,18 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     verification.show(reason, verifyRegistration);
   }
 
+  // These inventory reads run outside the UI action handler. A policy
+  // denial must still close Personal and retire its offline copy.
+  function refreshInBackground(active, onFailure) {
+    const expected = version + 1;
+    void refresh(active).catch(error => {
+      if (!active() || version !== expected) return;
+      if (error?.statusCode === 401) return signedOut();
+      if (error?.statusCode === 423) return travelDenied(error);
+      onFailure(error);
+    });
+  }
+
   function verifyRegistration(event) {
     if (!enabled || unlocking || watching !== undefined) return;
     if (bridge) {
@@ -311,10 +353,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       if (event && !currentKey()) status("");
       verification.show("checking");
     }
-    const expected = version + 1;
-    void refresh(() => true).catch(error => {
-      if (version !== expected) return;
-      if (error?.statusCode === 401) return signedOut();
+    refreshInBackground(() => true, error => {
       if (bridge) reportFailure(verificationFailure(error));
     });
   }
@@ -440,14 +479,58 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     }, Math.max(0, pair.expires - Date.now()));
   }
 
-  async function review(pair, entered) {
+  const reviewCode = el("pair-input");
+  const reviewForm = el("approve-pair");
+  const expiredReview = "This request expired. Ask the other device for a new code.";
+  const endedReview = "This request is no longer available. Check Trusted devices or request a new code.";
+  let reviewVersion = 0;
+  let reviewExpiry;
+
+  // Consent and any passphrase belong to one reviewed request. Editing the
+  // code also retires an inspection that has not finished rendering yet.
+  function clearReview(message = "") {
+    reviewVersion++;
+    clearTimeout(reviewExpiry);
+    approval = undefined;
+    reviewForm.reset();
+    reviewForm.hidden = true;
+    el("approve-name").textContent = "";
+    el("review-status").textContent = message;
+  }
+  reviewCode.oninput = () => clearReview();
+
+  function endReview(message) {
+    const refocus = reviewForm.contains(document.activeElement);
+    clearReview(message);
+    reviewCode.value = "";
+    if (refocus) reviewCode.focus();
+  }
+
+  async function review(active) {
+    if (pending || !el("device-request").hidden) return;
+    clearReview();
+    const started = reviewVersion;
+    const entered = reviewCode.value.trim();
+    const current = () => active() && started === reviewVersion && reviewCode.value.trim() === entered;
+    let pair;
+    try {
+      ({ pair } = await post("inspect", { code: entered }));
+    } catch (error) {
+      if (error?.statusCode !== 403) throw error;
+      if (current()) endReview(endedReview);
+      return;
+    }
     const code = await pairingCode(pair);
+    if (!current()) return;
     if (code !== entered || pair.scope !== scope || !currentKey()) throw new Error("Request changed");
+    if (pair.expires <= Date.now()) return endReview(expiredReview);
     approval = pair;
-    el("approve-pair").reset();
+    reviewExpiry = setTimeout(() => {
+      if (approval === pair) endReview(expiredReview);
+    }, pair.expires - Date.now());
     el("approval-passphrase").hidden = Boolean(local);
     el("approve-name").textContent = "Trust “" + pair.label + "” with access to this vault? Verify code " + code + ".";
-    el("approve-pair").hidden = false;
+    reviewForm.hidden = false;
     el(local ? "approve-check" : "approval-secret").focus();
   }
 
@@ -482,25 +565,51 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el("pairing").hidden = false;
   }, retry);
 
+  // On short screens the global status is several screens above the request.
+  function pairingNotice(message) {
+    const notice = el("pair-status");
+    notice.textContent = message;
+    notice.scrollIntoView({ block: "nearest" });
+  }
+
   el("pair-check").onclick = run(async active => {
-    const result = await refresh(active);
-    if (!active()) return;
+    const pair = pending;
+    if (!pair) return;
+    const current = () => active() && pending === pair;
+    el("pair-check").setAttribute("aria-busy", "true");
+    pairingNotice("Checking approval…");
+    let result;
+    try {
+      result = await refresh(current);
+    } catch (error) {
+      if (!current()) return;
+      if (error?.statusCode === 401 || error?.statusCode === 423) throw error;
+      pairingNotice(verificationFailure(error) === "network"
+        ? "Could not check approval. Check your connection and try again."
+        : retry);
+      return;
+    } finally {
+      if (pending === pair) el("pair-check").removeAttribute("aria-busy");
+    }
+    if (!current()) return;
     if (!result || result.id !== candidate?.id) {
-      status("No approval found. Check the code or start a new request.");
+      pairingNotice(pair.expires <= Date.now()
+        ? "This request expired. Cancel it and start a new request."
+        : "No approval found yet. Approve this phone on your other device, then check again.");
       return;
     }
     pending = undefined;
     resetPairing();
     showRegistration(result);
-    el("device-unlock").focus();
-    status("Device approved. Verify locally to unlock.");
+    status("Device approved. Personal is still locked.");
+    if (result.verifyOnly) {
+      el("verification-action").focus({ preventScroll: true });
+      el("verification").scrollIntoView({ block: "nearest" });
+    } else {
+      el("device-unlock").focus();
+    }
   }, retry);
-  el("find-pair").onsubmit = run(async active => {
-    if (pending || !el("device-request").hidden) return;
-    const code = el("pair-input").value.trim();
-    const { pair } = await post("inspect", { code });
-    if (active()) await review(pair, code);
-  }, retry);
+  el("find-pair").onsubmit = run(review, retry);
   // Local consent is only for the exact request this unlocked app just proved.
   // Requests looked up by code always need the separate comparison and checkbox.
   el("approve-this-device").onsubmit = run(async active => {
@@ -526,27 +635,67 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     await grant(active, valid, pair, vault, raw);
   }, "Could not approve this device. Start a new request.");
 
-  el("approve-pair").onsubmit = run(async active => {
+  reviewForm.onsubmit = run(async active => {
     const pair = approval;
     if (!pair || pending || !el("approve-check").checked) return;
+    const valid = () => {
+      if (!active() || approval !== pair) return false;
+      if (pair.expires > Date.now()) return true;
+      endReview(expiredReview);
+      return false;
+    };
+    if (!valid()) return;
     const passphrase = el("approval-secret").value;
-    el("approve-pair").reset();
+    reviewForm.reset();
     const vault = currentVault();
     const raw = local ? (await unlock(active))?.raw : await openVaultMaterial(vault.id, vault.key, passphrase);
-    if (raw) await grant(active, () => active() && approval === pair, pair, vault, raw);
+    if (raw) await grant(active, valid, pair, vault, raw);
   }, "Could not approve this device. Check your verification and request a fresh code.");
 
   async function grant(active, valid, pair, vault, raw) {
+    let signed;
     try {
       if (!valid()) return;
-      const signed = await approveDevice(vault, currentKey(), raw, pair);
-      if (!valid()) return;
-      await post("approve", signed);
+      signed = await approveDevice(vault, currentKey(), raw, pair);
     } finally { raw.fill(0); }
     if (!valid()) return;
+
+    // The deadline limits submission. Only the service can tell whether a
+    // submitted approval succeeded. Never expire it while waiting for a reply.
+    const here = pending === pair;
+    const current = () => active() && (here ? pending : approval) === pair;
+    clearTimeout(here ? localExpiry : reviewExpiry);
+    try {
+      await post("approve", signed);
+    } catch (error) {
+      return approvalFailure(error, current, here);
+    }
+    if (!current()) return;
     pending = undefined;
     resetPairing();
-    await refresh(active);
+    await refreshAfterApproval(active);
+  }
+
+  function approvalFailure(error, current, here) {
+    if (error?.statusCode === 401 || error?.statusCode === 423) throw error;
+    if (!current()) return;
+    if (!here && error?.statusCode === 403) return endReview(endedReview);
+    resetPairing();
+    if (error?.statusCode < 500) throw error;
+    clearFeedback();
+    status("Could not confirm approval. Choose Refresh devices before starting another request.");
+  }
+
+  async function refreshAfterApproval(active) {
+    try {
+      await refresh(active);
+    } catch (error) {
+      if (error?.statusCode === 401 || error?.statusCode === 423) throw error;
+      if (!active()) return;
+      clearFeedback();
+      status("Device approved. Choose Refresh devices to update the list.");
+      return;
+    }
     if (active()) status("Device approved. Local verification is required each time you unlock.");
   }
 
@@ -599,6 +748,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       } catch (error) {
         if (!current()) return;
         if (error?.statusCode === 401) return signedOut();
+        if (error?.statusCode === 423) return travelDenied(error);
         const deviceFailure = verificationFailure(error);
         const message = deviceFailure === "network" ? "Connection lost. Device unlock requires an online check."
           : "Device access ended. Unlock again.";
@@ -623,8 +773,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     } else if (bridge) {
       verification.show("passphrase");
     }
-    void refresh(active).catch(error => {
-      if (bridge && active() && !device && watching === undefined) {
+    refreshInBackground(active, error => {
+      if (bridge && !device && watching === undefined) {
         verification.show(verificationFailure(error), verifyRegistration);
       }
     });
