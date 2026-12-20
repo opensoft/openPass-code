@@ -669,7 +669,7 @@ async function cacheTravelLogin(phone, { origin, secret }) {
     await copy.waitForSelector("#unlocked");
     await copy.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
     const count = await copy.evaluate(async () => {
-      const { readOffline } = await import("/assets/offline-cache.mjs");
+      const { readOffline } = await import("../assets/offline-cache.mjs");
       return (await readOffline()).rows.length;
     });
     assert.equal(count, 1);
@@ -697,7 +697,7 @@ async function restrictDuringRecheck(phone, restrict, step, { password, outage }
   assert.equal(refresh.status(), 503);
   if (step === "check") {
     await phone.waitForFunction(async () => {
-      const { readOffline } = await import("/assets/offline-cache.mjs");
+      const { readOffline } = await import("./assets/offline-cache.mjs");
       return await readOffline() === undefined;
     });
   }
@@ -1195,12 +1195,21 @@ async function verifyRetiredPhone(phone) {
 // A rendered element can still be far outside a narrow WebView. Do not
 // use Playwright's automatic scrolling to locate the next action.
 async function inPhoneView(page, id) {
-  const onScreen = await page.locator("#" + id).evaluate(el => {
+  const bounds = await page.locator("#" + id).evaluate(async el => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(resolve));
     const rect = el.getBoundingClientRect();
-    return rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth
-      && el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    // Chromium scroll offsets snap to device pixels while layout uses fractional CSS pixels.
+    const pixel = value => Math.round(value * devicePixelRatio);
+    return {
+      top: pixel(rect.top), bottom: pixel(rect.bottom), height: pixel(innerHeight),
+      left: pixel(rect.left), right: pixel(rect.right), width: pixel(innerWidth),
+      hit: el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
+    };
   });
-  assert.ok(onScreen, id + " should be visible without scrolling");
+  assert.ok(bounds.top >= 0 && bounds.bottom <= bounds.height && bounds.left >= 0
+    && bounds.right <= bounds.width && bounds.hit,
+  id + " should be visible without scrolling " + JSON.stringify(bounds));
 }
 
 test("Android keeps approval feedback and Verify device in view on a short screen", { timeout: 50_000 }, async t => {
@@ -1515,7 +1524,7 @@ for (const offline of [false, true]) {
       await page.click("#approve-pair button");
       return (await decision).status();
     }));
-    assert.deepEqual([...results].sort(), [200, 403]);
+    assert.deepEqual(results.toSorted((a, b) => a - b), [200, 403]);
     const winner = reviewers[results.indexOf(200)];
     const refused = reviewers[results.indexOf(403)];
     await winner.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
@@ -1564,6 +1573,7 @@ test("Android checks a delayed approval before asking for a replacement request"
     await page.clock.install();
     await page.clock.fastForward(181_000);
   }
+  await waiting.bringToFront();
   await waiting.tap("#pair-check");
   await waiting.getByText(/This request expired/).waitFor();
   await inPhoneView(waiting, "pair-status");
@@ -1573,6 +1583,7 @@ test("Android checks a delayed approval before asking for a replacement request"
   assert.equal(await waiting.textContent("#pair-status"), "");
   assert.equal(await waiting.textContent("#pair-code"), "");
 
+  await approved.bringToFront();
   await approved.tap("#pair-check");
   await approved.getByText("Device registered", { exact: true }).waitFor();
   await inPhoneView(approved, "verification-action");
@@ -1585,7 +1596,7 @@ test("Android checks a delayed approval before asking for a replacement request"
 
 test("Android explains browser sign-in failures and waits for an explicit retry", { timeout: 30_000 }, async t => {
   const { newPage, errors } = await renewableVault(t, {
-    trustedAndroidCertificate: Array(32).fill("BA").join(":"),
+    trustedAndroidCertificate: new Array(32).fill("BA").join(":"),
   });
   const phone = await newPage();
   const exchanges = [];
@@ -1638,7 +1649,7 @@ test("Android explains browser sign-in failures and waits for an explicit retry"
 
 test("Android keeps one sign-in pending until the app finishes the provider return", { timeout: 30_000 }, async t => {
   const { newPage, errors } = await renewableVault(t, {
-    trustedAndroidCertificate: Array(32).fill("BA").join(":"),
+    trustedAndroidCertificate: new Array(32).fill("BA").join(":"),
   });
   const phone = await newPage();
   // Only a synthetic return. Stop before sending it to the local service.

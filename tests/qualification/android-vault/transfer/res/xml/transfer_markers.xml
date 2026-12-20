@@ -1,0 +1,14 @@
+<data-extraction-rules>
+  <cloud-backup>
+    <include domain="root" path="transfer_check" />
+    <include domain="file" path="transfer_check" />
+    <include domain="database" path="transfer_check" />
+    <include domain="sharedpref" path="transfer_check.xml" />
+  </cloud-backup>
+  <device-transfer>
+    <include domain="root" path="transfer_check" />
+    <include domain="file" path="transfer_check" />
+    <include domain="database" path="transfer_check" />
+    <include domain="sharedpref" path="transfer_check.xml" />
+  </device-transfer>
+</data-extraction-rules>

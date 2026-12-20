@@ -82,7 +82,7 @@ export async function launchWebView(t, { origin, fixtureCert, failures }) {
   await page.waitForURL(origin + "/");
   await page.waitForSelector("#sign-in-link");
   assert.ok(await page.evaluate(() => window.isSecureContext && !window.openPassDevice));
-  t.diagnostic("Android WebView " + await page.evaluate(() => navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1]));
+  t.diagnostic("Android WebView " + await page.evaluate(() => /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1]));
   return page;
 }
 
@@ -90,7 +90,7 @@ export async function tapInWebView(page, selector) {
   const button = page.locator(selector);
   await button.scrollIntoViewIfNeeded();
   const box = await button.boundingBox();
-  assert.ok(box && box.height && box.width);
+  assert.ok(box?.height && box.width);
   const session = await page.context().newCDPSession(page);
   try {
     const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };

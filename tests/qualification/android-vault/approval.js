@@ -1,6 +1,6 @@
 // Instrumentation-only UI fixture. No native bridge, user session or external requests.
 if (location.href !== "https://vault.invalid/approval.html" || "openPassDevice" in window) {
-  throw Error("Expected the offline approval WebView");
+  throw new Error("Expected the offline approval WebView");
 }
 const state = window.approvalFixture = { approved: false, reads: 0, unexpected: 0 };
 const scope = "s".repeat(43);
@@ -23,6 +23,12 @@ const jsonReply = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "Content-Type": "application/json" },
 });
 const vaultId = crypto.randomUUID();
+function listDevices() {
+  state.reads++;
+  const devices = [other];
+  if (proven && state.approved) devices.push({ id: pair.id, label: pair.label, eligible: true });
+  return jsonReply({ scope, devices });
+}
 window.fetch = async (path, options) => {
   if (path === "/v1/session") return jsonReply({
     csrf: "synthetic", expires: Date.now() + 300000, trustedDevices: true,
@@ -35,12 +41,7 @@ window.fetch = async (path, options) => {
   });
   if (options?.method === "POST") {
     const body = JSON.parse(options.body);
-    if (path === "/v1/trusted-devices/list") {
-      state.reads++;
-      const devices = [other];
-      if (proven && state.approved) devices.push({ id: pair.id, label: pair.label, eligible: true });
-      return jsonReply({ scope, devices });
-    }
+    if (path === "/v1/trusted-devices/list") return listDevices();
     if (path === "/v1/trusted-devices/enroll" && !pair && body.id === phone.id) {
       pair = { ...body, scope, ticket: crypto.randomUUID(), expires: Date.now() + 180000 };
       return jsonReply({ pair, nonce: "sample", peer: "sample" });

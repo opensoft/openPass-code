@@ -31,7 +31,9 @@ def packages(folder):
     manifest = run(TOOLS / ("aapt2" + EXE), "dump", "xmltree", "--file", "AndroidManifest.xml", apk)
     require(re.findall(r':host\([^)]*\)="([^"]+)"', manifest) == ["vault.invalid"], "Use vault.invalid")
     source = HERE / "transfer"
-    raw = compile_probe(folder, source, [source / "TransferProbe.java"])
+    resources = folder / "resources.zip"
+    run(TOOLS / ("aapt2" + EXE), "compile", "--dir", source / "res", "-o", resources)
+    raw = compile_probe(folder, source, [source / "TransferProbe.java"], resources)
     with ZipFile(raw, "a") as probe:
         probe.write(folder / "classes.dex", "classes.dex")
     aligned = folder / "control.apk"

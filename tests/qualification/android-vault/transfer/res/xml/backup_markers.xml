@@ -1,0 +1,6 @@
+<full-backup-content>
+    <include domain="root" path="transfer_check" />
+    <include domain="file" path="transfer_check" />
+    <include domain="database" path="transfer_check" />
+    <include domain="sharedpref" path="transfer_check.xml" />
+</full-backup-content>

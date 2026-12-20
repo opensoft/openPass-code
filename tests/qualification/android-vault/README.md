@@ -140,7 +140,8 @@ python3 tests/qualification/android-vault/test_backup_transport.py emulator-5682
 The test follows [Android's backup and device-transfer test procedure](https://developer.android.com/identity/data/testingbackup).
 A disposable signing identity lets instrumentation seed synthetic markers in
 the app root, files, database directory and shared preferences. The control
-package opts into backup and has no vault functions. Each round verifies
+package allows backup of just those four markers and has no vault functions.
+Each round verifies
 both installed APKs, confirms the four markers in each app, checks the
 package results, then reinstalls and reads the markers again. Require a
 zero exit code and **control 4/4, vault 0/4** for both transports. A generic
