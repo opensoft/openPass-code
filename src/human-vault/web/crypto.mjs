@@ -5,11 +5,11 @@ import { checkCollections, checkOrganization } from "./organization.mjs";
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
 
-function bytes(value) {
+export function bytes(value) {
   return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), character => character.codePointAt(0));
 }
 
-function encoded(value) {
+export function encoded(value) {
   const data = new Uint8Array(value);
   const chunk = 16 * 1024;
   let binary = "";

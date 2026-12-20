@@ -383,7 +383,7 @@ Select **Vaults** from the account menu or the shared vault page. Opening the pi
 
 The signed-in `GET /v1/vault-directory` response contains the active family ID, Business IDs and permitted shared vault IDs, policy groups and effective roles. It omits other members, item summaries, keys and secrets. Each service checks only its own sign-ins and grants. Accounts and data from separate installations remain independent.
 
-The picker supports existing Personal and shared vaults. Business group policy on a shared vault does not make it company-recoverable. Creating Employee vaults, transferring custody and Super Admin recovery are separate work.
+The picker includes **Employee** for a Business with company custody configured. A Business policy on an existing shared vault leaves the original ownership intact. [Employee vaults and company recovery](employee-custody.md) explains how to set up a company and transfer its work.
 
 ## Manage standalone organization access
 
