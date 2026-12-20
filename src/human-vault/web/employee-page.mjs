@@ -63,7 +63,7 @@ function clearSelection() {
   selection = pending = undefined;
   clearEditor();
   el("confirm").close();
-  el("confirm-heading").textContent = "";
+  el("confirm-heading").textContent = "Confirm action";
   el("effect").textContent = "";
   el("target").value = "";
   el("kind").selectedIndex = el("role").selectedIndex = 0;
@@ -102,7 +102,8 @@ function signedOut() {
   lock("");
   el("vaults-button").hidden = el("sign-out").hidden = true;
   el("sign-in").hidden = false;
-  el("destination").textContent = el("ownership").textContent = el("company").textContent = "";
+  el("destination").textContent = el("ownership").textContent = "";
+  el("company").textContent = "Employee vault";
 }
 
 function failed(error) {
@@ -283,7 +284,7 @@ el("reveal").onclick = () => {
 };
 el("download").onclick = () => {
   if (!attachment || !autoLock.check()) return;
-  const data = Uint8Array.from(atob(attachment.data), c => c.charCodeAt(0));
+  const data = Uint8Array.from(atob(attachment.data), c => c.codePointAt(0));
   const link = document.createElement("a");
   link.download = attachment.name;
   link.href = URL.createObjectURL(new Blob([data], { type: "application/octet-stream" }));
@@ -295,7 +296,7 @@ async function upload(file) {
   if (!file) return attachment ?? null;
   const bytes = new Uint8Array(await file.arrayBuffer());
   let value = "";
-  for (let i = 0; i < bytes.length; i += 16384) value += String.fromCharCode(...bytes.subarray(i, i + 16384));
+  for (let i = 0; i < bytes.length; i += 16384) value += String.fromCodePoint(...bytes.subarray(i, i + 16384));
   return { name: file.name, data: btoa(value) };
 }
 

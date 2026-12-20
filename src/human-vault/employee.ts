@@ -31,7 +31,7 @@ const fields: Record<string, string[]> = {
 
 function validate(action: string, body: Body) {
   const expected = fields[action];
-  if (!Object.hasOwn(fields, action) || !expected || expected.length !== Object.keys(body).length ||
+  if (expected?.length !== Object.keys(body).length ||
       !expected.every(key => Object.hasOwn(body, key))) throw new Problem(400);
   if (privileged.has(action) && (typeof body.reason !== "string" || !reasons.has(body.reason))) throw new Problem(403);
   if (expected.includes("item") && (!isId(body.item) || !Number.isSafeInteger(body.generation))) throw new Problem(400);
@@ -211,40 +211,41 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       return hash([principal, body.item, body.generation, reason, body.recipient, body.proof, body.operation]);
     }
 
-    function apply() {
-      if (action === "unlock") {
-        const superAdmin = isSuperAdmin();
-        try {
-          return { ...recoveryDescriptor(company, scope), superAdmin };
-        } catch (error) {
-          // Removing access must not require the unavailable encryption key.
-          if (!superAdmin) throw error;
-          return { scope, superAdmin, unavailable: true };
-        }
+    function unlock() {
+      const superAdmin = isSuperAdmin();
+      try {
+        return { ...recoveryDescriptor(company, scope), superAdmin };
+      } catch (error) {
+        // Removing access must not require the unavailable encryption key.
+        if (!superAdmin) throw error;
+        return { scope, superAdmin, unavailable: true };
       }
-      if (action === "list" || action === "inventory") return { items: inventory() };
-      if (action === "depart") {
-        const subject = body.subject;
-        if (typeof subject !== "string" || subject === actor.subject || !member(subject)) throw new Problem(403);
-        for (const item of all()) {
-          const affected = [item.holder, ...grants(item.id).map(g => g.recipient)];
-          if (affected.some(target => members(target).includes(subject))) revise(item.id, item.holder);
-        }
-        db.prepare("INSERT INTO employee_departures VALUES (?,?)").run(scope, subject);
-        db.prepare("DELETE FROM vault_organization_members WHERE issuer=? AND tenant=? AND organization=? AND subject=?")
-          .run(actor.issuer, actor.tenant, company.id, subject);
-        audienceCache.clear();
-        reconcile();
-        audit("departed", undefined, "user:" + subject);
-        return {};
+    }
+
+    function depart(subject: unknown) {
+      if (typeof subject !== "string" || subject === actor.subject || !member(subject)) throw new Problem(403);
+      for (const item of all()) {
+        const affected = [item.holder, ...grants(item.id).map(g => g.recipient)];
+        if (affected.some(target => members(target).includes(subject))) revise(item.id, item.holder);
       }
-      if (action === "transfer" && isId(body.operation)) {
-        const prior = db.prepare("SELECT receipt FROM employee_events WHERE scope=? AND operation=?").get(scope, body.operation);
-        if (prior) {
-          if (prior.receipt !== transferReceipt()) throw new Problem(409);
-          return { transferred: true };
-        }
-      }
+      db.prepare("INSERT INTO employee_departures VALUES (?,?)").run(scope, subject);
+      db.prepare("DELETE FROM vault_organization_members WHERE issuer=? AND tenant=? AND organization=? AND subject=?")
+        .run(actor.issuer, actor.tenant, company.id, subject);
+      audienceCache.clear();
+      reconcile();
+      audit("departed", undefined, "user:" + subject);
+      return {};
+    }
+
+    function alreadyTransferred() {
+      if (!isId(body.operation)) return false;
+      const prior = db.prepare("SELECT receipt FROM employee_events WHERE scope=? AND operation=?").get(scope, body.operation);
+      if (!prior) return false;
+      if (prior.receipt !== transferReceipt()) throw new Problem(409);
+      return true;
+    }
+
+    function applyItem() {
       const id = body.item as string;
       const item = get(id);
       if (item && !privileged.has(action) && !permissions(item)) throw new Problem(403);
@@ -254,6 +255,14 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       if (action === "read" || action === "recover") return disclose(item);
       if (typeof body.recipient !== "string" || body.recipient.length > 2053) throw new Problem(400);
       return action === "grant" ? grant(item, body.recipient) : transfer(item, body.recipient);
+    }
+
+    function apply() {
+      if (action === "unlock") return unlock();
+      if (action === "list" || action === "inventory") return { items: inventory() };
+      if (action === "depart") return depart(body.subject);
+      if (action === "transfer" && alreadyTransferred()) return { transferred: true };
+      return applyItem();
     }
 
     try {

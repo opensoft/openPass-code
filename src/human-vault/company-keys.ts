@@ -71,9 +71,12 @@ function bytes(value: unknown, max: number) {
   return decoded;
 }
 
+const envelopeFields = ["data", "iv", "kid", "wrapped"];
+
 export function envelope(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
-      Object.keys(value).sort().join(",") !== "data,iv,kid,wrapped") throw new Problem(400);
+      Object.keys(value).length !== envelopeFields.length ||
+      envelopeFields.some(field => !Object.hasOwn(value, field))) throw new Problem(400);
   const { data, iv, kid, wrapped } = value as Record<string, unknown>;
   if (typeof kid !== "string" || typeof data !== "string" || typeof iv !== "string" || typeof wrapped !== "string" ||
       kid.length !== 43 || iv.length !== 16 || data.length > 2_000_000 || wrapped.length > 2048) throw new Problem(400);

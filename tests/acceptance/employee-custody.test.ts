@@ -70,7 +70,11 @@ test("unshared company work, retained revisions, scope, audit and key outage", a
   const foreign = await sealWork(encryption, item, 1, { ...work, passkey: "unsupported" });
   await alice.act("save", { item, generation: 0, sealed: foreign }, 400);
   const first = await sealWork(encryption, item, 1, work);
-  await alice.act("save", { item, generation: 0, sealed: first });
+  await alice.act("save", { item, generation: 0, sealed: { ...first, extra: true } }, 400);
+  const { data, iv, kid, wrapped } = first;
+  await alice.act("save", { item, generation: 0, sealed: { data, iv, kid } }, 400);
+  await alice.act("save", { item, generation: 0, sealed: { data, iv, kid, other: wrapped } }, 400);
+  await alice.act("save", { item, generation: 0, sealed: { wrapped, kid, iv, data } });
   const second = await sealWork(encryption, item, 2, { ...work, password: "fixture-next" });
   await alice.act("save", { item, generation: 1, sealed: first }, 400);
   await alice.act("save", { item, generation: 1, sealed: second });

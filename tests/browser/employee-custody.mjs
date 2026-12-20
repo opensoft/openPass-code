@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { chromium } from "playwright";
 import { employeeFixture } from "../fixtures/employee.ts";
@@ -32,12 +33,16 @@ test("Employee selection, private save, recovery and transfer to a separate sign
 
   const alice = await enter("alice");
   assert.equal(await alice.isHidden("#admin"), true);
+  await alice.getByRole("heading", { name: "studio · Employee", level: 1 }).waitFor();
+  await alice.getByRole("status").filter({ hasText: "Employee unlocked." }).waitFor();
   const secret = randomUUID();
   await alice.click("#new");
   await alice.fill("#title", "Work record");
   await alice.fill("#username", "sample");
   await alice.fill("#password", secret);
-  await alice.setInputFiles("#attachment", { name: "sample.txt", mimeType: "text/plain", buffer: Buffer.from("example") });
+  // Exercise every byte value across the attachment encoder's chunk boundary.
+  const sample = Buffer.from(Uint8Array.from({ length: 16 * 1024 + 1 }, (_, i) => i % 256));
+  await alice.setInputFiles("#attachment", { name: "sample.bin", mimeType: "application/octet-stream", buffer: sample });
   await alice.click("#save");
   assert.match(await alice.innerText("#effect"), /studio.*Super Admins/);
   await alice.click("#cancel");
@@ -69,7 +74,7 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await admin.click("#batch summary");
   await admin.check("#others input");
   await admin.click("#preview");
-  await admin.locator("#confirm").waitFor();
+  await admin.getByRole("dialog", { name: "Transfer custody?" }).waitFor();
   assert.match(await admin.innerText("#effect"), /bob/);
   assert.equal(await admin.inputValue("#password"), "");
   // The original employee changes the other item after the admin reviewed it.
@@ -95,7 +100,12 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await admin.click("#accept");
   await admin.locator("#editor").waitFor();
   assert.ok(await admin.inputValue("#password") === secret);
-  assert.match(await admin.innerText("#download"), /sample.txt/);
+  const received = admin.waitForEvent("download");
+  await admin.getByRole("button", { name: "Download sample.bin" }).click();
+  const download = await received;
+  assert.equal(download.suggestedFilename(), "sample.bin");
+  assert.ok((await readFile(await download.path())).equals(sample), "Recovered file bytes changed");
+  await download.delete();
   await alice.click("#unlock");
   await alice.locator("#work").waitFor();
   assert.equal(await alice.locator("#records button").count(), 1);
