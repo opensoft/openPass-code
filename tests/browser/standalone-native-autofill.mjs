@@ -316,7 +316,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (edgeKey) {
         await site.bringToFront();
-        await site.locator("#account").click();
+        // A click now requests inline suggestions, consuming the one-shot
+        // historical response before the toolbar picker can read it.
+        await site.locator("#account").focus();
         await waitFor(() => site.evaluate(() => document.hasFocus() &&
           document.activeElement?.matches("#account")), Boolean, "The fixture login field must have desktop focus");
         assert.equal(await popupTarget(), null, "The native toolbar must start closed");
@@ -415,11 +417,20 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.ok(box, "The field control must be laid out beside the password field");
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
-  async function openNativeFieldPicker() {
+  async function clickInlineSuggestion() {
+    await inline.waitFor();
+    await site.locator("#account").click();
+    const suggestions = site.locator("[data-openpass-suggestions]");
+    await suggestions.waitFor();
+    const list = await suggestions.boundingBox();
+    assert.ok(list, "The matching login must appear below the approved form");
+    await site.mouse.click(list.x + list.width / 2, list.y + list.height - 24);
+  }
+  async function openNativeFieldPicker(activate = clickFieldControl) {
     const attempts = installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (installedEdge) await assertUnfilled();
-      await clickFieldControl();
+      await activate();
       try {
         const popup = await attachPopup();
         await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
@@ -995,6 +1006,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
 
     await site.reload();
+    popup = await openNativeFieldPicker(clickInlineSuggestion);
+    await assertUnfilled();
+    await popup.click("#fill");
+    await expectFilled(popup);
+    await closePopup(popup);
+    diagnostic.log("Inline selection required native confirmation and filled the current revision.");
+
+    await site.reload();
     await worker.evaluate(() => {
       globalThis.fixtureOpenPopup = chrome.action.openPopup;
       chrome.action.openPopup = async () => {
@@ -1190,7 +1209,7 @@ async function runNativePopup(t, {
     if (braveExecutable && capture) {
       const fixtureWorker = join(extension, "vault-popup-worker.mjs");
       const source = await readFile(fixtureWorker, "utf8");
-      const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender))';
+      const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender, message.handle))';
       assert.ok(source.includes(dispatch), "The fixture must intercept the actual capture signal handler");
       const drop = [
         '    if (type === "login-edited" && globalThis.fixtureDropNextOffer) {',

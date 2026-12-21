@@ -2537,6 +2537,194 @@ async function withAccessibilityVault(exercise) {
   }
 }
 
+async function seedPersonalItem(page, name, website, username) {
+  await page.click("#add");
+  if (!website) await page.selectOption("#item-type", "secure-note");
+  await page.fill("#title", name);
+  if (website) {
+    await page.fill("#item-field-username", username);
+    await page.fill("#item-field-website", website);
+    await page.fill("#item-field-password", password);
+  } else {
+    await page.fill("#item-field-note", password);
+  }
+  await page.getByRole("button", { name: "Save item", exact: true }).click();
+  await page.locator("#item-title").getByText(name, { exact: true }).waitFor();
+}
+
+async function checkPersonalDirectory(popup, vault, site) {
+  await popup.click("#profile-toggle");
+  assert.equal(await popup.locator("#profile-name").innerText(), await vault.locator("#account-name").innerText());
+  assert.deepEqual(await popup.locator("#profile-panel button").allTextContents(),
+    ["Vaults", "Offline Mode", "Account", "Sign out"]);
+  await scan(popup, "Personal account menu");
+  await popup.keyboard.press("Escape");
+  await assertFocus(popup.locator("#profile-toggle"));
+  await popup.click("#search-all");
+  const input = popup.locator("#query");
+  await input.waitFor();
+  await scan(popup, "Search Personal");
+  const matches = popup.locator("#directory-items button");
+  assert.equal(await matches.count(), 4);
+  const visible = await popup.locator("#directory").innerText();
+  assert.ok(!visible.includes(password) && !visible.includes("private-path"));
+  assert.equal(await popup.isVisible("#fill"), false);
+  for (const query of ["other.example", "outside@example.test", "Work login"]) {
+    await input.fill(query);
+    assert.equal(await matches.count(), 1);
+    assert.match(await matches.innerText(), /Work login/);
+  }
+  await vault.click("#archive-item");
+  await vault.getByText("Item archived.", { exact: true }).waitFor();
+  await matches.click();
+  await popup.getByText(/Could not open the item/).waitFor();
+  await popup.click("#close-search");
+  await popup.click("#search-all");
+  await input.waitFor();
+  assert.equal(await matches.count(), 3);
+  await input.fill("notes for");
+  await matches.click();
+  await vault.locator("#item-title").getByText("Notes for travel").waitFor();
+  assert.equal(await vault.locator("#protected-fields").innerText(), "");
+  assert.equal(await site.locator("#secret").inputValue(), "");
+  await popup.click("#close-search");
+  assert.equal(await matches.count(), 0);
+  assert.equal(await input.inputValue(), "");
+}
+
+async function checkInlineSelection(site, popup, worker) {
+  await site.bringToFront();
+  const menu = site.locator("[data-openpass-suggestions]");
+  const icon = site.locator("[data-openpass-fill]");
+  await icon.waitFor();
+  const submit = await site.locator("button").boundingBox();
+  assert.ok((await icon.boundingBox()).x >= submit.x + submit.width, "Leave the sign-in button available");
+  await site.click("#account");
+  await menu.waitFor();
+  assert.equal(await menu.textContent(), "");
+  const tree = await accessibilityTree(site);
+  const options = tree.filter(node => node.role?.value === "button").map(node => node.name?.value);
+  assert.ok(options.some(name => name.includes("ada@example.test")));
+  assert.ok(options.some(name => name.includes("sam@example.test")));
+  assert.ok(!options.some(name => name.includes("outside@example.test") || name.includes(password)));
+  await site.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await site.click("#secret");
+  await menu.waitFor();
+  await site.locator("#secret").evaluate(field => field.toggleAttribute("readonly", true));
+  await menu.waitFor({ state: "hidden" });
+  await site.locator("#secret").evaluate(field => field.removeAttribute("readonly"));
+  await icon.waitFor();
+  await site.click("#secret");
+  await menu.waitFor();
+  await site.keyboard.press("ArrowDown");
+  await site.keyboard.press("Enter");
+  await menu.waitFor({ state: "hidden" });
+  await popup.locator("#fill:enabled").waitFor();
+  assert.equal(await worker.evaluate(() => globalThis.popupOpenRequests), 1);
+  const chosen = await popup.innerText("#detail-username");
+  assert.ok(["ada@example.test", "sam@example.test"].includes(chosen));
+  assert.equal(await site.inputValue("#secret"), "");
+  await popup.click("#fill");
+  await popup.getByText("Login filled.", { exact: true }).waitFor();
+  assert.equal(await site.inputValue("#account"), chosen);
+  assert.ok(await site.inputValue("#secret") === password);
+}
+
+async function verifyPersonalToolbar({ directory, tls }) {
+  const server = await startLoginSite(tls);
+  let context;
+  try {
+    const address = "https://127.0.0.2:" + server.address().port;
+    const extension = await isolatedExtension(directory);
+    context = await chromium.launchPersistentContext(join(directory, "toolbar-profile"), {
+      ...browserSource, headless: true, ignoreHTTPSErrors: true,
+      args: ["--ignore-certificate-errors", "--disable-extensions-except=" + extension, "--load-extension=" + extension],
+    });
+    context.setDefaultTimeout(8500);
+    const vault = context.pages()[0];
+    await vault.goto(origin);
+    await vault.locator("#sign-in-link").waitFor();
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
+    const site = await context.newPage();
+    await site.goto(address);
+    const siteId = await worker.evaluate(async url => {
+      const [site] = await chrome.tabs.query({ url });
+      return globalThis.popupTestSite = site.id;
+    }, site.url());
+    const popup = await context.newPage();
+    await popup.setViewportSize({ width: 480, height: 590 });
+    await popup.goto(new URL("popup.html", worker.url()).href);
+    const state = label => popup.locator("#state-label").getByText(label, { exact: true }).waitFor();
+    await state("Signed out");
+    await popup.click("#start");
+    await vault.locator("#unlock").waitFor();
+    await state("Vault locked");
+    assert.equal(context.pages().length, 3, "Reuse the signed-out vault tab");
+    await unlock(vault, true);
+    await state("Vault unlocked");
+    await site.waitForFunction(() => document.visibilityState === "visible");
+    assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).active, siteId), true);
+    assert.equal(await site.inputValue("#secret"), "");
+    await seedPersonalItem(vault, "Personal login", address, "ada@example.test");
+    await seedPersonalItem(vault, "Team login", address, "sam@example.test");
+    await seedPersonalItem(vault, "Notes for travel");
+    await seedPersonalItem(vault, "Work login", "https://other.example/private-path", "outside@example.test");
+    await checkPersonalDirectory(popup, vault, site);
+    await popup.click("#approval");
+    await popup.locator('#approval[aria-checked="true"]').waitFor();
+    await checkInlineSelection(site, popup, worker);
+
+    await popup.click("#search-all");
+    await popup.locator("#query").waitFor();
+    await popup.click("#lock");
+    await state("Vault locked");
+    assert.equal(await popup.locator("#directory-items button").count(), 0);
+    assert.equal(await popup.isVisible("#search-all"), false);
+    await popup.click("#start");
+    await vault.waitForFunction(() => document.visibilityState === "visible");
+    await site.goto(address + "/changed");
+    await unlock(vault);
+    await state("Vault unlocked");
+    assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).active, siteId), false);
+    await popup.click("#choose-vault");
+    await vault.locator("#vaults-view[open]").waitFor();
+    await vault.keyboard.press("Escape");
+    await popup.click("#search-all");
+    await popup.locator("#directory-items button").first().waitFor();
+    await popup.click("#profile-toggle");
+    await popup.click("#vaults");
+    await vault.locator("#vaults-view[open]").waitFor();
+    assert.equal(await popup.locator("#directory-items button").count(), 0);
+    assert.equal(await popup.isVisible("#directory"), false);
+    await vault.keyboard.press("Escape");
+    const opened = context.waitForEvent("page");
+    await popup.click("#profile-toggle");
+    await popup.click("#offline");
+    const offline = await opened;
+    await offline.waitForURL(origin + "/offline/");
+    await offline.close();
+    await popup.click("#profile-toggle");
+    await popup.click("#account-view");
+    await vault.locator("#profile-view[open]").waitFor();
+    await vault.keyboard.press("Escape");
+    await popup.click("#profile-toggle");
+    await popup.click("#sign-out");
+    await state("Signed out");
+    await vault.locator("#sign-in-link").waitFor();
+    assert.equal(await popup.isVisible("#profile-toggle"), false);
+    assert.equal(await popup.textContent("#profile-name"), "");
+  } finally {
+    await context?.close();
+    await closeHttpsServer(server);
+  }
+}
+
+test(chromiumClient + " Personal toolbar returns after sign-in, searches all items and confirms inline choices",
+  { timeout: 100_000 }, async () => {
+    await withAccessibilityVault(verifyPersonalToolbar);
+  });
+
 async function verifyPersonalWorkflows({ directory, tls }) {
   let site;
   let siblingSite;
