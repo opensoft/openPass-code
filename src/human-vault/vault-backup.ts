@@ -12,6 +12,7 @@ import { browserHandoffTables } from "./browser-handoff.ts";
 import { familyBenefitTables } from "./family-benefits.ts";
 import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
+import { employeeTables } from "./employee-schema.ts";
 import { organizationTables } from "./organizations.ts";
 import { familyTables } from "./families.ts";
 import { initializeSharedVaultKeyState, sharedVaultKeyTables } from "./shared-vaults.ts";
@@ -29,7 +30,7 @@ function checkStandalone(db: DatabaseSync) {
   tables.delete("vault_restore_receipt");
   tables.delete("vault_trusted_devices");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
+  const incomplete = [familyTables, employeeTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
     browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;

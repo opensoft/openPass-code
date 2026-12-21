@@ -25,6 +25,8 @@ import type { AdditionalVaultProvider, Renewal, VaultOidc } from "./sign-in.ts";
 import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
+import { companyVaults } from "./company-keys.ts";
+import type { OrganizationScope } from "./organizations.ts";
 import { isOrganizationId, organizationScope } from "./organizations.ts";
 import { familyBenefitPolicy } from "./family-benefits.ts";
 import { familyScope } from "./families.ts";
@@ -52,6 +54,7 @@ export interface VaultServerOptions {
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
+  companyVaults?: unknown;
   clock?: () => number;
   oidcFetch?: typeof fetch;
   walletPreview?: WalletPreview;
@@ -63,6 +66,7 @@ interface Session {
   username?: string;
   binding: string;
   assuranceUntil: number;
+  employee?: { company: string; handle: string };
   device?: string;
   actor: Actor;
   renewal?: Renewal;
@@ -108,6 +112,9 @@ const assetTypes = {
   "/assets/vault-icon-192.png": ["vault-icon-192.png", "image/png"],
   "/assets/vault-icon-512.png": ["vault-icon-512.png", "image/png"],
   "/offline/": ["offline.html", "text/html"],
+  "/employee/": ["employee.html", "text/html"],
+  "/assets/employee-crypto.mjs": ["employee-crypto.mjs", "text/javascript"],
+  "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
   "/organization/partners/": ["organization-partners.html", "text/html"],
@@ -254,6 +261,7 @@ export function createVaultServer(options: VaultServerOptions) {
   if (!/^[a-p]{32}$/.test(extensionId)) throw new TypeError("Invalid extension identity");
   const binding = "export const extensionId = " + JSON.stringify(extensionId) + ";\n"
     + "export const vaultOrigin = " + JSON.stringify(extensionOrigin) + ";\n";
+  const companies = companyVaults(options.companyVaults);
   const sessions = new Map<string, Session>();
   const certificate = options.trustedAndroidCertificate;
   if (certificate !== undefined && !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(certificate)) {
@@ -312,8 +320,15 @@ export function createVaultServer(options: VaultServerOptions) {
     return !!account && account.sharedGuest !== true;
   }
 
-  function configuredOrganization(actor: Actor) {
-    return activeAccount(actor)?.organization;
+  function configuredOrganization(actor: Actor): OrganizationScope | undefined {
+    const original = activeAccount(actor)?.organization;
+    if (!original) return;
+    // Departures remain in force when Employee support is switched off.
+    const remains = (id: string) => !db.employees.departed(actor, id);
+    const additional = original.memberOf?.filter(remains) ?? [];
+    if (remains(original.id)) return { ...original, memberOf: additional };
+    // A secondary membership can never inherit the primary administrator role.
+    if (additional[0]) return { id: additional[0], role: "member", memberOf: additional.slice(1) };
   }
 
   const handoffs = browserHandoffs({
@@ -961,8 +976,48 @@ export function createVaultServer(options: VaultServerOptions) {
     throw new Problem(400);
   }
 
+  function employeePolicy(actor: Actor, id: string) {
+    const membership = configuredOrganization(actor);
+    if (membership?.id !== id && !membership?.memberOf?.includes(id)) return;
+    return companies.find(entry => entry.tenant === actor.tenant && entry.id === id);
+  }
+
+  async function serveEmployee(request: IncomingMessage, response: ServerResponse, access: AuthorizedSession,
+    action: string) {
+    if (request.method !== "POST" || !/^[a-z]{1,16}$/.test(action)) throw new Problem(400);
+    const { company: id, handle, details } = await readWrite(request, access,
+      ["company", "details"], action === "save" ? 2_010_000 : 8192, ["handle"]);
+    if (!isOrganizationId(id) || !details || typeof details !== "object" || Array.isArray(details)) throw new Problem(400);
+    const { session } = access;
+    const { actor, assuranceUntil } = session;
+    const company = employeePolicy(actor, id);
+    if (!company) throw new Problem(403);
+    if (action !== "unlock" && (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
+    if (action === "lock") {
+      delete session.employee;
+      return sendJson(response, 200, {});
+    }
+    const result = db.employees.request({
+      actor, company, assuranceUntil, handle: session.employee?.handle ?? "",
+      current() {
+        requireCurrentAccess(access);
+        requireTravelAccess(actor);
+      },
+      eligible: subject => Boolean(employeePolicy({ ...actor, subject }, id)),
+    }, action, details as Record<string, unknown>);
+    if (action === "unlock") {
+      session.employee = { company: id, handle: randomUUID() };
+      return sendJson(response, 200, { ...result, handle: session.employee.handle, until: Math.min(assuranceUntil, session.expires) });
+    }
+    return sendJson(response, 200, result);
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
+    if (path.startsWith("/v1/employee/")) {
+      audit.action = "employee_request";
+      return serveEmployee(request, response, access, path.slice("/v1/employee/".length));
+    }
     if (path.startsWith("/v1/trusted-devices/")) {
       const operation = path.slice("/v1/trusted-devices/".length) as keyof typeof deviceFields;
       if (request.method !== "POST" || !Object.hasOwn(deviceFields, operation)) throw new Problem(400);
@@ -1037,7 +1092,10 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       case "GET /v1/vault-directory": {
         audit.action = "read_vault_directory";
-        return sendJson(response, 200, db.shared.directory(actor, () => db.family.activeFamily(actor)));
+        const directory = db.shared.directory(actor, () => db.family.activeFamily(actor));
+        const businesses = directory.businesses.map(business => employeePolicy(actor, business.id)
+          ? { ...business, employee: true } : business);
+        return sendJson(response, 200, { ...directory, businesses });
       }
       case "GET /v1/browser-handoff":
         return sendJson(response, 200, handoffs.list(actor));
