@@ -10,20 +10,55 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <div>
-        <h1>openPass</h1>
-        <p id="vault-state" role="status" data-state="locked">
-          <span id="lock-icon" aria-hidden="true">🔒</span> <span id="state-label">Checking vault…</span>
-        </p>
-      </div>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="23" height="23"><path d="M5 10V8a7 7 0 0 1 13-3M4 10h16v10H4zM12 14v2"/></svg>
+      </span>
+      <div><h1>openPass</h1><p class="byline">by Opensoft</p></div>
     </div>
     <div class="actions">
-      <button id="start" class="primary" hidden>Sign in</button>
-      <button id="lock" hidden>Lock</button>
       <button id="vault">Open vault</button>
+      <div id="profile" hidden>
+        <button id="profile-toggle" aria-label="Account menu" aria-controls="profile-panel" aria-expanded="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22">
+            <circle cx="12" cy="8" r="4"/><path d="M4 20a8 6 0 0 1 16 0"/>
+          </svg>
+        </button>
+        <div id="profile-panel" hidden>
+          <strong id="profile-name" dir="auto"></strong>
+          <button id="vaults">Vaults</button>
+          <button id="offline">Offline Mode</button>
+          <button id="account-view">Account</button>
+          <button id="sign-out">Sign out</button>
+        </div>
+      </div>
     </div>
   </header>
+  <section class="personal" aria-label="Personal vault">
+    <div>
+      <h2>Personal</h2>
+      <p id="vault-state" role="status" data-state="locked"><span id="state-label">Checking vault…</span></p>
+    </div>
+    <div class="actions">
+      <button id="search-all" aria-expanded="false" aria-controls="directory" hidden>
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+        Search Personal
+      </button>
+      <button id="start" class="primary" hidden><span id="start-label">Sign in</span></button>
+      <button id="lock" hidden>
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17"><path d="M7 10V7a5 5 0 0 1 10 0M5 10h14v11H5zM12 14v3"/></svg>
+        Lock
+      </button>
+    </div>
+  </section>
+  <section id="directory" class="picker" aria-label="All Personal items" hidden>
+    <div class="picker-header">
+      <input id="query" type="search" aria-label="Search Personal" placeholder="Search titles, usernames and sites" autocomplete="off" spellcheck="false">
+      <button id="close-search" class="quiet">Close search</button>
+    </div>
+    <p id="result-count" role="status"></p>
+    <ul id="directory-items"></ul>
+  </section>
+  <div id="site-actions">
   <section id="site" class="site" hidden aria-labelledby="site-label">
     <div class="site-id">
       <h2 id="site-label">Current site</h2>
@@ -80,6 +115,7 @@
     <button id="choose-vault" class="quiet" hidden>Vaults</button>
     <button id="manual" class="quiet" hidden>Open form tools in vault</button>
   </footer>
+  </div>
   <div id="feedback" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></div>
 </body>
 </html>

@@ -20,6 +20,8 @@ import { initializeWalletPasskeys, walletPasskeys } from "./wallet-passkeys.ts";
 import { initializePartnerAccess, partnerAccess } from "./partner-integrations.ts";
 import { browserHandoffAudit, initializeBrowserHandoffAudit } from "./browser-handoff.ts";
 import { familyBenefits, initializeFamilyBenefits } from "./family-benefits.ts";
+import { employeeVaults } from "./employee.ts";
+import { initializeEmployees } from "./employee-schema.ts";
 import { families, initializeFamilies } from "./families.ts";
 import type { FamilyPolicy } from "./families.ts";
 import { assertRestoreReleased } from "./restore-hold.ts";
@@ -143,6 +145,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     initializeSharedVaults(db);
     initializeOrganizations(db);
     initializeDirectory(db);
+    initializeEmployees(db);
     initializeReporting(db);
     organization = organizations(db, clock, organizationPolicy, atomic);
     shared = sharedVaults(db, clock, sharedGuest, organization, atomic);
@@ -615,6 +618,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   }
 
   return {
+    employees: employeeVaults(db, clock, atomic),
     devices: trustedDevices(db, clock, atomic, getVault, audit),
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,

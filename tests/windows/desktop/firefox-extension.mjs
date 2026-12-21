@@ -196,11 +196,15 @@ async function closeToolbarPopup() {
   await context("content");
 }
 
+async function waitForPickerAction() {
+  return waitFor("the extension to inspect the new document", () => popupEvaluate(
+    "return ['#picker', '#choose'].find(selector => document.querySelector(selector)?.getClientRects().length);",
+  ));
+}
+
 async function waitForApprovedForm() {
   await openToolbarPopup();
-  await waitFor("the extension to inspect the new document", () => popupEvaluate(
-    "return ['#choose', '#picker'].some(selector => document.querySelector(selector)?.getClientRects().length);",
-  ));
+  await waitForPickerAction();
   await closeToolbarPopup();
 }
 
@@ -363,7 +367,7 @@ try {
   await navigate(siteUrl + "?form=clean");
   await waitForApprovedForm();
   await openToolbarPopup();
-  if (!await popupEvaluate("return !!document.querySelector('#picker')?.getClientRects().length;")) {
+  if (await waitForPickerAction() === "#choose") {
     await popupKeyboardActivate("#choose");
   }
   await popupKeyboardFocus("#search-logins");

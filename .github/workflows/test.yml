@@ -175,6 +175,9 @@ jobs:
           OPENPASS_TEST_APPROVAL_BROWSER: firefox
         run: node --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^Trusted device review " tests/browser/trusted-devices.mjs
 
+      - name: Verify Employee vaults and company custody in Chromium
+        run: node --test tests/browser/employee-custody.mjs
+
       - name: Verify incident recovery and sign-out in Chromium
         run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
 

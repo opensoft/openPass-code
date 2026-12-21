@@ -316,6 +316,10 @@ const directory = createVaultPicker({
   switchVault(id) {
     if (busy || !session || !autoLock.check()) return;
     lock();
+    if (id?.startsWith("employee:")) {
+      location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
+      return;
+    }
     if (id === null) {
       location.assign("/");
       return;
