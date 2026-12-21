@@ -21,12 +21,31 @@ export async function keyFile(t: TestContext) {
   return { id, path };
 }
 
+async function serviceIdentity(t: TestContext, ports: number[]) {
+  const [tls, identities] = await Promise.all([createOidcTls(), createIdentityFixture()]);
+  const callbacks = ports.map(port => "https://127.0.0.1:" + port + "/auth/callback");
+  const issuer = await startOidcIssuer(tls, callbacks, identities);
+  t.after(() => issuer.close());
+  return { tls, identities, issuer };
+}
+
 export async function employeeFixture(t: TestContext, assured = true) {
-  const [port, tls, identities, key, otherKey] = await Promise.all([
-    reservePort(), createOidcTls(), createIdentityFixture(), keyFile(t), keyFile(t),
-  ]);
+  const port = await reservePort();
+  return startStore(t, port, await serviceIdentity(t, [port]), assured, "super");
+}
+
+// Share the provider and account bindings only. Each service owns its data and recovery keys.
+export async function employeeStores(t: TestContext) {
+  const ports = await Promise.all([reservePort(), reservePort()]);
+  const identity = await serviceIdentity(t, ports);
+  return Promise.all(ports.map(port => startStore(t, port, identity, true, null)));
+}
+
+async function startStore(t: TestContext, port: number, identity: Awaited<ReturnType<typeof serviceIdentity>>,
+  assured: boolean, initialAdmin: string | null) {
+  const { tls, identities, issuer } = identity;
+  const [key, otherKey] = await Promise.all([keyFile(t), keyFile(t)]);
   const origin = "https://127.0.0.1:" + port;
-  const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
   const https = trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]);
   const directory = await mkdtemp(join(tmpdir(), "openpass-company-"));
   const dbPath = join(directory, "fixture.sqlite");
@@ -53,7 +72,7 @@ export async function employeeFixture(t: TestContext, assured = true) {
       { id: "other", tenant, keys: [otherKey], superAdmins: ["outside"] },
     ],
   });
-  let server = create("super");
+  let server = create(initialAdmin);
   async function restart(superAdmin: string | null, removed?: string) {
     await closeHttpsServer(server);
     server = create(superAdmin, removed);
@@ -64,7 +83,6 @@ export async function employeeFixture(t: TestContext, assured = true) {
   t.after(async () => {
     db.close();
     await closeHttpsServer(server);
-    await issuer.close();
     await rm(directory, { recursive: true, force: true });
   });
   server.listen(port, "127.0.0.1");

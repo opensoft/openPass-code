@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import { keyFile, employeeFixture } from "../fixtures/employee.ts";
+import { keyFile, employeeFixture, employeeStores } from "../fixtures/employee.ts";
 import { test } from "node:test";
 import { companyVaults, recoveryDescriptor, releaseKey } from "../../src/human-vault/company-keys.ts";
 // @ts-expect-error Client module is exercised directly on the Node Web Crypto runtime.
@@ -118,6 +118,118 @@ test("unshared company work, retained revisions, scope, audit and key outage", a
   await owner.act("inventory", { reason }, 403);
 });
 
+type Store = Awaited<ReturnType<typeof employeeFixture>>;
+type Member = Awaited<ReturnType<Store["signIn"]>>;
+
+async function seedPersonal(alice: Member, versions = 1) {
+  const personal = randomUUID();
+  const personalItem = randomUUID();
+  const pass = randomUUID();
+  const { key: personalKey, ...wrapped } = await createKey(personal, pass);
+  await alice.request("/v1/vault", 201, "PUT", { id: personal, ...wrapped });
+  const path = "/v1/vault/" + personal + "/items/" + personalItem;
+  const passwords: string[] = [];
+  for (let version = 1; version <= versions; version++) {
+    const password = randomUUID();
+    passwords.push(password);
+    const envelope = await sealLogin(personalKey, personal, personalItem, version, { ...work, password });
+    await alice.request(path, 201, "PUT", { expectedVersion: version - 1, envelope });
+  }
+  const privateVault = await alice.request("/v1/vault");
+  const before = await alice.request(path);
+  assert.equal(before.length, versions);
+  async function verifyPersonal(member: Member) {
+    assert.deepEqual(await member.request("/v1/vault"), privateVault);
+    const after = await member.request(path);
+    assert.ok(Array.isArray(after));
+    assert.deepEqual(after, before);
+    const privateKey = await unlockKey(personal, privateVault.key, pass);
+    for (const revision of after) {
+      const original = await openItemSecret(privateKey, personal, personalItem, revision, "login");
+      assert.equal(original.password, passwords[revision.version - 1]);
+    }
+  }
+  return { personal, personalItem, path, before, verifyPersonal };
+}
+
+async function prepareRollback(store: Store) {
+  const { db, signIn, restart } = store;
+  const legacy = await signIn("alice");
+  await legacy.act("unlock", {}, 403);
+  const { personal, verifyPersonal } = await seedPersonal(legacy, 2);
+  const binding = db.prepare("SELECT issuer, tenant, subject FROM vaults WHERE id=?").get(personal);
+  assert.ok(binding);
+  // Count even transient writes that a later update might otherwise hide.
+  db.exec("CREATE TABLE legacy_writes (op TEXT)");
+  for (const table of ["vaults", "revisions", "attachments"]) {
+    for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+      db.exec(`CREATE TRIGGER watch_${table}_${op} AFTER ${op} ON ${table}
+        BEGIN INSERT INTO legacy_writes VALUES ('${op}'); END;`);
+    }
+  }
+  await restart("super");
+  const alice = await signIn("alice");
+  await verifyPersonal(alice);
+  const key = await alice.act("unlock");
+  assert.deepEqual((await alice.act("list")).items, []);
+  const item = randomUUID();
+  const versions = [1, 2].map(() => ({ ...work, password: randomUUID() }));
+  for (const [generation, login] of versions.entries()) {
+    const sealed = await sealWork(key, item, generation + 1, login);
+    await alice.act("save", { item, generation, sealed });
+  }
+  const owner = await signIn("super");
+  await owner.act("unlock");
+  await owner.act("depart", { subject: "alice", reason: "departure" });
+  const queue = (await owner.act("inventory", { reason })).items;
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].id, item);
+  assert.equal(queue[0].holder, null);
+  assert.equal(queue[0].rotate, true);
+  const generation = queue[0].generation;
+  await owner.act("preview", { item, generation, recipient: "user:bob", reason });
+  const history = db.prepare("SELECT * FROM employee_history ORDER BY revision").all();
+  const events = db.prepare("SELECT * FROM employee_events ORDER BY rowid").all();
+  assert.equal(history.length, 2);
+  assert.ok(events.length > 0);
+  return { store, binding, personal, verifyPersonal, owner, queue, history, events, versions, item, generation };
+}
+
+test("switching two services and rolling Employee back preserves each Personal and interrupted recovery", async t => {
+  const [first, second] = await employeeStores(t);
+  assert.ok(first && second);
+  assert.notEqual(first.origin, second.origin);
+  assert.notEqual(first.key.id, second.key.id);
+  const a = await prepareRollback(first);
+  const b = await prepareRollback(second);
+  assert.deepEqual(a.binding, b.binding);
+  assert.notEqual(a.personal, b.personal);
+  for (const { store, owner, verifyPersonal } of [a, b]) {
+    await store.restart(null);
+    await owner.act("inventory", { reason }, 401);
+    const independent = await store.signIn("alice");
+    await independent.act("unlock", {}, 403);
+    await verifyPersonal(independent);
+  }
+  for (const { store, item, generation, queue, versions, history, events, verifyPersonal } of [b, a]) {
+    await store.restart("super");
+    const member = await store.signIn("alice");
+    await member.act("unlock", {}, 403);
+    await verifyPersonal(member);
+    const owner = await store.signIn("super");
+    const key = await owner.act("unlock");
+    assert.deepEqual((await owner.act("inventory", { reason })).items, queue);
+    for (const [index, expected] of versions.entries()) {
+      const revision = index + 1;
+      const value = await owner.act("recover", { item, generation, revision, reason });
+      assert.deepEqual(await openWork(key.scope, item, revision, value.sealed, value.key), expected);
+    }
+    assert.deepEqual(store.db.prepare("SELECT * FROM employee_history ORDER BY revision").all(), history);
+    assert.deepEqual(store.db.prepare("SELECT * FROM employee_events ORDER BY rowid LIMIT ?").all(events.length), events);
+    assert.deepEqual(store.db.prepare("SELECT * FROM legacy_writes").all(), []);
+  }
+});
+
 test("departure queues work and retry preserves history, other grants, Personal and unrelated memberships", async t => {
   const { signIn, db, restart } = await employeeFixture(t);
   const alice = await signIn("alice");
@@ -128,17 +240,7 @@ test("departure queues work and retry preserves history, other grants, Personal 
   const other = await signIn("alice", "other");
   const key = await alice.act("unlock");
   await Promise.all([bob.act("unlock"), chris.act("unlock"), owner.act("unlock"), admin.act("unlock"), other.act("unlock")]);
-  const personal = randomUUID();
-  const personalItem = randomUUID();
-  const pass = randomUUID();
-  const { key: personalKey, ...wrapped } = await createKey(personal, pass);
-  await alice.request("/v1/vault", 201, "PUT", { id: personal, ...wrapped });
-  const path = "/v1/vault/" + personal + "/items/" + personalItem;
-  await alice.request(path, 201, "PUT", {
-    expectedVersion: 0, envelope: await sealLogin(personalKey, personal, personalItem, 1, work),
-  });
-  const privateVault = await alice.request("/v1/vault");
-  const before = await alice.request(path);
+  const { personalItem, path, before, verifyPersonal } = await seedPersonal(alice);
   await owner.act("recover", { item: personalItem, generation: 1, revision: 1, reason }, 409);
   await owner.request(path, 403);
   await owner.act("preview", { item: personalItem, generation: 1, recipient: "user:bob", reason }, 409);
@@ -167,12 +269,7 @@ test("departure queues work and retry preserves history, other grants, Personal 
   await alice.act("list", {}, 403);
   await alice.act("unlock", {}, 403);
   await other.act("list");
-  assert.deepEqual(await alice.request("/v1/vault"), privateVault);
-  const after = await alice.request(path);
-  assert.deepEqual(after, before);
-  const privateKey = await unlockKey(personal, privateVault.key, pass);
-  const original = await openItemSecret(privateKey, personal, personalItem, after[0], "login");
-  assert.ok(original.password === work.password);
+  await verifyPersonal(alice);
   await alice.request("/v1/session");
   assert.deepEqual((await alice.request("/v1/vault-directory")).businesses.map((b: { id: string }) => b.id), ["other"]);
   const queue = (await owner.act("inventory", { reason })).items;
