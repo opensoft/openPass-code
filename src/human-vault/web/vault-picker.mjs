@@ -65,8 +65,12 @@ export function createVaultPicker({ api, onError, switchVault }) {
         addChoice(target.list, title, vault.role, vault.id === selectedId, choose(vault.id));
       };
       for (const business of businesses) {
-        const hint = business.vaults.length ? "Shared access follows your group permissions." : "No shared vaults assigned.";
+        const hint = business.vaults.length || business.employee ? "Shared access follows your group permissions." : "No shared vaults assigned.";
         const group = section("Business · " + business.id, hint);
+        if (business.employee) {
+          const target = "employee:" + business.id;
+          addChoice(group.list, "Employee", "Company owned", target === selectedId, choose(target));
+        }
         for (const vault of business.vaults) addShared(group, vault);
         groups.append(group.container);
       }

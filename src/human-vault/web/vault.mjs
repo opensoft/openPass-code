@@ -189,7 +189,8 @@ const picker = createVaultPicker({
   switchVault(id) {
     if (busy || !csrf || !autoLock.check()) return;
     lock();
-    location.assign("/shared/#vault=" + encodeURIComponent(id));
+    if (id.startsWith("employee:")) location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
+    else location.assign("/shared/#vault=" + encodeURIComponent(id));
   },
 });
 
