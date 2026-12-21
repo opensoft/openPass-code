@@ -64,7 +64,7 @@ test("configured providers bind exact subjects to canonical vault accounts and e
   const binding = (subject: string, external: string, allowPrimary: boolean) =>
     ({ subject, tenant, signIn: { allowPrimary, bindings: [{ issuer: enterprise.issuer, subject: external }] } });
   const accounts = [
-    binding(employee, extEmployee, true),
+    { ...binding(employee, extEmployee, true), organization: { id: "team", role: "member" as const } },
     binding(required, extRequired, false),
     { subject: "unrelated", tenant: "separate-tenant" },
   ];
@@ -141,6 +141,9 @@ test("configured providers bind exact subjects to canonical vault accounts and e
   assert.equal(enterprise.tokenAttempts[0]?.validPkce, true);
   const linkedVault = await (await fetch("/v1/vault", { Cookie: linked })).json() as { id: string };
   assert.equal(linkedVault.id, id);
+  const directoryView = await fetch("/v1/vault-directory", { Cookie: linked });
+  assert.deepEqual(await directoryView.json(), { family: null, businesses: [{ id: "team", vaults: [] }], shared: [] });
+  assert.equal((await fetch("/v1/vault-directory", { Cookie: linked, "X-CSRF-Token": csrf })).status, 401);
   await finish(pending, 401);
 
   const replaced = await begin("work");
@@ -177,6 +180,7 @@ test("configured providers bind exact subjects to canonical vault accounts and e
   await closeHttpsServer(server!);
   await start(accounts.filter(account => account.subject !== employee));
   assert.equal((await fetch("/v1/vault", { Cookie: linked })).status, 401);
+  assert.equal((await fetch("/v1/vault-directory", { Cookie: linked })).status, 401);
   await finish(await begin("primary"), 401);
   setEnterprise({ sub: extEmployee });
   await finish(await begin("work"), 401);

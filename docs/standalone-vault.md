@@ -383,9 +383,19 @@ Removing someone revokes their online family membership and removes their organi
 
 This development workflow uses in-app invitations and supports one configured family per account. Email delivery, family-vault entitlement, billing, and native-client workflows are outside this slice. openWallet remains the passkey store.
 
+## Choose a vault
+
+Select **Vaults** from the account menu or the shared vault page. Opening the picker keeps the current lock state. An accepted family membership groups Personal under the family. Personal stays yours when you leave. The picker lists shared vaults under their configured Business group or separately when no organization policy applies. Switching locks the previous vault and requires the destination's own unlock. A missing destination leaves the list without a selection.
+
+The signed-in `GET /v1/vault-directory` response contains the active family ID, Business IDs and permitted shared vault IDs, policy groups and effective roles. It omits other members, item summaries, keys and secrets. Each service checks only its own sign-ins and grants. Accounts and data from separate installations remain independent.
+
+The picker supports existing Personal and shared vaults. Business group policy on a shared vault does not make it company-recoverable. Creating Employee vaults, transferring custody and Super Admin recovery are separate work.
+
 ## Manage standalone organization access
 
 In the protected account configuration, give each eligible identity an `organization` object such as `{"id":"example","role":"member"}`. Assign `administrator` to identities authorized to manage the organization. The issuer, tenant and organization ID scope the role. A shared guest cannot have an organization role.
+
+To grant additional membership in the same deployment and tenant, use `{"id":"example","role":"administrator","memberOf":["studio"]}`. The role applies only to `example`. Each additional ID grants member eligibility only. Use up to 16 distinct additional IDs. Only add businesses appropriate for the same account and sign-in policy. Directory provisioning, administration, reports and partner configuration retain the primary organization. An extra membership alone gives no direct vault grant.
 
 An administrator can open **Organization**, create groups, and add or remove configured accounts by their exact OIDC subjects. To apply the first policy, create a shared vault using an administrator account in the organization and select its matching vault ID in the Organization page. Choose the required group and the highest allowed role. Administrators in the same organization can update that policy.
 

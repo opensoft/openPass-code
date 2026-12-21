@@ -27,6 +27,7 @@ let generated;
 window.fetch = async (path, options) => {
   if (path === "/auth/android/redeem") {
     sessionStorage.attempts = String(Number(sessionStorage.attempts ?? 0) + 1);
+    if (window.holdReturn) await new Promise(resolve => { window.finishReturn = resolve; });
     const { code, verifier } = JSON.parse(options.body);
     const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
     const challenge = btoa(String.fromCharCode(...new Uint8Array(bytes)))

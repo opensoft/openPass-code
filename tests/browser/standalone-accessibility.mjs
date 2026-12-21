@@ -7,6 +7,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { backup, DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import axe from "axe-core";
@@ -14,8 +15,8 @@ import { chromium, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, tabTo } from "../fixtures/browser-accessibility.mjs";
-import { exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
-import { createDesktopVaultFixture, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
+import { desktopSession, exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
+import { createDesktopVaultFixture, desktopFixturePin, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
@@ -342,6 +343,14 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await unlock(vault);
     await openPopup();
     await scan(popup, "Chromium toolbar popup");
+    await activate(popup, button("Vaults"));
+    const directory = vault.getByRole("dialog", { name: "Vaults", exact: true });
+    await directory.getByRole("button", { name: /Personal.*Selected/ }).waitFor();
+    await scan(vault, "Vault picker opened from Chromium");
+    await vault.keyboard.press("Escape");
+    await directory.waitFor({ state: "hidden" });
+    assert.equal(await vault.innerText("#current-state"), "Unlocked");
+    await popup.bringToFront();
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "ON");
     await site.locator("#account").fill(account);
     await editPassword(site, secret);
@@ -2678,9 +2687,16 @@ async function verifyPersonalToolbar({ directory, tls }) {
     await unlock(vault);
     await state("Vault unlocked");
     assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).active, siteId), false);
+    await popup.click("#choose-vault");
+    await vault.locator("#vaults-view[open]").waitFor();
+    await vault.keyboard.press("Escape");
+    await popup.click("#search-all");
+    await popup.locator("#directory-items button").first().waitFor();
     await popup.click("#profile-toggle");
     await popup.click("#vaults");
     await vault.locator("#vaults-view[open]").waitFor();
+    assert.equal(await popup.locator("#directory-items button").count(), 0);
+    assert.equal(await popup.isVisible("#directory"), false);
     await vault.keyboard.press("Escape");
     const opened = context.waitForEvent("page");
     await popup.click("#profile-toggle");
@@ -2774,7 +2790,7 @@ async function verifyInterruptedUnlock(page, vault) {
   await page.getByText("Shared vault locked while disconnected.", { exact: true }).waitFor();
   assert.equal(await page.locator("#unlocked").isVisible(), false);
   assert.ok(!await page.locator("#unlock-code").inputValue());
-  const refresh = page.waitForResponse(response => response.url().endsWith("/v1/shared-vaults") && response.status() === 200);
+  const refresh = page.waitForResponse(response => response.url().endsWith("/v1/vault-directory") && response.status() === 200);
   await page.locator("#refresh").click();
   await (await refresh).finished();
   assert.equal(await page.locator("#unlocked").isVisible(), false);
@@ -3078,8 +3094,15 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await user.clock.install();
     await activate(user, user.getByRole("button", { name: "Account menu", exact: true }));
     await activate(user, user.getByRole("button", { name: "Vaults", exact: true }));
-    await activate(user, user.getByRole("link", { name: "Shared vaults", exact: true }));
+    const chooser = user.getByRole("dialog", { name: "Vaults", exact: true });
+    await chooser.getByText("Business · browser-org").waitFor();
+    await assertReflow(user);
+    await activate(user, chooser.getByRole("button", { name: /qa-readers .* editor/ }));
+    await user.locator("#unlock-code:enabled").waitFor();
+    assert.equal(await user.inputValue("#vault"), sharedVault.id);
+    assert.match(await user.innerText("#vault option:checked"), /browser-org .* qa-readers/);
     await openSharedVault(user, sharedVault);
+    assert.match(await user.innerText("#vault-title"), /browser-org .* qa-readers/);
     await activate(user, user.getByRole("button", { name: "Policy test login" }));
     await user.getByRole("button", { name: "Edit shared login" }).waitFor();
     await activate(user, user.getByRole("button", { name: "Reveal password", exact: true }));
@@ -3182,9 +3205,10 @@ test("standalone " + chromiumClient + " opens the same vault through approved SS
     const fallback = await openBrowser();
     await activate(fallback, fallback.getByRole("link", { name: "Work SSO" }));
     await fallback.getByRole("heading", { name: "Could not sign in" }).waitFor();
-    await activate(fallback, fallback.getByRole("link", { name: "Get help with sign-in" }));
-    await fallback.getByRole("heading", { name: "Trouble signing in" }).waitFor();
-    assert.equal(new URL(fallback.url()).hash, "#sign-in");
+    await readLocalHelp(fallback, vaultOrigin, "Get help with sign-in", async () => {
+      await expectHelpTarget(fallback, vaultOrigin, "sign-in", "Trouble signing in");
+      assert.equal(await fallback.evaluate(() => document.referrer), "");
+    });
     await fallback.goBack();
     await activate(fallback, fallback.getByRole("link", { name: "Choose a sign-in provider" }));
     await activate(fallback, fallback.getByRole("link", { name: "Primary sign-in", exact: true }));
@@ -3429,6 +3453,40 @@ test("standalone " + chromiumClient + " links a family benefit and keeps the per
   }
 });
 
+async function readLocalHelp(page, origin, link, inspect) {
+  const traffic = [];
+  async function staticOnly(route) {
+    const request = route.request();
+    if (request.method() === "GET" && request.url() === origin + "/assets/vault.css" &&
+        request.resourceType() === "stylesheet") return route.continue();
+    if (request.method() === "GET" && request.url() === origin + "/help/" && request.isNavigationRequest()) {
+      traffic.push("guide");
+      return route.continue();
+    }
+    // An unexpected request may contain callback parameters. Do not print them.
+    traffic.push("unexpected request");
+    return route.abort();
+  }
+
+  const context = page.context();
+  await context.route("**/*", staticOnly);
+  try {
+    await activate(page, page.getByRole("link", { name: link, exact: true }));
+    await page.getByRole("heading", { name: "Help and support", exact: true }).waitFor();
+    await page.waitForLoadState();
+    assert.equal(await page.locator("form, input, script, iframe").count(), 0);
+    await inspect();
+    assert.deepEqual(traffic, ["guide"]);
+  } finally {
+    await context.unroute("**/*", staticOnly);
+  }
+}
+
+async function expectHelpTarget(page, origin, anchor, title) {
+  await page.waitForURL(origin + "/help/#" + anchor);
+  await page.getByRole("heading", { name: title, exact: true }).and(page.locator(":target")).waitFor();
+}
+
 async function checkSignInHelp(page, issuer, origin) {
   const link = name => page.getByRole("link", { name, exact: true });
   const apiFailure = await page.request.get(origin + "/auth/callback");
@@ -3458,11 +3516,11 @@ async function checkSignInHelp(page, issuer, origin) {
   await expectFailure(401);
   assert.equal(issuer.tokenAttempts.length, 0);
   await scan(page, "single provider sign-in help");
-  await activate(page, link("Get help with sign-in"));
-  await page.waitForURL(origin + "/help/#sign-in");
-  await page.getByRole("heading", { name: "Trouble signing in" }).waitFor();
-  assert.equal(await page.evaluate(() => document.referrer), "");
-  await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+  await readLocalHelp(page, origin, "Get help with sign-in", async () => {
+    await expectHelpTarget(page, origin, "sign-in", "Trouble signing in");
+    assert.equal(await page.evaluate(() => document.referrer), "");
+    await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+  });
   await activate(page, link("Open the vault"));
 
   issuer.setAuthorizationError(false);
@@ -3483,8 +3541,6 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
   let vault, browser;
   let publicNavigation = false;
   const unexpected = [];
-  const helpTraffic = [];
-  let readingHelp = false;
 
   try {
     issuer.setClaims({ sub: "onboarding-fixture" });
@@ -3502,7 +3558,6 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
     await context.route("**/*", async route => {
       const request = route.request();
       const url = new URL(request.url());
-      if (readingHelp && url.origin === vaultOrigin) helpTraffic.push([request.method(), url.pathname, url.search]);
       if ([vaultOrigin, issuer.issuer].includes(url.origin)) return route.continue();
       if (request.url() === publicIssues && request.isNavigationRequest()) {
         assert.equal(request.method(), "GET");
@@ -3517,18 +3572,15 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
     const page = await context.newPage();
     await page.goto(vaultOrigin);
     await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
-    readingHelp = true;
-    await activate(page, page.getByRole("link", { name: "Help and support" }));
-    await page.getByRole("heading", { name: "Set up your vault", exact: true }).waitFor();
-    await assertReflow(page);
-    await scan(page, "standalone help");
-    assert.equal(await page.locator("form, script, iframe").count(), 0);
-    assert.equal(publicNavigation, false);
-    await activate(page, page.getByRole("link", { name: "Contact support", exact: true }));
-    assert.equal(new URL(page.url()).hash, "#contact");
-    await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
-    assert.deepEqual(helpTraffic.filter(([, path]) => path !== "/assets/vault.css"), [["GET", "/help/", ""]]);
-    readingHelp = false;
+    await readLocalHelp(page, vaultOrigin, "Help and support", async () => {
+      await page.getByRole("heading", { name: "Set up your vault", exact: true }).waitFor();
+      await assertReflow(page);
+      await scan(page, "standalone help");
+      await activate(page, page.getByRole("link", { name: "Contact support", exact: true }));
+      await expectHelpTarget(page, vaultOrigin, "contact", "Contact support");
+      await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
+      assert.equal(publicNavigation, false);
+    });
     await activate(page, page.getByRole("link", { name: "open the public GitHub issues", exact: true }));
     await page.waitForURL(publicIssues);
     assert.equal(publicNavigation, true);
@@ -3544,10 +3596,16 @@ testVaultRecovery(walletClient + " gets onboarding and routes support", { timeou
     await page.getByRole("heading", { name: item, exact: true }).waitFor();
     await outage.verifyLookup(page);
     await activate(page, page.getByRole("button", { name: "Lock vault", exact: true }));
-    await activate(page, page.getByRole("link", { name: "Help and support" }));
-    await activate(page, page.getByRole("link", { name: "Recovery help", exact: true }));
-    await page.getByText(/previously activated emergency kit/).waitFor();
-    assert.equal(await page.getByText(item, { exact: true }).count(), 0);
+    await page.getByRole("heading", { name: "Unlock your vault" }).waitFor();
+    await readLocalHelp(page, vaultOrigin, "Help and support", async () => {
+      await activate(page, page.getByRole("link", { name: "Device help", exact: true }));
+      await expectHelpTarget(page, vaultOrigin, "device", "Why is Personal still locked?");
+      await page.getByText(/A green Device verified bar confirms/).waitFor();
+      await activate(page, page.getByRole("link", { name: "Recovery help", exact: true }));
+      await expectHelpTarget(page, vaultOrigin, "recovery", "Trouble unlocking");
+      await page.getByText(/previously activated emergency kit/).waitFor();
+      assert.equal(await page.getByText(item, { exact: true }).count(), 0);
+    });
     await activate(page, page.getByRole("link", { name: "Open the vault", exact: true }));
     await page.getByRole("heading", { name: "Unlock your vault", exact: true }).waitFor();
     await unlock(page);
@@ -3937,7 +3995,10 @@ await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
   }
 }
 
-test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed availability before linking and keeps passwords independent",
+const linuxWalletApp = process.env.OPENPASS_TEST_LINUX_WALLET_APP === "1";
+const lookupClient = linuxWalletApp ? "Linux desktop" : "standalone " + walletClient;
+
+test(lookupClient + " shows wallet-confirmed availability before linking and keeps passwords independent",
   { timeout: 70_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
@@ -3957,7 +4018,7 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
   let retired = false;
   let unsafeResponse = false;
   let lookupStatus;
-  let vault, browser, process, lines;
+  let vault, browser, desktop, process, lines;
   const calls = [];
   const walletValues = new Set();
   const handoffOutcomes = [];
@@ -3998,6 +4059,11 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
       "A wallet lifecycle scenario requires the pinned openWallet fixture");
     assert.ok(!rawProviderExpiry || OPENWALLET_FIXTURE_PYTHON,
       "Raw expiry qualification requires a pinned openWallet provider");
+    if (linuxWalletApp) {
+      assert.equal(globalThis.process.platform, "linux");
+      assert.ok(walletBrowser === "chromium" && !braveExecutable, "Linux desktop requires the Chromium launcher fixture");
+      assert.ok(OPENWALLET_FIXTURE_LIFECYCLE && rawProviderExpiry, "Use a provider lifecycle with unmodified expiry");
+    }
     if (OPENWALLET_FIXTURE_PYTHON && OPENWALLET_FIXTURE_ROOT) {
       const { spawn } = await import("node:child_process");
       const { createInterface } = await import("node:readline");
@@ -4057,15 +4123,32 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await launchTestBrowser(t, walletBrowser);
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
+    const viewport = { width: 320, height: 768 };
+    let context, page;
+    if (linuxWalletApp) {
+      // The app trusts the fixture through its Chromium pin. Playwright's
+      // intercepted route.fetch calls run in this separate Node test worker.
+      const roots = getCACertificates();
+      t.after(() => setDefaultCACertificates(roots));
+      setDefaultCACertificates([tls.cert]);
+      const { linuxLauncher } = await import("../linux/desktop/launcher.mjs");
+      desktop = desktopSession(linuxLauncher(temp, origin, desktopFixturePin(tls)));
+      page = await desktop.launch("holder");
+      context = page.context();
+      browser = context.browser();
+      await page.setViewportSize(viewport);
+      t.diagnostic("Linux app Chromium " + browser.version() + " / " + OPENWALLET_FIXTURE_LIFECYCLE);
+    } else {
+      browser = await launchTestBrowser(t, walletBrowser);
+      context = await browser.newContext({ ignoreHTTPSErrors: true, viewport });
+    }
     context.setDefaultTimeout(8000);
     await context.addInitScript(() => {
       // Android and the lookup server can disagree about wall-clock time.
       const wallClock = Date.now;
       Date.now = () => wallClock() - 10_000;
     });
-    const page = await context.newPage();
+    page ??= await context.newPage();
     const requestedItems = [];
     page.on("request", request => {
       const match = /\/items\/([^/]+)\/wallet-passkey\/lookup$/.exec(new URL(request.url()).pathname);
@@ -4150,21 +4233,9 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     }
     lookupStatus = undefined;
 
-    let notifyHeld, releaseHeld;
-    const held = new Promise(resolve => { notifyHeld = resolve; });
-    const released = new Promise(resolve => { releaseHeld = resolve; });
+    const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
     const lookupPath = "**/wallet-passkey/lookup";
-    async function holdLookup(route) {
-      const response = await route.fetch();
-      notifyHeld();
-      await released;
-      await route.fulfill({ response }).catch(() => {});
-    }
-    await page.route(lookupPath, holdLookup, { times: 1 });
-    await activate(page, section.getByRole("button", { name: "Refresh passkey link" }));
-    await held;
-    await page.getByRole("button", { name: "Lock vault", exact: true }).click();
-    releaseHeld();
+    await duringAvailableLookup(() => page.getByRole("button", { name: "Lock vault", exact: true }).click());
     await page.locator("#locked").waitFor();
     assert.equal(await indicator.isVisible(), false);
     assert.equal(await announcement.textContent(), "");
@@ -4258,7 +4329,6 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await activate(page, continueInWallet);
     await section.getByText("Continue in openWallet to sign in.", { exact: true }).waitFor();
     assert.deepEqual(handoffOutcomes, ["handed-off"]);
-    const refreshWallet = section.getByRole("button", { name: "Refresh passkey link" });
     await page.route(lookupPath, async route => {
       const reply = await route.fetch();
       const answer = await reply.json();
@@ -4374,9 +4444,11 @@ test("standalone " + browserNames.get(walletBrowser) + " shows wallet-confirmed 
     await assertReflow(page);
   } finally {
     process?.stdin.end();
-    await browser?.close();
+    if (desktop) await desktop.close();
+    else await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer.close();
-    await rm(temp, { recursive: true, force: true });
+    // Chromium can finish writing its profile after it closes the app window.
+    await rm(temp, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });

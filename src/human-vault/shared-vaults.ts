@@ -56,7 +56,7 @@ export function initializeSharedVaults(db: DatabaseSync) {
 }
 
 export function sharedVaults(db: DatabaseSync, clock: () => number, guest: GuestPolicy,
-  organization: Pick<ReturnType<typeof organizations>, "effectiveRole" | "canGrant">,
+  organization: Pick<ReturnType<typeof organizations>, "effectiveRole" | "canGrant" | "directory">,
   atomic: <T>(operation: () => T) => T) {
   const readVault = db.prepare(`
     SELECT v.id, v.owner, v.key, m.role AS membership, COALESCE(k.generation, 1) AS generation,
@@ -92,15 +92,21 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
         event.action, event.vault, event.item, event.target, event.role, status);
   }
 
-  function list(actor: Actor) {
-    return atomic(() => {
-      const { issuer, tenant, subject } = actor;
-      const rows = scanVaults.all(subject, subject, issuer, tenant, subject) as Array<{ id: string; role: SharedVaultRole }>;
-      return rows.flatMap(({ id, role }) => {
-        const effective = organization.effectiveRole(actor, id, role);
-        return effective && roleAllowed(actor, effective) ? [{ id, role: effective }] : [];
-      });
+  function visible(actor: Actor) {
+    const { issuer, tenant, subject } = actor;
+    const rows = scanVaults.all(subject, subject, issuer, tenant, subject) as Array<{ id: string; role: SharedVaultRole }>;
+    return rows.flatMap(({ id, role }) => {
+      const effective = organization.effectiveRole(actor, id, role);
+      return effective && roleAllowed(actor, effective) ? [{ id, role: effective }] : [];
     });
+  }
+
+  function list(actor: Actor) {
+    return atomic(() => visible(actor));
+  }
+
+  function directory(actor: Actor, family: () => string | null) {
+    return atomic(() => ({ family: family(), ...organization.directory(actor, visible(actor)) }));
   }
 
   function create(actor: Actor, id: string, key: VaultKeyWrap, event: Audit) {
@@ -214,5 +220,5 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  return { audit, list, create, open, members, setMember, items, write, rotate };
+  return { audit, list, directory, create, open, members, setMember, items, write, rotate };
 }

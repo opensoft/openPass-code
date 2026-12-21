@@ -183,6 +183,10 @@ async function verifyAndroidHelp(page, origin) {
   await page.getByRole("heading", { name: "Trouble signing in", exact: true }).waitFor();
   await page.getByText(/Use the private support contact your deployment operator shared/).waitFor();
   await page.getByText(/Use your previously activated emergency kit/).waitFor();
+  await page.getByRole("link", { name: "Device help", exact: true }).tap();
+  await page.waitForURL(origin + "/help/#device");
+  await page.getByRole("heading", { name: "Why is Personal still locked?" }).and(page.locator(":target")).waitFor();
+  await page.getByText(/A green Device verified bar confirms/).waitFor();
   const bugs = page.getByRole("link", { name: "open the public GitHub issues", exact: true });
   assert.equal(await bugs.getAttribute("href"), "https://github.com/opensoft/openPass-code/issues");
   assert.equal(await bugs.getAttribute("rel"), "noreferrer");

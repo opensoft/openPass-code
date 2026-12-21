@@ -22,14 +22,16 @@ import { createTravelControls } from "./travel-controls.mjs";
 import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
 import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
+import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
+
 let csrf;
 let deviceAccess = false;
 const devices = deviceControls({ api, run, status, currentVault: () => vault, currentKey: () => key,
-  unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded });
+  unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded, travelDenied });
 let vault;
 let key;
 let entries = [];
@@ -178,6 +180,19 @@ document.addEventListener("keydown", event => {
   }
 });
 
+const picker = createVaultPicker({
+  api,
+  onError(error) {
+    if (error.statusCode === 401) sessionEnded();
+    if (error.statusCode === 423) void travelDenied(error);
+  },
+  switchVault(id) {
+    if (busy || !csrf || !autoLock.check()) return;
+    lock();
+    location.assign("/shared/#vault=" + encodeURIComponent(id));
+  },
+});
+
 function openAccountView(view) {
   if (!csrf) return;
   // Native dialogs restore focus to their opener. The menu item disappears.
@@ -188,6 +203,7 @@ function openAccountView(view) {
     byId("profile-password").hidden = !key || byId("vault-key-settings").hidden;
   }
   byId(view).showModal();
+  if (view === "vaults-view") void picker.load(null);
 }
 
 function openVaultSettings(id) {
@@ -223,6 +239,7 @@ byId("unlock-current").onclick = () => {
 
 function lock({ deviceFailure, keepVerification = false } = {}) {
   showAccount(false);
+  picker.clear();
   byId("vaults-view").close();
   byId("profile-view").close();
   clearTimeout(searchAnnouncementTimer);
@@ -415,6 +432,11 @@ async function handleTravelDenial(error) {
   }
 }
 
+async function travelDenied(error) {
+  await handleTravelDenial(error);
+  observeTravel();
+}
+
 function observeTravel() {
   // A local vault can remain reachable while the browser reports offline.
   // Let the service confirm a signed-in session or report its retirement.
@@ -442,8 +464,7 @@ function run(operation, failure) {
       if (error instanceof RequestError && error.statusCode === 401) {
         sessionEnded();
       } else if (error instanceof RequestError && error.statusCode === 423) {
-        await handleTravelDenial(error);
-        observeTravel();
+        await travelDenied(error);
       } else if (error instanceof RequestError && error.statusCode === 409) {
         status("The record changed or reached its storage limit. Any unsaved changes are still in the form. Lock and unlock to refresh.");
       } else if (error instanceof AttachmentError || error instanceof OrganizationError) {
@@ -1744,14 +1765,16 @@ function isMatchingLogin(entry, origin, username) {
 
 async function extensionRequest({ type, token, origin, item, credential, username }) {
   if (type === "state") return extensionState();
-  if (type === "navigate") {
-    if (!csrf || extensionState().mode === "signedOut") return false;
-    if (item === "sign-out") {
+  if (type === "navigate" || type === "choose-vault") {
+    if (!sessionReady || !csrf || extensionState().mode === "signedOut") return false;
+    if (type === "navigate" && item === "sign-out") {
       byId("sign-out").click();
       return true;
     }
-    if (item !== "account-view" && item !== "vaults") return false;
-    openAccountView(item === "account-view" ? "profile-view" : "vaults-view");
+    if (busy || travelClosed || !autoLock.check() || document.querySelector("dialog[open]")) return false;
+    if (type === "choose-vault") openAccountView("vaults-view");
+    else if (item === "account-view") openAccountView("profile-view");
+    else return false;
     return true;
   }
   if (type === "lock") {

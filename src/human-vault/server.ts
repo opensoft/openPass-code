@@ -126,6 +126,7 @@ const assetTypes = {
   "/assets/wallet-reference.mjs": ["wallet-reference.mjs", "text/javascript"],
   "/assets/wallet-passkey-controls.mjs": ["wallet-passkey-controls.mjs", "text/javascript"],
   "/assets/item-link-controls.mjs": ["item-link-controls.mjs", "text/javascript"],
+  "/assets/vault-picker.mjs": ["vault-picker.mjs", "text/javascript"],
   "/assets/shared-page.mjs": ["shared-page.mjs", "text/javascript"],
   "/offline-worker.js": ["offline-worker.js", "text/javascript"],
   "/assets/offline-page.mjs": ["offline-page.mjs", "text/javascript"],
@@ -1033,6 +1034,10 @@ export function createVaultServer(options: VaultServerOptions) {
           ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
           ...(handoffs.available(actor) && { browserHandoffAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
+      }
+      case "GET /v1/vault-directory": {
+        audit.action = "read_vault_directory";
+        return sendJson(response, 200, db.shared.directory(actor, () => db.family.activeFamily(actor)));
       }
       case "GET /v1/browser-handoff":
         return sendJson(response, 200, handoffs.list(actor));

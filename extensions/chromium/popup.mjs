@@ -56,7 +56,8 @@ function render(next) {
   $("lock").hidden = next.state !== "unlocked";
   $("site").hidden = !next.origin;
   $("manual").hidden = !next.formTools;
-  $("site-tools").hidden = !next.origin;
+  $("choose-vault").hidden = !["locked", "unlocked"].includes(next.state);
+  $("site-tools").hidden = !next.origin && $("choose-vault").hidden;
   $("origin").textContent = next.origin ?? "";
   $("approval").setAttribute("aria-checked", String(Boolean(next.approved)));
   $("approval-state").textContent = next.approved ? "On" : "Off";
@@ -273,10 +274,14 @@ for (const event of ["focusin", "click"]) {
     if (!$("profile").contains(e.target)) toggleProfile(false);
   });
 }
-for (const item of ["vaults", "account-view", "offline", "sign-out"]) {
+for (const item of ["vaults", "choose-vault", "account-view", "offline", "sign-out"]) {
   act(item, async () => {
     toggleProfile(false);
-    await call("navigate", { item });
+    clearReview();
+    clearPicker();
+    closeSearch();
+    if (item === "choose-vault") await call("choose-vault");
+    else await call("navigate", { item });
   });
 }
 

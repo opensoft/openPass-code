@@ -2,6 +2,7 @@
     package="one.opensoft.openpass.vault.test">
   <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36"/>
   <application android:allowBackup="false" android:usesCleartextTraffic="false" android:testOnly="true">
+    <activity android:name=".AuthTabFixture" android:exported="true" android:excludeFromRecents="true" />
     <activity android:name="android.app.Activity" android:exported="true" android:noHistory="true"
         android:excludeFromRecents="true" android:label="Synthetic sign-in" />
   </application>

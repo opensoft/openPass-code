@@ -11,6 +11,7 @@
   <a class="skip-link" href="#main">Skip to main content</a>
   <header><div><strong>openPass</strong><span>Shared vaults</span></div>
     <nav aria-label="Session">
+      <button id="vaults-button" type="button" aria-haspopup="dialog" hidden>Vaults</button>
       <a class="primary" id="personal" href="/">Personal vault</a>
       <button id="lock" type="button" hidden>Lock shared vault</button>
       <button id="sign-out" type="button" hidden>Sign out</button>
@@ -22,14 +23,22 @@
       <h1>Open shared vaults</h1>
       <a id="sign-in-link" class="primary" href="/auth/login">Sign in</a>
     </section>
+    <dialog class="account-view" id="vaults-view" aria-labelledby="vaults-title">
+      <form method="dialog">
+        <button class="view-close" aria-label="Close vaults" autofocus>×</button>
+        <h2 id="vaults-title">Vaults</h2>
+        <div id="vault-directory"></div>
+        <p id="directory-status" role="status"></p>
+      </form>
+    </dialog>
     <section id="locked" hidden>
       <h1>Shared vaults</h1>
       <form id="unlock-form">
         <label for="vault">Shared vault</label>
         <select id="vault" required></select>
-        <label>Shared vault unlock code<input id="unlock-code" type="password" autocomplete="off" required maxlength="64"></label>
+        <label>Shared vault unlock code<input id="unlock-code" type="password" disabled autocomplete="off" required maxlength="64"></label>
         <div class="actions">
-          <button id="open" class="primary" type="submit">Unlock shared vault</button>
+          <button id="open" class="primary" type="submit" disabled>Unlock shared vault</button>
           <button id="refresh" type="button">Refresh vault list</button>
         </div>
       </form>

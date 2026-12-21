@@ -447,13 +447,23 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const vault = await freshVault(boundVault);
     const state = vault?.state?.mode ?? "signedOut";
     if (message.type === "open") return openVaultTab(vault, vaultOrigin, tab, message);
-    if (message.type === "navigate") {
-      if (state === "signedOut" || !vault || seen !== vault || closed) return asError("Sign in again.");
-      if (message.item === "offline") {
+    if (message.type === "navigate" || message.type === "choose-vault") {
+      if (!vault || seen !== vault || closed || !["locked", "unlocked"].includes(state)) return asError("Sign in again.");
+      const item = message.type === "choose-vault" ? "vaults" : message.item;
+      review = undefined;
+      picker = undefined;
+      directory = undefined;
+      discard(tab?.id);
+      inlineRequests.delete(tab?.id);
+      await extensionApi.storage.session.remove(returnKey);
+      if (item === "offline") {
         await extensionApi.tabs.create({ url: vaultOrigin + "/offline/", windowId });
         return {};
       }
-      if (!await vaultCall(vault, "navigate", { item: message.item })) return asError("Open your vault and try again.");
+      // Both Vaults controls use the same authenticated web picker.
+      const opened = item === "vaults" ? await vaultCall(vault, "choose-vault") :
+        await vaultCall(vault, "navigate", { item });
+      if (!opened) return asError("Finish the current vault action and try again.");
       return openVaultTab(vault, vaultOrigin, tab, {});
     }
     if (message.type === "directory") {
