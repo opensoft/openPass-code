@@ -137,19 +137,20 @@ login at revision 1. Keep all codes, prompts and login contents private.
    **Allow this phone to unlock Personal** enabled for phone setup.
 2. Open **Emergency kit**, tap **Use fingerprint or PIN** and cancel the
    system prompt. Personal should stay open. No code should appear.
-3. Retry and confirm. Use **View recovery code** and keep a copy somewhere
-   accessible without openPass. Generating the code alone must leave the
-   current kit and permissions unchanged.
+3. Retry and confirm. Use **View recovery code** and save the **New kit ID**
+   with the code somewhere accessible without openPass. Generating the
+   code alone must leave the current kit and permissions unchanged.
 4. Confirm that you saved it, tap **Activate saved kit** and cancel the
    second prompt. Check that activation stops and the checkbox clears.
 5. Confirm the saved copy again and accept the fresh phone prompt. This
    tests the replacement permission before activation. Expect Personal
    to lock and other devices to lose their Personal unlock permissions.
-6. Verify this phone again and unlock Personal with it. Check the active
-   kit indicator and the login. Lock and use the original passphrase.
-   Confirm the login still matches revision 1. If the response was lost,
-   check the kit status before trying again. Do not redeem the code as
-   part of this check. Redemption is a separate recovery test.
+6. Verify this phone again and unlock Personal with it. Compare the
+   **Active kit ID** with the saved copy and check the login. Lock and use
+   the original passphrase. Confirm the login still matches revision 1.
+   If the activation reply was lost, keep both copies until the active ID
+   identifies one of them. An active badge alone cannot distinguish the
+   copies. Do not redeem a code during this check or include it in evidence.
 
 ### Qualification after a restart
 

@@ -137,6 +137,14 @@ const vaultMaterialBytes = 32;
 const recoveryCodePrefix = "OP1-";
 const recoveryCapsuleData = (id, { x, y }) => associatedData(id, "recovery-capsule", x, y);
 
+// A short label for comparing saved copies. Only the random public verifier
+// contributes to it. It never authorizes recovery or replaces the code.
+export async function recoveryKitId({ x, y }) {
+  const digest = await crypto.subtle.digest("SHA-256", text.encode("openpass-kit-id-v1:" + x + ":" + y));
+  const hex = Array.from(new Uint8Array(digest, 0, 8), byte => byte.toString(16).padStart(2, "0")).join("");
+  return hex.toUpperCase().match(/.{4}/g).join("-");
+}
+
 async function generateRecoveryKit(id, material) {
   const { privateKey, publicKey } = await crypto.subtle.generateKey(rotationAlgorithm, true, ["sign", "verify"]);
   const { x, y } = await crypto.subtle.exportKey("jwk", publicKey);

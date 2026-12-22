@@ -913,6 +913,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     const scope = challenge.nextScope;
     const { id, signing, agreement } = await native("create", { scope });
     check();
+    // Delivery and local preparation consume the same window as confirmation.
+    const requestedAt = Date.now();
     const entry = await post("kit_open", { ticket: challenge.ticket, proof, id, signing, agreement });
     check();
     const { renewal, nonce } = entry;
@@ -927,7 +929,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       const prepared = await prepareKitFromMaterial(vault.id, vault.key, raw, renewal.ticket);
       check();
       prepared.request.phone = { previous: device.id, scope: device.scope, renewal, nonce, approval };
-      return prepared;
+      return { ...prepared, requestedAt };
     } finally { raw.fill(0); }
   }
 

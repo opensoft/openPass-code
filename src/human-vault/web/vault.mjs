@@ -3,7 +3,7 @@ import { clearPersonalUnlock, preparePersonalUnlock } from "./device-crypto.mjs"
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
-  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy,
+  prepareVaultRecovery, recoveryKitId, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy,
   createAndroidAutoFillCopy, isAndroidAutoFillTarget } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
@@ -48,7 +48,7 @@ let extensionUnlock;
 let stopTotp;
 let checkout;
 let pendingKit;
-let phoneKitUnconfirmed = false;
+let kitUpdateUnconfirmed = false;
 let replacingKit = false;
 const savedKitActivationKey = "openpass-saved-kit-activation";
 const savedKitActivationMs = 10 * 60_000;
@@ -359,6 +359,8 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("vault-key-settings").open = false;
   byId("rotation-form").reset();
   byId("kit-settings").open = false;
+  byId("kit-active-id").textContent = "";
+  byId("kit-active-id").hidden = true;
   replacingKit = false;
   byId("kit-form").reset();
   byId("recovery-form").reset();
@@ -380,6 +382,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
+  kitUpdateUnconfirmed = false;
   discardPendingKit();
   clearInterval(travelPoll);
   travelRead++;
@@ -1227,7 +1230,7 @@ async function showUnlocked(active, unlocked, device) {
   if (!active()) return;
   // Passphrase unlock already reads the latest metadata. A device can still
   // open the renewed grant after the commit response was lost or interrupted.
-  if (device && phoneKitUnconfirmed) {
+  if (device && kitUpdateUnconfirmed) {
     const latest = await api("/v1/vault");
     if (!active()) return;
     if (latest?.id !== vault.id || latest.key.rotation?.x !== vault.key.rotation.x ||
@@ -1235,7 +1238,6 @@ async function showUnlocked(active, unlocked, device) {
     vault = latest;
     configureUnlock();
   }
-  phoneKitUnconfirmed = false;
   key = unlocked;
   try {
     const [snapshots, saved] = await Promise.all([readEntries(active), readCollections(active)]);
@@ -1272,6 +1274,13 @@ async function showUnlocked(active, unlocked, device) {
     byId(checkout ? "checkout-context" : "search").focus();
   }
   await resumeKitActivation(active);
+  if (active() && kitUpdateUnconfirmed) {
+    kitUpdateUnconfirmed = false;
+    byId("kit-settings").open = true;
+    status(hasRecoveryKit(vault)
+      ? "Check the active kit ID against your saved copies. Keep both until you find a match."
+      : "No emergency kit is active. Generate a new kit to set up recovery.");
+  }
 }
 
 
@@ -1358,6 +1367,9 @@ function renderKitWizard() {
   byId("kit-phone-choice").hidden = available;
   byId("kit-renewal").hidden = !pendingKit?.request.phone;
   byId("kit-generated").hidden = !available;
+  const proposed = byId("kit-proposed-id");
+  proposed.hidden = !available;
+  proposed.textContent = available ? "New kit ID: " + pendingKit.id + ". Save this ID with your code." : "";
   byId("kit-save-options").hidden = !haveCode;
   byId("kit-saved-copy").hidden = !available || haveCode;
   byId("kit-activation").hidden = !available;
@@ -1399,17 +1411,22 @@ function recordKitAccess() {
   renderKitWizard();
 }
 
+function kitExpired(request, expires) {
+  const deadline = request.phone ? Math.min(expires, request.phone.renewal.expires) : expires;
+  if (Number.isFinite(deadline) && Date.now() < deadline) return false;
+  discardPendingKit();
+  status("Kit setup expired. Generate a new emergency kit.");
+  return true;
+}
+
 async function resumeKitActivation(active) {
   try {
     const saved = sessionStorage.getItem(savedKitActivationKey);
     if (!saved) return;
     const { request, expires } = await openSavedKitActivation(key, vault, JSON.parse(saved));
-    if (!active()) return;
-    if (!Number.isFinite(expires) || Date.now() >= expires) {
-      discardPendingKit();
-      return;
-    }
-    pendingKit = { request, expires, accessed: true };
+    const id = await recoveryKitId(request.kit);
+    if (!active() || kitExpired(request, expires)) return;
+    pendingKit = { request, id, expires, accessed: true };
     byId("kit-settings").open = true;
     renderKitWizard();
     byId("kit-confirm-saved").focus();
@@ -1422,6 +1439,12 @@ async function resumeKitActivation(active) {
 function renderKitSettings() {
   const enrolled = hasRecoveryKit(vault);
   byId("kit-settings").hidden = !vault?.key.rotation;
+  const label = byId("kit-active-id");
+  label.hidden = !enrolled;
+  label.textContent = "";
+  if (enrolled) label.textContent = vault.recoveryKitId
+    ? "Active kit ID: " + vault.recoveryKitId
+    : "Kit ID unavailable. Keep your saved copies until you can confirm the active ID.";
   byId("kit-badge").dataset.active = String(enrolled);
   byId("kit-badge").textContent = enrolled ? "Active" : "Not set up";
   byId("kit-status").textContent = enrolled ? "An emergency kit is active." : "Set up recovery in case you forget your vault passphrase.";
@@ -1453,10 +1476,11 @@ async function generateKit(active, usePhone) {
     const prepared = usePhone ? await devices.preparePhoneKit(active, latest)
       : await prepareRecoveryKit(id, latest.key, passphrase);
     if (!active()) return;
-    const expires = Date.now() + savedKitActivationMs;
+    const expires = (prepared.requestedAt ?? Date.now()) + savedKitActivationMs;
+    const kitId = await recoveryKitId(prepared.request.kit);
     const sealed = await sealSavedKitActivation(key, prepared.request, expires);
-    if (!active()) return;
-    pendingKit = { ...prepared, expires, sealed };
+    if (!active() || kitExpired(prepared.request, expires)) return;
+    pendingKit = { ...prepared, id: kitId, expires, sealed };
     renderKitWizard();
     byId("kit-view").focus();
   } catch {
@@ -1497,7 +1521,8 @@ byId("kit-download").onclick = () => {
   if (!key || !pendingKit?.code || busy) return;
   const instructions = [
     "openPass Emergency Kit", "Vault site: " + location.origin, "Vault ID: " + vault.id,
-    "Recovery code: " + pendingKit.code, "",
+    "Kit ID: " + pendingKit.id, "Recovery code: " + pendingKit.code, "",
+    "Compare this ID with the active kit ID in Emergency kit after activation.",
     "Keep this file private and separate from your vault.",
     "Sign in to the same openPass account, choose Forgot your vault passphrase, and enter the recovery code.",
     "Recovery uses this kit once. Activate a new kit after you regain access.", "",
@@ -1524,10 +1549,29 @@ byId("kit-replace").onclick = () => {
   byId("kit-passphrase").focus();
 };
 
+async function submitKitActivation(active, request, renewal) {
+  // A lost reply can mean either copy is current. Never replay this request.
+  discardPendingKit();
+  kitUpdateUnconfirmed = true;
+  try {
+    const updated = renewal
+      ? await api("/v1/trusted-devices/kit_activate", { method: "POST",
+        payload: { ...renewal, kit: request.kit, kitSignature: request.signature } })
+      : await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
+    if (active()) kitUpdateUnconfirmed = false;
+    return updated;
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
+    lockWithMessage("Could not confirm activation. Keep both copies. Open Personal and check Emergency kit. Compare the active kit ID with your saved copy before trying again.");
+  }
+}
+
 async function saveRecoveryKit(active, request, message) {
   if (request.phone) return activatePhoneKit(active, request);
-  const updated = await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
-  if (!active()) return false;
+  const updated = request.kit ? await submitKitActivation(active, request)
+    : await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
+  if (!updated || !active()) return false;
   vault = updated;
   if (deviceAccess) {
     configureUnlock();
@@ -1545,7 +1589,7 @@ async function activatePhoneKit(active, request) {
   try {
     renewal = await devices.confirmPhoneKit(active, vault, request.phone);
   } catch {
-    if (active()) {
+    if (active() && pendingKit?.request === request && !kitExpired(request, pendingKit.expires)) {
       byId("kit-confirm-saved").checked = false;
       renderKitWizard();
       kitFeedback("Activation cancelled or phone access unavailable. Confirm your saved copy to retry.");
@@ -1555,23 +1599,11 @@ async function activatePhoneKit(active, request) {
     return false;
   }
   if (!active() || pendingKit?.request !== request || !byId("kit-confirm-saved").checked) return false;
-  // Once submitted this ticket is single use, even if the app locks
-  // before the reply arrives. Do not present a saved request for replay.
-  discardPendingKit();
-  phoneKitUnconfirmed = true;
-  let updated;
-  try {
-    updated = await api("/v1/trusted-devices/kit_activate", { method: "POST",
-      payload: { ...renewal, kit: request.kit, kitSignature: request.signature } });
-  } catch (error) {
-    if (!active()) return false;
-    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
-    lockWithMessage("Could not confirm activation. Open Personal and check Emergency kit before trying again.");
-    return false;
-  }
+  if (kitExpired(request, pendingKit.expires)) return false;
+  const updated = await submitKitActivation(active, request, renewal);
+  if (!updated) return false;
   vaultChanges?.postMessage("rotation");
   if (!active()) return false;
-  phoneKitUnconfirmed = false;
   vault = updated;
   configureUnlock();
   lockWithMessage("Emergency kit active. Verify this phone again to unlock Personal, or use your existing passphrase.");
@@ -1581,11 +1613,7 @@ async function activatePhoneKit(active, request) {
 byId("kit-activate").onclick = run(async active => {
   if (!key || !pendingKit?.accessed || !byId("kit-confirm-saved").checked) return;
   const { request, expires } = pendingKit;
-  if (!Number.isFinite(expires) || Date.now() >= expires) {
-    discardPendingKit();
-    status("Kit setup expired. Generate a new emergency kit.");
-    return;
-  }
+  if (kitExpired(request, expires)) return;
   if (await saveRecoveryKit(active, request, "Emergency kit active. Keep the saved copy somewhere safe.")) {
     replacingKit = false;
     discardPendingKit();

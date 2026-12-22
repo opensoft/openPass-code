@@ -1,5 +1,5 @@
 import { boundAccount } from "./account-devices.ts";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
@@ -365,9 +365,15 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   function presentVault(actor: Actor, vault: ReturnType<typeof db.getVault>) {
-    if (!vault || !activeAccount(actor)?.recoveryScope) return vault;
+    if (!vault) return vault;
     const { recovery, ...key } = vault.key;
-    return { id: vault.id, key, recoveryKitActive: Boolean(recovery) };
+    const visible = activeAccount(actor)?.recoveryScope
+      ? { id: vault.id, key, recoveryKitActive: Boolean(recovery) } : vault;
+    if (!recovery) return visible;
+    // Match the saved copy without returning the managed recovery capsule or verifier.
+    const hex = createHash("sha256").update("openpass-kit-id-v1:" + recovery.x + ":" + recovery.y)
+      .digest("hex").slice(0, 16).toUpperCase();
+    return { ...visible, recoveryKitId: hex.match(/.{4}/g)?.join("-") };
   }
 
   async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {

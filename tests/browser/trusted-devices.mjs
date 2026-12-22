@@ -3701,15 +3701,59 @@ for (const expired of [false, true]) {
   });
 }
 
-for (const expired of [false, true]) {
-  test("Android phone kit idle lock " + (expired ? "discards an expired request" : "requires saved-copy confirmation again"),
+async function expireDuringKitPrompt(phone, advance) {
+  await phone.exposeFunction("delayKitPrompt", advance);
+  await phone.evaluate(() => {
+    const simulate = window.simulateDevice;
+    window.simulateDevice = async message => {
+      if (message.action === "verify") {
+        window.simulateDevice = simulate;
+        await window.delayKitPrompt();
+      }
+      return simulate(message);
+    };
+  });
+  await phone.click("#kit-activate");
+  await phone.getByText("Kit setup expired. Generate a new emergency kit.", { exact: true }).waitFor();
+  assert.equal(await phone.isVisible("#kit-activate"), false);
+  assert.equal(await phone.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation")), null);
+}
+
+async function delayKitResponse(phone, advance) {
+  await phone.exposeFunction("delayKitDelivery", advance);
+  await phone.evaluate(() => {
+    const send = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (response.url.endsWith("/trusted-devices/kit_open") && response.ok) {
+        window.fetch = send;
+        await window.delayKitDelivery();
+      }
+      return response;
+    };
+  });
+}
+
+for (const [scenario, elapsed, delay, latePrompt = false] of [
+  ["requires saved-copy confirmation again", 301_000, 0],
+  ["discards an expired request", 601_000, 0],
+  ["counts time spent delivering the setup response", 590_000, 12_000],
+  ["checks expiry again after the system prompt", 590_000, 0, true],
+]) {
+  test("Android phone kit idle lock " + scenario,
     { timeout: 60_000 }, async t => {
       let offset = 0;
       const { fixture, phone, cancelVerification } = await emergencyPhone(t, { clock: () => Date.now() + offset });
       const before = vaultSnapshot(fixture.database);
       const grant = phoneGrantState(fixture.database);
       await phone.clock.install();
+      const expired = elapsed + delay >= 600_000;
+      if (delay) await delayKitResponse(phone, async () => {
+        offset += delay;
+        await phone.clock.fastForward(delay);
+      });
       const code = await generatePhoneKit(phone);
+      const savedLabel = await phone.innerText("#kit-proposed-id");
       const sealed = () => phone.evaluate(value => {
         const pending = sessionStorage.getItem("openpass-saved-kit-activation");
         return pending === null ? "absent" : pending.includes(value) ? "plaintext" : "sealed";
@@ -3719,9 +3763,9 @@ for (const expired of [false, true]) {
         if (request.url().endsWith("/trusted-devices/kit_activate")) commits++;
       });
 
-      offset = expired ? 601_000 : 301_000;
+      offset += elapsed;
       const checked = phone.waitForResponse("**/v1/trusted-devices/account_check");
-      await phone.clock.fastForward(offset);
+      await phone.clock.fastForward(elapsed);
       assert.equal((await checked).status(), 200);
       await phone.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
       await assertVerifiedLock(phone, "#home-heading");
@@ -3740,19 +3784,27 @@ for (const expired of [false, true]) {
         assert.equal(await phone.innerText("#kit-badge"), "Not set up");
       } else {
         await phone.waitForSelector("#kit-saved-copy");
+        assert.equal(await phone.innerText("#kit-proposed-id"), savedLabel);
         assert.equal(await phone.inputValue("#kit-code"), "");
         assert.equal(await phone.isVisible("#kit-view"), false);
         assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
         assert.equal(await phone.isEnabled("#kit-activate"), false);
         await phone.check("#kit-confirm-saved");
-        cancelVerification();
-        await phone.click("#kit-activate");
-        await phone.locator("#kit-feedback").filter({ hasText: "Activation cancelled" }).waitFor();
+        if (latePrompt) {
+          await expireDuringKitPrompt(phone, async () => {
+            offset += 12_000;
+            await phone.clock.fastForward(12_000);
+          });
+        } else {
+          cancelVerification();
+          await phone.click("#kit-activate");
+          await phone.locator("#kit-feedback").filter({ hasText: "Activation cancelled" }).waitFor();
+        }
         assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
       }
       assert.equal(commits, 0);
       assert.deepEqual(vaultSnapshot(fixture.database), before);
-      if (expired) await generatePhoneKit(phone);
+      if (expired || latePrompt) await generatePhoneKit(phone);
       else await phone.check("#kit-confirm-saved");
       await phone.click("#kit-activate");
       await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
@@ -3977,9 +4029,10 @@ for (const offline of [false, true]) {
   });
 }
 
-test("Android phone kit replacement rollback preserves the previous working kit and phone", { timeout: 65_000 }, async t => {
+async function startKitReplacement(t) {
   const { fixture, phone } = await emergencyPhone(t);
   const original = await generatePhoneKit(phone);
+  const originalId = await proposedKitId(phone);
   await phone.click("#kit-activate");
   await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
   await phone.click("#verification-action");
@@ -3990,7 +4043,97 @@ test("Android phone kit replacement rollback preserves the previous working kit 
   const activeKit = vaultSnapshot(fixture.database);
   const originalGrant = phoneGrantState(fixture.database);
   await phone.click("#kit-settings summary");
+  assert.equal(await phone.innerText("#kit-active-id"), "Active kit ID: " + originalId);
   await phone.click("#kit-replace");
+  return { fixture, phone, original, originalId, activeKit, originalGrant };
+}
+
+async function proposedKitId(phone) {
+  const label = await phone.innerText("#kit-proposed-id");
+  const id = /^New kit ID: ([A-F0-9]{4}(?:-[A-F0-9]{4}){3})[.]/.exec(label)?.[1];
+  assert.ok(id);
+  return id;
+}
+
+async function loseActivationReply(phone, usePhone, commit) {
+  await phone.evaluate(({ endpoint, commit }) => {
+    const send = window.fetch;
+    window.fetch = async (...args) => {
+      if (!String(args[0]?.url ?? args[0]).endsWith(endpoint)) return send(...args);
+      window.fetch = send;
+      if (commit && !(await send(...args)).ok) throw new Error("Unexpected activation error");
+      throw new TypeError("Connection lost");
+    };
+  }, { endpoint: usePhone ? "/trusted-devices/kit_activate" : "/vault/recovery-kit", commit });
+  await phone.click("#kit-activate");
+  await phone.getByText(/Could not confirm activation.*Keep both copies.*Compare the active kit ID/).waitFor();
+  assert.equal(await phone.inputValue("#kit-code"), "");
+  assert.equal(await phone.textContent("#kit-active-id"), "");
+  assert.equal(await phone.textContent("#kit-proposed-id"), "");
+  assert.equal(await phone.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation")), null);
+}
+
+async function generateByPassphrase(phone, secret) {
+  await phone.fill("#kit-passphrase", secret);
+  await phone.click("#kit-form button");
+  await phone.click("#kit-view");
+  const code = await phone.inputValue("#kit-code");
+  assert.ok(code.startsWith("OP1-"));
+  await phone.check("#kit-confirm-saved");
+  return code;
+}
+
+async function checkKitRecovery(phone, fixture, code, login) {
+  await phone.click("#lock");
+  await phone.click("#choose-vault");
+  const replacement = randomUUID();
+  await recoverWithKit(phone, code, replacement);
+  await phone.click("#choose-vault");
+  await unlockAfterReplacement(phone, fixture.secret, replacement);
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(await phone.textContent("#kit-active-id"), "");
+  assert.equal(vaultSnapshot(fixture.database).login, login);
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const method of ["phone", "passphrase"]) {
+  for (const commit of [false, true]) {
+    const timing = commit ? "after" : "before";
+    test("Android phone kit identifies the usable copy on " + method + " interruption " + timing + " commit",
+      { timeout: 65_000 }, async t => {
+        const { fixture, phone, original, originalId, activeKit, originalGrant } = await startKitReplacement(t);
+        const usePhone = method === "phone";
+        const proposal = usePhone ? await generatePhoneKit(phone) : await generateByPassphrase(phone, fixture.secret);
+        const nextId = await proposedKitId(phone);
+        assert.notEqual(nextId, originalId);
+        assert.ok(proposal !== original);
+        assert.equal(await phone.innerText("#kit-active-id"), "Active kit ID: " + originalId);
+        await loseActivationReply(phone, usePhone, commit);
+        const after = vaultSnapshot(fixture.database);
+        assert.equal(after.key !== activeKit.key, commit);
+        assert.equal(after.login, activeKit.login);
+        assert.equal(originalGrant.digest !== phoneGrantState(fixture.database).digest, commit);
+        if (usePhone) {
+          await phone.click("#verification-action");
+          await phone.waitForSelector("#verification[data-tone=good]");
+          await phone.click("#choose-vault");
+          await phone.click("#device-unlock");
+        } else {
+          await phone.click("#choose-vault");
+          await phone.fill("#passphrase", fixture.secret);
+          await phone.click("#unlock");
+        }
+        await checkSavedLogin(phone, fixture.password);
+        await phone.waitForSelector("#kit-active-id");
+        assert.equal(await phone.innerText("#kit-active-id"), "Active kit ID: " + (commit ? nextId : originalId));
+        assert.equal(await phone.isVisible("#kit-activate"), false);
+        await checkKitRecovery(phone, fixture, commit ? proposal : original, activeKit.login);
+      });
+  }
+}
+
+test("Android phone kit replacement rollback preserves the previous working kit and phone", { timeout: 65_000 }, async t => {
+  const { fixture, phone, original, activeKit, originalGrant } = await startKitReplacement(t);
   const next = await generatePhoneKit(phone);
   assert.ok(original !== next);
   editKitFixture(fixture.database, db => db.exec(`CREATE TRIGGER skip_replacement_grant
@@ -4006,15 +4149,7 @@ test("Android phone kit replacement rollback preserves the previous working kit 
   await phone.click("#choose-vault");
   await phone.click("#device-unlock");
   await checkSavedLogin(phone, fixture.password);
-  await phone.click("#lock");
-  await phone.click("#choose-vault");
-  const replacement = randomUUID();
-  await recoverWithKit(phone, original, replacement);
-  await phone.click("#choose-vault");
-  await unlockAfterReplacement(phone, fixture.secret, replacement);
-  await checkSavedLogin(phone, fixture.password);
-  assert.equal(vaultSnapshot(fixture.database).login, activeKit.login);
-  assert.deepEqual(fixture.failures, []);
+  await checkKitRecovery(phone, fixture, original, activeKit.login);
 });
 
 test("Android account suggests the phone name and changes Personal access without a second passphrase", { timeout: 65_000 }, async t => {

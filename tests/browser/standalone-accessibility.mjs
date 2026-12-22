@@ -1203,6 +1203,9 @@ async function saveEmergencyKit(page, passphrase) {
   const text = await readFile(await downloaded.path(), "utf8");
   const code = /^Recovery code: (OP1-[A-Za-z0-9_-]{43})$/m.exec(text)?.[1];
   assert.ok(code, "download should contain a recovery code");
+  const id = /^Kit ID: ([A-F0-9]{4}(?:-[A-F0-9]{4}){3})$/m.exec(text)?.[1];
+  assert.ok(id, "download should identify the saved kit");
+  assert.ok((await page.innerText("#kit-proposed-id")).includes(id));
   assert.ok(!text.includes(passphrase) && !text.includes(password), "kit should contain neither vault passphrase nor item password");
   assert.ok(!await page.locator("body").innerText().then(content => content.includes(code)));
   const savedCopy = page.getByRole("checkbox", { name: "I saved this kit where I can reach it without openPass." });
@@ -1211,6 +1214,8 @@ async function saveEmergencyKit(page, passphrase) {
   assert.equal(await savedCopy.isChecked(), true);
   await activate(page, page.getByRole("button", { name: "Activate saved kit" }));
   await page.getByText("An emergency kit is active.", { exact: true }).waitFor();
+  assert.equal(await page.innerText("#kit-active-id"), "Active kit ID: " + id);
+  assert.equal(await page.textContent("#kit-proposed-id"), "");
   return code;
 }
 
