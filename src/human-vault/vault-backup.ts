@@ -12,7 +12,9 @@ import { browserHandoffTables } from "./browser-handoff.ts";
 import { familyBenefitTables } from "./family-benefits.ts";
 import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
+import { employeeTables } from "./employee-schema.ts";
 import { organizationTables } from "./organizations.ts";
+import { householdTables, hasHouseholds } from "./household-vaults.ts";
 import { familyTables } from "./families.ts";
 import { initializeSharedVaultKeyState, sharedVaultKeyTables } from "./shared-vaults.ts";
 
@@ -28,8 +30,9 @@ function checkStandalone(db: DatabaseSync) {
     .all().map(row => row.name));
   tables.delete("vault_restore_receipt");
   tables.delete("vault_trusted_devices");
+  tables.delete("account_devices");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [familyTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
+  const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
     browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
@@ -117,7 +120,9 @@ async function snapshotOf(source: string, target: string) {
   const copy = new DatabaseSync(target);
   try {
     checkStandalone(copy);
-    if (copy.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vault_trusted_devices'").get()) {
+    const present = copy.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+    if (present.get("account_devices")) copy.exec("PRAGMA secure_delete=ON; DELETE FROM account_devices;");
+    if (present.get("vault_trusted_devices")) {
       // Never distribute a live device envelope, even in an encrypted backup.
       copy.exec("PRAGMA secure_delete=ON; DELETE FROM vault_trusted_devices; VACUUM;");
     }
@@ -148,7 +153,11 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     `);
     const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
     initializeSharedVaultKeyState(db);
-    const sharedMemberships = db.prepare("DELETE FROM shared_vault_members").run().changes;
+    let sharedMemberships = Number(db.prepare("DELETE FROM shared_vault_members").run().changes);
+    if (hasHouseholds(db)) {
+      sharedMemberships += Number(db.prepare("DELETE FROM household_grants").run().changes);
+      db.prepare("UPDATE household_vaults SET held = 1, generation = ?").run(randomInt(2 ** 47, 2 ** 48));
+    }
     // A snapshot may contain a key that was distributed or retired after it was taken.
     db.prepare(`
       INSERT INTO shared_vault_key_state (vault, generation, rotation_required)
@@ -156,6 +165,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (vault) DO UPDATE SET generation = excluded.generation, rotation_required = 1
     `).run(randomInt(2 ** 47, 2 ** 48));
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    if (hasTable.get("account_devices")) db.exec("DELETE FROM account_devices");
     if (hasTable.get("vault_trusted_devices")) db.exec("DELETE FROM vault_trusted_devices");
     const walletPasskeyLinks = hasTable.get("vault_wallet_passkeys")
       ? db.prepare("DELETE FROM vault_wallet_passkeys WHERE sealed IS NOT NULL").run().changes : 0;

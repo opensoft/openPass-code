@@ -99,3 +99,27 @@ with its lookup unavailable. The tests use simulated Android phones.
   phones while its successful unlock reply is delayed. Its session must
   already be invalid before the reply reaches the app. The desktop and
   the other phone must still open the original login at revision 1.
+
+## Organization picker
+
+Use the combined Personal, Family and Employee build in Windows Sandbox or
+on a disposable GitHub-hosted Windows runner. After publishing the launcher,
+run the following in a fresh PowerShell session from the code root.
+
+```powershell
+$env:OPENPASS_TEST_DESKTOP_LAUNCHER = 'dist/windows/openPass.Desktop.exe'
+$env:OPENPASS_TEST_WINDOWS_APPROVAL = 'launcher'
+$env:OPENPASS_TEST_EMPLOYEE_PICKER = '1'
+node --test --test-name-pattern="^Windows launcher destination switch " tests/browser/trusted-devices.mjs
+```
+
+Require two passes and a diagnostic for each confirming the published
+executable opened a separate Edge window at the pinned loopback origin.
+One case omits openWallet and the other makes it unreachable. Each
+switches destinations, checks ownership before saving, cancels a draft
+and checks the revisions in the disposable store.
+
+If Windows prevents the executable from starting, keep the launcher check
+open. For a browser-only diagnostic, set `OPENPASS_TEST_WINDOWS_APPROVAL`
+to `edge` and use the pattern `^Windows edge destination switch `.
+Keep Windows application control and certificate trust unchanged.

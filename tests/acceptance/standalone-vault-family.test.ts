@@ -5,13 +5,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { familyScope } from "../../src/human-vault/families.ts";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
-test("standalone family membership binds invitations and current authority to configured identities", async t => {
+async function familyFixture(t: TestContext, sharedGroups?: string[]) {
   const [port, tls, identities, directory] = await Promise.all([
     reservePort(), createOidcTls(), createIdentityFixture(), mkdtemp(join(tmpdir(), "openpass-family-")),
   ]);
@@ -19,7 +20,7 @@ test("standalone family membership binds invitations and current authority to co
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identities);
   const https = trustedLoopbackFetch(tls.cert, [origin, issuer.issuer]);
   const dbPath = join(directory, "vault.sqlite");
-  const family = { id: "test-family" };
+  const family = { id: "test-family", sharedGroups };
   const organizer = identities.ids.operatorSubject;
   const eligible = (subject: string) => ({ subject, tenant: "one", family });
   let now = Date.now();
@@ -37,7 +38,8 @@ test("standalone family membership binds invitations and current authority to co
     accounts: [
       { ...eligible(organizer), family: { ...family, bootstrapOrganizer: true } },
       eligible("member"), eligible("candidate"), eligible("other"),
-      { ...eligible("other-family"), family: { id: "other-family", bootstrapOrganizer: true } },
+      { ...eligible("other-group"), family: { ...family, sharedGroups: ["finance"] } },
+      { ...eligible("other-family"), family: { ...family, id: "other-family", bootstrapOrganizer: true } },
       { ...eligible("other-tenant"), tenant: "two", family: { ...family, bootstrapOrganizer: true } },
       { subject: "unconfigured", tenant: "one" },
     ],
@@ -71,6 +73,7 @@ test("standalone family membership binds invitations and current authority to co
       available: session.familyAvailable,
       read: (path: string) => request(path, cookie),
       mutate: (action: string, payload: object) => request("/v1/family/" + action, cookie, payload, session.csrf),
+      put: (path: string, payload: object) => request(path, cookie, payload, session.csrf, "PUT"),
       createVault: (payload: object) => request("/v1/vault", cookie, payload, session.csrf, "PUT"),
       withoutCsrf: (payload: object) => request("/v1/family/invite", cookie, payload),
     };
@@ -82,6 +85,11 @@ test("standalone family membership binds invitations and current authority to co
     return res.json();
   }
 
+  return { request, dbPath, organizer, family, signIn, expectStatus, expire: () => { now += 48 * 60 * 60 * 1000; } };
+}
+
+test("standalone family membership binds invitations and current authority to configured identities", async t => {
+  const { request, dbPath, organizer, family, signIn, expectStatus, expire } = await familyFixture(t);
   const view = "/v1/family";
   assert.equal((await request("/family/")).status, 200);
   await expectStatus(request(view), 401);
@@ -147,7 +155,7 @@ test("standalone family membership binds invitations and current authority to co
   const cancelled = await signIn("candidate");
   await expectStatus(cancelled.mutate("accept", { id: candidate.id }), 403);
 
-  now += 48 * 60 * 60 * 1000;
+  expire();
   admin = await signIn(organizer);
   member = await signIn("member");
   await expectStatus(member.mutate("accept", { id: reinvited.id }), 409);
@@ -164,5 +172,134 @@ test("standalone family membership binds invitations and current authority to co
       [action === "accept" ? "member" : organizer, "member", action]));
   } finally {
     audit.close();
+  }
+});
+
+test("household eligibility is an explicit bounded set with stable names", () => {
+  const id = "family";
+  const scope = familyScope({ id, sharedGroups: ["utilities", "shared-2"] });
+  assert.deepEqual(familyScope(scope), scope);
+  assert.equal(familyScope({ id })?.sharedGroups, undefined);
+  for (const sharedGroups of [null, false, {}, "a", [], ["a", "a"], [""], [null], ["x\n"], ["a/b"],
+    ["a".repeat(65)], Array.from({ length: 33 }, (_, i) => String(i))]) {
+    assert.throws(() => familyScope({ id, sharedGroups }), TypeError);
+  }
+});
+
+test("Family-owned items need explicit grants and survive the creator leaving without restoring old access", async t => {
+  const { dbPath, organizer, family, signIn, expectStatus } = await familyFixture(t, ["utilities"]);
+  const admin = await signIn(organizer);
+  const creator = await signIn("member");
+  const remaining = await signIn("candidate");
+  const viewer = await signIn("other");
+  const invite = async (subject: string) => {
+    const { id } = await expectStatus(admin.mutate("invite", { subject }), 201) as { id: string };
+    return { id };
+  };
+  const join = async (subject: string, client: typeof admin) => {
+    const invitation = await invite(subject);
+    await expectStatus(client.mutate("accept", invitation), 200);
+    return invitation;
+  };
+  const destination = { family: family.id, group: "utilities" };
+  const id = randomUUID();
+  const item = randomUUID();
+  const path = "/v1/household-vaults/" + id;
+  const independent = "/v1/shared-vaults/" + id;
+  const encoded = (size: number, n: number) => Buffer.alloc(size, n).toString("base64url");
+  const sealed = (n: number) => ({ iv: encoded(12, n), data: encoded(48, n) });
+  const key = (n: number) => ({ salt: encoded(16, n), wrapped: sealed(n) });
+  const envelope = (n: number) => ({ summary: sealed(n), secret: sealed(n + 1) });
+  const payload = { ...destination, ...key(1) };
+  const membership = await invite("member");
+  await expectStatus(creator.put(path, payload), 403);
+  await expectStatus(creator.mutate("accept", membership), 200);
+  await expectStatus(creator.put(path, { ...payload, group: "finance" }), 403);
+  await expectStatus(creator.put(path, { ...payload, family: "other-family" }), 403);
+  await expectStatus(creator.put(path, key(1)), 400);
+  await expectStatus(creator.put(path, payload), 201);
+  await expectStatus(creator.put(independent, key(1)), 409);
+  await expectStatus(creator.read(independent), 403);
+  await expectStatus(creator.put(independent, payload), 400);
+  const member = (subject: string, role: string | null) => creator.put(path + "/members", { subject, role });
+  await expectStatus(member("candidate", "editor"), 403);
+  await join("candidate", remaining);
+  await join("other", viewer);
+  await join("other-group", await signIn("other-group"));
+  for (const subject of ["other-group", "other-family", "other-tenant", "unconfigured"]) {
+    await expectStatus(member(subject, "viewer"), 403);
+  }
+  async function recipients(account: typeof creator) {
+    const open = await expectStatus(account.read(path), 200) as { audience: { version: string; count: number } };
+    return open.audience;
+  }
+  const initial = await recipients(creator);
+  assert.equal(initial.count, 1);
+  const first = { expectedVersion: 0, envelope: envelope(2), audienceVersion: initial.version };
+  const write = path + "/items/" + item;
+  await expectStatus(creator.put(write, { expectedVersion: 0, envelope: first.envelope }), 400);
+  assert.deepEqual(await expectStatus(creator.put(write, first), 201), { version: 1 });
+  for (const account of [admin, remaining, viewer, await signIn("other-family"), await signIn("other-tenant")]) {
+    await expectStatus(account.read(path), 403);
+    await expectStatus(account.read(path + "/items"), 403);
+    await expectStatus(account.read(path + "/members"), 403);
+    await expectStatus(account.put(write, first), 403);
+  }
+  const directory = "/v1/vault-directory";
+  const empty = { family: family.id, businesses: [], shared: [], household: { groups: ["utilities"], vaults: [] } };
+  assert.deepEqual(await expectStatus(admin.read(directory), 200), empty);
+  await expectStatus(member("candidate", "guest"), 400);
+  await expectStatus(member("candidate", "manager"), 200);
+  await expectStatus(member("other", "viewer"), 200);
+  const changed = await recipients(creator);
+  assert.equal(changed.count, 3);
+  assert.notEqual(changed.version, initial.version);
+  assert.equal(await recipients(viewer), undefined);
+  await expectStatus(creator.put(write, { ...first, expectedVersion: 1 }), 409);
+  await expectStatus(member("other", "editor"), 200);
+  assert.equal((await recipients(viewer)).count, 3);
+  await expectStatus(creator.put(write, { ...first, expectedVersion: 1, audienceVersion: changed.version }), 409);
+  await expectStatus(member("other", "viewer"), 200);
+  assert.deepEqual(await expectStatus(viewer.read(directory), 200), {
+    ...empty, household: { groups: ["utilities"], vaults: [{ ...destination, id, role: "viewer" }] },
+  });
+  const rows = [{ id: item, version: 1, envelope: first.envelope }];
+  assert.deepEqual(await expectStatus(viewer.read(path + "/items"), 200), rows);
+  await expectStatus(viewer.put(write, { ...first, expectedVersion: 1 }), 403);
+  await expectStatus(viewer.put(path + "/members", { subject: organizer, role: "manager" }), 403);
+  await expectStatus(admin.mutate("remove", membership), 200);
+  await expectStatus(creator.read(path), 403);
+  await expectStatus(creator.read(path + "/items"), 403);
+  await expectStatus(member(organizer, "manager"), 403);
+  await join("member", creator);
+  await expectStatus(creator.read(path), 403);
+  assert.deepEqual(await expectStatus(creator.read(directory), 200), empty);
+  assert.deepEqual(await expectStatus(remaining.read(path + "/items"), 200), rows);
+  const second = { expectedVersion: 1, envelope: envelope(7), audienceVersion: (await recipients(remaining)).version };
+  await expectStatus(remaining.put(write, second), 409);
+  await expectStatus(remaining.put(path + "/members", { subject: "member", role: "editor" }), 409);
+  const replacement = { expectedKeyGeneration: 1, ...key(4), items: [{ ...rows[0], envelope: envelope(5) }] };
+  await expectStatus(viewer.put(path + "/rotation", replacement), 403);
+  await expectStatus(remaining.put(path + "/rotation", { ...replacement, items: [] }), 409);
+  assert.deepEqual(await expectStatus(remaining.put(path + "/rotation", replacement), 200), { keyGeneration: 2 });
+  await expectStatus(remaining.put(write, second), 409);
+  assert.deepEqual(await expectStatus(remaining.put(write, { ...second, keyGeneration: 2 }), 201), { version: 2 });
+  await expectStatus(remaining.put(write, { ...second, keyGeneration: 2 }), 409);
+  await expectStatus(creator.read(path), 403);
+  await expectStatus(admin.read(path), 403);
+  assert.deepEqual(await expectStatus(viewer.read(path + "/items"), 200), [{ id: item, version: 2, envelope: second.envelope }]);
+  await expectStatus(remaining.put(path + "/members", { subject: "other", role: null }), 200);
+  await expectStatus(viewer.read(path), 403);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare(`SELECT v.family, v.group_id, i.creator, i.version, v.held
+      FROM household_items i JOIN household_vaults v ON v.id = i.vault WHERE i.id = ?`).get(item);
+    assert.deepEqual({ ...row }, { family: family.id, group_id: "utilities", creator: "member", version: 2, held: 1 });
+    assert.equal(db.prepare("SELECT 1 FROM shared_vaults").get(), undefined);
+    const trail = db.prepare("SELECT action, status FROM shared_vault_audit WHERE vault = ?").all(id);
+    assert.equal(trail.filter(row => row.action === "write_household_item" && row.status === 201).length, 2);
+    assert.ok(trail.some(row => row.action === "open_household_vault" && row.status === 403));
+  } finally {
+    db.close();
   }
 });

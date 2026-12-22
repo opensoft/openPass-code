@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "test:a11y": "node --test --test-concurrency=1 tests/browser/standalone-accessibility.mjs tests/browser/standalone-qa-session.mjs",
     "test:chromium-native": "node --test tests/browser/standalone-native-autofill.mjs",
-    "test": "node --test \"tests/**/*.test.ts\""
+    "test": "node --test --test-concurrency=2 \"tests/**/*.test.ts\""
   },
   "dependencies": {
     "@azure/identity": "4.14.1",

@@ -7,7 +7,9 @@ import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.os.CancellationSignal;
 import android.os.SystemClock;
 import android.view.WindowInsets;
@@ -103,12 +105,8 @@ public final class VaultActivity extends ComponentActivity {
             }
         });
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(view, "openPassDevice", Set.of(ORIGIN),
-                (browser, message, source, main, target) -> {
-                    if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
-                    if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
-                    handle(message.getData(), target);
-                });
+            installBridge("openPassDevice", false);
+            installBridge("openPassAccount", true);
         }
         setContentView(view);
         // Resize the WebView itself so focused controls can scroll above the keyboard.
@@ -128,7 +126,29 @@ public final class VaultActivity extends ComponentActivity {
         settings.setJavaScriptEnabled(true);
     }
 
-    private void handle(String input, JavaScriptReplyProxy target) {
+    private void installBridge(String name, boolean account) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+        WebViewCompat.addWebMessageListener(view, name, Set.of(ORIGIN),
+            (browser, message, source, main, target) -> {
+                if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
+                if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
+                handle(message.getData(), target, account);
+            });
+    }
+
+    // Only the account registration dialog requests this display suggestion.
+    // The signed account key identifies the phone even when names coincide.
+    private String suggestedDeviceName() {
+        try {
+            String name = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
+            if (name != null && !name.trim().isEmpty()) return name;
+        } catch (SecurityException ignored) {
+            // A managed device may restrict access to the user-chosen name.
+        }
+        return Build.MODEL;
+    }
+
+    private void handle(String input, JavaScriptReplyProxy target, boolean account) {
         Reply reply = null;
         try {
             if (input == null || input.length() > 2048) return;
@@ -136,7 +156,11 @@ public final class VaultActivity extends ComponentActivity {
             reply = new Reply(request.getString("request"), target);
             String action = request.getString("action");
             if (pending != null || compatibility != null || login != null) throw new SecurityException();
-            if ("login".equals(action)) {
+            if (account && "suggestName".equals(action)) {
+                reply.send(new JSONObject().put("name", suggestedDeviceName()));
+                return;
+            }
+            if (!account && "login".equals(action)) {
                 byte[] bytes = new byte[32];
                 new SecureRandom().nextBytes(bytes);
                 String verifier = DeviceKeys.encode(bytes);
@@ -149,7 +173,12 @@ public final class VaultActivity extends ComponentActivity {
                 PackageManager.FEATURE_HARDWARE_KEYSTORE, KEYSTORE_ECDH_VERSION);
             String scope = request.getString("scope");
             boolean hasCompat = getSharedPreferences("openpass-compat-v1", MODE_PRIVATE).contains(scope);
-            if (hasCompat || (!standard && !"forget".equals(action))) {
+            if (account && !Set.of("lookup", "create", "verifyOnly").contains(action)) throw new SecurityException();
+            if (account && !getPackageManager().hasSystemFeature(PackageManager.FEATURE_HARDWARE_KEYSTORE, 40)) {
+                reply.send(null, "hardware");
+                return;
+            }
+            if (!account && (hasCompat || (!standard && !"forget".equals(action)))) {
                 // Never downgrade on a failed standard operation or replace an existing binding.
                 if (!"forget".equals(action) && !getPackageManager().hasSystemFeature(
                         PackageManager.FEATURE_HARDWARE_KEYSTORE, 40)) {
@@ -166,20 +195,21 @@ public final class VaultActivity extends ComponentActivity {
                 compatibility.start(action, request);
                 return;
             }
-            if (getSystemService(BiometricManager.class).canAuthenticate(AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
+            int allowed = account && !standard ? BiometricManager.Authenticators.BIOMETRIC_STRONG : AUTH;
+            if (getSystemService(BiometricManager.class).canAuthenticate(allowed) != BiometricManager.BIOMETRIC_SUCCESS) {
                 throw new SecurityException();
             }
-            DeviceKeys keys = new DeviceKeys(this, request.getString("scope"));
+            DeviceKeys keys = new DeviceKeys(this, scope, account, allowed != AUTH);
             switch (action) {
                 case "lookup" -> reply.send(keys.lookup().put("verifyOnly", true));
                 case "verifyOnly" -> {
                     keys.check(request.getString("id"));
-                    verify(keys, request.getString("nonce"), null, reply);
+                    verify(keys, request.getString("nonce"), null, reply, allowed, account);
                 }
                 case "create" -> reply.send(keys.create());
                 case "verify" -> {
                     keys.check(request.getString("id"));
-                    verify(keys, request.getString("nonce"), request.getString("peer"), reply);
+                    verify(keys, request.getString("nonce"), request.getString("peer"), reply, AUTH, false);
                 }
                 case "forget" -> {
                     keys.forget(request.getString("id"));
@@ -193,12 +223,20 @@ public final class VaultActivity extends ComponentActivity {
         }
     }
 
-    private void verify(DeviceKeys keys, String nonce, String peer, Reply reply) throws Exception {
+    private void verify(DeviceKeys keys, String nonce, String peer, Reply reply,
+                        int allowed, boolean account) throws Exception {
         Signature operation = keys.begin();
         CancellationSignal signal = new CancellationSignal();
-        BiometricPrompt prompt = new BiometricPrompt.Builder(this)
-            .setTitle(getString(peer == null ? R.string.verify_only : R.string.verify))
-            .setAllowedAuthenticators(AUTH).build();
+        int title = account ? R.string.account_verify : (peer == null ? R.string.verify_only : R.string.verify);
+        BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+            .setTitle(getString(title)).setAllowedAuthenticators(allowed);
+        if (allowed != AUTH) builder.setNegativeButton(getString(android.R.string.cancel), getMainExecutor(),
+            (dialog, which) -> {
+                if (pending != signal) return;
+                pending = null;
+                reply.send(null);
+            });
+        BiometricPrompt prompt = builder.build();
         pending = signal;
         view.postDelayed(() -> {
             if (pending == signal) {

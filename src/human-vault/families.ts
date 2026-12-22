@@ -7,6 +7,7 @@ import type { Actor } from "./store.ts";
 export interface FamilyScope {
   id: string;
   bootstrapOrganizer?: boolean;
+  sharedGroups?: readonly string[];
 }
 export type FamilyPolicy = (actor: Actor) => FamilyScope | undefined;
 type Role = "member" | "organizer";
@@ -14,16 +15,25 @@ type Change = "accept" | "remove" | "promote" | "demote";
 type Entry = { id: string; subject: string; role: Role | null; expiresAt: number | null };
 const invitationLifetime = 48 * 60 * 60 * 1000;
 
+function validId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && /^[a-z0-9]/.test(value) && !/[^a-z0-9_-]/.test(value);
+}
+
 export function familyScope(value: unknown): FamilyScope | undefined {
   if (value === undefined) return undefined;
   const scope = record(value);
-  exact(scope, Object.hasOwn(scope, "bootstrapOrganizer") ? ["id", "bootstrapOrganizer"] : ["id"]);
-  const { id, bootstrapOrganizer } = scope;
-  if (typeof id !== "string" || id.length > 64 || !/^[a-z0-9]/.test(id) || /[^a-z0-9_-]/.test(id) ||
-      (bootstrapOrganizer !== undefined && typeof bootstrapOrganizer !== "boolean")) {
+  const optional = ["bootstrapOrganizer", "sharedGroups"].filter(name => Object.hasOwn(scope, name));
+  exact(scope, ["id", ...optional]);
+  const { id, bootstrapOrganizer, sharedGroups } = scope;
+  if (!validId(id) || (bootstrapOrganizer !== undefined && typeof bootstrapOrganizer !== "boolean")) {
     throw new TypeError("Invalid vault family scope");
   }
-  return { id, bootstrapOrganizer };
+  if (sharedGroups === undefined) return { id, bootstrapOrganizer };
+  if (!Array.isArray(sharedGroups) || !sharedGroups.length || sharedGroups.length > 32 ||
+      !Array.from(sharedGroups).every(validId) || new Set(sharedGroups).size !== sharedGroups.length) {
+    throw new TypeError("Invalid household group eligibility");
+  }
+  return { id, bootstrapOrganizer, sharedGroups: [...sharedGroups] };
 }
 
 export const familyTables = ["vault_family_members", "vault_family_audit"] as const;
@@ -139,11 +149,25 @@ export function families(db: DatabaseSync, clock: () => number, policy: FamilyPo
     });
   }
 
-  function activeFamily(actor: Actor) {
+  function activeMembership(actor: Actor) {
     const scope = policy(actor);
-    if (!scope || (!scope.bootstrapOrganizer && !entry(actor, scope)?.role)) return null;
-    return scope.id;
+    if (!scope) return;
+    if (scope.bootstrapOrganizer) return { scope, membership: "bootstrap" };
+    const self = entry(actor, scope);
+    if (self?.role) return { scope, membership: self.id };
   }
 
-  return { view, invite, change, activeFamily };
+  function activeFamily(actor: Actor) {
+    return activeMembership(actor)?.scope.id ?? null;
+  }
+
+  // Eligibility constrains explicit grants. Neither role nor sponsorship is a grant.
+  function householdMembership(actor: Actor) {
+    const active = activeMembership(actor);
+    if (active?.scope.sharedGroups?.length) {
+      return { family: active.scope.id, groups: active.scope.sharedGroups, membership: active.membership };
+    }
+  }
+
+  return { view, invite, change, activeFamily, householdMembership };
 }

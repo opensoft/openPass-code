@@ -249,13 +249,30 @@ export function createWalletPasskeyControls({ api, run, current, vaultId, itemKe
     status.textContent = result.status === "cancelled" ? "Linking cancelled." : "OpenWallet handoff is unavailable.";
   }, "The wallet could not approve that link. Check the account and exact website origin."));
 
+  function invalidateMatch(link) {
+    if (link.legacy) return;
+    clearTimeout(expiry);
+    if (document.activeElement === use) refresh.focus();
+    display(link, "unavailable");
+  }
+
   use.addEventListener("click", run(async active => {
     const link = state;
     if (!link?.reference || use.hidden || link.reference.origin !== link.origin || !valid(link.entry)) return;
-    const result = await api(path(link.entry), { method: "POST", payload: {
-      ...payload(link), reference: link.reference,
-    } });
-    if (!active() || !valid(link.entry) || !details.open) return;
+    const request = generation;
+    const currentLink = () => active() && valid(link.entry, request);
+    let result;
+    try {
+      result = await api(path(link.entry), { method: "POST", payload: {
+        ...payload(link), reference: link.reference,
+      } });
+    } catch (error) {
+      if (currentLink()) invalidateMatch(link);
+      throw error;
+    }
+    if (!currentLink()) return;
+    if (result.status === "unavailable") invalidateMatch(link);
+    if (!details.open) return;
     status.textContent = result.status === "handed-off" ? "Continue in openWallet to sign in."
       : result.status === "cancelled" ? "Handoff cancelled." : "OpenWallet handoff is unavailable.";
   }, "The wallet could not authorize this handoff."));

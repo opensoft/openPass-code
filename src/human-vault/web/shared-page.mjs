@@ -6,10 +6,16 @@ import { installSignOut } from "./vault-sign-out.mjs";
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
 const basePath = "/v1/shared-vaults";
-const vaultPath = id => basePath + "/" + encodeURIComponent(id);
+const householdPath = "/v1/household-vaults";
+function vaultPath(id) {
+  const choice = choices.find(entry => entry.id === id);
+  if (!choice) throw new RequestError(403);
+  return (choice.family ? householdPath : basePath) + "/" + encodeURIComponent(id);
+}
 const accessChanges = new BroadcastChannel("openpass-offline-vault");
 const recheckMs = 15_000;
-const canEdit = role => role === "owner" || role === "editor";
+const canManage = role => role === "owner" || role === "manager";
+const canEdit = role => canManage(role) || role === "editor";
 const canWrite = current => canEdit(current.role) && !current.rotationRequired;
 
 let session;
@@ -57,6 +63,9 @@ function redact() {
 
 function closeEditor() {
   editing = undefined;
+  byId("login-audience").textContent = "";
+  byId("login-audience").hidden = true;
+  byId("title").removeAttribute("aria-describedby");
   byId("item-form").reset();
   byId("item-form").hidden = true;
 }
@@ -89,6 +98,7 @@ function lock() {
   for (const id of ["item-title", "username", "website", "vault-title"]) byId(id).textContent = "";
   byId("unlock-form").reset();
   byId("create-form").reset();
+  destinationNotice();
   byId("create").disabled = true;
   byId("creation").open = false;
   byId("unlocked").hidden = true;
@@ -108,6 +118,7 @@ function signedOut(message) {
   session = undefined;
   lock();
   choices = [];
+  renderDestinations(null, []);
   byId("vault").replaceChildren();
   byId("vaults-button").hidden = true;
   byId("sign-out").hidden = true;
@@ -121,7 +132,11 @@ function handleFailure(error, fallback) {
   } else if (error instanceof RequestError && [403, 423].includes(error.code)) {
     lockWithMessage("This shared vault action was denied. Refresh the vault list to check your access.");
   } else if (error instanceof RequestError && error.code === 409) {
-    status("The record changed or the request exceeded a vault limit. Refresh to check its current state.");
+    if (view?.family && !byId("item-form").hidden) {
+      lockWithMessage("The Family save was declined. Unlock and check the latest login, recipients and vault limits.");
+    } else {
+      status("The record changed or the request exceeded a vault limit. Refresh to check its current state.");
+    }
   } else {
     status(fallback);
   }
@@ -159,16 +174,44 @@ function run(operation, failure) {
   };
 }
 
-const vaultLabel = ({ id, role, business, group }) => {
+const vaultLabel = ({ id, role, business, group, family }) => {
+  const name = family ? "Family · " + family + " · " + group : "Shared vault";
   const scope = business ? business + " · " + group + " · " : "";
-  return scope + "Shared vault " + id.slice(-8) + " · " + role;
+  return scope + name + " " + id.slice(-8) + " · " + role;
 };
 
 async function directoryChoices() {
-  const { businesses, shared } = await api("/v1/vault-directory");
-  return businesses.flatMap(business => business.vaults.map(vault =>
-    ({ ...vault, business: business.id }))).concat(shared);
+  const { businesses, shared, household, family } = await api("/v1/vault-directory");
+  const vaults = businesses.flatMap(business => business.vaults.map(vault =>
+    ({ ...vault, business: business.id }))).concat(shared, household?.vaults ?? []);
+  return { vaults, family, groups: household?.groups ?? [] };
 }
+
+function resetGeneratedCode() {
+  byId("new-code").value = "";
+  byId("create").disabled = true;
+}
+
+function destinationNotice() {
+  byId("family-ownership").hidden = !byId("shared-target").value;
+}
+
+function renderDestinations(family, groups) {
+  resetGeneratedCode();
+  const select = byId("shared-target");
+  select.replaceChildren(new Option("Independent shared vault", ""));
+  for (const group of groups) {
+    select.add(new Option("Family · " + family + " · " + group, group));
+  }
+  select.dataset.family = groups.length ? family : "";
+  byId("shared-destination").hidden = !groups.length;
+  destinationNotice();
+}
+
+byId("shared-target").onchange = () => {
+  resetGeneratedCode();
+  destinationNotice();
+};
 
 let choices = [];
 function updateUnlockControls() {
@@ -182,8 +225,10 @@ byId("vault").onchange = () => {
 };
 
 async function refreshVaults(active, preferred = byId("vault").value) {
-  const vaults = await (session.sharedGuest ? api(basePath) : directoryChoices());
+  const { vaults, family, groups } = session.sharedGuest
+    ? { vaults: await api(basePath), groups: [] } : await directoryChoices();
   if (!active()) return;
+  renderDestinations(family, groups);
   choices = vaults;
   const picker = byId("vault");
   if (picker.value !== preferred) byId("unlock-code").value = "";
@@ -200,13 +245,23 @@ async function refreshVaults(active, preferred = byId("vault").value) {
 function renderRole(role) {
   view.role = role;
   byId("vault-title").textContent = vaultLabel({ ...choices.find(entry => entry.id === view.id), id: view.id, role });
-  byId("membership").hidden = role !== "owner";
-  if (role !== "owner") {
+  const family = Boolean(view.family);
+  byId("family-roles").hidden = !family;
+  for (const option of byId("member-role").options) {
+    const disabled = family ? option.value === "guest" : option.value === "manager";
+    option.hidden = disabled;
+    option.disabled = disabled;
+  }
+  byId("rotation-needed").textContent = family
+    ? "Writes are paused until a manager rotates this Family vault’s key."
+    : "Writes are paused until the owner rotates this shared vault’s key.";
+  byId("membership").hidden = !canManage(role);
+  if (!canManage(role)) {
     byId("member-form").reset();
     byId("members").replaceChildren();
   }
   byId("rotation-needed").hidden = !view.rotationRequired;
-  byId("rotation").hidden = role !== "owner" || !view.rotationRequired;
+  byId("rotation").hidden = !canManage(role) || !view.rotationRequired;
   if (byId("rotation").hidden) resetRotation();
   byId("new-login").hidden = !canWrite(view);
   byId("edit").hidden = !canWrite(view);
@@ -231,9 +286,18 @@ async function recheck(current) {
     lockWithMessage("The shared vault key changed. Unlock with the replacement code.");
     return false;
   }
+  const changed = current.audience?.version !== latest.audience?.version;
+  const reviewing = !byId("item-form").hidden;
+  current.audience = latest.audience;
   if (current.role !== latest.role || current.rotationRequired !== latest.rotationRequired) {
     current.rotationRequired = latest.rotationRequired;
     renderRole(latest.role);
+  }
+  if (changed && reviewing) {
+    closeEditor();
+    status("Family access changed. Reopen the login to review who can read it before saving.");
+    byId("vault-title").focus();
+    return false;
   }
   return true;
 }
@@ -300,7 +364,7 @@ async function loadMembers(current, active) {
 }
 
 async function setMember(current, subject, role, active) {
-  if (!await recheck(current) || !active() || current.role !== "owner") return;
+  if (!await recheck(current) || !active() || !canManage(current.role)) return;
   await api(vaultPath(current.id) + "/members", "PUT", { subject, role });
   if (!active() || !await recheck(current)) return;
   byId("member-form").reset();
@@ -316,6 +380,10 @@ const directory = createVaultPicker({
   switchVault(id) {
     if (busy || !session || !autoLock.check()) return;
     lock();
+    if (id?.startsWith("employee:")) {
+      location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
+      return;
+    }
     if (id === null) {
       location.assign("/");
       return;
@@ -353,10 +421,17 @@ byId("generate").onclick = () => {
 byId("create-form").onsubmit = run(async active => {
   const code = byId("new-code").value;
   if (session.sharedGuest || !code) return;
+  const target = byId("shared-target");
+  const group = target.value;
+  const family = target.dataset.family;
   const id = crypto.randomUUID();
   const { salt, wrapped } = await createKey(id, code);
-  if (!active()) return;
-  await api(vaultPath(id), "PUT", { salt, wrapped });
+  if (!active() || target.value !== group || code !== byId("new-code").value) return;
+  if (group) {
+    await api(householdPath + "/" + id, "PUT", { family, group, salt, wrapped });
+  } else {
+    await api(basePath + "/" + id, "PUT", { salt, wrapped });
+  }
   if (!active()) return;
   await refreshVaults(active, id);
   if (!active()) return;
@@ -384,7 +459,7 @@ byId("unlock-form").onsubmit = run(async active => {
   if (!active()) return;
   const items = await loadItems(current, active);
   if (!active()) return;
-  if (current.role === "owner") await loadMembers(current, active);
+  if (canManage(current.role)) await loadMembers(current, active);
   if (!active()) return;
   view = current;
   renderRole(current.role);
@@ -424,6 +499,17 @@ function openEditor(item) {
   closeEditor();
   byId("detail").hidden = true;
   editing = item;
+  if (view.family) {
+    const count = view.audience.count;
+    const others = count - 1;
+    const audience = others === 0 ? "Only you have access."
+      : "You and " + others + (others === 1 ? " other member" : " other members") + " can read this login.";
+    const notice = byId("login-audience");
+    notice.textContent = "Family " + view.family + " owns this login in " + view.group + ". " + audience +
+      " To change vaults, cancel this draft and choose Vaults.";
+    notice.hidden = false;
+    byId("title").setAttribute("aria-describedby", "login-audience");
+  }
   byId("title").value = item?.summary.title ?? "";
   byId("input-username").value = item?.summary.username ?? "";
   byId("input-website").value = item?.summary.website ?? "";
@@ -445,7 +531,8 @@ byId("cancel").onclick = () => {
 byId("item-form").onsubmit = run(async active => {
   const current = view;
   const item = editing;
-  if (!current || !await recheck(current) || !active() || !canWrite(current)) return;
+  const audienceVersion = current?.audience?.version;
+  if (!current || !await recheck(current) || !active() || !canWrite(current) || byId("item-form").hidden) return;
   const title = byId("title").value.trim();
   if (!title) return status("Enter a title for the shared login.");
   const id = item?.id ?? crypto.randomUUID();
@@ -457,7 +544,9 @@ byId("item-form").onsubmit = run(async active => {
   const summary = { type: "login", title, username: byId("input-username").value.trim(), website: byId("input-website").value.trim() };
   const envelope = await sealItem(current.key, current.id, id, expectedVersion + 1, { summary, secret });
   if (!active()) return;
-  await api(vaultPath(current.id) + "/items/" + id, "PUT", { expectedVersion, keyGeneration: current.keyGeneration, envelope });
+  await api(vaultPath(current.id) + "/items/" + id, "PUT", {
+    expectedVersion, keyGeneration: current.keyGeneration, envelope, audienceVersion,
+  });
   if (!active()) return;
   const items = await loadItems(current, active);
   if (active()) {
@@ -467,7 +556,7 @@ byId("item-form").onsubmit = run(async active => {
 }, "Could not save the shared login.");
 
 byId("generate-replacement").onclick = () => {
-  if (busy || view?.role !== "owner" || !view.rotationRequired || !autoLock.check()) return;
+  if (busy || !canManage(view?.role) || !view.rotationRequired || !autoLock.check()) return;
   const code = byId("replacement-code");
   code.value = generateUnlockCode();
   byId("replacement-saved").checked = false;
@@ -484,7 +573,7 @@ byId("rotation-form").onsubmit = run(async active => {
   const current = view;
   const code = byId("replacement-code").value;
   if (!current || !code || !byId("replacement-saved").checked || !await recheck(current) ||
-      !active() || current.role !== "owner" || !current.rotationRequired) return;
+      !active() || !canManage(current.role) || !current.rotationRequired) return;
 
   const { key, salt, wrapped } = await createKey(current.id, code);
   if (!active()) return;

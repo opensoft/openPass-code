@@ -29,6 +29,7 @@ async function openPersonal(context, origin) {
   await personal.goto(origin);
   await personal.locator("#sign-in-link").click();
   const value = randomBytes(24).toString("base64url");
+  await personal.locator("#create-personal").click();
   await personal.locator("#confirmation").fill(value);
   await personal.locator("#passphrase").fill(value);
   await personal.locator("#unlock").click();
@@ -52,6 +53,90 @@ async function openVaults(context, origin) {
   await shared.locator("#unlocked").waitFor();
   return { personal, shared };
 }
+
+test(engine + " vault home prevents duplicate Personal creation from a stale setup", async t => {
+  const { context, origin } = await signOutFixture(t);
+  const owner = await context.newPage();
+  await owner.setViewportSize({ width: 320, height: 640 });
+  await owner.goto(origin);
+  await owner.click("#sign-in-link");
+  await owner.getByRole("heading", { name: "My vaults" }).waitFor();
+  const peer = await context.newPage();
+  await peer.goto(origin);
+  const writes = [];
+  context.on("request", request => {
+    if (request.method() === "PUT" && request.url() === origin + "/v1/vault") writes.push(request.method());
+  });
+  await peer.click("#account-button");
+  await peer.click("#vaults-button");
+  assert.equal(await peer.locator("#vault-directory [aria-current]").count(), 0);
+  await peer.click("#picker-add");
+  await peer.click("#add-personal");
+  const secret = randomBytes(24).toString("base64url");
+  await owner.click("#create-personal");
+  await owner.fill("#passphrase", secret);
+  await owner.fill("#confirmation", secret);
+  await owner.click("#unlock");
+  await owner.locator("#unlocked").waitFor();
+  const other = randomBytes(24).toString("base64url");
+  await peer.fill("#passphrase", other);
+  await peer.fill("#confirmation", other);
+  await peer.click("#unlock");
+  await peer.getByText("The vault changed. Reload the page before continuing.").waitFor();
+  assert.equal(await peer.isVisible("#unlocked"), false);
+  await owner.reload();
+  await owner.locator("#current-vault").waitFor();
+  assert.equal(await owner.innerText("#current-state"), "Locked");
+  await owner.click("#home-add");
+  const dialog = owner.getByRole("dialog", { name: "Add vault" });
+  await dialog.getByText("Already added").waitFor();
+  assert.equal(await owner.isVisible("#add-personal"), false);
+  assert.equal(await owner.isVisible("#create-personal"), false);
+  assert.equal(await dialog.locator(".upcoming-vaults li").count(), 4);
+  assert.equal(await dialog.locator(".upcoming-vaults :is(button, a)").count(), 0);
+  assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth));
+  await owner.keyboard.press("Escape");
+  assert.equal(await owner.evaluate(() => document.activeElement.id), "home-add");
+  await owner.click("#choose-vault");
+  assert.equal(await owner.evaluate(() => document.activeElement.id), "passphrase");
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await owner.locator("#unlocked").waitFor();
+  assert.deepEqual(writes, ["PUT"]);
+});
+
+test(engine + " vault home preserves Personal focus and clears Family context across retry and sign-out", async t => {
+  const { context, origin } = await signOutFixture(t, { family: { id: "household", bootstrapOrganizer: true } });
+  const page = await openPersonal(context, origin);
+  const endpoint = origin + "/v1/vault-directory";
+  const personal = page.locator("#choose-vault");
+  const family = page.getByRole("region", { name: "Family · household", exact: true });
+  await page.route(endpoint, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await page.click("#lock");
+  await page.locator("#retry-directory").waitFor();
+  assert.equal(await family.count(), 0);
+  assert.equal(await personal.isVisible(), true);
+  assert.equal(await personal.getAttribute("aria-describedby"), null);
+
+  const pending = Promise.withResolvers();
+  await page.route(endpoint, route => pending.resolve(route), { times: 1 });
+  await page.click("#retry-directory");
+  const delayed = await pending.promise;
+  await personal.focus();
+  await delayed.continue();
+  await family.locator("#choose-vault").waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "choose-vault");
+  assert.equal(await personal.getAttribute("aria-describedby"), "home-family-privacy");
+  await family.getByText("Only you control your Personal vault.").waitFor();
+  assert.equal(await page.innerText("#current-state"), "Locked");
+  assert.equal(await page.inputValue("#passphrase"), "");
+  await page.click("#account-button");
+  await page.click("#sign-out");
+  await page.waitForSelector("#sign-in-link");
+  assert.equal(await page.textContent("#home-family-name"), "");
+  assert.equal(await page.getAttribute("#current-vault", "aria-labelledby"), null);
+  assert.equal(await personal.getAttribute("aria-describedby"), null);
+});
 
 test(engine + " vault picker groups memberships and switches to the exact locked vault", { timeout: 45_000 }, async t => {
   const { context, origin } = await signOutFixture(t, {
@@ -84,6 +169,29 @@ test(engine + " vault picker groups memberships and switches to the exact locked
   await personal.locator("#passphrase").waitFor();
   assert.equal(await personal.innerText("#current-state"), "Locked");
   assert.equal(await personal.inputValue("#passphrase"), "");
+});
+
+test(engine + " vault home opens only the chosen shared membership and clears it on sign-out", async t => {
+  const { context, origin } = await signOutFixture(t);
+  const { personal, shared } = await openVaults(context, origin);
+  const id = await shared.inputValue("#vault");
+  await shared.close();
+  await personal.reload();
+  const choice = personal.locator("#home-directory").getByRole("button", { name: "Shared vault · " + id.slice(-8) });
+  await choice.waitFor();
+  assert.match(await choice.innerText(), /Locked/);
+  await choice.click();
+  await personal.waitForURL(origin + "/shared/");
+  await personal.locator("#unlock-code:enabled").waitFor();
+  assert.equal(await personal.inputValue("#vault"), id);
+  assert.equal(await personal.inputValue("#unlock-code"), "");
+  await personal.goto(origin);
+  await choice.waitFor();
+  await personal.click("#account-button");
+  await personal.click("#sign-out");
+  await personal.locator("#sign-in-link").waitFor();
+  assert.equal(await personal.isVisible("#vault-navigation"), false);
+  assert.equal(await personal.textContent("#home-directory"), "");
 });
 
 test(engine + " vault picker rejects a lost destination instead of selecting another shared vault", async t => {

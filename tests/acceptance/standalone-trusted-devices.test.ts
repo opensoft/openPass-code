@@ -4,9 +4,10 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createVaultServer } from "../../src/human-vault/server.ts";
+import { openHumanVault } from "../../src/human-vault/store.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
 import { pilot } from "../fixtures/pilot.ts";
@@ -25,6 +26,9 @@ function platform() {
   const local = { signing, agreement, id: randomUUID(), label: "Test phone" };
   return {
     local,
+    accountProof(nonce: string) {
+      return sign("sha256", Buffer.from("openpass-account-device-v1:" + nonce), privateKey).toString("base64url");
+    },
     verifyOnly(nonce: string) {
       return sign("sha256", Buffer.from("openpass-verify-only-v1:" + nonce), privateKey).toString("base64url");
     },
@@ -43,12 +47,48 @@ function checkStoredDevice(dbPath: string, id: string, privateValues: string[]) 
     assert.deepEqual(Object.keys(row).sort(), ["enrolled", "id", "record", "scope", "used", "vault"]);
     const record = JSON.parse(row.record);
     assert.deepEqual(Object.keys(record).sort(), ["pair", "signature", "wrap"]);
+    assert.equal(row.scope, record.pair.scope, "Preserve the vault-only lookup scope");
     assert.deepEqual(Object.keys(record.pair).sort(), ["agreement", "expires", "id", "label", "scope", "signing", "ticket"]);
     assert.deepEqual(Object.keys(record.wrap).sort(), ["data", "ephemeral", "iv"]);
     const serialized = JSON.stringify(row);
     for (const value of privateValues) assert.ok(!serialized.includes(value), "Unexpected device record content");
     return record;
   } finally { db.close(); }
+}
+
+// Copy the synthetic fixture before recreating the earlier preview format.
+async function checkPreviewUpgrade(source: string, id: string) {
+  const path = source + ".preview";
+  const original = new DatabaseSync(source, { readOnly: true });
+  try {
+    await backup(original, path);
+  } finally {
+    original.close();
+  }
+
+  const select = "SELECT * FROM vault_trusted_devices WHERE id = ?";
+  const preview = new DatabaseSync(path);
+  let expected;
+  try {
+    const row = preview.prepare(select).get(id);
+    assert.ok(row && typeof row.record === "string");
+    const { account, pair } = JSON.parse(row.record);
+    assert.ok(account && pair.scope && row.scope !== pair.scope, "A linked grant needs a separate storage scope");
+    expected = JSON.stringify(row);
+    assert.equal(preview.prepare("UPDATE vault_trusted_devices SET scope = ? WHERE id = ?").run(pair.scope, id).changes, 1);
+  } finally {
+    preview.close();
+  }
+  for (let i = 0; i < 2; i++) {
+    openHumanVault(path).close();
+    const reopened = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.ok(JSON.stringify(reopened.prepare(select).get(id)) === expected,
+        "The migrated device must match the current format and survive a second startup");
+    } finally {
+      reopened.close();
+    }
+  }
 }
 
 function checkAudit(dbPath: string, id: string, retired: Record<string, string>, privateValues: string[]) {
@@ -150,6 +190,28 @@ test("standalone device enrollment, SSO return, local unwrap, isolation and life
   const other = await session(await login());
   primary.setClaims({ sub: owner, exp });
 
+  // No vault exists yet. Account signing and vault signing use distinct keys.
+  const accountPhone = await session(await login());
+  const accountKey = platform();
+  const { id: accountId, label, signing } = accountKey.local;
+  const register = { id: accountId, label, signing };
+  const accountTarget = { id: accountId };
+  const before = await accountPhone.op("account_list");
+  assert.deepEqual(before.devices, []);
+  const wrong = await accountPhone.op("account_register", register);
+  await accountPhone.op("account_confirm", { ticket: wrong.ticket, proof: accountKey.verifyOnly(wrong.nonce) }, 403);
+  const challenge = await accountPhone.op("account_register", register);
+  const confirmation = { ticket: challenge.ticket, proof: accountKey.accountProof(challenge.nonce) };
+  await provider.op("account_confirm", confirmation, 403);
+  await browser.op("account_confirm", confirmation, 403);
+  assert.deepEqual(await accountPhone.op("account_confirm", confirmation), { scope: before.scope, id: accountId });
+  await accountPhone.op("account_confirm", confirmation, 403);
+  assert.deepEqual((await other.op("account_list")).devices, []);
+  assert.deepEqual((await provider.op("account_list")).devices, []);
+  await other.op("account_verify", accountTarget, 403);
+  await browser.op("account_check", accountTarget, 403);
+  assert.equal(await (await accountPhone.get("/v1/vault")).json(), null);
+
   const id = randomUUID();
   const passphrase = random();
   const { key: initialKey, ...wrap } = await client.createKey(id, passphrase);
@@ -184,6 +246,65 @@ test("standalone device enrollment, SSO return, local unwrap, isolation and life
     assert.deepEqual((await browser.op("inspect", { code })).pair, pair);
     return trust.approveDevice(vault, key, raw, pair);
   }
+
+  // A new sign-in verifies the same registration, independently of key changes.
+  async function verifyAccount() {
+    const target = await session(await login());
+    assert.equal((await target.op("account_list")).scope, before.scope);
+    await target.op("account_check", accountTarget, 403);
+    const challenge = await target.op("account_verify", accountTarget);
+    await target.op("account_confirm", { ticket: challenge.ticket, proof: accountKey.accountProof(challenge.nonce) });
+    assert.deepEqual(await target.op("account_check", accountTarget), { scope: before.scope });
+    return target;
+  }
+  const linkedKey = platform();
+  const linkedId = { id: linkedKey.local.id };
+  const authorized = await verifyAccount();
+  await browser.op("authorize", linkedKey.local, 403);
+  await authorized.op("authorize", { ...linkedKey.local, label: "Different vault alias" }, 403);
+  await authorized.op("authorize", { ...linkedKey.local, signing: accountKey.local.signing }, 403);
+  await authorized.op("unlock", linkedId, 403);
+  async function linkVault(target: typeof phone) {
+    const enrollment = await target.op("authorize", linkedKey.local);
+    const { proof, shared } = linkedKey.verify(enrollment as { nonce: string; peer: string });
+    const { pair } = await target.op("prove", { ticket: enrollment.pair.ticket, proof,
+      confirmation: await trust.confirmAgreement(shared, enrollment.nonce) });
+    await target.op("unlock", linkedId, 403);
+    await browser.op("approve", await trust.approveDevice(vault, key, raw, pair));
+  }
+  await linkVault(authorized);
+  await t.test("preview grants migrate once without changing the signed approval",
+    () => checkPreviewUpgrade(dbPath, linkedId.id));
+  await browser.op("unlock", linkedId, 403);
+  const attempt = await authorized.op("unlock", linkedId);
+  await authorized.op("finish", { ticket: attempt.ticket, proof: accountKey.accountProof(attempt.nonce) }, 403);
+  const forUnlock = await authorized.op("unlock", linkedId);
+  const vaultProof = linkedKey.verify(forUnlock as { nonce: string; peer: string });
+  const released = await authorized.op("finish", { ticket: forUnlock.ticket, proof: vaultProof.proof });
+  assert.ok(released.wrap && !released.account);
+  await t.test("removing Personal ends fresh verified sessions but keeps the account device", async () => {
+    const locked = await verifyAccount();
+    const inventory = await browser.op("account_list");
+    await browser.op("remove", await trust.signRemoval(vault, key, await browser.op("retire", linkedId)));
+    await locked.op("account_check", accountTarget, 401);
+    for (const former of [locked, authorized, accountPhone]) {
+      assert.equal((await former.get("/v1/session")).status, 401);
+    }
+    assert.deepEqual(await browser.op("account_list"), inventory);
+    assert.deepEqual((await browser.op("list")).devices, []);
+    assert.deepEqual(await read(), vault);
+  });
+  const returning = await verifyAccount();
+  await returning.op("unlock", linkedId, 403);
+  await linkVault(returning);
+  const outstandingUnlock = await returning.op("unlock", linkedId);
+  const revoker = await verifyAccount();
+  const removal = await revoker.op("account_retire", { id: accountId, target: accountId });
+  await revoker.op("account_remove", { ticket: removal.ticket, proof: accountKey.accountProof(removal.nonce) });
+  await returning.op("finish", { ticket: outstandingUnlock.ticket, proof: random() }, 401);
+  assert.deepEqual((await browser.op("list")).devices, []);
+  assert.deepEqual((await browser.op("account_list")).devices, []);
+  assert.deepEqual(await read(), vault);
 
   const cancelled = await request(phone, device);
   await phone.op("cancel", { ticket: cancelled.ticket });

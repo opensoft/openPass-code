@@ -35,6 +35,7 @@ window.fetch = async (path, options) => {
     account: { subject: "phone-test", username: "Jordan Lee", tenant: "synthetic" },
   });
   if (path === "/v1/travel") return jsonReply({ generation: 0, vaultId, restricted: false });
+  if (path === "/v1/vault-directory") return jsonReply({ businesses: [], shared: [] });
   if (path === "/v1/recovery-requests") return jsonReply({ approvals: [] });
   if (path === "/v1/vault") return jsonReply({
     id: vaultId, key: { wrapped: "unused", rotation: { generation: 1 } },

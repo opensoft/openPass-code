@@ -14,6 +14,8 @@ import { chromium } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { activateEmergencyKit, recoverWithKit } from "../fixtures/desktop-app.mjs";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
+import { employeeFixture } from "../fixtures/employee.ts";
+import { verifyEmployeeToolbar } from "../fixtures/employee-toolbar.mjs";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
@@ -186,6 +188,7 @@ class NativePopup {
 async function unlockVault(page, passphrase) {
   await page.goto(vaultOrigin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
+  await page.locator("#create-personal").click();
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
@@ -316,7 +319,9 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (edgeKey) {
         await site.bringToFront();
-        await site.locator("#account").click();
+        // A click now requests inline suggestions, consuming the one-shot
+        // historical response before the toolbar picker can read it.
+        await site.locator("#account").focus();
         await waitFor(() => site.evaluate(() => document.hasFocus() &&
           document.activeElement?.matches("#account")), Boolean, "The fixture login field must have desktop focus");
         assert.equal(await popupTarget(), null, "The native toolbar must start closed");
@@ -415,11 +420,20 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.ok(box, "The field control must be laid out beside the password field");
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
-  async function openNativeFieldPicker() {
+  async function clickInlineSuggestion() {
+    await inline.waitFor();
+    await site.locator("#account").click();
+    const suggestions = site.locator("[data-openpass-suggestions]");
+    await suggestions.waitFor();
+    const list = await suggestions.boundingBox();
+    assert.ok(list, "The matching login must appear below the approved form");
+    await site.mouse.click(list.x + list.width / 2, list.y + list.height - 24);
+  }
+  async function openNativeFieldPicker(activate = clickFieldControl) {
     const attempts = installedEdge ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (installedEdge) await assertUnfilled();
-      await clickFieldControl();
+      await activate();
       try {
         const popup = await attachPopup();
         await waitFor(() => popup.state(), state => state.fill, "Field control did not open the native picker");
@@ -904,6 +918,18 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
   try {
     await site.goto(siteUrl);
     await site.bringToFront();
+    if (diagnostic.company) {
+      await verifyEmployeeToolbar({
+        ...diagnostic, vaultPage, site, worker, waitFor, openToolbar, approveExactOrigin,
+        closePopup, openCaptureReview, chooseFromToolbar, openNativeFieldPicker, clickInlineSuggestion,
+        invokeToolbar, attachPopup, popupTarget, assertUnfilled, expectFilled: async (popup, password) => {
+          diagnostic.currentSecret = password;
+          await expectFilled(popup);
+        },
+      });
+      assert.equal(writes, 0, "Employee actions must never attempt Personal writes");
+      return;
+    }
     if (diagnostic.neighboringOrigin) {
       await verifyEdgePermissionPrompt();
       return;
@@ -993,6 +1019,14 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
+
+    await site.reload();
+    popup = await openNativeFieldPicker(clickInlineSuggestion);
+    await assertUnfilled();
+    await popup.click("#fill");
+    await expectFilled(popup);
+    await closePopup(popup);
+    diagnostic.log("Inline selection required native confirmation and filled the current revision.");
 
     await site.reload();
     await worker.evaluate(() => {
@@ -1147,7 +1181,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 }
 
 async function runNativePopup(t, {
-  capture = false, keyboard = false, nativePermission = false, speech = false, walletOffline = false, recovery,
+  capture = false, keyboard = false, nativePermission = false, speech = false, walletOffline = false, recovery, company,
 } = {}) {
   if (speech) assert.ok(await countSpeechMarker("ready"), "NVDA marker probe did not initialize");
   const directory = await mkdtemp(join(resolve(tmpdir()), "openpass-native-autofill-"));
@@ -1159,7 +1193,11 @@ async function runNativePopup(t, {
   try {
     const tls = await createOidcTls();
     const identities = await createIdentityFixture();
-    issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+    if (company) {
+      company.fixture.claims("alice");
+    } else {
+      issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
+    }
     const createLoginSite = () => createServer(tls, (request, response) => {
       assert.equal(request.method, "GET", "The fixture form must never submit");
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(loginForm);
@@ -1169,14 +1207,16 @@ async function runNativePopup(t, {
     await once(site, "listening");
     const loginOrigin = "https://127.0.0.2:" + site.address().port;
     const outage = walletOffline ? unreachableWallet(loginOrigin) : undefined;
-    vault = createVaultServer({
-      dbPath: join(directory, "vault.sqlite"), origin: vaultOrigin, tls, oidc: issuer,
-      walletLookup: outage?.adapter,
-      jwks: identities.operatorJwks, oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-      accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-native-autofill" }],
-    });
-    vault.listen(8443, "127.0.0.1");
-    await once(vault, "listening");
+    if (!company) {
+      vault = createVaultServer({
+        dbPath: join(directory, "vault.sqlite"), origin: vaultOrigin, tls, oidc: issuer,
+        walletLookup: outage?.adapter,
+        jwks: identities.operatorJwks, oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+        accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-native-autofill" }],
+      });
+      vault.listen(8443, "127.0.0.1");
+      await once(vault, "listening");
+    }
 
     let neighboringOrigin;
     if (nativePermission) {
@@ -1190,7 +1230,7 @@ async function runNativePopup(t, {
     if (braveExecutable && capture) {
       const fixtureWorker = join(extension, "vault-popup-worker.mjs");
       const source = await readFile(fixtureWorker, "utf8");
-      const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender))';
+      const dispatch = '    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender, message.handle))';
       assert.ok(source.includes(dispatch), "The fixture must intercept the actual capture signal handler");
       const drop = [
         '    if (type === "login-edited" && globalThis.fixtureDropNextOffer) {',
@@ -1287,7 +1327,7 @@ async function runNativePopup(t, {
     }
     const seeded = capture ? {} : await seedLogin(page, loginOrigin, currentSecret);
     await verifyPopup(context, page, loginOrigin, {
-      ...seeded, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, outage, passphrase, recovery,
+      ...seeded, company, capture, keyboard, speech, currentSecret, extensionId, neighboringOrigin, outage, passphrase, recovery,
       log: value => t.diagnostic(value),
     });
     if (outage) {
@@ -1315,6 +1355,12 @@ if (!legacyChrome) {
       recovery: installedEdge || braveExecutable ? undefined : { pending: "update" } }));
 }
 if (!legacyChrome && !installedEdge && !braveExecutable) {
+  for (const action of ["save", "fill"]) {
+    test("Employee native toolbar isolates companies and blocks stale " + action, { timeout: 120_000 }, async t => {
+      const fixture = await employeeFixture(t, true, 8443);
+      await runNativePopup(t, { company: { fixture, action } });
+    });
+  }
   test("Chromium native save and update require confirmation and fill without openWallet", { timeout: 120_000 },
     t => runNativePopup(t, { capture: true, recovery: { pending: "fill" } }));
   test("Chromium refuses a stale update after recovery without openWallet", { timeout: 120_000 },

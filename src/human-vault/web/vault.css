@@ -28,11 +28,30 @@ summary { padding-block: .65rem; cursor: pointer; }
 fieldset { min-width: 0; }
 label { display: grid; gap: .35rem; margin-bottom: .8rem; font-weight: 500; }
 input, select, textarea { min-width: 0; width: 100%; padding: .6rem; border: 1px solid #899e98; border-radius: .4rem; color: inherit; background: #fff; }
+/* Keep the reveal control in the field without covering the end of a long passphrase. */
+.passphrase-field { display: grid; grid-template-columns: minmax(0, 1fr); margin-bottom: .8rem; }
+.passphrase-field label { margin-bottom: .35rem; }
+.passphrase-field input { grid-area: 2 / 1; padding-inline-end: 3.25rem; min-height: 48px; }
+.passphrase-field input::-ms-reveal { display: none; }
+.passphrase-toggle { grid-area: 2 / 1; place-self: center end; z-index: 1; display: grid; place-items: center; padding: 0; width: 44px; margin-inline-end: 2px; border: 0; background: transparent; color: #18574d; }
+.passphrase-toggle:focus-visible { outline-offset: -3px; }
+.passphrase-field input[type="password"] + button .eye-slash { display: none; }
+.passphrase-field input[aria-invalid="true"] { border-color: #b42318; outline: 2px solid #b42318; outline-offset: 0; }
+.passphrase-field [role="status"]:not(:empty) { color: #a11b13; font-size: .9rem; margin-top: .4rem; }
 #vault-account, #approve-name { overflow-wrap: anywhere; unicode-bidi: plaintext; }
 #pair-code { display: block; font: bold 1.3rem monospace; letter-spacing: .08em; margin: .75rem 0; }
 #pair-status { display: block; line-height: 1.45; margin-block: .65rem; }
 #device-settings form, #device-request form { max-width: 29rem; margin: .75rem 0; }
 #device-settings { max-width: 44rem; }
+#personal-permission { background: #fff; border: 1px solid #c1d2cb; border-radius: .75rem; margin: .5rem 0 1rem; padding: .9rem; }
+#permission-phone { overflow-wrap: anywhere; }
+#personal-switch { display: flex; gap: .8rem; align-items: center; justify-content: space-between;
+  width: 100%; text-align: left; min-height: 3rem; margin: .35rem 0; padding: .4rem; border: none; }
+#permission-state { display: inline-flex; gap: .4rem; align-items: center; padding: .3rem .45rem;
+  background: #475758; color: white; font-weight: bold; border-radius: 2rem; }
+#permission-state::before { content: ""; width: 1.1rem; height: 1.1rem; background: currentColor; border-radius: 50%; }
+#personal-switch[aria-checked=true] #permission-state { flex-direction: row-reverse; background: #145c50; }
+#permission-note { margin: 0; font-size: .92rem; }
 #device-settings[open] { padding-bottom: .25rem; margin-bottom: .75rem; border-bottom: 1px solid #c1d2cb; }
 #device-settings[open] > summary { color: #183e3a; font-weight: 700; }
 #device-settings > p { margin: 0 0 .8rem; }
@@ -124,8 +143,14 @@ textarea { resize: vertical; }
 #handoffs { overflow-wrap: anywhere; }
 
 /* Personal vault header. Keep lock one tap away, even on a folded phone. */
-.personal-header { flex-wrap: nowrap; gap: .75rem; padding-block: .75rem; }
-.wordmark { display: grid; gap: .14rem; margin-inline-end: auto; }
+.personal-header { justify-content: flex-end; gap: .75rem; padding-block: .75rem; }
+.vault-brand { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-inline-end: auto; }
+.wordmark { display: grid; gap: .14rem; }
+.vault-build {
+  display: grid; gap: .12rem; padding-inline-start: .75rem; border-inline-start: 1px solid #58817a;
+  color: #e8fff6; font-size: .88rem; line-height: 1.25; overflow-wrap: anywhere;
+}
+.vault-build small { font-size: .78rem; color: #b9e9d9; font-variant-numeric: tabular-nums; }
 .wordmark strong { font-size: 1.36rem; letter-spacing: -.04em; line-height: 1.12; }
 .wordmark small { color: #cce9e0; font-size: .78rem; letter-spacing: .025em; }
 .vault-help { display: grid; place-items: center; min-width: 44px; min-height: 44px; color: #e2f4ee; font-weight: 550; }
@@ -139,7 +164,8 @@ textarea { resize: vertical; }
 #account-panel {
   display: grid; position: absolute; inset: calc(100% + .55rem) 0 auto auto; z-index: 5;
   width: min(17rem, calc(100vw - 2rem)); padding: .45rem; overflow-y: auto;
-  max-height: calc(100dvh - 6rem); background: #fff; color: #193e36; border: 1px solid #c3d9cf;
+  /* Reserve space for the build label and controls on separate rows. */
+  max-height: max(100px, calc(100dvh - 9rem)); background: #fff; color: #193e36; border: 1px solid #c3d9cf;
   border-radius: .9rem; box-shadow: 0 .6rem 2rem #0d2e2930;
 }
 #account-panel strong {
@@ -189,9 +215,78 @@ textarea { resize: vertical; }
 .vault-choice { color: #094e40; background: #e2f4eb; border-color: #5f9e8b; }
 .vault-choice span { font-size: .84rem; margin-left: auto; gap: .25rem; }
 .vault-choice span svg { width: 1rem; }
-.vault-add:disabled { background: #f3f7f5; color: #51655e; border-color: #cddbd5; cursor: default; }
 .vault-add span { font-size: 1.4rem; line-height: 1; }
-#vault-limit { font-size: .9rem; color: #465d56; }
+#vault-navigation:has(#home-heading:not([hidden])) {
+  margin: 1.25rem auto 0; width: min(31rem, 100% - 2.5rem);
+}
+.home-heading, #personal-added { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; justify-content: space-between; }
+.home-heading { margin-bottom: .85rem; }
+.home-heading h1 { font-size: 1.55rem; letter-spacing: -.025em; margin: 0; }
+#home-add { display: inline-flex; align-items: center; gap: .4rem; font-size: .95rem; font-weight: 650; }
+#home-heading:not([hidden]) ~ #current-vault { border: 1px solid #9dbfb3; border-radius: .85rem; }
+#home-heading:not([hidden]) ~ #current-vault .current-inner { padding: .55rem; gap: .15rem; }
+#choose-vault[aria-haspopup="false"] { flex: 1; text-align: start; gap: .65rem; }
+#choose-vault[aria-haspopup="false"] svg:last-child { display: none; }
+#home-family {
+  padding: .85rem 1rem .75rem; background: #f9f6ee; color: #584018;
+  border-radius: .85rem .85rem 0 0; border-bottom: 1px solid #e1dbcd;
+}
+#home-family-name { margin: 0; font-size: 1.02rem; }
+#home-family-privacy { margin: .25rem 0 0; color: #4e554c; font-size: .9rem; }
+#home-memberships { overflow-wrap: anywhere; }
+#back-to-vaults {
+  display: flex; gap: .3rem; align-items: center; margin: .4rem max(.7rem, calc((100vw - 31rem) / 2));
+  border: none; background: transparent; font-weight: 650;
+}
+#back-to-vaults:hover { background: #e3efeb; }
+#vault-navigation:has(#back-to-vaults:not([hidden])) #current-vault { display: none; }
+.directory-first:has(#back-to-vaults:not([hidden])) ~ main { padding-top: 0; }
+.directory-first ~ main #vault-account { color: #47635a; font-size: .9rem; margin-block: .25rem .7rem; }
+.directory-first ~ main #unlock-help, .directory-first ~ main #device-options p { margin: .35rem 0 .65rem; font-size: .94rem; }
+.directory-first ~ main #device-options { margin-bottom: 1rem; }
+.directory-first ~ main #unlock { width: 100%; font-weight: 650; }
+.directory-first ~ main #passphrase-help { margin-top: .4rem; }
+.directory-first ~ main #travel-settings { max-width: 31rem; margin-inline: auto; }
+.directory-group { margin-block-start: 1.25rem; }
+.directory-group h2 { margin: 0 .15rem .55rem; font-size: 1rem; color: #344e48; font-weight: 650; }
+.directory-card, #home-directory > .directory-row {
+  list-style: none; margin: 0; padding: 0; background: white; border: 1px solid #c9dcd5; border-radius: .85rem;
+}
+.directory-card > li + li { border-block-start: 1px solid #dbe8e2; }
+.directory-card .vault-list { padding: 0 .9rem .9rem; }
+.directory-card .directory-row, #home-directory > .directory-row {
+  display: flex; gap: .65rem; align-items: center; padding: .82rem 1rem; min-height: 66px; color: #213d38;
+}
+.directory-row svg, .directory-first #home-heading:not([hidden]) ~ #current-vault #choose-vault svg:first-child {
+  width: 2.25rem; height: 2.25rem; padding: .48rem; border-radius: .68rem; flex-shrink: 0;
+  fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.85;
+  color: #126550; background: #dcf3ea;
+}
+.directory-row [data-icon="family"] { color: #7a4e14; background: #fff1d8; }
+.directory-row [data-icon="company"] { color: #325982; background: #e6f0ff; }
+.directory-row [data-icon="organization"] { color: #674891; background: #eee8fa; }
+.directory-row strong { min-width: 0; font-size: 1.02rem; }
+.sample-tag, .membership-name { margin-inline-start: auto; font-size: .82rem; color: #475f58; text-align: end; }
+.sample-tag { padding: .25rem .55rem; background: #eef3f1; border-radius: 2rem; font-weight: 550; }
+#vault-navigation:has(#current-vault:not([hidden])) #home-directory > .directory-row {
+  border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0;
+}
+#current-vault:has(+ #home-memberships #home-directory > .directory-row) {
+  border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-color: #c9dcd5;
+}
+#home-status { margin: 0; color: #465d56; font-size: .9rem; }
+#home-status:not(:empty) { padding-top: .65rem; }
+#home-directory > h3 { font-size: .95rem; margin-block: .6rem; }
+#vault-navigation:not([hidden]) ~ main #locked { margin-block: .5rem 1rem; }
+#locked h2 { font-size: 1.35rem; }
+#empty-personal p, #personal-limit { color: #465d56; }
+#empty-personal .primary, #add-personal { width: 100%; font-weight: 650; }
+#personal-added { padding: .8rem; background: #e5f3eb; border-radius: .65rem; }
+#personal-added span { font-size: .9rem; color: #125c43; }
+#add-vault-view h3 { font-size: .9rem; margin: 1.4rem 0 .15rem; color: #465d56; }
+.upcoming-vaults { list-style: none; padding: 0; margin: .35rem 0 .9rem; }
+.upcoming-vaults li { padding-block: .65rem; border-bottom: 1px solid #dbe6e1; color: #465d56; font-size: .9rem; }
+.upcoming-vaults strong { display: block; color: #203d36; font-size: 1rem; margin-bottom: .15rem; }
 .account-view dt { margin-top: .8rem; font-size: .9rem; color: #47635a; }
 .account-view dd { font-weight: 650; margin: .2rem 0; overflow-wrap: anywhere; }
 .account-view a, button.account-link {
@@ -239,8 +334,25 @@ textarea { resize: vertical; }
   #verification:not([hidden]) ~ main #locked { margin-block: .85rem; padding: 1.1rem; }
 }
 @media (max-width: 22rem) {
-  .personal-header { flex-wrap: wrap; }
+  .vault-brand { gap: .5rem; }
+  .vault-build { padding-inline-start: .5rem; }
   .personal-header #session-actions { margin-inline-start: auto; }
   .wordmark strong { font-size: 1.16rem; }
   .wordmark small { font-size: .72rem; }
 }
+
+#account-device-list { list-style: none; padding: 0; }
+#account-device-list li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; padding-block: .65rem; border-block-start: 1px solid #b9cec8; }
+#account-device-list strong, #account-remove-name { overflow-wrap: anywhere; }
+#account-registration .actions, #account-removal .actions { margin-top: 1rem; flex-wrap: wrap; }
+#account-registration input { width: 100%; }
+#work .workspace { align-items: start; }
+.work-card { min-width: 0; margin-top: 1rem; padding: 1rem; border-radius: .8rem; border: 1px solid #cddbd6; background: white; overflow-wrap: anywhere; }
+.work-card label, #records button { margin-top: .75rem; }
+#records button { width: 100%; display: block; text-align: left; overflow-wrap: anywhere; }
+#records button[aria-current] { background: #e2f4eb; border-color: #18574d; }
+#work #admin { max-width: 48rem; }
+#effect, #ownership { overflow-wrap: anywhere; }
+#others label { display: flex; align-items: center; }
+#others input { width: 1.2rem; flex: none; }
+#confirm #effect { white-space: pre-line; }

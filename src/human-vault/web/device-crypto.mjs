@@ -27,6 +27,33 @@ async function transport(pair, ephemeral, shared) {
     secret, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
+// The online Android client may authorize this phone while Personal is
+// open. Keep only a session envelope, keyed by the exact non-exportable
+// vault key. No passphrase, persistent storage or raw-key accessor.
+const sessions = new WeakMap();
+
+export async function preparePersonalUnlock(key, raw, id) {
+  const wrapping = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const params = { name: "AES-GCM", iv: crypto.getRandomValues(new Uint8Array(12)),
+    additionalData: json(["openpass-local-approval-v1", id]) };
+  const sealed = await crypto.subtle.encrypt(params, wrapping, raw);
+  sessions.set(key, { id, wrapping, params, sealed });
+}
+
+export function clearPersonalUnlock(key) {
+  sessions.delete(key);
+}
+
+export async function signPersonalApproval(vault, key, pair) {
+  const session = sessions.get(key);
+  if (!session || session.id !== vault.id) throw new Error("Personal is no longer open");
+  const raw = new Uint8Array(await crypto.subtle.decrypt(session.params, session.wrapping, session.sealed));
+  try {
+    if (sessions.get(key) !== session) throw new Error("Personal locked");
+    return await approveDevice(vault, key, raw, pair);
+  } finally { raw.fill(0); }
+}
+
 export async function approveDevice(vault, key, raw, pair) {
   const signer = await openRotationSigner(key, vault.id, vault.key.rotation);
   // Require new evidence for this exact key, even with an empty personal vault.

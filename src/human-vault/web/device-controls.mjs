@@ -1,5 +1,6 @@
-import { openVaultMaterial } from "./crypto.mjs";
-import { approveDevice, confirmAgreement, openDevice, pairingCode, signRemoval } from "./device-crypto.mjs";
+import { accountDevices } from "./account-devices.mjs";
+import { openVaultMaterial, prepareKitFromMaterial } from "./crypto.mjs";
+import { approveDevice, confirmAgreement, openDevice, pairingCode, signRemoval, signPersonalApproval } from "./device-crypto.mjs";
 import { deviceStatus } from "./device-status.mjs";
 
 const accessCheckMs = 15_000;
@@ -17,12 +18,13 @@ const signInNotices = new Map([
   ["expired", "Sign-in expired. Tap Sign in to start again."],
 ]);
 const hardwareHint = "Trusted-device unlock is unavailable because this phone lacks the required secure hardware. Use your vault passphrase.";
-if (bridge) bridge.onmessage = ({ data }) => {
+const accountBridge = globalThis.openPassAccount;
+for (const channel of [bridge, accountBridge]) if (channel) channel.onmessage = ({ data }) => {
   const { request, value, unavailable } = JSON.parse(data);
-  calls.get(request)?.(value, unavailable);
+  if (calls.get(request)?.channel === channel) calls.get(request)(value, unavailable);
 };
 
-function native(action, input = {}, timeout = 90_000) {
+function native(action, input = {}, timeout = 90_000, channel = bridge) {
   const request = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => calls.get(request)?.(null, "expired"), timeout);
@@ -35,7 +37,8 @@ function native(action, input = {}, timeout = 90_000) {
       else if (value) resolve(value);
       else reject(new Error("Device verification unavailable"));
     });
-    try { bridge.postMessage(JSON.stringify({ action, request, ...input })); }
+    calls.get(request).channel = channel;
+    try { channel.postMessage(JSON.stringify({ action, request, ...input })); }
     catch { calls.get(request)(); }
   });
 }
@@ -47,7 +50,59 @@ function matchesProof(pair, proven) {
 
 export function deviceControls({ api, run, status, currentVault, currentKey, unlocked, lock, signedOut, travelDenied }) {
   const post = (action, payload = {}) => api("/v1/trusted-devices/" + action, { method: "POST", payload });
-  const verification = deviceStatus();
+  const bar = deviceStatus();
+  const account = accountBridge && bridge && accountDevices({
+    post, native: (action, input) => native(action, input, action === "suggestName" ? 1500 : 90_000, accountBridge),
+    run, bar, signedOut, travelDenied, accessChanged, verificationFailure,
+  });
+  // The account owns the status bar on current phones. Vault checks still
+  // enforce their separate online deadline and lock on denial.
+  const verification = account ? null : bar;
+  const toggle = el("personal-switch");
+  const note = el("permission-note");
+  function permission(available = false) {
+    const phone = account?.device();
+    el("kit-phone-option").hidden = !available || !local?.linked || !phone || !currentKey() || !enabled || !navigator.onLine;
+    el("personal-permission").hidden = !account || !currentKey() || !enabled;
+    el("permission-phone").textContent = phone?.label || "This phone";
+    toggle.disabled = !available || !phone || !currentKey() || !enabled || !navigator.onLine;
+    toggle.setAttribute("aria-checked", String(Boolean(local)));
+    el("permission-state").textContent = local ? "On" : "Off";
+    if (!phone) note.textContent = "Verify this phone before changing Personal access.";
+    else if (!available) note.textContent = "Refresh devices to check Personal access.";
+    else note.textContent = local
+      ? "Turning this off ends this phone’s linked sessions. The phone stays registered."
+      : "Confirm on this phone to enable unlock for Personal only.";
+  }
+  if (account) {
+    el("device-label").readOnly = true;
+    el("profile-devices").textContent = "Manage Personal permissions";
+    el("device-heading").textContent = "Authorize Personal";
+    el("device-enroll").querySelector("button").textContent = "Confirm phone for Personal";
+    el("device-settings").querySelector("summary").textContent = "Trusted devices for Personal";
+    el("remove-confirm").textContent = "Remove Personal access and end vault sessions";
+  }
+  function accessChanged(verified, reason) {
+    if (!enabled) return;
+    if (!verified) {
+      if (watching !== undefined || unlocking) {
+        lock("Account verification ended. Personal locked.", { deviceFailure: reason });
+        return;
+      }
+      // A lock may have started a Personal check without scheduling its
+      // next poll yet. Discard that response if account verification ends.
+      stopChecks();
+      version++;
+      local = undefined;
+      permission();
+      resetPairing();
+      for (const id of ["ask-device", "add-device", "device-unlock"]) el(id).hidden = true;
+      el("device-hint").textContent = reason === "hardware" ? hardwareHint
+        : "Verify your phone above or use your vault passphrase.";
+      return;
+    }
+    refreshInBackground(() => enabled && account.verified(), () => status("Could not refresh Personal permissions."));
+  }
   const defaultHelp = el("device-help").textContent;
   let enabled = false;
   let version = 0;
@@ -146,13 +201,14 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
 
   function reset(continuing) {
     version++;
-    if (continuing) verification.rechecking();
-    else verification.reset();
+    if (continuing) verification?.rechecking();
+    else verification?.reset();
     stopChecks();
     unlocking = false;
     cancelRemoval();
     local = undefined;
     scope = undefined;
+    permission();
     if (currentVault()) for (const cancel of calls.values()) cancel();
     resetPairing();
     el("device-settings").open = false;
@@ -214,7 +270,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       el("confirm-removal").hidden = false;
       el("remove-cancel").focus();
     };
-    card.append(details, button);
+    card.append(details);
+    if (!account || id !== local?.id) card.append(button);
     return card;
   }
 
@@ -250,8 +307,8 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   }
 
   function showRegistration(device) {
-    if (!currentKey() && device.verifyOnly) verification.show("registered", verifyLocked);
-    else verification.show(currentKey() ? "passphrase" : "ready");
+    if (!currentKey() && device.verifyOnly) verification?.show("registered", verifyLocked);
+    else verification?.show(currentKey() ? "passphrase" : "ready");
   }
 
   async function refresh(active, requestedAt) {
@@ -269,19 +326,34 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       return null;
     });
     if (!active() || started !== version) return;
-    local = found?.id && result.devices.some(d => d.eligible && d.id === found.id) ? { ...found, scope } : undefined;
+    const grant = found?.id && result.devices.find(d => d.id === found.id);
+    local = grant?.eligible && (!grant.linked || account?.verified()) ? { ...found, scope, linked: grant.linked } : undefined;
     el("device-unlock").hidden = !local;
     const fallback = unsupported ? hardwareHint : unavailable;
     el("device-help").textContent = unsupported ? hardwareHint : defaultHelp;
     const requestHint = found ? "You can request approval from another unlocked device on this account." : fallback;
     el("device-hint").textContent = local ? "Or use your vault passphrase." : requestHint;
     el("ask-device").hidden = el("add-device").hidden = !found || Boolean(local);
+    if (account && !account.verified()) {
+      el("ask-device").hidden = el("add-device").hidden = true;
+      if (!local && !unsupported) el("device-hint").textContent = "Verify this phone above or use your vault passphrase.";
+    } else if (account && found && !local && grant?.linked) {
+      el("ask-device").hidden = el("add-device").hidden = true;
+      el("device-hint").textContent = "Verify the account device that was approved for Personal or use your passphrase.";
+    } else if (account && found && !local) {
+      el("device-hint").textContent = "To enable device unlock, open Personal and select Trusted devices for Personal.";
+    }
     el("device-settings").hidden = !currentKey();
+    if (account) {
+      const canChange = !el("add-device").hidden || Boolean(local);
+      el("add-device").hidden = true;
+      permission(canChange);
+    }
     if (currentKey()) showDevices(result.devices, requestedAt);
     if (bridge && watching === undefined && !unlocking && !pending) {
-      if (unsupported) verification.show("hardware");
+      if (unsupported) verification?.show("hardware");
       else if (!found) reportFailure("failed");
-      else if (!local) verification.show("unenrolled");
+      else if (!local) verification?.show("unenrolled");
       else showRegistration(local);
     }
     return local;
@@ -294,6 +366,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       !document.hidden && currentVault()?.key.rotation && checkedDevice;
     reset(resume);
     enabled = allowed;
+    account?.configure(allowed, keepVerification && !document.hidden && navigator.onLine, failure);
     if (!enabled || !currentVault()?.key.rotation) return;
     el("device-options").hidden = false;
     el("device-hint").textContent = unavailable;
@@ -327,7 +400,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         ? "Reconnect to verify this device. Your vault will stay locked until you unlock it."
         : "Check this device again or unlock with your vault passphrase.";
     }
-    verification.show(reason, verifyRegistration);
+    verification?.show(reason, verifyRegistration);
   }
 
   // These inventory reads run outside the UI action handler. A policy
@@ -347,11 +420,11 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     if (bridge) {
       if (!navigator.onLine) {
         reportFailure("network");
-        if (event) verification.openHelp();
+        if (event) verification?.openHelp();
         return;
       }
       if (event && !currentKey()) status("");
-      verification.show("checking");
+      verification?.show("checking");
     }
     refreshInBackground(() => true, error => {
       if (bridge) reportFailure(verificationFailure(error));
@@ -366,7 +439,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     stopChecks();
     const current = () => active() && local === device && !currentKey() && navigator.onLine;
     unlocking = true;
-    verification.show("checking");
+    verification?.show("checking");
     try {
       const challenge = await post("verify", { id: device.id });
       if (!current()) return;
@@ -381,7 +454,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     } catch (error) {
       if (active()) {
         const reason = verificationFailure(error);
-        if (reason === "failed" && local === device) verification.show(reason, verifyLocked);
+        if (reason === "failed" && local === device) verification?.show(reason, verifyLocked);
         else reportFailure(reason);
       }
       throw error;
@@ -416,7 +489,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     // Invalidate the entire attempt on disconnect, including the final access
     // check while the view is being prepared and periodic checks haven't started.
     unlocking = true;
-    verification.show("checking");
+    verification?.show("checking");
     try {
       const result = await unlock(active);
       if (!result) {
@@ -434,13 +507,16 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
   }, denied);
 
   function request() {
-    if (el("add-device").hidden) return;
+    if (account ? (currentKey() || el("ask-device").hidden || !account.device()) : el("add-device").hidden) return;
     resetPairing();
-    verification.reset();
+    verification?.reset();
     el("device-settings").hidden = true;
     el("device-request").hidden = false;
     el("device-enroll").hidden = false;
-    el("device-label").focus();
+    if (account) {
+      el("device-label").value = account.device().label;
+      el("device-enroll").querySelector("button").focus();
+    } else el("device-label").focus();
   }
   el("add-device").onclick = request;
   el("ask-device").onclick = request;
@@ -534,13 +610,41 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el(local ? "approve-check" : "approval-secret").focus();
   }
 
+  toggle.onclick = run(async active => {
+    const phone = account?.device();
+    const key = currentKey();
+    if (toggle.disabled || !phone || !key || !scope || pending || !navigator.onLine) return;
+    const current = () => active() && currentKey() === key && account.device()?.id === phone.id && navigator.onLine;
+    toggle.disabled = true;
+    toggle.setAttribute("aria-busy", "true");
+    note.textContent = local ? "Removing Personal access…" : "Confirm on your phone…";
+    try {
+      if (local) await remove(current, local.id);
+      else await enroll(current, phone.label, true);
+    } catch (error) {
+      if (current()) {
+        resetPairing();
+        note.textContent = "Could not confirm the change. Refresh devices and try again.";
+      }
+      throw error;
+    } finally {
+      toggle.removeAttribute("aria-busy");
+      if (current() && !pending && toggle.disabled) refreshInBackground(current, () => permission());
+    }
+  }, "Could not confirm Personal access. Refresh devices and try again.");
+
   el("device-enroll").onsubmit = run(async active => {
-    const label = el("device-label").value.trim();
-    if (!label || !scope || local || el("add-device").hidden) return;
+    const label = account ? account.device()?.label : el("device-label").value.trim();
+    if (!label || !scope || local || el("device-request").hidden) return;
+    if (account && (currentKey() || el("ask-device").hidden)) return;
+    await enroll(active, label, false);
+  }, retry);
+
+  async function enroll(active, label, samePhone) {
     const device = await native("create", { scope });
     if (!active()) return;
     const { id, signing, agreement } = device;
-    const { pair, peer, nonce } = await post("enroll", { id, label, signing, agreement });
+    const { pair, peer, nonce } = await post(account ? "authorize" : "enroll", { id, label, signing, agreement });
     if (!active() || pair.scope !== scope || pair.label !== label || pair.id !== id ||
         pair.signing !== signing || pair.agreement !== agreement) return;
     const { proof, shared } = await native("verify", { scope, id, peer, nonce });
@@ -555,6 +659,12 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     pending = pair;
     candidate = device;
     el("device-enroll").hidden = true;
+    if (samePhone) {
+      const valid = () => active() && pending === pair && candidate === device && pair.scope === scope &&
+        account.device()?.label === label && pair.expires > Date.now();
+      if (!valid()) throw new Error("Personal request expired");
+      return grant(active, valid, pair, currentVault());
+    }
     if (currentKey()) return showLocalApproval(pair);
 
     const code = await pairingCode(pair);
@@ -563,7 +673,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     el("pair-guide").textContent =
       "On an unlocked device using the same sign-in provider, enter this code in Trusted devices within three minutes.";
     el("pairing").hidden = false;
-  }, retry);
+  }
 
   // On short screens the global status is several screens above the request.
   function pairingNotice(message) {
@@ -602,7 +712,7 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     resetPairing();
     showRegistration(result);
     status("Device approved. Personal is still locked.");
-    if (result.verifyOnly) {
+    if (result.verifyOnly && !account) {
       el("verification-action").focus({ preventScroll: true });
       el("verification").scrollIntoView({ block: "nearest" });
     } else {
@@ -656,9 +766,13 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
     let signed;
     try {
       if (!valid()) return;
-      signed = await approveDevice(vault, currentKey(), raw, pair);
-    } finally { raw.fill(0); }
-    if (!valid()) return;
+      signed = raw ? await approveDevice(vault, currentKey(), raw, pair)
+        : await signPersonalApproval(vault, currentKey(), pair);
+    } finally { raw?.fill(0); }
+    if (!valid()) {
+      if (pending === pair) resetPairing();
+      return;
+    }
 
     // The deadline limits submission. Only the service can tell whether a
     // submitted approval succeeded. Never expire it while waiting for a reply.
@@ -736,12 +850,12 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
         el("device-hint").textContent = "Or use your vault passphrase.";
       }
       watching = setTimeout(recheck, accessCheckMs);
-      verification.verified(recheck, accessCheckMs);
+      verification?.verified(recheck, accessCheckMs);
     };
     async function recheck() {
       if (!current()) return;
       clearTimeout(watching);
-      verification.rechecking();
+      verification?.rechecking();
       try {
         await check();
         if (current()) schedule();
@@ -771,13 +885,69 @@ export function deviceControls({ api, run, status, currentVault, currentKey, unl
       await monitorDevice(active, device, "check");
       if (!active()) return;
     } else if (bridge) {
-      verification.show("passphrase");
+      verification?.show("passphrase");
     }
     refreshInBackground(active, error => {
       if (bridge && !device && watching === undefined) {
-        verification.show(verificationFailure(error), verifyRegistration);
+        verification?.show(verificationFailure(error), verifyRegistration);
       }
     });
   }
-  return { configure, opened };
+  function requireKitAccess(active, vault, device) {
+    if (!active() || !enabled || !currentKey() || !navigator.onLine || !account?.verified() ||
+        !local?.linked || local.id !== device?.id || local.scope !== device.scope ||
+        currentVault()?.id !== vault.id || currentVault().key.rotation.generation !== vault.key.rotation.generation) {
+      throw new Error("Phone access changed");
+    }
+  }
+
+  async function preparePhoneKit(active, vault) {
+    const device = local;
+    const check = () => requireKitAccess(active, vault, device);
+    check();
+    const challenge = await post("kit_begin", { id: device.id });
+    check();
+    const { proof, shared } = await native("verify", { id: device.id, scope: device.scope,
+      nonce: challenge.nonce, peer: challenge.peer });
+    check();
+    const scope = challenge.nextScope;
+    const { id, signing, agreement } = await native("create", { scope });
+    check();
+    const entry = await post("kit_open", { ticket: challenge.ticket, proof, id, signing, agreement });
+    check();
+    const { renewal, nonce } = entry;
+    if (entry.wrap.ephemeral !== challenge.peer || renewal.scope !== scope || renewal.id !== id ||
+        renewal.signing !== signing || renewal.agreement !== agreement || renewal.label !== entry.pair.label) {
+      throw new Error("Unexpected phone renewal");
+    }
+    const { key, raw } = await openDevice(vault, device, shared, entry);
+    try {
+      check();
+      const approval = await approveDevice(vault, key, raw, renewal);
+      const prepared = await prepareKitFromMaterial(vault.id, vault.key, raw, renewal.ticket);
+      check();
+      prepared.request.phone = { previous: device.id, scope: device.scope, renewal, nonce, approval };
+      return prepared;
+    } finally { raw.fill(0); }
+  }
+
+  async function confirmPhoneKit(active, vault, { previous, scope, renewal, nonce, approval }) {
+    const check = () => requireKitAccess(active, vault, { id: previous, scope });
+    check();
+    const next = await native("lookup", { scope: renewal.scope });
+    check();
+    if (next.id !== renewal.id) throw new Error("Renewal key unavailable");
+    const { proof, shared } = await native("verify", { id: next.id, scope: renewal.scope,
+      nonce, peer: approval.ephemeral });
+    check();
+    // Trial-open the exact envelope with the new hardware key before the
+    // transaction can retire this phone's current way back into Personal.
+    const opened = await openDevice(vault, { ...next, scope: renewal.scope }, shared,
+      { pair: renewal, wrap: approval, signature: approval.signature });
+    opened.raw.fill(0);
+    check();
+    return { ...approval, proof };
+  }
+
+  return { configure, opened, refreshAccount: account?.refreshInventory, preparePhoneKit, confirmPhoneKit };
 }

@@ -15,7 +15,7 @@ import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 
 const organizer: VaultAccount = {
-  subject: "personal-owner", tenant: "household", family: { id: "hearts", bootstrapOrganizer: true },
+  subject: "personal-owner", tenant: "household", family: { id: "hearts", bootstrapOrganizer: true, sharedGroups: ["utilities"] },
 };
 const employee = (issuer: string): VaultAccount => ({
   subject: "employment", tenant: "company",
@@ -67,7 +67,8 @@ test("independent personal consent and directory offboarding constrain standalon
     origin, tls, dbPath, clock, oidc: primary, jwks: personalKeys.operatorJwks, oidcFetch: https,
     providers: [{ ...work, id: "work", label: "Work SSO", algorithm: "ES256", jwks: workKeys.operatorJwks }],
     directories: directoryConnectors([{ id: "work", tenant: "company", organization: "company", groups: [], tokenFile }]),
-    accounts: [employee(work.issuer), organizer, { subject: "relative", tenant: "household", family: { id: "hearts" } },
+    accounts: [employee(work.issuer), organizer, { subject: "relative", tenant: "household",
+      family: { id: "hearts", sharedGroups: ["utilities"] } },
       { subject: "admin", tenant: "company", organization: { id: "company", role: "administrator" } }],
   });
   vault.listen(port, "127.0.0.1");
@@ -151,6 +152,19 @@ test("independent personal consent and directory offboarding constrain standalon
   const { id: invitation } = await personal<{ id: string }>("/v1/family/invite", 201, "POST", { subject: "relative" });
   await relative("/v1/family/accept", 200, "POST", { id: invitation });
   const household = await personal("/v1/family", 200);
+  const familyPath = "/v1/household-vaults/" + randomUUID();
+  await personal(familyPath, 201, "PUT", {
+    family: "hearts", group: "utilities", salt: enc(16), wrapped: { iv: enc(12), data: enc(48) },
+  });
+  await personal(familyPath + "/members", 200, "PUT", { subject: "relative", role: "viewer" });
+  const familyVault = await personal<{ audience: { version: string } }>(familyPath, 200);
+  await personal(familyPath + "/items/" + randomUUID(), 201, "PUT", {
+    expectedVersion: 0, envelope: { summary: sealed, secret: sealed }, audienceVersion: familyVault.audience.version,
+  });
+  const sharedLogin = await relative(familyPath + "/items", 200);
+  await worker(familyPath, 403);
+  await admin(familyPath + "/items", 403);
+  await relative(itemPath, 403);
 
   await reconcile(2, false);
   await reconcile(2, false);
@@ -160,10 +174,13 @@ test("independent personal consent and directory offboarding constrain standalon
   assert.deepEqual(await personal(benefit, 200), { side: "personal", phase: "ended" });
   assert.deepEqual(await personal("/v1/family", 200), household);
   assert.deepEqual(await personal(itemPath, 200), saved);
+  assert.deepEqual(await personal(familyPath, 200), familyVault);
+  assert.deepEqual(await relative(familyPath + "/items", 200), sharedLogin);
   await reconcile(3, true);
   await worker(benefit, 401);
   const next = (await signIn("work-oidc-subject", work))!;
   assert.deepEqual(await next(benefit, 200), { side: "work", phase: "ended" });
+  await next(familyPath, 403);
   await personal(benefit + "/accept", 409, "POST", accepted);
   await next(benefit + "/offer", 201, "POST", {});
   const expiring = await pending();

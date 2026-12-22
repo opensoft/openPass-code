@@ -4,8 +4,10 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { chromium, firefox } from "playwright";
+import { chromium, devices, firefox } from "playwright";
 import { checkRecoveryWhileOpen, desktopSession, openPickerBeforeRecovery, recoverWithKit } from "../fixtures/desktop-app.mjs";
 import { linuxLauncher } from "../linux/desktop/launcher.mjs";
 import { windowsApproval } from "../windows/desktop/launcher-fixture.mjs";
@@ -15,7 +17,9 @@ import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 import { restoreWithoutDeviceTrust } from "../fixtures/trusted-device-backup.mjs";
 import { renewableVault, origin as qaOrigin } from "../fixtures/renewable-vault.mjs";
+import { activate, assertFocus, enterText, scan } from "../fixtures/browser-accessibility.mjs";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
+import { setBackground, useInstalledAndroidDisplayMode } from "../fixtures/mobile-display.mjs";
 
 // DeviceKeys stores one identity per provider binding and vault generation.
 function simulatedIdentity() {
@@ -68,7 +72,7 @@ async function simulatePhone(page, login, missingHardware = false) {
 
 // Emulate only the Android intent boundary. The two browser contexts use
 // separate cookies and the actual issuer, callback, return page and redemption.
-async function signInPhone(newPage, origin, { missingHardware = false, provider, authTab = false, touch = false, phonePage } = {}) {
+async function signInPhone(newPage, origin, { missingHardware = false, provider, authTab = false, touch = false, phonePage, directoryFirst = false } = {}) {
   const phone = phonePage ?? await newPage({ hasTouch: touch });
   const external = await newPage();
   let attempt = 0;
@@ -106,7 +110,7 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider,
   const redeemed = phone.waitForResponse("**/auth/android/redeem");
   await phone.click("#sign-in-link");
   assert.equal((await redeemed).status(), 200);
-  await phone.waitForSelector("#locked");
+  await phone.waitForSelector(directoryFirst ? "#home-heading" : "#locked");
   assert.equal(phone.url(), origin + "/");
   assert.equal(await phone.isVisible("#unlocked"), false);
   assert.equal(await phone.isVisible("#device-unlock"), false);
@@ -150,8 +154,8 @@ async function passphraseOnlyPhone(newPage, origin, secret) {
 
 // Delay a real successful response after the browser has validated the pinned fixture.
 // A lock or connection loss must invalidate any earlier authorization in flight.
-async function holdAccessCheck(page, buttonId, ordinal) {
-  await page.evaluate(({ buttonId, ordinal }) => {
+async function holdAccessCheck(page, buttonId, ordinal, action = "check") {
+  await page.evaluate(({ buttonId, ordinal, action }) => {
     const send = window.fetch;
     const button = document.getElementById(buttonId);
     const handler = button.onclick;
@@ -162,13 +166,13 @@ async function holdAccessCheck(page, buttonId, ordinal) {
     let checks = 0;
     window.fetch = async (...args) => {
       const response = await send(...args);
-      if (args[0] === "/v1/trusted-devices/check" && ++checks === ordinal && response.ok) {
+      if (args[0] === "/v1/trusted-devices/" + action && ++checks === ordinal && response.ok) {
         window.fetch = send;
         await new Promise(resolve => { window.resumeAccessCheck = resolve; });
       }
       return response;
     };
-  }, { buttonId, ordinal });
+  }, { buttonId, ordinal, action });
   await page.click("#" + buttonId);
   await page.waitForFunction(() => typeof window.resumeAccessCheck === "function");
 }
@@ -723,7 +727,7 @@ async function suspendDuringVerification(phone, directory) {
 }
 
 // Use a disposable on-disk database for binding and restore checks across restarts.
-async function startDeviceVault(t, port, options, work) {
+async function startDeviceVault(t, port, options, work, initialServer) {
   const database = work && await mkdtemp(join(tmpdir(), "openpass-device-binding-"));
   let server;
   t.after(async () => {
@@ -733,20 +737,20 @@ async function startDeviceVault(t, port, options, work) {
       if (database) await rm(database, { recursive: true, force: true, maxRetries: 3 });
     }
   });
-  async function start(subject, restored) {
+  async function start(subject, restored, factory = createVaultServer) {
     if (server?.listening) await closeHttpsServer(server);
-    server = createVaultServer(work ? {
+    server = factory(work ? {
       ...options, dbPath: restored ?? join(database, "vault.sqlite"),
       providers: [{ ...work, id: "work", label: "Work", algorithm: "ES256", jwks: options.jwks }],
       accounts: [{ ...options.accounts[0], signIn: {
         allowPrimary: true, bindings: [{ issuer: work.issuer, subject }],
-      } }],
+      } }, ...options.accounts.slice(1)],
       oidcFetch: trustedLoopbackFetch(options.tls.cert, [options.oidc.issuer, work.issuer]),
     } : options);
     server.listen(port, "127.0.0.1");
     await once(server, "listening");
   }
-  await start("original");
+  await start("original", undefined, initialServer);
   return { restart: start, database };
 }
 
@@ -788,14 +792,17 @@ async function approvalBrowser(t, engine, chromiumClient, pin) {
 }
 
 async function deviceFixture(t, offline, {
-  managed = false, configured = false, username, second, managedTravel, fixtureTls,
-  channel = "chromium", ownerBrowser = "chromium",
+  managed = false, configured = false, username, second, family, recoveryScope, additionalAccounts = [], managedTravel, fixtureTls,
+  channel = "chromium", ownerBrowser = "chromium", seedPersonal = true, initialServer, organization, companyVaults, clock,
 } = {}) {
   const [port, tls, keys] = await Promise.all([reservePort(), fixtureTls ?? createOidcTls(), createIdentityFixture()]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", keys);
   t.after(issuer.close);
-  issuer.setClaims({ exp: Math.floor(Date.now() / 1000) + 900, preferred_username: username });
+  const now = Math.floor(Date.now() / 1000);
+  const assurance = "urn:openpass:test:strong";
+  issuer.setClaims({ exp: now + 900, preferred_username: username,
+    ...(companyVaults && { acr: assurance, auth_time: now, iat: now }) });
   const outage = offline ? unreachableWallet("https://example.invalid") : undefined;
   const directory = managed ? managedDirectory(tls, origin) : undefined;
   const work = configured ? await startOidcIssuer(tls, origin + "/auth/callback/work", keys) : undefined;
@@ -804,13 +811,15 @@ async function deviceFixture(t, offline, {
     work.setClaims({ sub: "original", exp: Math.floor(Date.now() / 1000) + 900 });
   }
   const { restart, database } = await startDeviceVault(t, port, {
-    origin, tls, dbPath: ":memory:", oidc: issuer, jwks: keys.operatorJwks,
-    accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", managedTravel, ...directory?.member }, ...(second ? [second] : [])],
+    origin, tls, dbPath: ":memory:", jwks: keys.operatorJwks, companyVaults, clock,
+    oidc: companyVaults ? { ...issuer, requiredAcrValues: [assurance] } : issuer,
+    accounts: [{ subject: keys.ids.operatorSubject, tenant: "synthetic", family, recoveryScope, managedTravel, organization,
+      ...directory?.member }, ...(second ? [second] : []), ...additionalAccounts],
     directories: directory?.connectors,
     oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
     trustedAndroidCertificate: Array(32).fill("BA").join(":"),
     walletLookup: outage?.adapter,
-  }, work);
+  }, work, initialServer);
   await directory?.reconcile(1, true);
   const spki = new X509Certificate(tls.cert).publicKey.export({ format: "der", type: "spki" });
   const pin = createHash("sha256").update(spki).digest("base64");
@@ -839,20 +848,28 @@ async function deviceFixture(t, offline, {
     });
     return page;
   }
+  const fixture = { newPage, newOwnerPage, origin, issuer, failures, outage, directory, work, restart, database,
+    subject: keys.ids.operatorSubject, fixturePin: pin };
+  if (!seedPersonal) return fixture;
   const owner = await newOwnerPage();
   await owner.goto(origin);
   await owner.click("#sign-in-link");
   if (work) await owner.getByRole("link", { name: "Primary sign-in", exact: true }).click();
   await owner.waitForSelector("#locked");
-  const { secret, password } = await createPersonalLogin(owner);
+  const { secret, password } = await createPersonalLogin(owner, Boolean(initialServer));
   await owner.reload();
+  // The paired Android QA header puts the desktop approver on My vaults too.
+  if (await owner.locator(".vault-build[data-sample-vaults]").count()) {
+    await owner.waitForSelector("#home-heading");
+    await owner.click("#choose-vault");
+  }
   await owner.waitForSelector("#locked");
-  return { owner, newPage, newOwnerPage, origin, issuer, secret, password, failures, outage, directory, work, restart, database,
-    subject: keys.ids.operatorSubject, fixturePin: pin };
+  return { ...fixture, owner, secret, password };
 }
 
-async function createPersonalLogin(owner) {
+async function createPersonalLogin(owner, legacy = false) {
   const secret = randomUUID();
+  if (!legacy) await owner.click("#create-personal");
   assert.match(await owner.textContent("#unlock-heading"), /Create your personal vault/);
   await owner.fill("#passphrase", secret);
   await owner.fill("#confirmation", secret);
@@ -868,11 +885,18 @@ async function createPersonalLogin(owner) {
   return { secret, password };
 }
 
-async function createSharedFixture(owner) {
+async function createSharedFixture(owner, group) {
   await owner.click("#account-button");
   await owner.click("#vaults-button");
   await owner.getByRole("link", { name: "Shared vaults", exact: true }).click();
   await owner.click("#creation summary");
+  if (group) {
+    await owner.click("#generate");
+    await owner.selectOption("#shared-target", group);
+    await owner.locator("#family-ownership").waitFor();
+    assert.equal(await owner.inputValue("#new-code"), "");
+    assert.ok(await owner.isDisabled("#create"));
+  }
   await owner.click("#generate");
   const code = await owner.inputValue("#new-code");
   assert.equal(code.length, 43);
@@ -994,7 +1018,7 @@ async function checkSeparateOfflineEnrollment(phone, secret, password, enrollmen
   assert.equal(await phone.isVisible("#unlocked"), false);
 }
 
-async function saveRecoveryCode(phone, secret) {
+async function activatePhoneKit(phone, secret) {
   await phone.click("#kit-settings > summary");
   await phone.fill("#kit-passphrase", secret);
   await phone.click("#kit-form button");
@@ -1004,8 +1028,13 @@ async function saveRecoveryCode(phone, secret) {
   await phone.check("#kit-confirm-saved");
   await phone.click("#kit-activate");
   await phone.getByText(/Emergency kit active.*Unlock again to enroll trusted devices/).waitFor();
-  await phone.waitForSelector("#locked");
   assert.equal(await phone.inputValue("#kit-code"), "");
+  return code;
+}
+
+async function saveRecoveryCode(phone, secret) {
+  const code = await activatePhoneKit(phone, secret);
+  await phone.waitForSelector("#locked");
   assert.equal(await phone.isVisible("#device-unlock"), false);
   await phone.fill("#passphrase", secret);
   await phone.click("#unlock");
@@ -1014,8 +1043,8 @@ async function saveRecoveryCode(phone, secret) {
   return code;
 }
 
-async function assertVerifiedLock(phone) {
-  await phone.waitForSelector("#locked");
+async function assertVerifiedLock(phone, surface = "#locked") {
+  await phone.waitForSelector(surface);
   assert.equal(await phone.innerText("#current-state"), "Locked");
   assert.equal(await phone.isVisible("#unlocked"), false);
   assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
@@ -1083,7 +1112,7 @@ async function reenrollAfterBindingChange(phone, secret, password, outage) {
   assert.equal(used.id, replacement.id);
 }
 
-async function recoverOnReplacement(phone, code, oldSecret) {
+async function recoverOnReplacement(phone, code, oldSecret, invalidCode) {
   await phone.click("#passphrase-help > summary");
   const next = randomUUID();
   let writes = 0;
@@ -1095,10 +1124,10 @@ async function recoverOnReplacement(phone, code, oldSecret) {
     await phone.fill("#recovery-code", value);
     await phone.fill("#recovery-next", next);
     await phone.fill("#recovery-confirmation", next);
-    await phone.click("#recovery-form button");
+    await phone.click("#recovery-form button[type=submit]");
   }
   try {
-    await submit("OP1-" + randomBytes(32).toString("base64url"));
+    await submit(invalidCode ?? "OP1-" + randomBytes(32).toString("base64url"));
     await phone.waitForSelector('#recovery-code[aria-invalid="true"]');
     assert.equal(await phone.inputValue("#recovery-code"), "");
     assert.equal(writes, 0);
@@ -1213,6 +1242,103 @@ async function inPhoneView(page, id) {
     && bounds.right <= bounds.width && bounds.hit,
   id + " should be visible without scrolling " + JSON.stringify(bounds));
 }
+
+async function checkPassphrasePair(page, firstId, repeatId, secret) {
+  const first = page.locator("#" + firstId);
+  const repeat = page.locator("#" + repeatId);
+  const hint = page.locator("#" + repeatId + "-hint");
+  const prefix = secret.slice(0, 4);
+  await first.fill(secret);
+  await repeat.fill("!");
+  assert.equal(await repeat.getAttribute("aria-invalid"), "true");
+  assert.equal(await hint.innerText(), "Passphrases don’t match.");
+  assert.equal(await repeat.evaluate(field => getComputedStyle(field).outlineColor), "rgb(180, 35, 24)");
+  await repeat.fill(prefix);
+  assert.equal(await repeat.getAttribute("aria-invalid"), null);
+  assert.equal(await hint.textContent(), "");
+  await repeat.pressSequentially("!");
+  assert.equal(await repeat.getAttribute("aria-invalid"), "true");
+  await repeat.press("Backspace");
+  assert.equal(await repeat.getAttribute("aria-invalid"), null);
+  await repeat.fill(secret + "!");
+  assert.equal(await repeat.getAttribute("aria-invalid"), "true");
+  await repeat.fill(secret);
+  assert.equal(await repeat.getAttribute("aria-invalid"), null);
+  await first.fill("!" + secret);
+  assert.equal(await repeat.getAttribute("aria-invalid"), "true");
+  await first.fill(secret);
+  assert.equal(await hint.textContent(), "");
+  assert.equal(await repeat.getAttribute("aria-invalid"), null);
+}
+
+test("Android passphrase mismatch feedback and independent visibility at phone width", { timeout: 60_000 }, async t => {
+  const second = { subject: "other-owner", tenant: "synthetic" };
+  const { newPage, issuer, origin, failures } = await deviceFixture(t, false, { second });
+  issuer.setClaims({ sub: second.subject });
+  const phone = await newPage({ hasTouch: true, viewport: { width: 320, height: 640 } });
+  await signInPhone(newPage, origin, { phonePage: phone, authTab: true });
+  const add = phone.getByRole("dialog", { name: "Add vault" });
+  await phone.getByRole("heading", { name: "My vaults" }).waitFor();
+  assert.equal(await phone.isVisible("#passphrase"), false);
+  assert.equal(await phone.isVisible("#current-vault"), false);
+  await phone.tap("#home-add");
+  await add.getByRole("button", { name: "Create personal vault" }).tap();
+  await phone.getByText("Create your personal vault", { exact: true }).waitFor();
+  await phone.fill("#passphrase", randomUUID());
+  await phone.tap("#cancel-setup");
+  assert.equal(await phone.inputValue("#passphrase"), "");
+  await phone.tap("#create-personal");
+  const secret = randomUUID();
+  let writes = 0;
+  phone.on("request", request => {
+    if (request.method() === "PUT" && request.url() === origin + "/v1/vault") writes++;
+  });
+  const first = phone.getByLabel("Vault passphrase", { exact: true });
+  const repeat = phone.getByLabel("Repeat passphrase", { exact: true });
+  const button = name => phone.getByRole("button", { name, exact: true });
+  await checkPassphrasePair(phone, "passphrase", "confirmation", secret);
+  assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.equal(await first.getAttribute("type"), "password");
+  assert.equal(await repeat.getAttribute("type"), "password");
+  await first.evaluate(field => field.setSelectionRange(4, 4));
+  await button("Show vault passphrase").tap();
+  assert.equal(await first.evaluate(field => field === document.activeElement && field.selectionStart === 4), true);
+  assert.equal(await first.getAttribute("type"), "text");
+  assert.equal(await repeat.getAttribute("type"), "password");
+  await button("Show repeat passphrase").press("Space");
+  await button("Hide vault passphrase").tap();
+  assert.equal(await first.getAttribute("type"), "password");
+  assert.equal(await repeat.getAttribute("type"), "text");
+  await phone.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal(await repeat.getAttribute("type"), "password");
+  await first.fill(secret);
+  await repeat.fill(secret.slice(0, -1));
+  await button("Create vault").tap();
+  await phone.locator('#confirmation[aria-invalid="true"]').waitFor();
+  assert.equal(writes, 0);
+  await repeat.fill(secret);
+  await button("Show repeat passphrase").tap();
+  await button("Create vault").tap();
+  await phone.waitForSelector("#unlocked");
+  assert.equal(writes, 1);
+  assert.equal(await repeat.getAttribute("type"), "password");
+  await phone.click("#vault-key-settings > summary");
+  await checkPassphrasePair(phone, "rotation-next", "rotation-confirmation", randomUUID());
+  await button("Show new vault passphrase").tap();
+  await phone.click("#vault-key-settings > summary");
+  await phone.waitForSelector('#rotation-next[type=password]', { state: "attached" });
+  await saveRecoveryCode(phone, secret);
+  await phone.click("#lock");
+  assert.equal(await repeat.isVisible(), false);
+  await phone.click("#passphrase-help > summary");
+  await checkPassphrasePair(phone, "recovery-next", "recovery-confirmation", randomUUID());
+  assert.deepEqual(failures, []);
+});
 
 test("Android keeps approval feedback and Verify device in view on a short screen", { timeout: 50_000 }, async t => {
   const { owner, newPage, origin, secret, failures } = await deviceFixture(t, false);
@@ -2108,7 +2234,7 @@ for (const offline of [false, true]) {
         const rejected = owner.waitForResponse("**/v1/session");
         if (trigger === "the sign-in notice") {
           await peer.goto(origin + "/auth/login");
-          await peer.getByText("Create your personal vault", { exact: true }).waitFor();
+          await peer.getByRole("button", { name: "Create personal vault" }).waitFor();
           assert.equal(await peer.textContent("#account-name"), username);
         } else {
           // Complete the redirect without a landing page script to notify other tabs.
@@ -2172,7 +2298,7 @@ for (const offline of [false, true]) {
       replacement.setDefaultTimeout(7_500);
       replacement.on("pageerror", error => failures.push(error.name));
       await replacement.goto(origin + "/auth/login");
-      await replacement.getByText("Create your personal vault", { exact: true }).waitFor();
+      await replacement.getByRole("button", { name: "Create personal vault" }).waitFor();
       assert.equal(await replacement.textContent("#account-name"), username);
       await phone.waitForSelector("#sign-in-link");
       await releaseAccessCheck(phone);
@@ -2264,7 +2390,7 @@ for (const offline of [false, true]) {
       await owner.fill("#rotation-next", next);
       await owner.fill("#rotation-confirmation", next);
       await invalidateAfterFinish(phone, async () => {
-        await owner.click("#rotation-form button");
+        await owner.click("#rotation-form button[type=submit]");
         await owner.getByText("Vault passphrase changed. Unlock with your new passphrase.", { exact: true }).waitFor();
       });
       assert.equal(await sessionStatus(phone), 401);
@@ -2627,17 +2753,43 @@ for (const offline of [false, true]) {
     });
 }
 
+async function webViewFixture(t, offline, { companies, ...options } = {}) {
+  const { launchWebView, tapInWebView } = await import("../qualification/android-vault/webview.mjs");
+  const tls = await createOidcTls();
+  const fixture = companies ? await organizationProfile(t, offline, true, tls)
+    : await deviceFixture(t, offline, { ...options, fixtureTls: tls });
+  const page = await launchWebView(t, { origin: fixture.origin, fixtureCert: tls.cert, failures: fixture.failures });
+  return { fixture, page, tapInWebView };
+}
+
 // Run only on a named, empty emulator using a separate ADB server.
 if (process.env.OPENPASS_WEBVIEW_AVD) {
   for (const offline of [false, true]) {
     const state = offline ? "unreachable" : "absent";
+    test("Android WebView checks account and Personal authorization with openWallet " + state,
+      { timeout: 150_000 }, async t => {
+        const { fixture, page, tapInWebView } = await webViewFixture(t, offline);
+        const phone = await openAccountProfile(fixture, { phonePage: page, authTab: true });
+        assert.equal(phone, page);
+        await checkAccountAndPersonal(fixture, phone, selector => tapInWebView(phone, selector));
+      });
+
+    test("Android WebView checks emergency kit activation and both unlock routes with openWallet " + state,
+      { timeout: 150_000 }, async t => {
+        const view = await webViewFixture(t, offline, { configured: true });
+        await checkKitUnlockRoutes(await emergencyPhone(t, { view }));
+      });
+
+    test("Android WebView checks another copy with openWallet " + state,
+      { timeout: 150_000 }, async t => {
+        const { fixture, page } = await webViewFixture(t, offline);
+        await checkUnregisteredCopy(fixture, page);
+      });
+
     test("Android WebView checks remote approval against the vault with openWallet " + state,
       { timeout: 150_000 }, async t => {
-        const { launchWebView, tapInWebView } = await import("../qualification/android-vault/webview.mjs");
-        const tls = await createOidcTls();
-        const fixture = await deviceFixture(t, offline, { fixtureTls: tls });
+        const { fixture, page, tapInWebView } = await webViewFixture(t, offline);
         const { owner, failures, password, outage } = fixture;
-        const page = await launchWebView(t, { origin: fixture.origin, fixtureCert: tls.cert, failures });
         const actions = [];
         page.on("request", request => {
           const path = new URL(request.url()).pathname;
@@ -2821,6 +2973,47 @@ test("Android verification status, offline help, retry and account menu at phone
   assert.deepEqual(failures, []);
 });
 
+test("Android build header keeps the account menu on screen at large text sizes", { timeout: 60_000 }, async t => {
+  const { owner: page, failures } = await deviceFixture(t, false, { username: "Alex Rivera" });
+  // Only sites paired with one APK render the version badge.
+  assert.equal(await page.locator(".vault-build").count(), 0);
+  await page.locator(".vault-brand").evaluate(brand => {
+    const build = document.createElement("div");
+    build.className = "vault-build";
+    const label = document.createElement("b");
+    label.textContent = "Test 3.9";
+    const version = document.createElement("small");
+    version.textContent = "v0.1.0-qa.9";
+    build.append(label, version);
+    brand.append(build);
+  });
+  const account = page.getByRole("button", { name: "Account menu", exact: true });
+  for (const [width, font] of [[320, 16], [360, 20], [369, 24], [390, 24], [432, 24], [520, 32], [768, 16]]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(px => { document.documentElement.style.fontSize = px + "px"; }, font);
+    await account.click();
+    const panel = await page.locator("#account-panel").boundingBox();
+    assert.ok(panel && panel.x >= 0 && panel.x + panel.width <= width,
+      "Account menu clipped at " + width + "px with " + font + "px text");
+    await inPhoneView(page, "vaults-button");
+    await inPhoneView(page, "sign-out");
+    await page.keyboard.press("Escape");
+    assert.equal(await account.getAttribute("aria-expanded"), "false");
+  }
+  await page.setViewportSize({ width: 360, height: 575 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = "32px"; });
+  await account.click();
+  const menu = await page.locator("#account-panel").boundingBox();
+  assert.ok(menu && menu.y + menu.height <= 575, "Menu extends below the short screen");
+  for (const target of ["vaults-button", "/offline/", "profile-button", "sign-out"]) {
+    await page.keyboard.press("Tab");
+    const active = await page.evaluate(() => document.activeElement.id || document.activeElement.getAttribute("href"));
+    assert.equal(active, target);
+  }
+  await inPhoneView(page, "sign-out");
+  assert.deepEqual(failures, []);
+});
+
 test("Personal organization menu and lock controls at phone width", { timeout: 60_000 }, async t => {
   const username = "Alex Rivera";
   const { owner: page, secret, password, failures } = await deviceFixture(t, false, { username });
@@ -2863,7 +3056,12 @@ test("Personal organization menu and lock controls at phone width", { timeout: 6
   await vaults.waitFor();
   assert.equal(await vaults.locator("li").count(), 1);
   assert.match(await vaults.locator('[aria-current="true"]').innerText(), /Personal/);
-  assert.equal(await vaults.getByRole("button", { name: "Add vault" }).isDisabled(), true);
+  await vaults.getByRole("button", { name: "Add vault" }).click();
+  const add = page.getByRole("dialog", { name: "Add vault" });
+  await add.getByText("Already added").waitFor();
+  assert.equal(await add.getByRole("button", { name: "Create personal vault" }).count(), 0);
+  await add.getByRole("button", { name: "Back to vaults" }).click();
+  assert.equal(await current.locator("#current-state").innerText(), "Unlocked");
   assert.equal(await vaults.getByRole("link", { name: "Shared vaults" }).getAttribute("href"), "/shared/");
   await vaults.locator(".vault-choice").click();
   await current.getByRole("button", { name: /Personal/ }).click();
@@ -3163,6 +3361,7 @@ async function startApprovalDesktop(t, fixture, windowsMode) {
     page.on("pageerror", error => failures.push(error.name));
     if (role === "approver") await page.clock.install();
     await page.click("#sign-in-link");
+    if (fixture.work) await page.getByRole("link", { name: "Primary sign-in", exact: true }).click();
     await page.waitForSelector("#locked");
     assert.equal(await page.evaluate(() => typeof window.openPassDevice), "undefined");
     assert.equal(await page.isVisible("#device-unlock"), false);
@@ -3270,3 +3469,2496 @@ if (linuxApproval || windowsMode) {
       });
   }
 }
+
+// The account bridge can sign only the dedicated proof. Never hand the vault
+// bridge its key or let this fixture provide an agreement point on this path.
+async function simulateAccountPhone(page, { refuseProof = false, missingHardware = false, deviceName = "QA phone" } = {}) {
+  const accounts = new Map();
+  await page.exposeFunction("simulateAccount", ({ action, id, nonce, scope, peer }) => {
+    assert.equal(peer, undefined);
+    if (action === "suggestName") return { name: deviceName };
+    if (action === "create" && !accounts.has(scope)) accounts.set(scope, simulatedIdentity());
+    const identity = accounts.get(scope);
+    if (action === "lookup" || action === "create") {
+      return identity ? { id: identity.device.id, signing: identity.device.signing } : {};
+    }
+    assert.equal(action, "verifyOnly");
+    assert.equal(identity.device.id, id);
+    // A successful platform prompt can still leave the signing key unavailable.
+    if (refuseProof) return null;
+    return { proof: sign("sha256", Buffer.from("openpass-account-device-v1:" + nonce),
+      identity.signing.privateKey).toString("base64url") };
+  });
+  await page.addInitScript(unsupported => {
+    window.openPassAccount = {
+      async postMessage(data) {
+        const message = JSON.parse(data);
+        if (unsupported && message.action !== "lookup") throw new Error("Unexpected account operation");
+        const reply = unsupported ? { unavailable: "hardware" } : { value: await window.simulateAccount(message) };
+        this.onmessage({ data: JSON.stringify({ request: message.request, ...reply }) });
+      },
+    };
+  }, missingHardware);
+}
+
+async function openAccountProfile(fixture, options) {
+  const phonePage = options?.phonePage ?? await fixture.newPage({ viewport: { width: 360, height: 750 }, hasTouch: true });
+  await simulateAccountPhone(phonePage, options);
+  const { phone } = await signInPhone(fixture.newPage, fixture.origin, {
+    phonePage, directoryFirst: true, missingHardware: options?.missingHardware, provider: options?.provider,
+    authTab: options?.authTab,
+  });
+  return phone;
+}
+
+async function registerProfile(page, label) {
+  await page.getByRole("button", { name: "Register device", exact: true }).click();
+  await page.fill("#account-device-name", label);
+  await page.click("#register-phone button[type=submit]");
+}
+
+async function emergencyPhone(t, { view, clock } = {}) {
+  const fixture = view?.fixture ?? await deviceFixture(t, false, { configured: true, clock });
+  const page = view?.page ?? await fixture.newPage({ viewport: { width: 360, height: 750 }, hasTouch: true });
+  await simulateAccountPhone(page, { deviceName: "QA Fold" });
+  const { phone, cancelVerification } = await signInPhone(fixture.newPage, fixture.origin,
+    { phonePage: page, authTab: !!view, provider: "Primary sign-in", directoryFirst: true });
+  const press = view ? selector => view.tapInWebView(phone, selector) : selector => phone.click(selector);
+  if (!view) phone.setDefaultTimeout(8000);
+  await registerProfile(phone, "QA Fold");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await openDeviceSettings(phone, fixture.secret);
+  await phone.click("#kit-settings summary");
+  assert.equal(await phone.isVisible("#kit-phone"), false);
+  await allowThisPhone(phone, press);
+  await phone.waitForSelector("#kit-phone");
+  return { fixture, phone, cancelVerification, press };
+}
+
+async function generatePhoneKit(phone, press = selector => phone.click(selector)) {
+  await press("#kit-phone");
+  await phone.waitForSelector("#kit-view");
+  assert.equal(await phone.isEnabled("#kit-activate"), false);
+  assert.equal(await phone.isEnabled("#kit-confirm-saved"), false);
+  await press("#kit-view");
+  const code = await phone.inputValue("#kit-code");
+  assert.ok(/^OP1-[A-Za-z0-9_-]{43}$/.test(code));
+  assert.equal(await phone.isEnabled("#kit-activate"), false);
+  await press("#kit-confirm-saved");
+  assert.equal(await phone.isChecked("#kit-confirm-saved"), true);
+  return code;
+}
+
+async function checkKitUnlockRoutes({ phone, fixture, cancelVerification, press }) {
+  const before = vaultSnapshot(fixture.database);
+  const [prior] = await deviceInventory(phone);
+  const payloads = [];
+  phone.on("request", req => {
+    if (new URL(req.url()).pathname.includes("/v1/") && req.postData()) payloads.push(req.postData());
+  });
+  cancelVerification();
+  await press("#kit-phone");
+  await phone.locator("#kit-feedback").filter({ hasText: "Phone confirmation incomplete" }).waitFor();
+  assert.equal(await phone.isVisible("#kit-view"), false);
+  assert.deepEqual(vaultSnapshot(fixture.database), before);
+  const code = await generatePhoneKit(phone, press);
+  cancelVerification();
+  await press("#kit-activate");
+  await phone.locator("#kit-feedback").filter({ hasText: "Activation cancelled" }).waitFor();
+  assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
+  assert.deepEqual(vaultSnapshot(fixture.database), before);
+  assert.deepEqual(await deviceInventory(phone), [prior]);
+  await press("#kit-confirm-saved");
+  const activated = phone.waitForResponse("**/v1/trusted-devices/kit_activate");
+  await press("#kit-activate");
+  assert.equal((await activated).status(), 200);
+  await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+  assert.equal(await phone.inputValue("#kit-code"), "");
+  assert.ok(payloads.every(body => !body.includes(code) && !body.includes(fixture.secret)));
+  await press("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await press("#choose-vault");
+  await press("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(await phone.innerText("#kit-badge"), "Active");
+  await fixture.outage?.verifyLookup(phone);
+  await press("#device-settings summary");
+  const grants = await deviceInventory(phone);
+  assert.equal(grants.length, 1);
+  assert.notEqual(grants[0].id, prior.id);
+  assert.equal(grants[0].label, prior.label);
+  assert.ok(grants[0].eligible && grants[0].linked && grants[0].used);
+  await press("#lock");
+  await press("#choose-vault");
+  await phone.fill("#passphrase", fixture.secret);
+  await press("#unlock");
+  await checkSavedLogin(phone, fixture.password);
+  await fixture.outage?.verifyLookup(phone);
+  assert.equal(vaultSnapshot(fixture.database).login, before.login);
+  assert.deepEqual(fixture.failures, []);
+}
+
+test("Android phone kit cancels safely and preserves both Personal unlock routes", { timeout: 65_000 }, async t => {
+  await checkKitUnlockRoutes(await emergencyPhone(t));
+});
+
+function editKitFixture(directory, operation) {
+  const db = new DatabaseSync(join(directory, "vault.sqlite"));
+  try { return operation(db); }
+  finally { db.close(); }
+}
+
+function phoneGrantState(directory) {
+  return editKitFixture(directory, db => {
+    const rows = db.prepare("SELECT * FROM vault_trusted_devices ORDER BY id").all();
+    return { count: rows.length, digest: createHash("sha256").update(JSON.stringify(rows)).digest("hex") };
+  });
+}
+
+async function checkKitReentry(phone, fixture, badge) {
+  await phone.click("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(await phone.innerText("#kit-badge"), badge);
+  await phone.click("#lock");
+  await phone.click("#choose-vault");
+  await phone.fill("#passphrase", fixture.secret);
+  await phone.click("#unlock");
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(await phone.innerText("#kit-badge"), badge);
+}
+
+// Advance only this disposable service when the signed request arrives.
+// Keep the browser clock and its five-minute idle lock independent.
+for (const expired of [false, true]) {
+  const boundary = expired ? "at expiry" : "one millisecond before expiry";
+  test("Android phone kit initial confirmation " + boundary, { timeout: 55_000 }, async t => {
+    let now;
+    const { fixture, phone } = await emergencyPhone(t, { clock: () => now ?? Date.now() });
+    const before = vaultSnapshot(fixture.database);
+    const grant = phoneGrantState(fixture.database);
+    now = Date.now();
+    const path = "**/v1/trusted-devices/kit_open";
+    await phone.route(path, route => {
+      now += expired ? 90_000 : 89_999;
+      return route.continue();
+    }, { times: 1 });
+    const reply = phone.waitForResponse(path);
+    await phone.click("#kit-phone");
+    assert.equal((await reply).status(), expired ? 403 : 200);
+    if (expired) {
+      await phone.locator("#kit-feedback").filter({ hasText: "Phone confirmation incomplete" }).waitFor();
+      assert.equal(await phone.isVisible("#kit-view"), false);
+      assert.equal(await phone.isVisible("#kit-activate"), false);
+      assert.equal(await phone.isVisible("#unlocked"), true);
+    } else {
+      await phone.waitForSelector("#kit-view");
+      assert.equal(await phone.isEnabled("#kit-activate"), false);
+    }
+    assert.deepEqual(vaultSnapshot(fixture.database), before);
+    assert.deepEqual(phoneGrantState(fixture.database), grant);
+    await phone.click("#lock");
+    await checkKitReentry(phone, fixture, "Not set up");
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android phone kit saved activation " + boundary, { timeout: 55_000 }, async t => {
+    let now;
+    const { fixture, phone } = await emergencyPhone(t, { clock: () => now ?? Date.now() });
+    const before = vaultSnapshot(fixture.database);
+    const grant = phoneGrantState(fixture.database);
+    now = Date.now();
+    const opened = phone.waitForResponse("**/v1/trusted-devices/kit_open");
+    await generatePhoneKit(phone);
+    const { renewal } = await (await opened).json();
+    assert.equal(renewal.expires, now + 600_000);
+    const path = "**/v1/trusted-devices/kit_activate";
+    await phone.route(path, route => {
+      now = renewal.expires - (expired ? 0 : 1);
+      return route.continue();
+    }, { times: 1 });
+    const reply = phone.waitForResponse(path);
+    await phone.click("#kit-activate");
+    assert.equal((await reply).status(), expired ? 403 : 200);
+    if (expired) {
+      await phone.getByText(/Could not confirm activation.*check Emergency kit/).waitFor();
+      assert.deepEqual(vaultSnapshot(fixture.database), before);
+      assert.deepEqual(phoneGrantState(fixture.database), grant);
+    } else {
+      await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+      const next = phoneGrantState(fixture.database);
+      assert.equal(next.count, 1);
+      assert.notEqual(next.digest, grant.digest);
+    }
+    assert.equal(await phone.inputValue("#kit-code"), "");
+    assert.equal(await phone.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation") === null), true);
+    await checkKitReentry(phone, fixture, expired ? "Not set up" : "Active");
+    assert.equal(vaultSnapshot(fixture.database).login, before.login);
+    assert.deepEqual(fixture.failures, []);
+  });
+}
+
+for (const expired of [false, true]) {
+  test("Android phone kit idle lock " + (expired ? "discards an expired request" : "requires saved-copy confirmation again"),
+    { timeout: 60_000 }, async t => {
+      let offset = 0;
+      const { fixture, phone, cancelVerification } = await emergencyPhone(t, { clock: () => Date.now() + offset });
+      const before = vaultSnapshot(fixture.database);
+      const grant = phoneGrantState(fixture.database);
+      await phone.clock.install();
+      const code = await generatePhoneKit(phone);
+      const sealed = () => phone.evaluate(value => {
+        const pending = sessionStorage.getItem("openpass-saved-kit-activation");
+        return pending === null ? "absent" : pending.includes(value) ? "plaintext" : "sealed";
+      }, code);
+      let commits = 0;
+      phone.on("request", request => {
+        if (request.url().endsWith("/trusted-devices/kit_activate")) commits++;
+      });
+
+      offset = expired ? 601_000 : 301_000;
+      const checked = phone.waitForResponse("**/v1/trusted-devices/account_check");
+      await phone.clock.fastForward(offset);
+      assert.equal((await checked).status(), 200);
+      await phone.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
+      await assertVerifiedLock(phone, "#home-heading");
+      assert.equal(await phone.inputValue("#kit-code"), "");
+      assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
+      assert.equal(await sealed(), "sealed");
+      assert.deepEqual(phoneGrantState(fixture.database), grant);
+      await phone.click("#choose-vault");
+      await phone.click("#device-unlock");
+      await phone.waitForSelector("#unlocked");
+      if (expired) {
+        await phone.waitForFunction(() => sessionStorage.getItem("openpass-saved-kit-activation") === null);
+        await phone.click("#kit-settings summary");
+        await phone.waitForSelector("#kit-phone");
+        assert.equal(await phone.isVisible("#kit-activate"), false);
+        assert.equal(await phone.innerText("#kit-badge"), "Not set up");
+      } else {
+        await phone.waitForSelector("#kit-saved-copy");
+        assert.equal(await phone.inputValue("#kit-code"), "");
+        assert.equal(await phone.isVisible("#kit-view"), false);
+        assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
+        assert.equal(await phone.isEnabled("#kit-activate"), false);
+        await phone.check("#kit-confirm-saved");
+        cancelVerification();
+        await phone.click("#kit-activate");
+        await phone.locator("#kit-feedback").filter({ hasText: "Activation cancelled" }).waitFor();
+        assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
+      }
+      assert.equal(commits, 0);
+      assert.deepEqual(vaultSnapshot(fixture.database), before);
+      if (expired) await generatePhoneKit(phone);
+      else await phone.check("#kit-confirm-saved");
+      await phone.click("#kit-activate");
+      await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+      assert.equal(commits, 1);
+      assert.equal(await sealed(), "absent");
+      await checkKitReentry(phone, fixture, "Active");
+      assert.equal(vaultSnapshot(fixture.database).login, before.login);
+      assert.deepEqual(fixture.failures, []);
+    });
+}
+
+for (const scenario of ["revocation", "failed grant write", "altered envelope", "replay", "revoked registration"]) {
+  test("Android phone kit protects Personal against " + scenario, { timeout: 55_000 }, async t => {
+    const { phone, fixture } = await emergencyPhone(t);
+    const before = vaultSnapshot(fixture.database);
+    const initialGrant = phoneGrantState(fixture.database);
+    assert.equal(initialGrant.count, 1);
+    const code = await generatePhoneKit(phone);
+    if (scenario === "revoked registration") {
+      editKitFixture(fixture.database, db => db.exec("DELETE FROM account_devices"));
+    }
+    if (scenario === "revocation") {
+      editKitFixture(fixture.database, db => db.exec("DELETE FROM vault_trusted_devices"));
+    }
+    if (scenario === "failed grant write") {
+      // Reject just the new grant after the key update and retirement trigger.
+      editKitFixture(fixture.database, db => db.exec(`CREATE TRIGGER skip_test_renewal
+        BEFORE INSERT ON vault_trusted_devices BEGIN SELECT RAISE(IGNORE); END;`));
+    }
+    const path = "**/v1/trusted-devices/kit_activate";
+    if (scenario === "altered envelope") {
+      await phone.route(path, route => {
+        const payload = route.request().postDataJSON();
+        payload.iv = randomBytes(12).toString("base64url");
+        return route.continue({ postData: JSON.stringify(payload) });
+      });
+    }
+    const result = phone.waitForResponse(path);
+    await phone.click("#kit-activate");
+    const response = await result;
+    if (scenario === "replay") {
+      assert.equal(response.status(), 200);
+      const saved = vaultSnapshot(fixture.database);
+      const grant = phoneGrantState(fixture.database);
+      // Repeat the body in the pinned, signed-in test browser. A separate
+      // HTTP client would not use this fixture's loopback certificate pin.
+      const again = await phone.evaluate(async body => {
+        const { csrf } = await (await fetch("/v1/session")).json();
+        const repeat = await fetch("/v1/trusted-devices/kit_activate", {
+          method: "POST", headers: { "X-CSRF-Token": csrf, "Content-Type": "application/json" }, body,
+        });
+        return repeat.status;
+      }, response.request().postData());
+      assert.equal(again, 403);
+      assert.deepEqual(vaultSnapshot(fixture.database), saved);
+      assert.deepEqual(phoneGrantState(fixture.database), grant);
+      // Exercise actual recovery only in this disposable browser fixture.
+      await phone.click("#choose-vault");
+      const replacement = randomBytes(24).toString("hex");
+      await recoverWithKit(phone, code, replacement);
+      await phone.click("#choose-vault");
+      await phone.fill("#passphrase", replacement);
+      await phone.click("#unlock");
+      await checkSavedLogin(phone, fixture.password);
+      assert.equal(vaultSnapshot(fixture.database).login, before.login);
+    } else {
+      assert.equal(response.status(), scenario === "failed grant write" ? 409 : 403);
+      assert.deepEqual(vaultSnapshot(fixture.database), before);
+      const grants = phoneGrantState(fixture.database);
+      if (scenario === "revocation") assert.equal(grants.count, 0);
+      else if (scenario === "revoked registration") {
+        assert.equal(editKitFixture(fixture.database,
+          db => db.prepare("SELECT COUNT(*) AS n FROM account_devices").get().n), 0);
+        assert.ok(grants.count === 0 || grants.digest === initialGrant.digest);
+      } else assert.deepEqual(grants, initialGrant);
+    }
+    assert.deepEqual(fixture.failures, []);
+  });
+}
+
+test("Android phone kit stops before activation if the proposed phone permission cannot decrypt", { timeout: 45_000 }, async t => {
+  const { phone, fixture } = await emergencyPhone(t);
+  const before = vaultSnapshot(fixture.database);
+  const grant = phoneGrantState(fixture.database);
+  await generatePhoneKit(phone);
+  let commits = 0;
+  phone.on("request", req => {
+    if (req.url().endsWith("/trusted-devices/kit_activate")) commits++;
+  });
+  await phone.evaluate(() => {
+    const call = window.simulateDevice;
+    window.simulateDevice = async message => {
+      const answer = await call(message);
+      if (message.action === "verify") answer.shared = "A".repeat(43);
+      return answer;
+    };
+  });
+  await phone.click("#kit-activate");
+  await phone.locator("#kit-feedback").filter({ hasText: "Activation cancelled" }).waitFor();
+  assert.equal(commits, 0);
+  assert.deepEqual(vaultSnapshot(fixture.database), before);
+  assert.deepEqual(phoneGrantState(fixture.database), grant);
+  assert.deepEqual(fixture.failures, []);
+});
+
+test("Android phone kit remains accessible after a lost activation response", { timeout: 55_000 }, async t => {
+  const { phone, fixture } = await emergencyPhone(t);
+  const before = vaultSnapshot(fixture.database);
+  await generatePhoneKit(phone);
+  // Simulate the connection breaking after the database commits.
+  await phone.evaluate(() => {
+    const send = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await send(...args);
+      if (response.url.endsWith("/trusted-devices/kit_activate") && response.ok) throw new TypeError("Network error");
+      return response;
+    };
+  });
+  await phone.click("#kit-activate");
+  await phone.getByText(/Could not confirm activation.*check Emergency kit/).waitFor();
+  await phone.click("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(await phone.innerText("#kit-badge"), "Active");
+  assert.equal(vaultSnapshot(fixture.database).login, before.login);
+  assert.deepEqual(fixture.failures, []);
+});
+
+test("Android phone kit can start after a phone unlock with a fresh proof", { timeout: 55_000 }, async t => {
+  const { phone, fixture, cancelVerification } = await emergencyPhone(t);
+  const before = vaultSnapshot(fixture.database);
+  await phone.click("#lock");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await phone.waitForSelector("#unlocked");
+  await phone.click("#kit-settings summary");
+  cancelVerification();
+  await phone.click("#kit-phone");
+  await phone.locator("#kit-feedback").filter({ hasText: "Phone confirmation incomplete" }).waitFor();
+  assert.equal(await phone.isVisible("#kit-view"), false);
+  await generatePhoneKit(phone);
+  await phone.click("#kit-activate");
+  await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+  await phone.click("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(await phone.innerText("#kit-badge"), "Active");
+  assert.equal(vaultSnapshot(fixture.database).login, before.login);
+  assert.deepEqual(fixture.failures, []);
+});
+
+for (const offline of [false, true]) {
+  test("Android phone kit renews only its own grant and recovery retires it with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 90_000 }, async t => {
+    const fixture = await deviceFixture(t, offline, { configured: true });
+    const { database, outage, password, secret } = fixture;
+    const before = vaultSnapshot(database);
+    const phone = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+    const firstId = await registerAndGrantPersonal(phone, secret, "Kit phone");
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+
+    const peer = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+    await registerProfile(peer, "Peer phone");
+    await peer.waitForSelector("#verification[data-tone=good]");
+    await peer.click("#choose-vault");
+    await openDeviceSettings(peer, secret);
+    await allowThisPhone(peer);
+    const prior = await deviceInventory(peer);
+    assert.equal(prior.length, 2);
+    assert.ok(prior.some(grant => grant.id === firstId));
+    assert.equal(await sessionStatus(peer), 200);
+
+    await phone.click("#kit-settings summary");
+    const code = await generatePhoneKit(phone);
+    assert.equal(await sessionStatus(peer), 200);
+    assert.equal(phoneGrantState(database).count, 2);
+    await phone.click("#kit-activate");
+    await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+    assert.equal(await sessionStatus(peer), 401);
+    assert.equal(await sessionStatus(phone), 200);
+    assert.equal(phoneGrantState(database).count, 1);
+    assert.equal(vaultSnapshot(database).login, before.login);
+    await peer.click("#verification-action");
+    await signBackInLocked(peer);
+    await verifyRegisteredAccount(peer, "Peer phone");
+    assert.equal(await peer.isVisible("#device-unlock"), false);
+    outage?.assertNoFurtherRequests();
+
+    await phone.click("#verification-action");
+    await phone.waitForSelector("#verification[data-tone=good]");
+    await phone.click("#choose-vault");
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    await phone.click("#device-settings summary");
+    const renewed = await deviceInventory(phone);
+    assert.equal(renewed.length, 1);
+    assert.equal(renewed[0].label, "Kit phone");
+    assert.ok(renewed[0].eligible && renewed[0].linked && renewed[0].used);
+    assert.ok(prior.every(grant => grant.id !== renewed[0].id));
+
+    // A kit activation may renew a grant. Actual recovery must retire it.
+    await phone.click("#lock");
+    await phone.click("#choose-vault");
+    const replacement = randomUUID();
+    await recoverWithKit(phone, code, replacement);
+    assert.equal(phoneGrantState(database).count, 0);
+    assert.equal(await sessionStatus(peer), 401);
+    outage?.assertNoFurtherRequests();
+    await verifyRegisteredAccount(phone, "Kit phone");
+    await unlockAfterReplacement(phone, secret, replacement);
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    assert.equal(vaultSnapshot(database).login, before.login);
+    assert.deepEqual(fixture.failures, []);
+  });
+}
+
+test("Android phone kit replacement rollback preserves the previous working kit and phone", { timeout: 65_000 }, async t => {
+  const { fixture, phone } = await emergencyPhone(t);
+  const original = await generatePhoneKit(phone);
+  await phone.click("#kit-activate");
+  await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+  await phone.click("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await phone.waitForSelector("#unlocked");
+  const activeKit = vaultSnapshot(fixture.database);
+  const originalGrant = phoneGrantState(fixture.database);
+  await phone.click("#kit-settings summary");
+  await phone.click("#kit-replace");
+  const next = await generatePhoneKit(phone);
+  assert.ok(original !== next);
+  editKitFixture(fixture.database, db => db.exec(`CREATE TRIGGER skip_replacement_grant
+    BEFORE INSERT ON vault_trusted_devices BEGIN SELECT RAISE(IGNORE); END;`));
+  const committed = phone.waitForResponse("**/v1/trusted-devices/kit_activate");
+  await phone.click("#kit-activate");
+  assert.equal((await committed).status(), 409);
+  await phone.getByText(/Could not confirm activation.*check Emergency kit/).waitFor();
+  assert.deepEqual(vaultSnapshot(fixture.database), activeKit);
+  assert.deepEqual(phoneGrantState(fixture.database), originalGrant);
+  await phone.click("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  await phone.click("#lock");
+  await phone.click("#choose-vault");
+  const replacement = randomUUID();
+  await recoverWithKit(phone, original, replacement);
+  await phone.click("#choose-vault");
+  await unlockAfterReplacement(phone, fixture.secret, replacement);
+  await checkSavedLogin(phone, fixture.password);
+  assert.equal(vaultSnapshot(fixture.database).login, activeKit.login);
+  assert.deepEqual(fixture.failures, []);
+});
+
+test("Android account suggests the phone name and changes Personal access without a second passphrase", { timeout: 65_000 }, async t => {
+  const fixture = await deviceFixture(t, false, { configured: true });
+  const phone = await openAccountProfile(fixture, { provider: "Primary sign-in", deviceName: "  QA’s  Fold 📱 " });
+  const snapshot = vaultSnapshot(fixture.database);
+  await phone.getByRole("button", { name: "Register device", exact: true }).click();
+  await phone.waitForSelector("#account-device-name");
+  assert.equal(await phone.inputValue("#account-device-name"), "QAs Fold");
+  await phone.click("#register-phone button[type=submit]");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  assert.equal(await phone.isVisible("#personal-switch"), false);
+  await phone.click("#choose-vault");
+  await openDeviceSettings(phone, fixture.secret);
+  await phone.evaluate(() => {
+    document.querySelector("#this-device-passphrase").addEventListener("focus", () => { window.secondPrompt = true; });
+  });
+  await allowThisPhone(phone);
+  assert.equal(await phone.evaluate(() => window.secondPrompt), undefined);
+  const [grant] = await deviceInventory(phone);
+  assert.equal(grant.label, "QAs Fold");
+  assert.equal(grant.used, null);
+  assert.ok(grant.linked && grant.eligible);
+  await phone.click("#lock");
+  assert.equal(await phone.isVisible("#personal-switch"), false);
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  assert.deepEqual(vaultSnapshot(fixture.database), snapshot);
+  assert.deepEqual(fixture.failures, []);
+});
+
+test("Android account switch cancels safely, rejects a late proof and never asks again for a passphrase", { timeout: 65_000 }, async t => {
+  const fixture = await deviceFixture(t, true, { configured: true });
+  const page = await fixture.newPage({ viewport: { width: 360, height: 740 }, hasTouch: true });
+  await simulateAccountPhone(page, { deviceName: "" });
+  const { phone, cancelVerification } = await signInPhone(fixture.newPage, fixture.origin,
+    { phonePage: page, provider: "Primary sign-in", directoryFirst: true });
+  const before = vaultSnapshot(fixture.database);
+  await phone.getByRole("button", { name: "Register device", exact: true }).click();
+  await phone.waitForSelector("#account-device-name");
+  assert.ok((await phone.inputValue("#account-device-name")).trim());
+  await phone.fill("#account-device-name", "My phone");
+  await phone.click("#register-phone button[type=submit]");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await openDeviceSettings(phone, fixture.secret);
+  await phone.waitForSelector("#personal-switch:enabled");
+  assert.equal(await phone.innerText("#permission-phone"), "My phone");
+  const approvals = [];
+  phone.on("request", req => { if (req.url().endsWith("/trusted-devices/approve")) approvals.push(1); });
+  cancelVerification();
+  await phone.click("#personal-switch");
+  await phone.waitForSelector('#personal-switch:enabled[aria-checked="false"]');
+  assert.equal(await phone.isVisible("#approve-this-device"), false);
+  assert.deepEqual(await deviceInventory(phone), []);
+  await holdAccessCheck(phone, "personal-switch", 1, "prove");
+  await phone.click("#lock");
+  await phone.waitForSelector("#home-heading");
+  await releaseAccessCheck(phone);
+  await phone.click("#choose-vault");
+  await phone.waitForSelector("#ask-device");
+  assert.deepEqual(approvals, []);
+  await openDeviceSettings(phone, fixture.secret);
+  assert.deepEqual(await deviceInventory(phone), []);
+  assert.deepEqual(vaultSnapshot(fixture.database), before);
+  assert.deepEqual(fixture.failures, []);
+});
+
+test("Android account registration in another profile cannot reuse or replace the original phone", { timeout: 65_000 }, async t => {
+  await checkUnregisteredCopy(await deviceFixture(t, true));
+});
+
+async function checkUnregisteredCopy(fixture, phonePage) {
+  const original = await openAccountProfile(fixture);
+  const green = "#verification[data-tone=good]";
+  await original.getByText("Device not registered", { exact: true }).waitFor();
+  await registerProfile(original, "Original");
+  await original.waitForSelector(green);
+  const other = await openAccountProfile(fixture, { refuseProof: true, phonePage, authTab: Boolean(phonePage) });
+  const detail = other.locator("#verification-detail");
+  await other.getByRole("button", { name: "Register device", exact: true }).waitFor();
+  assert.equal(await detail.innerText(), "This copy of openPass isn’t registered");
+  await other.click("#verification-help");
+  assert.match(await other.innerText("#verification-tips"), /original app/);
+  await other.click("#verification-close");
+  const requests = [];
+  other.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/")) requests.push(path.split("/").pop());
+  });
+  await registerProfile(other, "Second profile");
+  await other.getByText("Verification incomplete", { exact: true }).waitFor();
+  await other.click("#verification-help");
+  assert.match(await other.innerText("#verification-tips"), /original app/);
+  await other.click("#verification-close");
+  await other.getByRole("button", { name: "Check registration", exact: true }).click();
+  await other.getByRole("button", { name: "Register device", exact: true }).waitFor();
+  assert.equal(await detail.innerText(), "This copy of openPass isn’t registered");
+  assert.deepEqual(requests.filter(action => action !== "list"), ["account_register", "account_list"]);
+  assert.equal(await other.innerText("#current-state"), "Locked");
+  assert.equal(await other.isVisible("#device-unlock"), false);
+  assert.equal(await other.isVisible("#passphrase"), false);
+  await original.reload();
+  await original.getByRole("button", { name: "Verify device", exact: true }).click();
+  await original.waitForSelector(green);
+  assert.deepEqual(await original.locator("#account-device-list li strong").allTextContents(), ["Original (this phone)"]);
+  assert.equal(await original.innerText("#current-state"), "Locked");
+  await original.click("#choose-vault");
+  await original.waitForSelector("#passphrase");
+  assert.equal(await original.isVisible("#device-unlock"), false);
+  await original.fill("#passphrase", fixture.secret);
+  await original.click("#unlock");
+  await checkSavedLogin(original, fixture.password);
+  await fixture.outage?.verifyLookup(original);
+  assert.deepEqual(fixture.failures, []);
+}
+
+test("Android account inventory hides stale controls after a failed refresh and discards late results", { timeout: 60_000 }, async t => {
+  const fixture = await deviceFixture(t, false);
+  const phone = await openAccountProfile(fixture);
+  await registerProfile(phone, "Main phone");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  const openAccount = async () => {
+    await phone.click("#account-button");
+    await phone.click("#profile-button");
+  };
+  const endpoint = "**/v1/trusted-devices/account_list";
+  const close = phone.getByRole("button", { name: "Close account" });
+  const action = phone.getByRole("button", { name: "Remove from account" });
+  await phone.route(endpoint, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await openAccount();
+  await phone.getByText(/Could not load devices/).waitFor();
+  assert.equal(await action.count(), 0);
+  await close.click();
+
+  // An earlier list read must not supersede an inventory from a later opening.
+  const { promise: paused, resolve } = Promise.withResolvers();
+  await phone.route(endpoint, route => resolve(route), { times: 1 });
+  await openAccount();
+  await phone.getByText("Checking account devices…", { exact: true }).waitFor();
+  const earlier = await paused;
+  assert.equal(await action.count(), 0);
+  await close.click();
+  await openAccount();
+  await action.waitFor();
+  const received = phone.waitForResponse(response => response.status() === 503 &&
+    response.url().endsWith("/v1/trusted-devices/account_list"));
+  await earlier.fulfill({ status: 503, json: {} });
+  await received;
+  await phone.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await action.count(), 1);
+  assert.deepEqual(await phone.locator("#account-device-list li strong").allTextContents(), ["Main phone (this phone)"]);
+  await close.click();
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.deepEqual(fixture.failures, []);
+});
+
+async function signBackInLocked(phone) {
+  await phone.waitForSelector("#sign-in-link");
+  assert.equal(await sessionStatus(phone), 401);
+  const [redeemed] = await Promise.all([
+    phone.waitForResponse("**/auth/android/redeem"),
+    phone.click("#sign-in-link"),
+  ]);
+  assert.equal(redeemed.status(), 200);
+  await phone.waitForSelector("#home-heading");
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+}
+
+async function verifyRegisteredAccount(phone, label) {
+  await phone.waitForSelector("#home-heading");
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.isVisible("#passphrase"), false);
+  const verify = phone.getByRole("button", { name: "Verify device", exact: true });
+  await verify.waitFor();
+  assert.equal(await phone.isVisible("#verification[data-tone=good]"), false);
+  await verify.click();
+  await phone.waitForSelector("#verification[data-tone=good]");
+  assert.ok((await phone.locator("#account-device-list li strong").allTextContents()).includes(label + " (this phone)"));
+  await phone.click("#choose-vault");
+  await phone.waitForSelector("#ask-device");
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+}
+
+async function unlockAfterReplacement(phone, former, next) {
+  await phone.fill("#passphrase", former);
+  await phone.click("#unlock");
+  await phone.waitForSelector('#passphrase[aria-invalid="true"]');
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  await phone.fill("#passphrase", next);
+  await phone.click("#unlock");
+  await phone.click("#device-settings summary");
+  assert.deepEqual(await deviceInventory(phone), []);
+}
+
+async function allowThisPhone(phone, activate = selector => phone.click(selector)) {
+  const toggle = phone.getByRole("switch", { name: "Allow this phone to unlock Personal" });
+  await phone.waitForSelector('#personal-switch:enabled[aria-checked="false"]');
+  assert.equal(await phone.isVisible("#add-device"), false);
+  await activate("#personal-switch");
+  await phone.waitForSelector('#personal-switch:enabled[aria-checked="true"]');
+  assert.ok(await toggle.isVisible());
+  assert.equal(await phone.isVisible("#device-request"), false);
+  assert.equal(await phone.inputValue("#this-device-passphrase"), "");
+}
+
+async function grantAndLockPersonal(phone) {
+  await allowThisPhone(phone);
+  const grants = await deviceInventory(phone);
+  assert.equal(grants.length, 1);
+  assert.ok(grants[0].linked && grants[0].eligible);
+  await phone.click("#lock");
+  await phone.click("#choose-vault");
+  await phone.waitForSelector("#device-unlock");
+  return grants[0].id;
+}
+
+function vaultSnapshot(directory) {
+  const db = new DatabaseSync(join(directory, "vault.sqlite"), { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT vault, item, version, envelope FROM revisions").all();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].version, 1);
+    assert.ok(rows[0].envelope);
+    const keys = db.prepare("SELECT key FROM vaults").all();
+    assert.equal(keys.length, 1);
+    const digest = values => createHash("sha256").update(JSON.stringify(values)).digest("hex");
+    return { login: digest(rows), key: digest(keys) };
+  } finally {
+    db.close();
+  }
+}
+
+async function prepareRollback(fixture) {
+  const { newPage, origin, secret, password, outage, restart, database } = fixture;
+  const { login } = vaultSnapshot(database);
+  const { phone: legacy } = await signInPhone(newPage, origin, { provider: "Work" });
+  await legacy.fill("#passphrase", secret);
+  await legacy.click("#unlock");
+  const recovery = await saveRecoveryCode(legacy, secret);
+  await enrollAndVerify(legacy, "Work phone", secret, password, outage);
+  const original = vaultSnapshot(database);
+  assert.equal(original.login, login);
+  await restart("original");
+  assert.equal(await sessionStatus(legacy), 401);
+  assert.equal(await returnThroughWork(legacy), true);
+  await legacy.click("#device-unlock");
+  await checkSavedLogin(legacy, password);
+  await outage?.verifyLookup(legacy);
+  await legacy.click("#lock");
+  return { original, legacy, recovery };
+}
+
+async function linkRollbackPhone(fixture, decision) {
+  const { secret, password, outage } = fixture;
+  const phone = await openAccountProfile(fixture, { provider: "Work" });
+  await phone.getByText("Device not registered", { exact: true }).waitFor();
+  await registerProfile(phone, "Account phone");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await openDeviceSettings(phone, secret);
+  await allowThisPhone(phone);
+  const grants = await deviceInventory(phone);
+  assert.equal(grants.length, 2);
+  const approved = grants.find(item => item.linked);
+  assert.ok(approved?.eligible);
+  await phone.click("#lock");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  await phone.click("#lock");
+  if (decision === "revoke") {
+    await phone.click("#account-button");
+    await phone.click("#profile-button");
+    await phone.getByRole("button", { name: "Remove from account" }).click();
+    await phone.click("#remove-account-device");
+    await phone.waitForSelector("#sign-in-link");
+    assert.equal(await sessionStatus(phone), 401);
+  }
+  return { phone, approved };
+}
+
+async function checkPinnedService(fixture, previous, decision, { legacy, recovery, phone, approved }) {
+  const { restart, secret, password, outage } = fixture;
+  await restart("original", undefined, previous);
+  assert.equal(await sessionStatus(phone), 401);
+  const oldView = await signInAndListDevices(phone);
+  const revoked = decision === "revoke";
+  assert.equal(oldView.length, revoked ? 1 : 2);
+  assert.equal(oldView.find(d => d.id === approved.id)?.eligible, revoked ? undefined : false);
+  assert.equal(oldView.find(d => d.label === "Work phone")?.eligible, true);
+  await phone.waitForSelector("#passphrase");
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  await signInAndListDevices(legacy);
+  await legacy.click("#device-unlock");
+  await checkSavedLogin(legacy, password);
+  await outage?.verifyLookup(legacy);
+  await legacy.click("#lock");
+  const current = decision === "recover" ? await recoverOnReplacement(phone, recovery, secret) : secret;
+  await openDeviceSettings(phone, current);
+  if (decision === "remove") {
+    await phone.getByRole("button", { name: "Remove Account phone", exact: true }).click();
+    await phone.click("#remove-confirm");
+    await phone.getByText(/Device removed/).waitFor();
+  }
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  await phone.click("#lock");
+  return current;
+}
+
+async function checkAfterRollback(fixture, decision, { phone, approved }, current, grantCount) {
+  const { restart, password, outage } = fixture;
+  await restart("original");
+  assert.equal(await sessionStatus(phone), 401);
+  const returned = await signInAndListDevices(phone);
+  assert.equal(returned.length, grantCount ?? { retain: 2, remove: 1, recover: 0, revoke: 1 }[decision]);
+  assert.equal(returned.some(d => d.id === approved.id), decision === "retain");
+  assert.ok(!returned.some(d => d.linked && d.eligible));
+  if (decision === "revoke") {
+    await phone.getByText("Device not registered", { exact: true }).waitFor();
+    await registerProfile(phone, "Replacement account phone");
+  } else {
+    await phone.getByRole("button", { name: "Verify device", exact: true }).click();
+  }
+  await phone.waitForSelector("#verification[data-tone=good]");
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  await phone.click("#choose-vault");
+  if (decision === "retain") await phone.click("#device-unlock");
+  else {
+    await phone.waitForSelector("#ask-device");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    await phone.fill("#passphrase", current);
+    await phone.click("#unlock");
+  }
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+}
+
+async function replaceKitOnUpgrade(fixture, linked, original, activateKit) {
+  const { phone, approved } = linked;
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await phone.click("#kit-settings summary");
+  await phone.click("#kit-replace");
+  const code = await generatePhoneKit(phone);
+  assert.deepEqual(vaultSnapshot(fixture.database), original);
+  assert.equal(phoneGrantState(fixture.database).count, 2);
+  if (!activateKit) return { code, approved };
+  await phone.click("#kit-activate");
+  await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
+  await phone.click("#verification-action");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  await fixture.outage?.verifyLookup(phone);
+  await phone.click("#device-settings summary");
+  const renewed = await registeredPhone(phone);
+  assert.ok(renewed.linked);
+  assert.notEqual(renewed.id, approved.id);
+  assert.equal(renewed.label, approved.label);
+  await phone.click("#lock");
+  return { code, approved: renewed };
+}
+
+async function checkKitOnPin(fixture, previous, decision, phone, before, proposed) {
+  const { restart, secret, password, outage, database } = fixture;
+  const activated = decision !== "interrupted";
+  const expected = vaultSnapshot(database);
+  assert.equal(expected.login, before.original.login);
+  assert.equal(expected.key !== before.original.key, activated);
+  await restart("original", undefined, previous);
+  assert.equal(await sessionStatus(phone), 401);
+  await signInAndListDevices(before.legacy);
+  await before.legacy.waitForSelector(activated ? "#ask-device" : "#device-unlock");
+  assert.equal(await before.legacy.isVisible("#device-unlock"), !activated);
+  const devices = await signInAndListDevices(phone);
+  assert.equal(devices.length, activated ? 1 : 2);
+  assert.equal(devices.find(d => d.id === proposed.approved.id)?.eligible, false);
+  assert.equal(devices.find(d => d.label === "Work phone")?.eligible, activated ? undefined : true);
+  await phone.waitForSelector("#passphrase");
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  await openDeviceSettings(phone, secret);
+  assert.equal(await phone.innerText("#kit-badge"), "Active");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  await phone.click("#lock");
+  assert.deepEqual(vaultSnapshot(database), expected);
+  if (decision === "retain") return secret;
+  // Only the confirmed kit can recover the vault, even on the older service.
+  const valid = activated ? proposed.code : before.recovery;
+  const rejected = activated ? before.recovery : proposed.code;
+  const next = await recoverOnReplacement(phone, valid, secret, rejected);
+  assert.equal(await sessionStatus(before.legacy), 401);
+  await openDeviceSettings(phone, next);
+  assert.equal(await phone.innerText("#kit-badge"), "Not set up");
+  assert.deepEqual(await deviceInventory(phone), []);
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  await phone.click("#lock");
+  assert.equal(vaultSnapshot(database).login, expected.login);
+  return next;
+}
+
+// A rollback uses the pinned server and its own web assets, never a new
+// implementation pretending to be the old one. Only use disposable data.
+if (process.env.OPENPASS_TEST_ROLLBACK_ROOT) {
+  const modulePath = join(process.env.OPENPASS_TEST_ROLLBACK_ROOT, "src/human-vault/server.ts");
+  const { createVaultServer: previous } = await import(pathToFileURL(modulePath).href);
+  assert.notEqual(previous, createVaultServer);
+  for (const offline of [false, true]) {
+    for (const decision of ["retain", "recover", "interrupted"]) {
+      test("Android kit rollback " + decision + " with openWallet " +
+        (offline ? "unreachable" : "absent"), { timeout: 110_000 }, async t => {
+        const fixture = await deviceFixture(t, offline, { configured: true, initialServer: previous });
+        const before = await prepareRollback(fixture);
+        const linked = await linkRollbackPhone(fixture, "retain");
+        const proposed = await replaceKitOnUpgrade(fixture, linked, before.original, decision !== "interrupted");
+        const current = await checkKitOnPin(fixture, previous, decision, linked.phone, before, proposed);
+        const retained = decision === "retain";
+        const rolledBack = vaultSnapshot(fixture.database);
+        await checkAfterRollback(fixture, retained ? "retain" : "recover",
+          { phone: linked.phone, approved: proposed.approved }, current, retained ? 1 : 0);
+        assert.equal(await linked.phone.innerText("#kit-badge"), retained ? "Active" : "Not set up");
+        assert.deepEqual(vaultSnapshot(fixture.database), rolledBack);
+        assert.deepEqual(fixture.failures, []);
+      });
+    }
+    for (const decision of ["retain", "remove", "recover", "revoke"]) {
+      test("Android account rollback " + decision + " with openWallet " +
+        (offline ? "unreachable" : "absent"), { timeout: 110_000 }, async t => {
+        const fixture = await deviceFixture(t, offline, { configured: true, initialServer: previous });
+        const before = await prepareRollback(fixture);
+        const linked = await linkRollbackPhone(fixture, decision);
+        assert.deepEqual(vaultSnapshot(fixture.database), before.original);
+        const current = await checkPinnedService(fixture, previous, decision, { ...before, ...linked });
+        const rolledBack = vaultSnapshot(fixture.database);
+        assert.equal(rolledBack.login, before.original.login);
+        assert.equal(rolledBack.key === before.original.key, decision !== "recover");
+        await checkAfterRollback(fixture, decision, linked, current);
+        assert.deepEqual(vaultSnapshot(fixture.database), rolledBack);
+        assert.deepEqual(fixture.failures, []);
+      });
+    }
+  }
+}
+
+async function requestPersonalFromPhone(phone, label) {
+  await phone.click("#choose-vault");
+  await phone.click("#ask-device");
+  assert.equal(await phone.inputValue("#device-label"), label);
+  assert.equal(await phone.isEditable("#device-label"), false);
+  await phone.click("#device-enroll button");
+  await phone.waitForSelector("#pair-code");
+  return phone.innerText("#pair-code");
+}
+
+async function removeFromAccount(owner, label) {
+  await owner.click("#account-button");
+  await owner.click("#profile-button");
+  const row = owner.locator("#account-device-list li").filter({ hasText: label });
+  await row.getByRole("button", { name: "Remove from account" }).click();
+  await owner.click("#remove-account-device");
+  await row.waitFor({ state: "detached" });
+  await owner.waitForSelector("#verification[data-tone=good]");
+}
+
+async function signInWithoutOpeningPersonal(phone) {
+  await phone.click("#account-button");
+  await phone.click("#sign-out");
+  await signBackInLocked(phone);
+  await phone.getByRole("button", { name: "Verify device", exact: true }).click();
+  await phone.waitForSelector("#verification[data-tone=good]");
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.isVisible("#personal-entry"), false);
+}
+
+async function expectAccountSessionEnded(peer) {
+  const [response] = await Promise.all([
+    peer.waitForResponse("**/v1/trusted-devices/account_check"),
+    peer.clock.fastForward(15_100),
+  ]);
+  assert.equal(response.status(), 401);
+  await peer.waitForSelector("#sign-in-link");
+  assert.equal(await peer.isVisible("#verification"), false);
+  assert.equal(await peer.isVisible("#device-unlock"), false);
+  assert.equal(await peer.textContent("#pair-code"), "");
+  assert.equal(await peer.textContent("#account-name"), "");
+  assert.equal(await peer.locator("#account-device-list li, #items button, #protected-fields dd").count(), 0);
+}
+
+async function registerLockedKeeper(fixture) {
+  const phone = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+  await registerProfile(phone, "Keeper");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  return phone;
+}
+
+async function preparePeerReview(fixture, phase) {
+  const { owner, secret } = fixture;
+  const peer = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+  await peer.clock.install();
+  await registerProfile(peer, "Other phone");
+  await peer.waitForSelector("#verification[data-tone=good]");
+  const code = await requestPersonalFromPhone(peer, "Other phone");
+  await openDeviceSettings(owner, secret);
+  await reviewPhone(owner, secret, code, "Other phone");
+  if (phase === "approved") {
+    await owner.click("#approve-pair button");
+    await owner.getByText("Device approved. Local verification is required each time you unlock.").waitFor();
+    await peer.click("#pair-check");
+    await peer.waitForSelector("#device-unlock");
+    await signInWithoutOpeningPersonal(peer);
+    const grants = await deviceInventory(owner);
+    assert.equal(grants.length, 1);
+    assert.ok(grants[0].linked && grants[0].used === null);
+  }
+  return peer;
+}
+
+async function checkPersonalUnchanged(fixture, peer, baseline) {
+  const { owner, secret, password, outage, database, failures } = fixture;
+  assert.deepEqual(await deviceInventory(owner), []);
+  await checkSavedLogin(owner, password);
+  await outage?.verifyLookup(owner);
+  await peer.waitForSelector("#passphrase");
+  assert.equal(await peer.isVisible("#device-unlock"), false);
+  await peer.fill("#passphrase", secret);
+  await peer.click("#unlock");
+  await checkSavedLogin(peer, password);
+  await outage?.verifyLookup(peer);
+  assert.deepEqual(vaultSnapshot(database), baseline);
+  assert.deepEqual(failures, []);
+}
+
+for (const offline of [false, true]) {
+  test("Android account stays registered when Personal access ends after fresh verification with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 75_000 }, async t => {
+    const fixture = await deviceFixture(t, offline, { configured: true });
+    const { owner, database } = fixture;
+    const baseline = vaultSnapshot(database);
+    const keeper = await registerLockedKeeper(fixture);
+    const peer = await preparePeerReview(fixture, "approved");
+    await owner.getByRole("button", { name: "Remove Other phone", exact: true }).click();
+    await owner.click("#remove-confirm");
+    await owner.getByText(/Device removed/).waitFor();
+    await expectAccountSessionEnded(peer);
+    const [surviving] = await Promise.all([
+      keeper.waitForResponse("**/v1/trusted-devices/account_check"),
+      keeper.getByRole("button", { name: "Reverify", exact: true }).click(),
+    ]);
+    assert.equal(surviving.status(), 200);
+    assert.equal(await keeper.innerText("#current-state"), "Locked");
+    await signBackInLocked(peer);
+    await verifyRegisteredAccount(peer, "Other phone");
+    await checkPersonalUnchanged(fixture, peer, baseline);
+  });
+
+  // The removing phone never opens Personal. A desktop may already be
+  // reviewing the other phone's request when its registration is removed.
+  for (const phase of ["pending", "approved"]) {
+    test("Android account removal while Personal stays locked and a grant is " + phase +
+      " with openWallet " + (offline ? "unreachable" : "absent"), { timeout: 75_000 }, async t => {
+      const fixture = await deviceFixture(t, offline, { configured: true });
+      const { owner, database } = fixture;
+      const baseline = vaultSnapshot(database);
+      const keeper = await registerLockedKeeper(fixture);
+      const peer = await preparePeerReview(fixture, phase);
+      await removeFromAccount(keeper, "Other phone");
+      await expectAccountSessionEnded(peer);
+      assert.equal(await keeper.innerText("#current-state"), "Locked");
+      assert.equal(await sessionStatus(keeper), 200);
+      assert.deepEqual(await keeper.locator("#account-device-list li strong").allTextContents(), ["Keeper (this phone)"]);
+      if (phase === "pending") {
+        const [denial] = await Promise.all([
+          owner.waitForResponse("**/v1/trusted-devices/approve"),
+          owner.click("#approve-pair button"),
+        ]);
+        assert.equal(denial.status(), 403);
+        await owner.getByText(/This request is no longer available/).waitFor();
+        await expectClosedReview(owner);
+      }
+      await signBackInLocked(peer);
+      await peer.getByRole("button", { name: "Register device", exact: true }).waitFor();
+      assert.equal(await peer.isVisible("#verification[data-tone=good]"), false);
+      await peer.click("#choose-vault");
+      await checkPersonalUnchanged(fixture, peer, baseline);
+    });
+  }
+}
+
+async function registerAndGrantPersonal(phone, secret, label) {
+  await registerProfile(phone, label);
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await openDeviceSettings(phone, secret);
+  return grantAndLockPersonal(phone);
+}
+
+async function checkLateLockResponse(fixture, failed, delayed) {
+  const { owner, secret, outage, password } = fixture;
+  const phone = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+  await phone.clock.install();
+  await openDeviceSettings(owner, secret);
+  await registerAndGrantPersonal(phone, secret, "Linked phone");
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  const before = await deviceInventory(owner);
+  const snapshot = vaultSnapshot(fixture.database);
+
+  // During manual lock either check can fail before the other one returns.
+  await phone.route("**/v1/trusted-devices/" + failed,
+    route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await holdAccessCheck(phone, "lock", 1, delayed);
+  const error = phone.locator("#verification[data-tone=bad]");
+  await error.getByText("Can’t reach openPass", { exact: true }).waitFor();
+  const checks = [];
+  const record = request => {
+    if (request.url().endsWith("/trusted-devices/" + delayed)) checks.push(request.method());
+  };
+  phone.on("request", record);
+  await releaseAccessCheck(phone);
+  await phone.click("#choose-vault");
+  await phone.clock.fastForward(15_100);
+  phone.off("request", record);
+  assert.deepEqual(checks, []);
+  assert.equal(await error.isVisible(), true);
+  await phone.waitForSelector("#passphrase");
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.deepEqual(await deviceInventory(owner), before);
+  assert.deepEqual(vaultSnapshot(fixture.database), snapshot);
+
+  await error.getByRole("button", { name: "Check registration" }).click();
+  await phone.getByRole("button", { name: "Verify device", exact: true }).click();
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.waitForSelector("#device-unlock");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  await phone.click("#device-unlock");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const [failed, delayed] of [["account_check", "check"], ["check", "account_check"]]) {
+  test("Android account and Personal lock rejects a late " + delayed + " after " + failed + " fails",
+    { timeout: 60_000 }, async t => {
+      const fixture = await deviceFixture(t, true, { configured: true });
+      await checkLateLockResponse(fixture, failed, delayed);
+    });
+}
+
+async function checkDirectoryLock(phone, fixture, { idle, linked }) {
+  const { database, owner } = fixture;
+  const before = await deviceInventory(owner);
+  assert.equal(before.length, linked ? 1 : 0);
+  if (linked) assert.ok(before[0].linked && Number.isSafeInteger(before[0].used));
+  const snapshot = vaultSnapshot(database);
+  const actions = [];
+  const record = request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/")) actions.push(path.split("/").pop());
+  };
+  phone.on("request", record);
+  const check = () => phone.waitForResponse("**/v1/trusted-devices/account_check", { timeout: 5000 });
+  const [initial] = await Promise.all([check(), idle ? phone.clock.fastForward(301_000) : phone.click("#lock")]);
+  assert.equal(initial.status(), 200);
+  const message = idle ? "Vault locked after inactivity." : "Vault locked.";
+  await phone.getByText(message, { exact: true }).waitFor({ timeout: 5000 });
+  await assertVerifiedLock(phone, "#home-heading");
+  assert.equal(await phone.isVisible("#personal-entry"), false);
+  assert.equal(await phone.inputValue("#passphrase"), "");
+  assert.equal(await phone.evaluate(() => document.activeElement.id), "choose-vault");
+
+  const responses = [check()];
+  if (linked) responses.push(phone.waitForResponse("**/v1/trusted-devices/check", { timeout: 5000 }));
+  const [polls] = await Promise.all([Promise.all(responses), phone.clock.fastForward(15_100)]);
+  for (const response of polls) assert.equal(response.status(), 200);
+  await assertVerifiedLock(phone, "#home-heading");
+  assert.ok(actions.every(action => ["list", "check", "account_check"].includes(action)), actions.join(", "));
+  assert.deepEqual(await deviceInventory(owner), before);
+  assert.deepEqual(vaultSnapshot(database), snapshot);
+
+  await phone.click("#choose-vault");
+  await phone.waitForSelector("#passphrase");
+  if (linked) await phone.waitForSelector("#device-unlock");
+  else assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  assert.equal(actions.includes("unlock"), false);
+  phone.off("request", record);
+}
+
+async function verifyDirectoryLocks(fixture, linked) {
+  const { owner, secret, password, outage } = fixture;
+  const phone = await openAccountProfile(fixture, { provider: "Primary sign-in", authTab: true });
+  await phone.clock.install();
+  await openDeviceSettings(owner, secret);
+  if (linked) {
+    await registerAndGrantPersonal(phone, secret, "Linked phone");
+  } else {
+    await registerProfile(phone, "Account only");
+    await phone.waitForSelector("#verification[data-tone=good]");
+    await phone.click("#choose-vault");
+  }
+
+  async function reopen() {
+    if (linked) {
+      const [finish] = await Promise.all([
+        phone.waitForResponse("**/v1/trusted-devices/finish"),
+        phone.click("#device-unlock"),
+      ]);
+      assert.equal(finish.status(), 200);
+    } else {
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+    }
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+  }
+  await reopen();
+  for (const idle of [false, true]) {
+    await checkDirectoryLock(phone, fixture, { idle, linked });
+    await reopen();
+  }
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const offline of [false, true]) {
+  for (const linked of [false, true]) {
+    test("Android account verification survives manual and idle locks in My vaults with " +
+      (linked ? "Personal approval" : "passphrase only") + " and openWallet " +
+      (offline ? "unreachable" : "absent"), { timeout: 75_000 }, async t => {
+      const fixture = await deviceFixture(t, offline, { configured: true });
+      await verifyDirectoryLocks(fixture, linked);
+    });
+  }
+}
+
+for (const offline of [false, true]) {
+  test("Android account and Personal recheck errors remain visible after lock with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 75_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const phone = await openAccountProfile(fixture);
+    await phone.clock.install();
+    await registerAndGrantPersonal(phone, fixture.secret, "Online phone");
+    const finishes = [];
+    phone.on("request", request => {
+      if (request.url().endsWith("/trusted-devices/finish")) finishes.push(request.method());
+    });
+    for (const action of ["account_check", "check"]) {
+      await phone.click("#device-unlock");
+      await checkSavedLogin(phone, fixture.password);
+      await fixture.outage?.verifyLookup(phone);
+      const count = finishes.length;
+      const path = "**/v1/trusted-devices/" + action;
+      await phone.route(path, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+      const failed = phone.waitForResponse(path);
+      if (action === "check") await phone.clock.fastForward(15_100);
+      else await phone.getByRole("button", { name: "Reverify" }).click();
+      assert.equal((await failed).status(), 503);
+      await phone.waitForSelector("#home-heading");
+      assert.equal(await phone.innerText("#current-state"), "Locked");
+      assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+      const bar = phone.locator("#verification");
+      await bar.getByText("Can’t reach openPass", { exact: true }).waitFor();
+      await phone.click("#verification-help");
+      await phone.getByRole("dialog", { name: "Can’t reach openPass" }).getByText(/could not contact the server/).waitFor();
+      await phone.click("#verification-close");
+      await bar.getByRole("button", { name: "Check registration" }).click();
+      await bar.getByRole("button", { name: "Verify device", exact: true }).click();
+      await phone.waitForSelector("#verification[data-tone=good]");
+      assert.equal(await phone.innerText("#current-state"), "Locked");
+      await phone.click("#choose-vault");
+      await phone.waitForSelector("#device-unlock");
+      assert.equal(finishes.length, count);
+    }
+    assert.deepEqual(finishes, ["POST", "POST"]);
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account registration stays bound to the SSO subject with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 75_000 }, async t => {
+    const fixture = await deviceFixture(t, offline, { configured: true });
+    const { secret, password, outage, restart, work } = fixture;
+    const phone = await openAccountProfile(fixture, { provider: "Work" });
+    const grant = await registerAndGrantPersonal(phone, secret, "Work registration");
+    await restart("original");
+    assert.equal(await sessionStatus(phone), 401);
+    // Even the same phone must verify again in the new session.
+    const grants = await signInAndListDevices(phone);
+    assert.deepEqual(grants.map(({ id, linked, eligible }) => [id, linked, eligible]), [[grant, true, false]]);
+    await phone.getByRole("button", { name: "Verify device", exact: true }).click();
+    await phone.waitForSelector("#verification[data-tone=good]");
+    assert.equal(await phone.innerText("#current-state"), "Locked");
+    await phone.click("#choose-vault");
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    await phone.click("#lock");
+    await phone.waitForSelector("#home-heading");
+
+    await restart("replacement");
+    work.setClaims({ sub: "replacement", exp: Math.floor(Date.now() / 1000) + 900 });
+    assert.equal(await sessionStatus(phone), 401);
+    const replacement = await signInAndListDevices(phone);
+    assert.deepEqual(replacement.map(({ id, linked, eligible }) => [id, linked, eligible]), [[grant, true, false]]);
+    await phone.getByText("Device not registered", { exact: true }).waitFor();
+    assert.equal(await phone.locator("#account-device-list li").count(), 0);
+    await registerProfile(phone, "Replacement subject");
+    await phone.waitForSelector("#verification[data-tone=good]");
+    await phone.click("#choose-vault");
+    await phone.waitForSelector("#ask-device");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    await openDeviceSettings(phone, secret);
+    const after = await deviceInventory(phone);
+    assert.deepEqual(after.map(({ id, eligible }) => [id, eligible]), [[grant, false]]);
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account backup omits the phone and Personal grant with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 75_000 }, async t => {
+    const fixture = await deviceFixture(t, offline, { configured: true });
+    const { database, restart, secret, password, outage } = fixture;
+    const phone = await openAccountProfile(fixture, { provider: "Work" });
+    const originalGrant = await registerAndGrantPersonal(phone, secret, "Source registration");
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    const restored = await restoreWithoutDeviceTrust(database, secret, password, { linked: true });
+    await phone.click("#lock");
+    await phone.click("#choose-vault");
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    await phone.click("#lock");
+    await phone.waitForSelector("#home-heading");
+
+    // Keep the original phone, issuer and local keys. Only the service storage changes.
+    await restart("original", restored);
+    assert.equal(await sessionStatus(phone), 401);
+    assert.deepEqual(await signInAndListDevices(phone, { restored: true }), []);
+    await phone.getByText("Device not registered", { exact: true }).waitFor();
+    assert.equal(await phone.locator("#account-device-list li").count(), 0);
+    assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+    await registerProfile(phone, "Restored registration");
+    await phone.waitForSelector("#verification[data-tone=good]");
+    await phone.click("#choose-vault");
+    await phone.waitForSelector("#ask-device");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    await openDeviceSettings(phone, secret);
+    assert.deepEqual(await deviceInventory(phone), []);
+    assert.notEqual(await grantAndLockPersonal(phone), originalGrant);
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account on unsupported hardware keeps Personal usable with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 55_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const phone = await openAccountProfile(fixture, { missingHardware: true });
+    const detail = phone.locator("#verification-detail");
+    await phone.waitForSelector("#verification[data-tone=bad]");
+    assert.equal(await detail.innerText(), "Device unlock unavailable");
+    assert.equal(await phone.isVisible("#verification-action"), false);
+    await phone.click("#verification-help");
+    assert.match(await phone.innerText("#verification-explanation"), /secure hardware/);
+    assert.match(await phone.innerText("#verification-tips"), /vault passphrase/);
+    await phone.click("#verification-close");
+    await phone.click("#choose-vault");
+    await phone.locator("#device-hint").filter({ hasText: /secure hardware.*vault passphrase/i }).waitFor();
+    assert.equal(await phone.isVisible("#ask-device"), false);
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    await phone.fill("#passphrase", fixture.secret);
+    await phone.click("#unlock");
+    await checkSavedLogin(phone, fixture.password);
+    await fixture.outage?.verifyLookup(phone);
+    await phone.click("#device-settings summary");
+    assert.deepEqual(await deviceInventory(phone), []);
+    assert.equal(await phone.isVisible("#add-device"), false);
+    await phone.click("#lock");
+    await phone.waitForSelector("#verification[data-tone=bad]");
+    assert.equal(await detail.innerText(), "Device unlock unavailable");
+    assert.equal(await phone.innerText("#current-state"), "Locked");
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account registration before creating Personal with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 65_000 }, async t => {
+    const fixture = await deviceFixture(t, offline, { seedPersonal: false });
+    const phone = await openAccountProfile(fixture);
+    const writes = [];
+    phone.on("request", request => {
+      if (request.method() === "PUT" && request.url() === fixture.origin + "/v1/vault") writes.push("create");
+    });
+    await phone.waitForSelector("#create-personal");
+    await registerProfile(phone, "First phone");
+    const verified = phone.locator("#verification[data-tone=good]");
+    await verified.waitFor();
+    assert.equal(await phone.isVisible("#passphrase"), false);
+    assert.equal(await phone.isVisible("#current-vault"), false);
+    await phone.click("#home-add");
+    await phone.click("#add-personal");
+    await phone.fill("#passphrase", randomUUID());
+    await phone.click("#cancel-setup");
+    await phone.waitForSelector("#create-personal");
+    assert.equal(await phone.inputValue("#passphrase"), "");
+    assert.deepEqual(writes, []);
+    assert.ok(await verified.isVisible());
+
+    const { secret, password } = await createPersonalLogin(phone);
+    assert.deepEqual(writes, ["create"]);
+    assert.ok(await verified.isVisible());
+    await phone.click("#device-settings summary");
+    assert.deepEqual(await deviceInventory(phone), []);
+    await phone.click("#lock");
+    await phone.click("#choose-vault");
+    await phone.waitForSelector("#ask-device");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    await phone.fill("#passphrase", secret);
+    await phone.click("#unlock");
+    await phone.click("#device-settings summary");
+    await grantAndLockPersonal(phone);
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, password);
+    await fixture.outage?.verifyLookup(phone);
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account owner approves and removes another phone during Personal unlock with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 80_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const owner = await openAccountProfile(fixture);
+    await registerProfile(owner, "Owner phone");
+    await owner.waitForSelector("#verification[data-tone=good]");
+    await owner.click("#choose-vault");
+    await owner.fill("#passphrase", fixture.secret);
+    await owner.click("#unlock");
+    await owner.click("#device-settings summary");
+    const first = await grantAndLockPersonal(owner);
+    await owner.click("#device-unlock");
+    await owner.click("#device-settings summary");
+
+    const peer = await openAccountProfile(fixture);
+    await registerProfile(peer, "Other phone");
+    await peer.waitForSelector("#verification[data-tone=good]");
+    const code = await requestPersonalFromPhone(peer, "Other phone");
+    await approve(owner, undefined, code, "Other phone");
+    const [approval] = await Promise.all([
+      peer.waitForResponse("**/v1/trusted-devices/list"),
+      peer.click("#pair-check"),
+    ]);
+    await peer.waitForSelector("#device-unlock");
+    assert.equal(await peer.innerText("#current-state"), "Locked");
+    const devices = await deviceInventory(owner);
+    assert.equal(devices.length, 2);
+    const second = devices.find(device => device.id !== first).id;
+    for (const [inventory, eligible] of [[devices, first], [(await approval.json()).devices, second]]) {
+      assert.equal(inventory.length, 2);
+      assert.ok(inventory.every(device => device.linked));
+      assert.deepEqual(inventory.filter(device => device.eligible).map(device => device.id), [eligible]);
+    }
+
+    // The owner stayed signed in throughout the other phone's registration.
+    await invalidateAfterFinish(peer, () => removeFromAccount(owner, "Other phone"));
+    await signBackInLocked(peer);
+    await peer.getByRole("button", { name: "Register device", exact: true }).waitFor();
+    assert.equal(await peer.isVisible("#device-unlock"), false);
+    assert.equal(await sessionStatus(owner), 200);
+    assert.deepEqual((await deviceInventory(owner)).map(device => device.id), [first]);
+    await owner.click("#lock");
+    await owner.click("#choose-vault");
+    await owner.click("#device-unlock");
+    await checkSavedLogin(owner, fixture.password);
+    await fixture.outage?.verifyLookup(owner);
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account passphrase change retires Personal and peer verification with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 65_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const phone = await openAccountProfile(fixture);
+    await registerProfile(phone, "Rotating phone");
+    await phone.waitForSelector("#verification[data-tone=good]");
+    await phone.click("#choose-vault");
+    await phone.fill("#passphrase", fixture.secret);
+    await phone.click("#unlock");
+    await phone.click("#device-settings summary");
+    const oldId = await grantAndLockPersonal(phone);
+    await phone.click("#device-unlock");
+    await phone.waitForSelector("#unlocked");
+
+    const peer = await openAccountProfile(fixture);
+    await registerProfile(peer, "Verified peer");
+    await peer.waitForSelector("#verification[data-tone=good]");
+    assert.equal(await peer.innerText("#current-state"), "Locked");
+    assert.equal(await sessionStatus(peer), 200);
+    const next = randomUUID();
+    await phone.click("#vault-key-settings summary");
+    await phone.fill("#rotation-current", fixture.secret);
+    await phone.fill("#rotation-next", next);
+    await phone.fill("#rotation-confirmation", next);
+    await phone.click("#rotation-form button[type=submit]");
+    await phone.getByText("Vault passphrase changed. Unlock with your new passphrase.", { exact: true }).waitFor();
+    assert.equal(await sessionStatus(peer), 401);
+    await peer.click("#verification-action");
+    await peer.waitForSelector("#sign-in-link");
+    assert.equal(await peer.isVisible("#verification"), false);
+    await verifyRegisteredAccount(phone, "Rotating phone");
+    await unlockAfterReplacement(phone, fixture.secret, next);
+    const newId = await grantAndLockPersonal(phone);
+    assert.notEqual(newId, oldId);
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, fixture.password);
+    await fixture.outage?.verifyLookup(phone);
+    assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android account recovery retires Personal during unlock and requires fresh approval with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 90_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const original = await openAccountProfile(fixture);
+    await registerProfile(original, "First phone");
+    await original.waitForSelector("#verification[data-tone=good]");
+    await original.click("#choose-vault");
+    await original.fill("#passphrase", fixture.secret);
+    await original.click("#unlock");
+    const kit = await activatePhoneKit(original, fixture.secret);
+    await verifyRegisteredAccount(original, "First phone");
+    await original.fill("#passphrase", fixture.secret);
+    await original.click("#unlock");
+    await original.click("#device-settings summary");
+    const firstId = await grantAndLockPersonal(original);
+
+    const replacement = await openAccountProfile(fixture);
+    await registerProfile(replacement, "Replacement");
+    await replacement.waitForSelector("#verification[data-tone=good]");
+    await replacement.click("#choose-vault");
+    const next = randomUUID();
+    await invalidateAfterFinish(original, () => recoverWithKit(replacement, kit, next));
+    assert.equal(await replacement.evaluate(() => document.activeElement.id), "choose-vault");
+    assert.equal(await replacement.inputValue("#recovery-code"), "");
+    await verifyRegisteredAccount(replacement, "Replacement");
+    await replacement.click("#passphrase-help > summary");
+    await replacement.waitForSelector("#no-recovery-kit");
+    assert.equal(await replacement.isVisible("#recovery-form"), false);
+    await unlockAfterReplacement(replacement, fixture.secret, next);
+    await checkSavedLogin(replacement, fixture.password);
+    await fixture.outage?.verifyLookup(replacement);
+
+    await signBackInLocked(original);
+    await verifyRegisteredAccount(original, "First phone");
+    await unlockAfterReplacement(original, fixture.secret, next);
+    const replacementId = await grantAndLockPersonal(original);
+    assert.notEqual(replacementId, firstId);
+    await original.click("#device-unlock");
+    await checkSavedLogin(original, fixture.password);
+    await fixture.outage?.verifyLookup(original);
+    assert.deepEqual(fixture.failures, []);
+  });
+}
+
+for (const offline of [false, true]) {
+  test("Android account retains verification eligibility after removing only Personal with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 65_000 }, async t => {
+    const fixture = await deviceFixture(t, offline);
+    const phone = await openAccountProfile(fixture);
+    await registerProfile(phone, "Phone registration");
+    const verified = phone.locator("#verification[data-tone=good]");
+    await verified.waitFor();
+    const registration = await phone.locator("#account-device-list li strong").allTextContents();
+    assert.deepEqual(registration, ["Phone registration (this phone)"]);
+    await phone.click("#choose-vault");
+    await phone.fill("#passphrase", fixture.secret);
+    await phone.click("#unlock");
+    await phone.click("#device-settings summary");
+    await allowThisPhone(phone);
+    const [grant] = await deviceInventory(phone);
+    assert.equal(grant.linked, true);
+    assert.equal(grant.eligible, true);
+    await phone.click("#lock");
+    await phone.click("#choose-vault");
+    await phone.click("#device-unlock");
+    await checkSavedLogin(phone, fixture.password);
+    await fixture.outage?.verifyLookup(phone);
+
+    await phone.click("#device-settings summary");
+    await phone.click('#personal-switch:enabled[aria-checked="true"]');
+    await signBackInLocked(phone);
+    await phone.getByRole("button", { name: "Verify device", exact: true }).click();
+    await verified.waitFor();
+    assert.deepEqual(await phone.locator("#account-device-list li strong").allTextContents(), registration);
+    assert.equal(await phone.innerText("#current-state"), "Locked");
+    await phone.click("#choose-vault");
+    await phone.waitForSelector("#ask-device");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    await phone.fill("#passphrase", fixture.secret);
+    await phone.click("#unlock");
+    await phone.click("#device-settings summary");
+    assert.deepEqual(await deviceInventory(phone), []);
+    await checkSavedLogin(phone, fixture.password);
+    await fixture.outage?.verifyLookup(phone);
+    assert.deepEqual(fixture.failures, []);
+  });
+}
+
+test("Android account registration while locked and separate Personal authorization", { timeout: 65_000 }, async t => {
+  const fixture = await deviceFixture(t, false);
+  const phone = await openAccountProfile(fixture);
+  await checkAccountAndPersonal(fixture, phone, selector => phone.click(selector));
+});
+
+async function checkAccountAndPersonal(fixture, phone, activate) {
+  const { secret } = fixture;
+  const operations = [];
+  phone.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/v1/trusted-devices/")) operations.push(path.split("/").pop());
+  });
+  const verified = phone.locator("#verification[data-tone=good]");
+  await registerProfile(phone, "Account phone");
+  await verified.waitFor();
+  assert.equal(await phone.innerText("#current-state"), "Locked");
+  assert.equal(await phone.isVisible("#personal-entry"), false);
+  assert.equal(await phone.isVisible("#passphrase"), false);
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  assert.equal(await phone.isVisible("#approve-this-device"), false);
+  assert.ok(operations.includes("account_confirm"));
+  assert.ok(operations.every(op => op === "list" || op.startsWith("account_")));
+  await activate("#verification-action");
+  await verified.getByRole("button", { name: "Reverify" }).waitFor();
+  await activate("#choose-vault");
+  await phone.fill("#passphrase", secret);
+  await activate("#unlock");
+  await activate("#device-settings summary");
+  assert.deepEqual(await deviceInventory(phone), []);
+  await allowThisPhone(phone, activate);
+  assert.equal(await phone.innerText("#permission-phone"), "Account phone");
+  assert.equal(await phone.innerText("#device-list li h2"), "Account phone");
+  await phone.waitForSelector("#device-list li");
+  assert.ok(operations.includes("authorize"));
+  assert.ok(operations.includes("approve"));
+  const grants = await deviceInventory(phone);
+  assert.equal(grants.length, 1);
+  assert.ok(grants[0].linked && grants[0].eligible && grants[0].used === null);
+  await activate("#lock");
+  await phone.waitForSelector("#home-heading");
+  assert.equal(await phone.isVisible("#personal-entry"), false);
+  await verified.waitFor();
+  await phone.reload();
+  await phone.getByRole("button", { name: "Verify device", exact: true }).waitFor();
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  await activate("#verification-action");
+  await verified.waitFor();
+  assert.equal(await phone.isVisible("#personal-entry"), false);
+  await activate("#choose-vault");
+  await phone.waitForSelector("#device-unlock");
+  assert.equal(await phone.isVisible("#unlocked"), false);
+  await openDeviceSettings(fixture.owner, secret);
+  const before = await deviceInventory(fixture.owner);
+  assert.equal(before.length, 1);
+  assert.equal(before[0].id, grants[0].id);
+  assert.equal(before[0].used, null);
+  assert.equal(before[0].eligible, false);
+  await activate("#device-unlock");
+  await checkSavedLogin(phone, fixture.password);
+  await fixture.outage?.verifyLookup(phone);
+  const [used] = await deviceInventory(fixture.owner);
+  assert.equal(used.id, grants[0].id);
+  assert.ok(used.used >= used.enrolled);
+  await activate("#lock");
+  await activate("#account-button");
+  await activate("#profile-button");
+  await phone.getByRole("button", { name: "Remove from account", exact: true }).waitFor();
+  await activate("#account-device-list button");
+  await activate("#remove-account-device");
+  await signBackInLocked(phone);
+  assert.deepEqual(await deviceInventory(fixture.owner), []);
+  await phone.getByRole("button", { name: "Register device", exact: true }).waitFor();
+  assert.equal(await phone.isVisible("#device-unlock"), false);
+  await activate("#choose-vault");
+  await phone.fill("#passphrase", secret);
+  await activate("#unlock");
+  await checkSavedLogin(phone, fixture.password);
+  await fixture.outage?.verifyLookup(phone);
+  assert.deepEqual(fixture.failures, []);
+}
+
+async function householdRolePage(fixture, subject) {
+  fixture.issuer.setClaims({ sub: subject, exp: Math.floor(Date.now() / 1000) + 900 });
+  const page = await fixture.newPage();
+  await page.goto(fixture.origin);
+  await page.click("#sign-in-link");
+  await page.getByRole("link", { name: "Primary sign-in", exact: true }).click();
+  await page.waitForSelector("#create-personal");
+  return page;
+}
+
+async function expectRecoveryDenial(page, id, action) {
+  const result = await page.evaluate(async ({ id, action }) => {
+    const session = await (await fetch("/v1/session")).json();
+    const reply = await fetch("/v1/recovery-requests/" + action, {
+      method: "POST", headers: { "X-CSRF-Token": session.csrf, "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    return reply.status;
+  }, { id, action });
+  assert.equal(result, 403);
+}
+
+function checkRecoveryTrail(directory, id, owner, approver) {
+  const db = new DatabaseSync(join(directory, "vault.sqlite"), { readOnly: true });
+  try {
+    const events = db.prepare("SELECT actor, action FROM vault_recovery_audit WHERE recovery_request=? ORDER BY rowid").all(id);
+    assert.deepEqual(events.map(event => [event.actor, event.action]), [
+      [owner, "requested"], [approver, "approved"], [owner, "material_released"],
+      [owner, "material_released"], [owner, "completed"],
+    ]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM vault_recovery_requests").get().n, 0);
+  } finally {
+    db.close();
+  }
+}
+
+async function checkHouseholdRecovery(fixture, organizer, approver) {
+  const { database, secret, subject } = fixture;
+  const phone = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+  const { admin, member } = await inviteToFamily(fixture, organizer);
+  await member.click("#accept");
+  await member.getByText("Invitation accepted.").waitFor();
+  await registerProfile(phone, "Member phone");
+  await phone.waitForSelector("#verification[data-tone=good]");
+  await phone.click("#choose-vault");
+  await phone.fill("#passphrase", secret);
+  await phone.click("#unlock");
+  await phone.waitForSelector("#unlocked");
+  const kit = await activatePhoneKit(phone, secret);
+  await verifyRegisteredAccount(phone, "Member phone");
+  await openDeviceSettings(phone, secret);
+  await grantAndLockPersonal(phone);
+  const before = vaultSnapshot(database);
+  await phone.click("#passphrase-help > summary");
+  const [request] = await Promise.all([
+    phone.waitForResponse(r => r.url().endsWith("/v1/recovery-requests") && r.request().method() === "POST"),
+    phone.click("#request-recovery"),
+  ]);
+  const { id } = await request.json();
+  await phone.getByText("Waiting for recovery approval.", { exact: true }).waitFor();
+  assert.equal(await phone.isVisible("#recovery-form"), false);
+  await expectRecoveryDenial(phone, id, "material");
+  await expectRecoveryDenial(phone, id, "approve");
+
+  await admin.reload();
+  await admin.getByRole("button", { name: "Remove member for " + subject }).waitFor();
+  const queue = await admin.evaluate(async () => (await fetch("/v1/recovery-requests")).json());
+  assert.equal(queue.mayReview, false);
+  assert.deepEqual(queue.pending, []);
+  await expectRecoveryDenial(admin, id, "approve");
+  const reviewer = await householdRolePage(fixture, approver);
+  await reviewer.click("#review-recovery summary");
+  await reviewer.getByRole("button", { name: "Approve recovery for " + subject, exact: true }).click();
+  await reviewer.getByText("Recovery approved.", { exact: true }).waitFor();
+  for (const other of [admin, reviewer]) {
+    await expectRecoveryDenial(other, id, "material");
+    assert.equal(await other.evaluate(async () => (await fetch("/v1/vault")).json()), null);
+  }
+  await phone.click("#refresh-recovery-status");
+  await phone.waitForSelector("#recovery-form");
+  const next = randomUUID();
+  const submit = async code => {
+    await phone.fill("#recovery-code", code);
+    await phone.fill("#recovery-next", next);
+    await phone.fill("#recovery-confirmation", next);
+    await phone.getByRole("button", { name: "Recover vault", exact: true }).click();
+  };
+  await submit("OP1-" + randomBytes(32).toString("base64url"));
+  await phone.waitForSelector('#recovery-code[aria-invalid="true"]');
+  assert.equal(await phone.inputValue("#recovery-code"), "");
+  assert.deepEqual(vaultSnapshot(database), before);
+  await submit(kit);
+  await phone.getByText("Vault recovered. Unlock with your new passphrase.", { exact: true }).waitFor();
+  await expectRecoveryDenial(phone, id, "material");
+  checkRecoveryTrail(database, id, subject, approver);
+  await verifyRegisteredAccount(phone, "Member phone");
+  await phone.click("#passphrase-help > summary");
+  await phone.waitForSelector("#no-recovery-kit");
+  await unlockAfterReplacement(phone, secret, next);
+  await checkSavedLogin(phone, fixture.password);
+  await fixture.outage?.verifyLookup(phone);
+  const after = vaultSnapshot(database);
+  assert.notEqual(after.key, before.key);
+  assert.equal(after.login, before.login);
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const offline of [false, true]) {
+  test("Android household recovery separates the organizer, approver and Personal owner with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 70_000 }, async t => {
+    const family = { id: "home" };
+    const recovery = { kind: "household", id: family.id };
+    const organizer = "family-organizer";
+    const approver = "recovery-approver";
+    const fixture = await deviceFixture(t, offline, {
+      family, configured: true, recoveryScope: { ...recovery, role: "member" },
+      second: { subject: organizer, tenant: "synthetic", family: { ...family, bootstrapOrganizer: true } },
+      additionalAccounts: [{ subject: approver, tenant: "synthetic", recoveryScope: { ...recovery, role: "approver" } }],
+    });
+    await checkHouseholdRecovery(fixture, organizer, approver);
+  });
+}
+
+async function inviteToFamily(fixture, organizer) {
+  const { origin, owner, subject } = fixture;
+  const admin = await householdRolePage(fixture, organizer);
+  await admin.goto(origin + "/family/");
+  await admin.fill("#subject", subject);
+  await admin.getByRole("button", { name: "Invite member", exact: true }).click();
+  await admin.getByText("Invitation created for the account.").waitFor();
+  const member = await owner.context().newPage();
+  await member.goto(origin + "/family/");
+  await member.getByRole("button", { name: "Accept invitation" }).waitFor();
+  return { admin, member };
+}
+
+async function openHousehold(page, code) {
+  await page.fill("#unlock-code", code);
+  await page.click("#open");
+  await page.locator("#vault-title").filter({ hasText: "Family · home · utilities" }).waitFor();
+}
+
+async function readHouseholdLogin(page, password) {
+  await page.getByRole("button", { name: "Shared fixture", exact: true }).click();
+  await page.click("#reveal");
+  await page.waitForSelector("#revealed");
+  assert.ok(await page.innerText("#revealed") === password);
+}
+
+async function grantFamilyRole(page, subject, role) {
+  await page.fill("#member-subject", subject);
+  await page.selectOption("#member-role", role);
+  const [saved] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "PUT" && response.url().endsWith("/members")),
+    page.getByRole("button", { name: "Save member role", exact: true }).click(),
+  ]);
+  assert.equal(saved.status(), 200);
+  await page.getByText("Member role saved.").waitFor();
+}
+
+async function checkDelayedFamilySave(draft, owner, subject) {
+  await draft.click("#new-login");
+  await draft.getByText(/You and 1 other member can read/).waitFor();
+  await draft.fill("#title", "Stale save");
+  await draft.fill("#password", randomUUID());
+  // Hold the sealed PUT after revalidation. A role changes while the number
+  // of recipients stays the same. The service must enforce the review too.
+  const path = "**/v1/household-vaults/*/items/*";
+  await draft.route(path, async route => {
+    try {
+      await grantFamilyRole(owner, subject, "editor");
+    } finally {
+      await route.continue();
+    }
+  }, { times: 1 });
+  const [result] = await Promise.all([
+    draft.waitForResponse(path),
+    draft.getByRole("button", { name: "Save shared login", exact: true }).click(),
+  ]);
+  assert.equal(result.status(), 409);
+  await draft.getByText(/The Family save was declined/).waitFor();
+  assert.equal(await draft.inputValue("#password"), "");
+  assert.equal(await draft.isVisible("#unlocked"), false);
+  await grantFamilyRole(owner, subject, "manager");
+}
+
+async function checkHouseholdGrant(fixture, organizer, subject) {
+  const { owner, origin, database } = fixture;
+  const before = vaultSnapshot(database);
+  const { admin, member } = await inviteToFamily(fixture, organizer);
+  await member.click("#accept");
+  await member.getByText("Invitation accepted.").waitFor();
+  const recipient = await householdRolePage(fixture, subject);
+  await admin.reload();
+  await admin.fill("#subject", subject);
+  await admin.getByRole("button", { name: "Invite member", exact: true }).click();
+  await admin.getByText("Invitation created for the account.").waitFor();
+  await recipient.goto(origin + "/family/");
+  await recipient.click("#accept");
+  await recipient.getByText("Invitation accepted.").waitFor();
+
+  const shared = await createSharedFixture(owner, "utilities");
+  await recipient.goto(origin + "/shared/");
+  await recipient.getByText("No shared vaults are assigned to this account.").waitFor();
+  await openHousehold(owner, shared.code);
+  const draft = await owner.context().newPage();
+  draft.setDefaultTimeout(7_500);
+  await draft.goto(origin + "/shared/");
+  await openHousehold(draft, shared.code);
+  await draft.click("#new-login");
+  await draft.getByText(/Family home owns this login in utilities.*Only you/).waitFor();
+  assert.equal(await draft.getAttribute("#title", "aria-describedby"), "login-audience");
+  await draft.fill("#title", "Withdrawn draft");
+  await draft.fill("#password", randomUUID());
+  const writes = [];
+  draft.on("request", request => {
+    if (request.method() === "PUT") writes.push(new URL(request.url()).pathname);
+  });
+  await owner.click("#membership summary");
+  assert.ok(await owner.locator("#member-role option[value=guest]").isDisabled());
+  await grantFamilyRole(owner, subject, "manager");
+  await draft.getByRole("button", { name: "Save shared login", exact: true }).click();
+  await draft.getByText(/Family access changed/).waitFor();
+  assert.equal(await draft.inputValue("#password"), "");
+  assert.equal(await draft.textContent("#login-audience"), "");
+  assert.deepEqual(writes, []);
+  await checkDelayedFamilySave(draft, owner, subject);
+  await draft.close();
+  checkStoredDestinations(database, false);
+  await recipient.click("#vaults-button");
+  await recipient.getByText("Family sharing · home", { exact: true }).waitFor();
+  await recipient.getByRole("button", { name: /utilities/ }).click();
+  await openHousehold(recipient, shared.code);
+  await readHouseholdLogin(recipient, shared.password);
+  await admin.reload();
+  await admin.getByRole("button", { name: "Remove member for " + fixture.subject }).click();
+  await admin.getByText("Access removed.").waitFor();
+  await owner.click("#refresh-items");
+  await owner.waitForSelector("#locked");
+  assert.equal(await owner.locator("#items button").count(), 0);
+  await recipient.click("#refresh-items");
+  await recipient.waitForSelector("#rotation-needed");
+  assert.equal(await recipient.isVisible("#new-login"), false);
+  await recipient.click("#rotation summary");
+  await recipient.click("#generate-replacement");
+  const next = await recipient.inputValue("#replacement-code");
+  assert.ok(next.length === 43 && next !== shared.code);
+  await recipient.check("#replacement-saved");
+  await recipient.click("#rotate");
+  await recipient.getByText(/Shared vault key rotated/).waitFor();
+  await recipient.click("#lock");
+  await recipient.fill("#unlock-code", shared.code);
+  await recipient.click("#open");
+  await recipient.getByText(/Could not unlock the shared vault/).waitFor();
+  await openHousehold(recipient, next);
+  await readHouseholdLogin(recipient, shared.password);
+  await owner.goto(origin);
+  await owner.fill("#passphrase", fixture.secret);
+  await owner.click("#unlock");
+  await checkSavedLogin(owner, fixture.password);
+  await fixture.outage?.verifyLookup(owner);
+  assert.deepEqual(vaultSnapshot(database), before);
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const offline of [false, true]) {
+  test("Family grants preserve a shared login after departure with openWallet " + (offline ? "unreachable" : "absent"),
+    { timeout: 65_000 }, async t => {
+      const family = { id: "home", sharedGroups: ["utilities"] };
+      const organizer = "family-organizer";
+      const recipient = "recipient";
+      const fixture = await deviceFixture(t, offline, {
+        family, configured: true,
+        second: { subject: organizer, tenant: "synthetic", family: { ...family, bootstrapOrganizer: true } },
+        additionalAccounts: [{ subject: recipient, tenant: "synthetic", family }],
+      });
+      await checkHouseholdGrant(fixture, organizer, recipient);
+    });
+}
+
+async function organizationProfile(t, offline, companies, fixtureTls) {
+  const additionalAccounts = [];
+  const companyVaults = [];
+  if (companies) {
+    // Run against the Employee candidate. No mock destination or successful
+    // unlock is substituted when its protected service is missing.
+    const { keyFile } = await import("../fixtures/employee.ts");
+    for (const id of ["studio", "lab"]) {
+      const subject = id + "-admin";
+      additionalAccounts.push({ tenant: "synthetic", subject, organization: { id, role: "member" } });
+      companyVaults.push({ tenant: "synthetic", id, keys: [await keyFile(t)], superAdmins: [subject] });
+    }
+  }
+  return deviceFixture(t, offline, {
+    configured: true, fixtureTls, additionalAccounts, companyVaults: companies ? companyVaults : undefined,
+    ownerBrowser,
+    channel: windowsMode ? "msedge" : "chromium",
+    family: { id: "home", bootstrapOrganizer: true, sharedGroups: ["utilities"] },
+    organization: { id: "studio", role: "member", memberOf: ["lab", "club"] },
+  });
+}
+
+function employeeButton(root, company) {
+  return root.getByRole("button", { name: new RegExp("Employee · " + company + ".*Locked.*Company owned") });
+}
+
+async function assertLockedWork(page, company, tap) {
+  await page.locator("#locked").getByText("Company · " + company, { exact: true }).waitFor();
+  await scan(page, "Locked Employee");
+  assert.equal(await page.isVisible("#work"), false);
+  for (const field of ["title", "username", "password"]) assert.equal(await page.inputValue("#" + field), "");
+  assert.equal(await page.textContent("#effect"), "");
+  assert.equal(await page.isVisible("#confirm"), false);
+  const unlock = page.getByRole("button", { name: "Unlock Employee", exact: true });
+  await unlock.waitFor();
+  if (tap) await tap("#unlock");
+  else await activate(page, unlock);
+  await page.locator("#work").waitFor();
+  assert.equal(await page.locator("#records button").count(), 0);
+  assert.match(await page.innerText("#ownership"), new RegExp(company + " owns.*Super Admins"));
+}
+
+async function reviewWorkLogin(page, company, tap) {
+  const press = tap ?? (selector => activate(page, page.locator(selector)));
+  const fill = (selector, value) => tap ? page.fill(selector, value) : enterText(page, page.locator(selector), value);
+  await press("#new");
+  await fill("#title", "Work fixture");
+  await fill("#username", "sample");
+  await fill("#password", randomUUID());
+  await press("#save");
+  await page.locator("#confirm").waitFor();
+  await scan(page, "Review Employee ownership");
+  assert.match(await page.innerText("#effect"), new RegExp(company + ".*Only you.*Super Admins"));
+}
+
+function checkStoredDestinations(database, companies, saved = true) {
+  const db = new DatabaseSync(join(database, "vault.sqlite"), { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare("SELECT version FROM household_items").all().map(row => row.version), [1]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM vault_wallet_passkeys").get().n, 0);
+    if (companies) {
+      const rows = db.prepare(`SELECT company, revision FROM employee_history h
+        JOIN employee_scopes s ON h.scope = s.scope`).all();
+      assert.deepEqual(rows.map(row => [row.company, row.revision]), saved ? [["lab", 1]] : []);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function reviewDesktopDestinations(owner) {
+  await activate(owner, owner.locator("#vaults-button"));
+  const panel = owner.locator("#vault-directory");
+  await activate(owner, employeeButton(panel, "studio"));
+  for (const company of ["studio", "lab"]) {
+    await assertLockedWork(owner, company);
+    await reviewWorkLogin(owner, company);
+    await assertFocus(owner.getByRole("button", { name: "Cancel", exact: true }));
+    await owner.keyboard.press("Enter");
+    await owner.locator("#confirm").waitFor({ state: "hidden" });
+    await activate(owner, owner.locator("#vaults-button"));
+    await panel.getByRole("button", { name: new RegExp("Employee · " + company + ".*Selected.*Unlocked") }).waitFor();
+    if (company === "studio") await activate(owner, employeeButton(panel, "lab"));
+  }
+  await activate(owner, panel.getByRole("button", { name: /utilities.*Locked/ }));
+  await owner.locator("#unlock-code:enabled").waitFor();
+  assert.equal(await owner.isVisible("#unlocked"), false);
+  assert.equal(await owner.inputValue("#unlock-code"), "");
+}
+
+async function checkBusinessSwitch(phone, view) {
+  const press = view ? selector => view.tapInWebView(phone, selector) : selector => phone.tap(selector);
+  async function choose(panel, company) {
+    const button = employeeButton(panel, company);
+    if (view) await view.tapInWebView(phone, button, view.fixture.origin + "/employee/#company=" + company);
+    else await button.tap();
+    await assertLockedWork(phone, company, press);
+    await reviewWorkLogin(phone, company, press);
+  }
+  await choose(phone.locator("#home-directory"), "studio");
+  await press("#cancel");
+  await press("#vaults-button");
+  const panel = phone.locator("#vault-directory");
+  await panel.getByRole("button", { name: /Employee · studio.*Selected.*Unlocked/ }).waitFor();
+  await choose(panel, "lab");
+  await press("#accept");
+  await phone.getByText("Saved company login at revision 1.", { exact: true }).waitFor();
+  await phone.getByRole("button", { name: "Lock Employee", exact: true }).waitFor();
+  await press("#lock");
+  await phone.waitForSelector("#locked");
+  assert.equal(await phone.inputValue("#password"), "");
+}
+
+async function checkHomeScreenPicker(fixture) {
+  const { database, owner, secret, password, origin, outage } = fixture;
+  const before = vaultSnapshot(database);
+  const shared = await createSharedFixture(owner, "utilities");
+  const page = await fixture.newPage(devices["Pixel 7"]);
+  const tap = selector => page.tap(selector);
+  const panel = page.getByRole("dialog", { name: "Vaults", exact: true });
+  const personal = panel.getByRole("button", { name: /Personal.*Selected.*Unlocked/ });
+  const household = panel.getByRole("button", { name: /utilities.*Locked.*manager/ });
+  const locked = page.locator("#locked");
+  const accountMenu = page.getByRole("button", { name: "Account menu", exact: true });
+  const vaults = page.getByRole("button", { name: "Vaults", exact: true });
+  async function checkWidth() {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      "The touch viewport should not scroll horizontally");
+  }
+  async function background() {
+    await useInstalledAndroidDisplayMode(page);
+    await setBackground(page, true);
+    assert.ok(await locked.isVisible());
+    assert.equal(await page.isVisible("#vaults-view"), false);
+    assert.equal(await page.locator("#vault-directory button").count(), 0);
+    await setBackground(page, false);
+    assert.ok(await locked.isVisible());
+  }
+
+  // Use a separate touch browser without the Android Keystore bridge or QA samples.
+  await page.goto(origin);
+  await tap("#sign-in-link");
+  await page.getByRole("link", { name: "Primary sign-in", exact: true }).tap();
+  await locked.waitFor();
+  assert.ok(await page.evaluate(() => !globalThis.openPassAccount && !globalThis.openPassDevice));
+  await page.fill("#passphrase", secret);
+  await tap("#unlock");
+  await checkSavedLogin(page, password);
+  await outage?.verifyLookup(page);
+  await page.getByRole("button", { name: "Lock vault", exact: true }).waitFor();
+  await accountMenu.tap();
+  await vaults.tap();
+  await personal.waitFor();
+  await checkWidth();
+  await panel.getByText("Family · home", { exact: true }).waitFor();
+  await household.waitFor();
+  for (const company of ["studio", "lab"]) {
+    const group = panel.locator("section").filter({ hasText: "Business · " + company });
+    await employeeButton(group, company).waitFor();
+    await group.getByText(/authorized Super Admins can recover and transfer/).waitFor();
+  }
+  assert.equal(await panel.getByRole("button", { name: /Employee ·/ }).count(), 2);
+  await scan(page, "Home Screen account picker");
+  await background();
+  assert.equal(await page.locator("#protected-fields dd").count(), 0);
+  assert.equal(await page.inputValue("#passphrase"), "");
+
+  await accountMenu.tap();
+  await vaults.tap();
+  await panel.getByRole("button", { name: /Personal.*Selected.*Locked/ }).waitFor();
+  await household.tap();
+  await page.locator("#unlock-code:enabled").waitFor();
+  assert.equal(await page.inputValue("#unlock-code"), "");
+  await openHousehold(page, shared.code);
+  await readHouseholdLogin(page, shared.password);
+  await page.getByRole("button", { name: "Lock shared vault" }).waitFor();
+  await vaults.tap();
+  await panel.getByRole("button", { name: /utilities.*Selected.*Unlocked/ }).waitFor();
+  await background();
+  assert.equal(await page.textContent("#revealed"), "");
+  assert.equal(await page.inputValue("#unlock-code"), "");
+
+  await vaults.tap();
+  await employeeButton(panel, "studio").tap();
+  await assertLockedWork(page, "studio", tap);
+  await reviewWorkLogin(page, "studio", tap);
+  await checkWidth();
+  // A review left on screen must not be confirmable after the app returns.
+  await background();
+  assert.equal(await page.isVisible("#confirm"), false);
+  assert.equal(await page.inputValue("#password"), "");
+  assert.equal(await page.textContent("#effect"), "");
+  checkStoredDestinations(database, true, false);
+  await vaults.tap();
+  await panel.getByRole("button", { name: /Employee · studio.*Selected.*Locked/ }).waitFor();
+  await employeeButton(panel, "lab").tap();
+  await assertLockedWork(page, "lab", tap);
+  await reviewWorkLogin(page, "lab", tap);
+  await tap("#accept");
+  await page.getByText("Saved company login at revision 1.", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Lock Employee" }).tap();
+  await locked.waitFor();
+  await vaults.tap();
+  await panel.getByRole("button", { name: /Personal.*Locked/ }).tap();
+  await page.locator("#passphrase:visible").waitFor();
+  assert.equal(await page.inputValue("#passphrase"), "");
+  assert.equal(await page.isVisible("#unlocked"), false);
+  await page.fill("#passphrase", secret);
+  await tap("#unlock");
+  await checkSavedLogin(page, password);
+  await outage?.verifyLookup(page);
+  await tap("#kit-settings summary");
+  await page.locator("#kit-passphrase").waitFor();
+  assert.equal(await page.isVisible("#kit-phone"), false);
+  await page.getByRole("button", { name: "Lock vault", exact: true }).tap();
+  await locked.waitFor();
+  checkStoredDestinations(database, true);
+  assert.deepEqual(vaultSnapshot(database), before);
+  outage?.assertNoFurtherRequests();
+  assert.deepEqual(fixture.failures, []);
+}
+
+if (process.env.OPENPASS_TEST_HOME_SCREEN_PICKER === "1") {
+  for (const offline of [false, true]) {
+    test("Android Home Screen picker clears a pending save with openWallet " + (offline ? "unreachable" : "absent"),
+      { timeout: 90_000 }, async t => checkHomeScreenPicker(await organizationProfile(t, offline, true)));
+  }
+}
+
+async function checkMixedPicker(fixture, companies, view) {
+  const { database, owner, origin, secret, password } = fixture;
+  const before = vaultSnapshot(database);
+  const shared = await createSharedFixture(owner, "utilities");
+  await owner.goto(origin);
+  await owner.fill("#passphrase", secret);
+  await owner.click("#unlock");
+  await checkSavedLogin(owner, password);
+  await fixture.outage?.verifyLookup(owner);
+  await owner.click("#choose-vault");
+  const panel = owner.getByRole("dialog", { name: "Vaults" });
+  await panel.getByText("Family · home", { exact: true }).waitFor();
+  await panel.getByRole("button", { name: /Personal.*Selected.*Unlocked/ }).waitFor();
+  const household = panel.getByRole("button", { name: /utilities.*Locked.*manager/ });
+  await household.waitFor();
+  await scan(owner, "Personal vault picker");
+  assert.equal(await panel.getByRole("button", { name: /Employee ·/ }).count(), companies ? 2 : 0);
+  await panel.getByRole("button", { name: /Personal.*Selected/ }).press("Enter");
+  assert.equal(await owner.innerText("#current-state"), "Unlocked");
+  await owner.click("#choose-vault");
+  await household.press("Enter");
+  await owner.locator("#unlock-code:enabled").waitFor();
+  assert.equal(await owner.isVisible("#unlocked"), false);
+  await openHousehold(owner, shared.code);
+  await readHouseholdLogin(owner, shared.password);
+  await scan(owner, "Unlocked Family");
+  const phone = await openAccountProfile(fixture, {
+    provider: "Primary sign-in", phonePage: view?.page, authTab: !!view,
+  });
+  const home = phone.locator("#home-directory");
+  await home.getByRole("button", { name: /utilities.*Locked.*manager/ }).waitFor();
+  await phone.getByRole("region", { name: "Family · home" }).locator("#choose-vault").waitFor();
+  await home.getByRole("heading", { name: "Companies", exact: true }).waitFor();
+  const club = home.locator(".directory-card > li").filter({ hasText: "club" });
+  await club.getByText("No vaults assigned", { exact: true }).waitFor();
+  assert.equal(await club.getByRole("button").count(), 0);
+  assert.equal(await home.getByRole("button", { name: /Employee ·/ }).count(), companies ? 2 : 0);
+  if (!view) {
+    for (const width of [320, 384, 768]) {
+      await phone.setViewportSize({ width, height: 800 });
+      assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await phone.setViewportSize({ width: 360, height: 740 });
+  }
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await scan(phone, "Grouped vaults home");
+  if (companies) {
+    await reviewDesktopDestinations(owner);
+    checkStoredDestinations(database, true, false);
+    await checkBusinessSwitch(phone, view);
+  } else {
+    await home.getByRole("button", { name: /utilities/ }).tap();
+    await phone.locator("#unlock-code:enabled").waitFor();
+    assert.equal(await phone.isVisible("#unlocked"), false);
+    await openHousehold(phone, shared.code);
+    await readHouseholdLogin(phone, shared.password);
+  }
+  checkStoredDestinations(database, companies);
+  assert.deepEqual(vaultSnapshot(database), before);
+  fixture.outage?.assertNoFurtherRequests();
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const offline of [false, true]) {
+  const wallet = offline ? "unreachable" : "absent";
+  test("Family picker keeps grants separate from unconfigured companies with openWallet " + wallet,
+    { timeout: 90_000 }, async t => checkMixedPicker(await organizationProfile(t, offline, false), false));
+  if (process.env.OPENPASS_TEST_EMPLOYEE_PICKER === "1") {
+    test("Employee picker isolates Family and two companies with openWallet " + wallet,
+      { timeout: 90_000 }, async t => checkMixedPicker(await organizationProfile(t, offline, true), true));
+    if (process.env.OPENPASS_WEBVIEW_AVD) {
+      test("Android WebView checks the Employee picker with openWallet " + wallet,
+        { timeout: 180_000 }, async t => {
+          const view = await webViewFixture(t, offline, { companies: true });
+          await checkMixedPicker(view.fixture, true, view);
+        });
+    }
+  }
+}
+
+if ((linuxApproval || windowsMode) && process.env.OPENPASS_TEST_EMPLOYEE_PICKER === "1") {
+  for (const offline of [false, true]) {
+    const desktop = windowsMode ? "Windows " + windowsMode : "Linux";
+    test(desktop + " destination switch with openWallet " + (offline ? "unreachable" : "absent"),
+      { timeout: 110_000 }, async t => {
+        const fixture = await organizationProfile(t, offline, true);
+        const signIn = await startApprovalDesktop(t, fixture, windowsMode);
+        const owner = await signIn("picker");
+        await checkMixedPicker({ ...fixture, owner }, true);
+      });
+  }
+}
+
+async function returnToDirectory(phone) {
+  const [response] = await Promise.all([
+    phone.waitForResponse("**/v1/vault-directory"),
+    phone.click("#back-to-vaults"),
+  ]);
+  assert.equal(response.status(), 200);
+  await phone.locator("#home-status").filter({ hasText: /^$/ }).waitFor({ state: "attached" });
+  await assertVerifiedLock(phone, "#home-heading");
+  return response.json();
+}
+
+async function checkFamilyDirectory(fixture, family, organizer) {
+  const { owner, secret, password, outage, database, origin } = fixture;
+  const baseline = vaultSnapshot(database);
+  await createSharedFixture(owner);
+  await owner.goto(origin);
+  await openDeviceSettings(owner, secret);
+  const phone = await openAccountProfile(fixture, { provider: "Primary sign-in" });
+  await registerAndGrantPersonal(phone, secret, "Member phone");
+  const grants = await deviceInventory(owner);
+  assert.equal(grants.length, 1);
+  const { admin, member } = await inviteToFamily(fixture, organizer);
+  const current = phone.getByRole("region", { name: "Current vault", exact: true });
+  const familyName = "Family · " + family.id;
+  const group = phone.getByRole("region", { name: familyName, exact: true });
+  assert.equal((await returnToDirectory(phone)).family, null);
+  await current.locator("#choose-vault").click();
+
+  await member.click("#accept");
+  await member.getByText("Invitation accepted.").waitFor();
+  const directory = await returnToDirectory(phone);
+  assert.equal(directory.family, family.id);
+  assert.equal(directory.shared.length, 1);
+  await group.getByRole("heading", { name: familyName, level: 2 }).waitFor();
+  await group.getByText("Only you control your Personal vault.").waitFor();
+  assert.equal(await group.locator("#choose-vault").count(), 1);
+  assert.equal(await group.locator(".vault-choice").count(), 0);
+  assert.equal(await phone.locator("#home-directory .vault-choice").count(), 1);
+  assert.equal(await phone.locator("#home-directory .sample-tag").count(), 0);
+  for (const width of [320, 384, 768]) {
+    await phone.setViewportSize({ width, height: 800 });
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+
+  // The organizer has no Personal vault and no grant to the member's shared vault.
+  assert.equal(await admin.evaluate(async () => (await fetch("/v1/vault")).json()), null);
+  const adminDirectory = await admin.evaluate(async () => (await fetch("/v1/vault-directory")).json());
+  assert.equal(adminDirectory.family, family.id);
+  assert.deepEqual(adminDirectory.shared, []);
+  await group.locator("#choose-vault").press("Enter");
+  await phone.waitForSelector("#device-unlock");
+  assert.equal(await phone.getByText(familyName, { exact: true }).count(), 0);
+  await admin.reload();
+  await admin.getByRole("button", { name: "Remove member for " + fixture.subject }).click();
+  await admin.getByText("Access removed.").waitFor();
+  const after = await returnToDirectory(phone);
+  assert.equal(after.family, null);
+  assert.deepEqual(after.shared, directory.shared);
+  await current.locator("#choose-vault").waitFor();
+  assert.equal(await group.count(), 0);
+  assert.deepEqual(await deviceInventory(owner), grants);
+  assert.deepEqual(vaultSnapshot(database), baseline);
+  await phone.tap("#unlock-current");
+  await checkSavedLogin(phone, password);
+  await outage?.verifyLookup(phone);
+  assert.deepEqual(vaultSnapshot(database), baseline);
+  assert.deepEqual(fixture.failures, []);
+}
+
+for (const offline of [false, true]) {
+  test("Android directory groups Personal only during active Family membership with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 65_000 }, async t => {
+    const family = { id: "household-" + "a".repeat(54) };
+    const organizer = "household-organizer";
+    const fixture = await deviceFixture(t, offline, {
+      family, configured: true,
+      second: { subject: organizer, tenant: "synthetic", family: { ...family, bootstrapOrganizer: true } },
+    });
+    await checkFamilyDirectory(fixture, family, organizer);
+  });
+}
+
+test("Android directory keeps samples separate and waits for Personal selection", { timeout: 60_000 }, async t => {
+  const { newPage, origin, secret, failures } = await deviceFixture(t, false);
+  const phonePage = await newPage({ viewport: { width: 360, height: 800 }, hasTouch: true });
+  await simulateAccountPhone(phonePage);
+  // Use the browser's pinned fixture connection for the isolated QA page.
+  const response = await phonePage.goto(origin);
+  const body = (await response.text()).replace("<!-- android-build -->",
+    '<div class="vault-build" data-sample-vaults><b>Test 3.9</b><small>v0.1.0-qa.10</small></div>');
+  const headers = await response.allHeaders();
+  delete headers["content-length"];
+  delete headers["content-encoding"];
+  await phonePage.route(origin + "/", route => route.fulfill({ headers, body }));
+  const { phone } = await signInPhone(newPage, origin, { phonePage, directoryFirst: true });
+  const directory = phone.locator("#home-directory");
+  await directory.locator(".sample-tag").last().waitFor();
+  assert.deepEqual(await directory.locator(".directory-row strong").allTextContents(), ["Family", "Company A", "Organization B"]);
+  assert.deepEqual(await directory.locator("h2").allTextContents(), ["Companies", "Organizations"]);
+  assert.equal(await directory.locator("a,button,input").count(), 0);
+  assert.equal(await phone.locator("#choose-vault:visible").count(), 1);
+  assert.equal(await phone.locator("#locked:visible, #unlock-form:visible, #passphrase-help:visible").count(), 0);
+  await registerProfile(phone, "Account phone");
+  await phone.locator("#verification[data-tone=good]").waitFor();
+  for (const width of [320, 384, 768]) {
+    await phone.setViewportSize({ width, height: 820 });
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await phone.isVisible("#personal-entry"), false);
+  }
+  await phone.setViewportSize({ width: 384, height: 820 });
+  await phone.tap("#choose-vault");
+  await phone.getByRole("heading", { name: "Unlock Personal" }).waitFor();
+  assert.equal(await phone.isVisible("#home-memberships"), false);
+  await phone.fill("#passphrase", "discard me");
+  await phone.tap("#back-to-vaults");
+  await phone.waitForSelector("#home-heading");
+  assert.equal(await phone.inputValue("#passphrase"), "");
+  assert.equal(await phone.isVisible("#personal-entry"), false);
+  await phone.locator("#verification[data-tone=good]").waitFor();
+  await phone.tap("#unlock-current");
+  assert.equal(await phone.evaluate(() => document.activeElement.id), "passphrase");
+  await phone.fill("#passphrase", secret);
+  await phone.tap("#unlock");
+  await phone.waitForSelector("#unlocked");
+  await phone.route("**/v1/vault-directory", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await phone.tap("#lock");
+  await phone.waitForSelector("#retry-directory");
+  assert.equal(await directory.innerText(), "");
+  assert.equal(await phone.isVisible("#passphrase"), false);
+  await phone.route("**/v1/vault-directory", route => route.fulfill({ json: {
+    family: "Household", businesses: [{ id: "Studio", vaults: [] }, { id: "Press", vaults: [] }],
+    organizations: [{ id: "Club", vaults: [] }], shared: [],
+  } }), { times: 1 });
+  await phone.tap("#retry-directory");
+  const household = phone.getByRole("region", { name: "Family · Household", exact: true });
+  await household.locator("#choose-vault").waitFor();
+  assert.equal(await directory.getByText("Family", { exact: true }).count(), 0);
+  const blocks = directory.locator(".directory-group");
+  assert.deepEqual(await blocks.first().locator("strong").allTextContents(), ["Studio", "Press", "Company A"]);
+  assert.deepEqual(await blocks.last().locator("strong").allTextContents(), ["Club", "Organization B"]);
+  await phone.tap("#account-button");
+  await phone.tap("#sign-out");
+  await phone.waitForSelector("#sign-in-link");
+  assert.equal(await directory.textContent(), "");
+  assert.deepEqual(failures, []);
+});

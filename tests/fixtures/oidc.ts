@@ -23,11 +23,30 @@ export async function reservePort() {
   return address.port;
 }
 
-export async function oidcPilot({ clock = Date.now, fetchOverride }: {
+type PilotOptions = {
   clock?: () => number;
   fetchOverride?: (trustedFetch: typeof fetch) => typeof fetch;
-} = {}) {
-  const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture(clock)]);
+};
+
+class LoopbackPortInUse extends Error {}
+
+// A different fixture can bind the chosen port while this issuer starts.
+// Rebuild the exact origin and redirect together. Never retry a login or a
+// test assertion, and surface the original bind error on the last attempt.
+export async function oidcPilot(options: PilotOptions = {}, selectPort = reservePort) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await startPilot(options, selectPort);
+    } catch (error) {
+      if (!(error instanceof LoopbackPortInUse)) throw error;
+      if (attempt === 2) throw error.cause;
+    }
+  }
+}
+
+async function startPilot({ clock = Date.now, fetchOverride }: PilotOptions, selectPort: typeof reservePort) {
+  const [tls, identities] = await Promise.all([createOidcTls(), createIdentityFixture(clock)]);
+  const port = await selectPort();
   const origin = `https://${host}:${port}`;
   const redirectUri = origin + "/auth/callback";
   const issuer = await startOidcIssuer(tls, redirectUri, identities);
@@ -62,6 +81,9 @@ export async function oidcPilot({ clock = Date.now, fetchOverride }: {
         await once(instance.server, "listening");
       } catch (error) {
         instance.server.close();
+        if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
+          throw new LoopbackPortInUse("OIDC fixture port was claimed", { cause: error });
+        }
         throw error;
       }
       return instance;

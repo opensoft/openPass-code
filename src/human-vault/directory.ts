@@ -1,3 +1,4 @@
+import { revokeHouseholdAccess } from "./household-vaults.ts";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { retireWorkFamilyBenefit } from "./family-benefits.ts";
@@ -143,6 +144,7 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
   function suspend({ account }: Target, now: number, request: string) {
     const { issuer, tenant, subject } = account;
     retireWorkFamilyBenefit(db, account, now, request);
+    revokeHouseholdAccess(db, account);
     db.prepare(`
       DELETE FROM offline_devices WHERE vault IN (SELECT id FROM vaults WHERE issuer = ? AND tenant = ? AND subject = ?)
     `).run(issuer, tenant, subject);

@@ -12,9 +12,21 @@
 </head>
 
 <body>
+  <template id="passphrase-toggle">
+    <button type="button" class="passphrase-toggle">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 12Q6 4 12 4t10 8q-4 8-10 8T2 12Z"/>
+        <circle cx="12" cy="12" r="3"/>
+        <path class="eye-slash" d="M3 3l18 18"/>
+      </svg>
+    </button>
+  </template>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="personal-header">
-    <div class="wordmark"><strong>openPass</strong><small>by Opensoft</small></div>
+    <div class="vault-brand">
+      <div class="wordmark"><strong>openPass</strong><small>by Opensoft</small></div>
+      <!-- android-build -->
+    </div>
     <a class="vault-help" href="/help/" aria-label="Help and support">Help</a>
     <nav id="session-actions" aria-label="Session" hidden>
       <div id="account">
@@ -51,24 +63,63 @@
       </div>
     </div>
   </section>
-  <section id="current-vault" aria-label="Current vault" hidden>
-    <div class="current-inner">
-      <button id="choose-vault" type="button" aria-haspopup="dialog" aria-label="Personal, choose vault"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4"/><path d="M12 8V6m4 6h2m-6 4v2m-4-6H6"/></svg>Personal<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
-      <div class="vault-access">
-        <span id="current-state">Locked</span>
-        <button id="unlock-current" type="button" aria-label="Unlock vault" aria-describedby="current-state" title="Unlock vault"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M12 15v2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg></button>
-        <button id="lock" type="button" aria-label="Lock vault" aria-describedby="current-state" title="Lock vault" hidden><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M12 15v2"/><path d="M7 10V7a5 5 0 0 1 10 0"/></svg></button>
-      </div>
+  <div id="vault-navigation" role="region" aria-label="Vault navigation" hidden>
+    <div id="home-heading" class="home-heading" hidden>
+      <h1>My vaults</h1>
+      <button type="button" id="home-add" aria-haspopup="dialog" class="primary"><svg width="18" height="18" viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 10h14M10 3v14"/></svg> Add vault</button>
     </div>
-  </section>
+    <button id="back-to-vaults" type="button" hidden>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>My vaults
+    </button>
+    <section id="current-vault" aria-label="Current vault" hidden>
+      <div id="home-family" hidden>
+        <h2 id="home-family-name"></h2>
+        <p id="home-family-privacy">Only you control your Personal vault.</p>
+      </div>
+      <div class="current-inner">
+        <button id="choose-vault" type="button" aria-haspopup="dialog" aria-label="Personal, choose vault"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4"/><path d="M12 8V6m4 6h2m-6 4v2m-4-6H6"/></svg>Personal<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
+        <div class="vault-access">
+          <span id="current-state">Locked</span>
+          <button id="unlock-current" type="button" aria-label="Unlock vault" aria-describedby="current-state" title="Unlock vault"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M12 15v2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg></button>
+          <button id="lock" type="button" aria-label="Lock vault" aria-describedby="current-state" title="Lock vault" hidden><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M12 15v2"/><path d="M7 10V7a5 5 0 0 1 10 0"/></svg></button>
+        </div>
+      </div>
+    </section>
+    <div id="home-memberships" hidden>
+      <div id="home-directory"></div>
+      <p id="home-status" role="status"></p>
+      <button type="button" id="retry-directory" hidden>Retry memberships</button>
+    </div>
+  </div>
+  <template id="directory-icons">
+    <svg data-icon="family" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 5 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m2 3q3 1 3 5v1"/></svg>
+    <svg data-icon="company" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5q0-2 2-2h4q2 0 2 2v2M3 12q9 4 18 0m-9 1v3"/></svg>
+    <svg data-icon="organization" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4m-7 2v-2h14v2"/><rect x="9" y="3" width="6" height="6" rx="1"/><rect x="2" y="15" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/></svg>
+  </template>
+  <dialog class="account-view" id="add-vault-view" aria-labelledby="add-title">
+    <form method="dialog">
+      <button class="view-close" aria-label="Close Add vault" autofocus>×</button>
+      <h2 id="add-title">Add vault</h2>
+      <button type="button" class="primary" id="add-personal" hidden>Create personal vault</button>
+      <p id="personal-added" hidden><strong>Personal</strong> <span>Already added</span></p>
+      <p id="personal-limit">Each account can have one personal vault.</p>
+      <h3>Coming soon</h3>
+      <ul class="upcoming-vaults">
+        <li><strong>Family</strong>Start a family group.</li>
+        <li><strong>Business</strong>Register an organization.</li>
+        <li><strong>Join organization</strong>Request access through your work email.</li>
+        <li><strong>Accept invitation</strong>Join a group that invited you.</li>
+      </ul>
+      <button class="account-link">Back to vaults</button>
+    </form>
+  </dialog>
   <dialog class="account-view" id="vaults-view" aria-labelledby="vaults-title">
     <form method="dialog">
       <button class="view-close" aria-label="Close vaults" autofocus>×</button>
       <h2 id="vaults-title">Vaults</h2>
       <div id="vault-directory"></div>
       <p id="directory-status" role="status"></p>
-      <button class="vault-add" type="button" disabled aria-describedby="vault-limit"><span aria-hidden="true">+</span> Add vault</button>
-      <p id="vault-limit">Creating an organization or requesting membership is not available here yet.</p>
+      <button class="vault-add" id="picker-add" type="button" aria-haspopup="dialog"><span aria-hidden="true">+</span> Add vault</button>
       <a class="account-link" href="/shared/">Shared vaults</a>
     </form>
   </dialog>
@@ -85,6 +136,11 @@
         <p id="phone-check-help">Run local hardware checks with temporary keys. Leaving this screen locks an open vault. Your enrollment stays unchanged.</p>
         <a href="openpass-local://device-security/check-phone" aria-describedby="phone-check-help">Qualify device</a>
       </div>
+      <section id="account-phones" hidden aria-labelledby="account-phones-title">
+        <h3 id="account-phones-title">Account devices</h3>
+        <p id="account-phone-help" role="status"></p>
+        <ul id="account-device-list"></ul>
+      </section>
       <button id="profile-devices" class="account-link" type="button" hidden>Manage trusted devices</button>
       <button id="profile-password" class="account-link" type="button" hidden>Change vault passphrase</button>
       <div class="account-links">
@@ -94,6 +150,25 @@
           <a id="family-benefit-link" href="/family/benefit/" hidden>Family benefit</a>
       </div>
     </form>
+  </dialog>
+  <dialog class="account-view" id="account-registration" aria-labelledby="register-title">
+    <form id="register-phone">
+      <h2 id="register-title">Register this device</h2>
+      <p>Confirm this phone for your openPass account. Each vault needs separate approval.</p>
+      <label>Device name<input id="account-device-name" maxlength="48" required autocomplete="off" autofocus></label>
+      <div class="actions">
+        <button type="submit" class="primary">Register and verify</button>
+        <button type="button" id="cancel-registration">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="account-view" id="account-removal" aria-labelledby="account-remove-name">
+    <h2 id="account-remove-name"></h2>
+    <p>This ends the phone’s verified sessions and removes all its linked vault permissions. Your items stay intact.</p>
+    <div class="actions">
+      <button type="button" id="cancel-account-removal" autofocus>Keep device</button>
+      <button type="button" id="remove-account-device">Remove and sign out phone</button>
+    </div>
   </dialog>
   <dialog id="verification-dialog" aria-labelledby="verification-title" aria-describedby="verification-explanation">
     <button id="verification-close" type="button" aria-label="Close explanation" autofocus>×</button>
@@ -132,35 +207,57 @@
       <button type="button" id="retry-lookup">Try again</button>
     </section>
     <section id="locked" hidden>
-      <h1 id="unlock-heading" tabindex="-1">Unlock your vault</h1>
-      <p id="vault-account"></p>
-      <p id="unlock-help"></p>
-      <div id="device-options" hidden>
-        <button type="button" class="primary" id="device-unlock" hidden>Unlock with this device</button>
-        <p><output id="device-hint"></output></p>
-        <button type="button" id="ask-device" hidden>Ask another device to approve</button>
+      <div id="empty-personal" hidden>
+        <h2>Set up Personal</h2>
+        <p>You don’t have a personal vault yet. Create one for your logins and private notes.</p>
+        <button id="create-personal" class="primary" type="button">Create personal vault</button>
       </div>
-      <form id="unlock-form">
-        <label>Vault passphrase<input id="passphrase" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off" required></label>
-        <label id="confirmation-label" hidden>Repeat passphrase<input id="confirmation" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off"></label>
-        <button class="primary" id="unlock" type="submit">Unlock</button>
-      </form>
-      <details id="passphrase-help" hidden>
-        <summary>Forgot your vault passphrase?</summary>
-        <p id="no-recovery-kit">Vault recovery requires an emergency kit you activated before losing the passphrase.</p>
-        <div id="managed-recovery" hidden>
-          <p id="managed-recovery-status" role="status"></p>
-          <button id="request-recovery" type="button">Request recovery approval</button>
-          <button id="refresh-recovery-status" type="button">Check recovery status</button>
+      <div id="personal-entry" hidden>
+        <h2 id="unlock-heading" tabindex="-1">Unlock your vault</h2>
+        <p id="vault-account"></p>
+        <p id="unlock-help"></p>
+        <div id="device-options" hidden>
+          <button type="button" class="primary" id="device-unlock" hidden>Unlock with this device</button>
+          <p><output id="device-hint"></output></p>
+          <button type="button" id="ask-device" hidden>Ask another device to approve</button>
         </div>
-        <form id="recovery-form" aria-describedby="recovery-help" hidden>
-          <p id="recovery-help">Enter the code from your emergency kit and choose a new vault passphrase of at least 16 characters. Recovery uses up the kit, signs out other openPass sessions, and revokes their trusted-browser access.</p>
-          <label>Emergency kit code<input id="recovery-code" type="password" maxlength="80" autocomplete="off" required></label>
-          <label>New vault passphrase<input id="recovery-next" type="password" minlength="16" maxlength="256" autocomplete="new-password" required></label>
-          <label>Repeat new vault passphrase<input id="recovery-confirmation" type="password" maxlength="256" autocomplete="new-password" required></label>
-          <button type="submit">Recover vault</button>
+        <form id="unlock-form">
+          <div class="passphrase-field">
+            <label for="passphrase">Vault passphrase</label>
+            <input id="passphrase" type="password" aria-describedby="unlock-help" maxlength="256" autocomplete="off" required>
+          </div>
+          <div class="passphrase-field" id="confirmation-label" hidden>
+            <label for="confirmation">Repeat passphrase</label>
+            <input id="confirmation" type="password" aria-describedby="unlock-help confirmation-hint" maxlength="256" autocomplete="off">
+            <span id="confirmation-hint" role="status"></span>
+          </div>
+          <button class="primary" id="unlock" type="submit">Unlock</button>
+          <button type="button" id="cancel-setup" hidden>Cancel</button>
         </form>
-      </details>
+        <details id="passphrase-help" hidden>
+          <summary>Forgot your vault passphrase?</summary>
+          <p id="no-recovery-kit">Vault recovery requires an emergency kit you activated before losing the passphrase.</p>
+          <div id="managed-recovery" hidden>
+            <p id="managed-recovery-status" role="status"></p>
+            <button id="request-recovery" type="button">Request recovery approval</button>
+            <button id="refresh-recovery-status" type="button">Check recovery status</button>
+          </div>
+          <form id="recovery-form" aria-describedby="recovery-help" hidden>
+            <p id="recovery-help">Enter the code from your emergency kit and choose a new vault passphrase of at least 16 characters. Recovery uses up the kit, signs out other openPass sessions, and revokes their trusted-browser access.</p>
+            <label>Emergency kit code<input id="recovery-code" type="password" maxlength="80" autocomplete="off" required></label>
+            <div class="passphrase-field">
+              <label for="recovery-next">New vault passphrase</label>
+              <input id="recovery-next" type="password" minlength="16" maxlength="256" autocomplete="new-password" required>
+            </div>
+            <div class="passphrase-field">
+              <label for="recovery-confirmation">Repeat new vault passphrase</label>
+              <input id="recovery-confirmation" type="password" maxlength="256" autocomplete="new-password" required aria-describedby="recovery-confirmation-hint">
+              <span id="recovery-confirmation-hint" role="status"></span>
+            </div>
+            <button type="submit">Recover vault</button>
+          </form>
+        </details>
+      </div>
     </section>
     <section id="device-request" hidden aria-labelledby="device-heading">
       <h2 id="device-heading">Trust this device</h2>
@@ -188,6 +285,15 @@
 
       <details id="device-settings" hidden>
         <summary>Trusted devices</summary>
+        <div id="personal-permission" hidden>
+          <strong id="permission-phone"></strong>
+          <button type="button" role="switch" id="personal-switch" aria-checked="false"
+            aria-describedby="permission-phone permission-note" disabled>
+            <span>Allow this phone to unlock Personal</span>
+            <span id="permission-state" aria-hidden="true">Off</span>
+          </button>
+          <p id="permission-note" role="status"></p>
+        </div>
         <p id="device-help">Unlock online with a biometric or, on supported phones, a device PIN. Compatibility mode requires two biometric confirmations.</p>
         <p>Your vault locks after five minutes of inactivity. Recovery and changes to key protection retire device access.</p>
         <div class="actions">
@@ -246,9 +352,19 @@
         <summary>Change vault passphrase</summary>
         <p id="rotation-help">Choose a new passphrase of at least 16 characters, distinct from your sign-in password. Save it somewhere safe.</p>
         <form id="rotation-form" aria-describedby="rotation-help">
-          <label>Current vault passphrase<input id="rotation-current" type="password" maxlength="256" autocomplete="off" required></label>
-          <label>New vault passphrase<input id="rotation-next" type="password" minlength="16" maxlength="256" autocomplete="off" required></label>
-          <label>Repeat new vault passphrase<input id="rotation-confirmation" type="password" maxlength="256" autocomplete="off" required></label>
+          <div class="passphrase-field">
+            <label for="rotation-current">Current vault passphrase</label>
+            <input id="rotation-current" type="password" maxlength="256" autocomplete="off" required>
+          </div>
+          <div class="passphrase-field">
+            <label for="rotation-next">New vault passphrase</label>
+            <input id="rotation-next" type="password" minlength="16" maxlength="256" autocomplete="off" required>
+          </div>
+          <div class="passphrase-field">
+            <label for="rotation-confirmation">Repeat new vault passphrase</label>
+            <input id="rotation-confirmation" type="password" maxlength="256" autocomplete="off" required aria-describedby="rotation-confirmation-hint">
+            <span id="rotation-confirmation-hint" role="status"></span>
+          </div>
           <button type="submit">Save vault passphrase</button>
         </form>
       </details>
@@ -259,10 +375,18 @@
           <ol class="kit-steps" id="kit-steps" role="list" aria-label="Emergency kit setup">
             <li id="kit-step-generate" aria-current="step">
               <h3><span aria-hidden="true">1</span> Generate</h3>
+              <div id="kit-phone-choice">
+                <div id="kit-phone-option" hidden>
+                  <button class="primary" type="button" id="kit-phone">Use fingerprint or PIN</button>
+                  <p>Confirm now to generate the kit. After saving it, confirm again to keep this phone authorized.</p>
+                  <p>Or use your vault passphrase below. Activating that way removes device unlock permissions.</p>
+                </div>
+              </div>
               <form id="kit-form">
                 <label>Current vault passphrase<input id="kit-passphrase" type="password" maxlength="256" autocomplete="off" required></label>
                 <button class="primary" type="submit">Generate emergency kit</button>
               </form>
+              <p id="kit-feedback" role="status" hidden></p>
               <p class="kit-generated" id="kit-generated" hidden><span aria-hidden="true">✓</span> <span>Kit generated</span></p>
             </li>
             <li id="kit-step-save">
@@ -283,6 +407,7 @@
             <li id="kit-step-activate">
               <h3><span aria-hidden="true">3</span> Activate</h3>
               <div id="kit-activation" hidden>
+                <p id="kit-renewal" hidden>Confirm with your fingerprint or PIN to test this phone’s access. Activation locks Personal and removes other devices’ unlock permissions. Your passphrase still works.</p>
                 <label class="kit-confirm"><input id="kit-confirm-saved" type="checkbox" disabled> <span>I saved this kit where I can reach it without openPass.</span></label>
                 <button class="primary" id="kit-activate" type="button" disabled>Activate saved kit</button>
               </div>

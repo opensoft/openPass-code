@@ -54,8 +54,91 @@ jobs:
         if: ${{ !cancelled() && steps.brave.outcome == 'success' }}
         run: npm run test:a11y
 
+  # Preserve the required check name and fail it if either suite did not run successfully.
   code-tests:
     name: openPass code tests
+    needs: [core-tests, trusted-device-tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require both test results
+        env:
+          CORE: ${{ needs.core-tests.result }}
+          DEVICES: ${{ needs.trusted-device-tests.result }}
+        run: |
+          echo "Core $CORE, trusted devices $DEVICES"
+          test "$CORE" = success
+          test "$DEVICES" = success
+
+  trusted-device-tests:
+    name: openPass Chromium trusted devices (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [android, accounts]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install Chromium for the simulated Android client
+        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
+
+      # Complementary selectors keep new tests in exactly one group. The
+      # rollback checks import the previous service in a separate process.
+      - name: Verify Android sign-in and vault access with a simulated bridge
+        if: matrix.suite == 'android'
+        env:
+          OPENPASS_TEST_EMPLOYEE_PICKER: '1'
+        run: node --test --test-name-pattern="^Android " tests/browser/trusted-devices.mjs
+
+      - name: Verify approval, offline access and vault selection
+        if: matrix.suite == 'accounts'
+        env:
+          OPENPASS_TEST_EMPLOYEE_PICKER: '1'
+        run: node --test --test-skip-pattern="^Android " tests/browser/trusted-devices.mjs
+
+      - name: Check out the rollback service from assembly 6fa55df
+        if: matrix.suite == 'accounts'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: opensoft/openPass-code
+          ref: ef0159c71f70205274c3b10a43e5b90304580bdc
+          path: .previous-vault
+          persist-credentials: false
+          sparse-checkout: |
+            src
+            extensions
+
+      - name: Verify account and emergency kit rollback with both services
+        if: matrix.suite == 'accounts'
+        env:
+          OPENPASS_TEST_ROLLBACK_ROOT: .previous-vault
+        shell: bash
+        run: |
+          test "$(git -C "$OPENPASS_TEST_ROLLBACK_ROOT" rev-parse HEAD)" = ef0159c71f70205274c3b10a43e5b90304580bdc
+          npm ci --prefix "$OPENPASS_TEST_ROLLBACK_ROOT" --omit=dev --ignore-scripts
+          node --test --test-reporter=tap --test-name-pattern='^Android (account|kit) rollback ' \
+            tests/browser/trusted-devices.mjs | tee "$RUNNER_TEMP/rollback.tap"
+          # A name filter with no matches exits successfully. Require all
+          # four account and three kit cases under both wallet conditions.
+          test "$(awk '/^# pass / {print $3}' "$RUNNER_TEMP/rollback.tap")" -ge 14
+
+  core-tests:
+    name: openPass core tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -130,7 +213,8 @@ jobs:
           sudo install -m 0755 "$shim" /usr/local/bin/chromium
           trap 'sudo rm -f -- /usr/local/bin/chromium; rm -f -- "$shim"' EXIT
           xvfb-run -a node --test tests/linux/desktop/vault.test.mjs
-          OPENPASS_TEST_LINUX_APPROVAL=1 xvfb-run -a node --test --test-name-pattern="Linux desktop approval" tests/browser/trusted-devices.mjs
+          OPENPASS_TEST_LINUX_APPROVAL=1 OPENPASS_TEST_EMPLOYEE_PICKER=1 xvfb-run -a node --test \
+            --test-name-pattern="^Linux (desktop approval|destination switch) " tests/browser/trusted-devices.mjs
 
       - name: Test native Chromium popup and vault bridge recovery
         run: xvfb-run -a npm run test:chromium-native
@@ -167,13 +251,14 @@ jobs:
       - name: Test standalone vault accessibility in Chromium
         run: npm run test:a11y
 
-      - name: Verify Android sign-in and trusted-device flows with a simulated bridge
-        run: node --test tests/browser/trusted-devices.mjs
-
-      - name: Verify phone approval from Firefox with a simulated Android client
+      - name: Verify phone approval and vault selection from Firefox with a simulated Android client
         env:
           OPENPASS_TEST_APPROVAL_BROWSER: firefox
-        run: node --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^Trusted device review " tests/browser/trusted-devices.mjs
+          OPENPASS_TEST_EMPLOYEE_PICKER: '1'
+        run: >-
+          node --test --test-reporter=tap --test-concurrency=1
+          --test-name-pattern="^(Trusted device review|Employee picker|Family picker) "
+          tests/browser/trusted-devices.mjs
 
       - name: Verify incident recovery and sign-out in Chromium
         run: node --test --test-concurrency=1 tests/browser/incident-restore.mjs tests/browser/vault-sign-out.mjs
@@ -203,6 +288,11 @@ jobs:
             "$RUNNER_TEMP/android-login.json" 1701000000000
           node --test tests/browser/mobile-vault.mjs
 
+      - name: Verify Home Screen vault selection and background locking in Chromium
+        env:
+          OPENPASS_TEST_HOME_SCREEN_PICKER: '1'
+        run: node --test --test-name-pattern="^Android Home Screen picker " tests/browser/trusted-devices.mjs
+
       - name: Run configured synthetic pilot
         run: node tests/qualification/run-pilot.ts
 
@@ -231,10 +321,14 @@ jobs:
       - name: Install Chromium for the simulated Android client
         run: node node_modules/playwright/cli.js install --no-shell chromium
 
-      - name: Verify phone approval from Microsoft Edge with a simulated Android client
+      - name: Verify phone approval and vault selection from Microsoft Edge with a simulated Android client
         env:
           OPENPASS_TEST_APPROVAL_BROWSER: msedge
-        run: node --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^Trusted device review " tests/browser/trusted-devices.mjs
+          OPENPASS_TEST_EMPLOYEE_PICKER: '1'
+        run: >-
+          node --test --test-reporter=tap --test-concurrency=1
+          --test-name-pattern="^(Trusted device review|Employee picker|Family picker) "
+          tests/browser/trusted-devices.mjs
 
       - name: Verify wallet handoff and standalone fallback in Microsoft Edge
         env:
@@ -311,11 +405,12 @@ jobs:
           OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
         run: node --test tests/windows/desktop/vault.test.mjs
 
-      - name: Verify Windows approval and recovery during a pending phone unlock
+      - name: Verify the Windows vault picker, phone approval and recovery
         env:
           OPENPASS_TEST_DESKTOP_LAUNCHER: dist/windows/openPass.Desktop.exe
           OPENPASS_TEST_WINDOWS_APPROVAL: launcher
-        run: node --test --test-name-pattern="Windows desktop approval" tests/browser/trusted-devices.mjs
+          OPENPASS_TEST_EMPLOYEE_PICKER: '1'
+        run: node --test --test-name-pattern="^Windows (desktop approval|launcher destination switch) " tests/browser/trusted-devices.mjs
 
   firefox-extension:
     name: openPass Firefox extension and vault

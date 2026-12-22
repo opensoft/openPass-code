@@ -105,13 +105,14 @@ async function readTokenForm(request: IncomingMessage) {
 
 export async function startOidcIssuer(
   tls: ServerOptions,
-  redirectUri: string,
+  redirectUris: string | readonly string[],
   identities: Awaited<ReturnType<typeof createIdentityFixture>>,
   clientSecret?: string,
   interaction?: AuthorizationInteraction,
 ) {
   const clientId = identities.ids.operatorAudience;
-  const pendingCodes = new Map<string, { nonce: string; challenge: string; claims?: JWTPayload }>();
+  const callbacks = new Set(typeof redirectUris === "string" ? [redirectUris] : redirectUris);
+  const pendingCodes = new Map<string, { redirectUri: string; nonce: string; challenge: string; claims?: JWTPayload }>();
   const tokenAttempts: { validPkce: boolean }[] = [];
   const artifacts = new Set<string>();
   const providerDetail = `synthetic-provider-detail-${randomUUID()}`;
@@ -129,7 +130,8 @@ export async function startOidcIssuer(
     const state = queryParam(params, "state");
     const nonce = queryParam(params, "nonce");
     const challenge = queryParam(params, "code_challenge");
-    if (queryParam(params, "client_id") !== clientId || queryParam(params, "redirect_uri") !== redirectUri
+    const redirectUri = queryParam(params, "redirect_uri");
+    if (queryParam(params, "client_id") !== clientId || !redirectUri || !callbacks.has(redirectUri)
       || queryParam(params, "response_type") !== "code" || queryParam(params, "code_challenge_method") !== "S256"
       || !(queryParam(params, "scope") ?? "").split(" ").includes("openid")
       || !state || !nonce || !challenge || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
@@ -151,7 +153,7 @@ export async function startOidcIssuer(
       return;
     }
     const code = randomBytes(32).toString("base64url");
-    pendingCodes.set(code, { nonce, challenge: breakPkce ? "A".repeat(43) : challenge, claims: authenticatedClaims });
+    pendingCodes.set(code, { redirectUri, nonce, challenge: breakPkce ? "A".repeat(43) : challenge, claims: authenticatedClaims });
     artifacts.add(code);
     callback.searchParams.set("code", code);
     if (!interactiveAuthorization) {
@@ -183,7 +185,7 @@ export async function startOidcIssuer(
     const correctClient = clientSecret === undefined ? !suppliedSecrets.length :
       suppliedSecrets.length === 1 && suppliedSecrets[0] === clientSecret;
     if (!authorization || !validPkce || form?.get("grant_type") !== "authorization_code"
-      || form.get("client_id") !== clientId || form.get("redirect_uri") !== redirectUri
+      || form.get("client_id") !== clientId || form.get("redirect_uri") !== authorization.redirectUri
       || !correctClient || request.headers.authorization) {
       json(response, 400, { error: "invalid_grant", error_description: providerDetail });
       return;

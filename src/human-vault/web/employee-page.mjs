@@ -1,0 +1,429 @@
+import { employeeExtension } from "./employee-extension.mjs";
+import { createVaultAutoLock } from "./vault-lock.mjs";
+import { installSignOut } from "./vault-sign-out.mjs";
+import { createVaultPicker } from "./vault-picker.mjs";
+import { openWork, sealWork } from "./employee-crypto.mjs";
+
+const el = id => document.getElementById(id);
+const company = new URLSearchParams(location.hash.slice(1)).get("company");
+const status = message => { el("status").textContent = message; };
+const channel = new BroadcastChannel("openpass-offline-vault");
+let session, access, selection, attachment, timer, pending;
+let epoch = 0;
+let busy = false;
+let recovery = false;
+let listing = "";
+const autoLock = createVaultAutoLock(() => lock("Employee locked. Check your sign-in before reopening."));
+const fields = ["title", "website", "username", "password"];
+const reason = () => el("reason").value;
+const recipient = () => el("kind").value + ":" + el("target").value.trim();
+const ref = () => ({ item: selection.id, generation: selection.generation });
+const audience = grants => grants.map(g => g.recipient + " (" + g.role + ")").join(", ") || "No additional grants";
+
+async function api(path, data, keepalive = false) {
+  const headers = {};
+  if (session) headers["X-CSRF-Token"] = session.csrf;
+  if (data) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, { method: data ? "POST" : "GET", headers, keepalive,
+    body: data && JSON.stringify(data), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+const call = (action, details = {}) =>
+  api("/v1/employee/" + action, { company, handle: access?.handle, details }, action === "lock");
+
+const extension = employeeExtension({
+  call, lock, invalidate: failed,
+  snapshot() {
+    const account = session?.account;
+    const allowed = access && !access.unavailable && !recovery && autoLock.check() &&
+      !document.querySelector("dialog[open]") && el("editor").hidden && !busy;
+    return { account: account?.username || account?.subject, company: el("destination").textContent && company,
+      access: allowed ? access : undefined, listing };
+  },
+  navigate({ type, item }) {
+    if (!session || busy) return false;
+    if (type === "choose-vault") el("vaults-button").click();
+    else if (item === "sign-out") el("sign-out").click();
+    else return false;
+    return true;
+  },
+  reveal(row) {
+    const index = JSON.parse(listing).findIndex(entry => entry.id === row.id);
+    const button = el("records").children[index];
+    if (!button) return false;
+    button.click();
+    button.focus();
+    return true;
+  },
+  async saved(active) {
+    await refresh(active, "Saved company login.");
+  },
+});
+
+const directory = createVaultPicker({
+  api,
+  onError: failed,
+  switchVault(id) {
+    lock("");
+    if (id === null) location.assign("/");
+    else if (id.startsWith("employee:")) location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
+    else location.assign("/shared/#vault=" + encodeURIComponent(id));
+  },
+});
+el("vaults-button").onclick = () => {
+  if (!session || busy || !autoLock.check()) return;
+  el("vaults-view").showModal();
+  void directory.load("employee:" + company);
+};
+
+function clearEditor() {
+  attachment = undefined;
+  el("editor").reset();
+  el("editor").hidden = true;
+  el("password").type = "password";
+  el("reveal").textContent = "Show password";
+  el("download").hidden = true;
+  el("download").textContent = "";
+  el("audience").textContent = "";
+}
+
+function clearSelection() {
+  selection = pending = undefined;
+  clearEditor();
+  el("confirm").close();
+  el("confirm-heading").textContent = "Confirm action";
+  el("effect").textContent = "";
+  el("target").value = "";
+  el("kind").selectedIndex = el("role").selectedIndex = 0;
+  el("summary").textContent = "";
+  el("heading").textContent = "Choose a work login";
+  el("inspect").hidden = el("access").hidden = true;
+  el("revision").replaceChildren();
+  el("batch").open = false;
+  el("others").replaceChildren();
+  for (const node of el("records").children) node.removeAttribute("aria-current");
+}
+
+function lock(message) {
+  epoch++;
+  directory.clear();
+  el("vaults-view").close();
+  if (access && session) void call("lock").catch(() => {});
+  access = undefined;
+  extension.reset();
+  listing = "";
+  recovery = false;
+  clearInterval(timer);
+  autoLock.stop();
+  clearSelection();
+  el("records").replaceChildren();
+  el("work").hidden = el("lock").hidden = true;
+  el("locked").hidden = !session;
+  el("admin").hidden = true;
+  el("leaver").value = el("reason").value = "";
+  el("admin").querySelector("details").open = false;
+  el("inventory").disabled = el("depart").disabled = true;
+  status(message);
+}
+
+function signedOut() {
+  session = undefined;
+  lock("");
+  el("vaults-button").hidden = el("sign-out").hidden = true;
+  el("sign-in").hidden = false;
+  el("destination").textContent = el("ownership").textContent = "";
+  el("company").textContent = "Employee vault";
+}
+
+function failed(error) {
+  if (error.message === "401") return signedOut();
+  if (error.message === "409") return lock("Access or the item changed. Reopen Employee to review the latest version.");
+  if (error.message === "403") return lock("Access could not be confirmed. Sign in again or check your company permissions.");
+  lock("Employee is locked. Check your connection and company recovery service before retrying.");
+}
+
+async function run(operation) {
+  if (busy || !session || !autoLock.check()) return;
+  const start = epoch;
+  const active = () => start === epoch && autoLock.check() && Boolean(session);
+  busy = true;
+  el("work").inert = true;
+  try {
+    await operation(active);
+  } catch (error) {
+    if (active()) failed(error);
+  } finally {
+    el("work").inert = false;
+    busy = false;
+    if (start === epoch && access) extension.reset(!recovery && !access.unavailable);
+  }
+}
+
+function review(title, text, confirm) {
+  el("confirm-heading").textContent = title;
+  el("effect").textContent = text;
+  pending = confirm;
+  el("confirm").showModal();
+}
+
+el("cancel").onclick = () => el("confirm").close();
+el("confirm").onclose = () => { if (!el("confirm").open) pending = undefined; };
+el("accept").onclick = () => {
+  const confirm = pending;
+  pending = undefined;
+  el("confirm").close();
+  if (confirm && access) void run(confirm);
+};
+
+function select(row, button) {
+  clearSelection();
+  selection = row;
+  button.setAttribute("aria-current", "true");
+  const authority = row.grants ? " Custody " + (row.holder ?? "unassigned") + ". " + audience(row.grants) + "." : "";
+  el("heading").textContent = "Work login · " + row.id.slice(-8);
+  el("summary").textContent = "Revision " + row.revision + " · " + row.role + "." + authority +
+    (row.rotate ? " Access changed. Review this credential for rotation." : "");
+  el("inspect").hidden = false;
+  el("read").textContent = recovery ? "Recover selected revision" : "Open login";
+  for (let i = row.revision; i >= 1; i--) el("revision").add(new Option(String(i), String(i)));
+  el("access").hidden = !recovery && row.role !== "custodian";
+  el("preview").hidden = !recovery;
+  el("sharing").hidden = recovery;
+  el("batch").hidden = !recovery;
+  if (recovery) {
+    for (const other of JSON.parse(listing)) {
+      if (other.id === row.id) continue;
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = JSON.stringify({ item: other.id, generation: other.generation });
+      label.append(box, other.id.slice(-8) + " · " + (other.holder ?? "Needs custody"));
+      el("others").append(label);
+    }
+    el("batch").hidden = !el("others").childElementCount;
+  }
+}
+
+function show(items) {
+  clearSelection();
+  listing = JSON.stringify(items);
+  el("list-heading").textContent = recovery ? "Company inventory" : "My access";
+  el("records").replaceChildren();
+  if (!items.length) el("records").textContent = "No work logins here yet.";
+  for (const row of items) {
+    const button = document.createElement("button");
+    button.textContent = (row.holder === null ? "Needs custody" : row.role) + " · " + row.id.slice(-8) + " · v" + row.revision;
+    button.onclick = () => select(row, button);
+    el("records").append(button);
+  }
+}
+
+const list = () => recovery ? call("inventory", { reason: reason() }) : call("list");
+
+async function refresh(active, message) {
+  const { items } = await list();
+  if (!active()) return;
+  show(items);
+  extension.reset(!recovery && !access.unavailable);
+  status(message);
+}
+
+async function monitor() {
+  if (!access || busy || !autoLock.check()) return;
+  const start = epoch;
+  const snapshot = listing;
+  const mode = recovery;
+  try {
+    const { items } = await list();
+    if (start === epoch && mode === recovery && snapshot === listing && JSON.stringify(items) !== snapshot) {
+      lock("Company access or an item changed. Reopen Employee.");
+    }
+  } catch (error) {
+    if (start === epoch) failed(error);
+  }
+}
+
+el("unlock").onclick = () => run(async active => {
+  const descriptor = await call("unlock");
+  if (!active()) return;
+  access = descriptor;
+  if (!autoLock.setAccessDeadline(access.until)) return;
+  autoLock.start();
+  el("new").disabled = Boolean(access.unavailable);
+  await refresh(active, access.unavailable
+    ? "The current company key is unavailable. New saves are blocked. You can still remove access."
+    : "Employee unlocked.");
+  if (!active()) return;
+  el("admin").hidden = !access.superAdmin;
+  el("locked").hidden = true;
+  el("lock").hidden = el("work").hidden = false;
+  timer = setInterval(monitor, 15_000);
+});
+el("lock").onclick = () => lock("Employee locked.");
+el("mine").onclick = () => run(async active => {
+  recovery = false;
+  await refresh(active, "Your authorized work logins.");
+});
+el("reason").onchange = () => {
+  el("inventory").disabled = el("depart").disabled = !reason();
+  if (recovery) el("mine").click();
+};
+el("inventory").onclick = () => run(async active => {
+  recovery = true;
+  await refresh(active, "Inventory access recorded. Select an item for recovery or transfer.");
+});
+
+function editor(value, writable) {
+  clearEditor();
+  for (const name of fields) {
+    el(name).value = value[name] ?? "";
+    el(name).readOnly = !writable;
+  }
+  attachment = value.attachment;
+  el("download").hidden = !attachment;
+  el("download").textContent = attachment ? "Download " + attachment.name : "";
+  el("write").hidden = !writable;
+  el("editor").hidden = false;
+  el("audience").textContent = "Save to Employee at " + company + ". " +
+    (selection ? "Existing permissions stay in effect." : "Only you have ordinary access.") +
+    " Company Super Admins can recover and transfer this login.";
+}
+
+el("new").onclick = () => {
+  clearSelection();
+  el("heading").textContent = "New work login";
+  editor({}, true);
+  el("title").focus();
+};
+el("revision").onchange = clearEditor;
+el("read").onclick = () => {
+  const revision = Number(el("revision").value);
+  const details = { ...ref(), revision };
+  const read = async active => {
+    const result = recovery ? await call("recover", { ...details, reason: reason() }) : await call("read", details);
+    if (!active()) return;
+    const value = await openWork(access.scope, details.item, revision, result.sealed, result.key);
+    if (active()) editor(value, !access.unavailable && !recovery && selection.role !== "viewer" && revision === selection.revision);
+  };
+  if (recovery) review("Recover this revision?", "This reveals the login and its attachment to you and records a recovery event.", read);
+  else void run(read);
+};
+el("reveal").onclick = () => {
+  const reveal = el("password").type === "password";
+  el("password").type = reveal ? "text" : "password";
+  el("reveal").textContent = reveal ? "Hide password" : "Show password";
+};
+el("download").onclick = () => {
+  if (!attachment || !autoLock.check()) return;
+  const data = Uint8Array.from(atob(attachment.data), c => c.codePointAt(0));
+  const link = document.createElement("a");
+  link.download = attachment.name;
+  link.href = URL.createObjectURL(new Blob([data], { type: "application/octet-stream" }));
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+
+async function upload(file) {
+  if (!file) return attachment ?? null;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let value = "";
+  for (let i = 0; i < bytes.length; i += 16384) value += String.fromCodePoint(...bytes.subarray(i, i + 16384));
+  return { name: file.name, data: btoa(value) };
+}
+
+el("editor").onsubmit = event => {
+  event.preventDefault();
+  if (el("write").hidden || !access) return;
+  const file = el("attachment").files[0];
+  if (file?.size > 1048576) return status("Choose a file no larger than 1 MiB.");
+  const target = selection ? ref() : { item: crypto.randomUUID(), generation: 0 };
+  const revision = (selection?.revision ?? 0) + 1;
+  const value = Object.fromEntries(fields.map(name => [name, el(name).value]));
+  review("Save to " + company + "?", el("audience").textContent, async active => {
+    value.attachment = await upload(file);
+    if (!active()) return;
+    const sealed = await sealWork(access, target.item, revision, value);
+    if (!active()) return;
+    await call("save", { ...target, sealed });
+    if (active()) await refresh(active, "Saved company login at revision " + revision + ".");
+  });
+};
+
+el("preview").onclick = () => run(async active => {
+  clearEditor();
+  const items = [ref(), ...Array.from(el("others").querySelectorAll(":checked"), box => JSON.parse(box.value))];
+  if (items.length > 20) return status("Choose up to 20 items at a time.");
+  const changes = [];
+  const descriptions = [];
+  for (const target of items) {
+    const input = { ...target, recipient: recipient(), reason: reason() };
+    const preview = await call("preview", input);
+    if (!active()) return;
+    changes.push({ ...input, proof: preview.proof, operation: crypto.randomUUID() });
+    descriptions.push(target.item.slice(-8) + " · From " + (preview.previous ?? "recovery queue") +
+      " to " + preview.recipient + ". New custodians with access will be " + preview.audience.join(", ") +
+      ". Retained access · " + audience(preview.retained) + ".");
+  }
+  review("Transfer custody?", descriptions.join("\n\n") + "\n\nOwnership stays with " + company + ".",
+    current => commitTransfers(changes, current));
+});
+async function commitTransfers(changes, active) {
+  const results = [];
+  for (const change of changes) {
+    if (!active()) return;
+    const prefix = change.item.slice(-8) + " · ";
+    try {
+      await call("transfer", change);
+      results.push(prefix + "Custody transferred.");
+    } catch (error) {
+      if (error.message !== "409") throw error;
+      results.push(prefix + "Unchanged. Review a new preview.");
+    }
+  }
+  if (active()) await refresh(active, results.join(" ") + " Review transferred credentials for rotation.");
+}
+
+el("grant").onclick = () => {
+  const grant = { ...ref(), recipient: recipient(), role: el("role").value };
+  review("Change work access?", company + " · " + grant.recipient + " · " + grant.role, async active => {
+    await call("grant", grant);
+    if (active()) await refresh(active, "Work access updated.");
+  });
+};
+el("depart").onclick = () => {
+  const removal = { subject: el("leaver").value.trim(), reason: reason() };
+  if (!removal.subject) return status("Enter the employee ID.");
+  review("Remove " + removal.subject + " from " + company + "?",
+    "This ends their company access immediately. Work stays in the company recovery queue until reassigned.", async active => {
+      await call("depart", removal);
+      if (!active()) return;
+      el("leaver").value = "";
+      recovery = true;
+      await refresh(active, "Member removed. Review unassigned work.");
+    });
+};
+
+window.addEventListener("offline", () => lock("Employee is locked while offline."));
+window.addEventListener("pagehide", () => lock(""));
+window.addEventListener("hashchange", () => { lock(""); location.reload(); });
+const openSession = installSignOut({
+  channel, sessionProof: () => session?.csrf, clear: signedOut, request: () => api("/v1/sign-out", {}, true),
+});
+await openSession(() => api("/v1/session"), async (active, initial) => {
+  if (!active()) return;
+  session = initial;
+  const { businesses } = await api("/v1/vault-directory");
+  if (!active()) return;
+  el("vaults-button").hidden = el("sign-out").hidden = false;
+  if (!businesses.some(row => row.id === company && row.employee)) {
+    status("Employee is unavailable. Go to Personal and choose an authorized vault.");
+    return;
+  }
+  el("company").textContent = company + " · Employee";
+  el("destination").textContent = "Company · " + company;
+  el("ownership").textContent = company + " owns these logins. Its authorized Super Admins can recover and transfer them.";
+  el("locked").hidden = false;
+  extension.reset();
+}, signedOut);

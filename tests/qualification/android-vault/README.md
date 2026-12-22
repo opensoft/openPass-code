@@ -38,7 +38,8 @@ separate signed phone qualification.
 The probe sends Android touch events to visible controls in the WebView.
 It checks the device explanation, signed-in name, menu order, Account
 dialog and Personal selection. Personal must stay locked when selected,
-and Add vault must be disabled. Both tapping the field and tapping the
+and Add vault must show Personal as already added with no duplicate
+creation action. Both tapping the field and tapping the
 closed padlock must bring up the keyboard with the input and Unlock
 button in view. The probe submits from the padlock flow with the keyboard
 still up. On success Personal must take focus, Android must dismiss the
@@ -70,8 +71,9 @@ or Autofill service.
 
 ## Android WebView with the standalone vault service
 
-Use this optional test to check desktop approval, removal and re-enrollment
-in an Android WebView. It serves the vault on loopback HTTPS. The owner,
+Use this optional suite to check account registration, separate Personal
+approval, a second app profile, removal and re-enrollment in an Android
+WebView. It serves the vault on loopback HTTPS. The owner,
 provider and second phone use separate local Chromium contexts. Android
 runs the real vault page and service requests with simulated device keys,
 user verification and Auth Tab callbacks. The test does not measure
@@ -87,7 +89,7 @@ the code root, set the three values to match that running instance.
 export ANDROID_ADB_SERVER_PORT=5687
 export OPENPASS_WEBVIEW_AVD=OpenPass_A03_Approval
 export OPENPASS_WEBVIEW_SERIAL=emulator-5682
-node --test --test-name-pattern="Android WebView checks remote approval" tests/browser/trusted-devices.mjs
+node --test --test-name-pattern="^Android WebView checks " tests/browser/trusted-devices.mjs
 ```
 
 The shell accepts only the generated loopback origin and trusts its
@@ -96,10 +98,172 @@ The runner removes its package and reverse port after each case. Discard
 the emulator afterward. Leave `OPENPASS_WEBVIEW_AVD` unset for regular
 browser runs.
 
-Both openWallet cases (absent and unreachable) require a single approval
-check on the existing page, separate verification while locked and an
-explicit unlock before last use changes. The other registered client
-must still be able to open the same version 1 password.
+On Windows, run the suite with Node from the existing code directory.
+A Windows process reading the tree through a WSL share needs OpenSSL
+on its path for the disposable loopback certificate.
+
+Expect eight cases on a standalone build. Each flow runs with openWallet
+absent and again with an enrolled adapter that cannot reach it.
+
+- **Account and Personal.** Registration must leave Personal closed with
+  no grant. Approve Personal, lock, reload and verify the account again.
+  Only a separate unlock may change last use. Removing the account device
+  must remove its grant and end its session. Check the original revision 1
+  password by passphrase after signing back in.
+- **Emergency kit.** Register the phone and verify that phone setup stays
+  unavailable until Personal grants access. Cancel generation, then
+  generate and confirm a saved copy. Cancel activation and confirm it
+  again. Check the renewed phone permission and the original passphrase
+  against the same revision 1 login. Check that the code and passphrase
+  stayed out of API request bodies.
+- **Another copy.** The WebView has different simulated keys from a
+  registered client. Check the original-app guidance, simulate an
+  unsuccessful signing operation and refresh registration. The original
+  client must retain its one registration and be able to open the login.
+- **Remote approval.** With the older vault-only bridge, check for approval
+  once before and once after the owner approves. A separate verification
+  and unlock must be required. After removal and re-enrollment the other
+  registered client must still be able to open the same version 1 password.
+
+For a combined Employee build, also set `OPENPASS_TEST_EMPLOYEE_PICKER=1`
+to add two company switching cases. The WebView checks the grouped
+directory at the emulator's actual size, reviews and cancels a draft in
+one company, and saves only in the second. Check database revisions,
+the absence of passkey references and the existing Personal baseline.
+To run only the new cases with that environment, use the following
+command from the code root.
+
+```sh
+node --test --test-name-pattern="^Android WebView checks (emergency kit|the Employee picker) " tests/browser/trusted-devices.mjs
+```
+
+The WebView touch helper waits for a stable target and sends one touch.
+For in-page actions it requires a trusted touch and click. For company
+navigation it requires the expected destination URL and the test checks
+the named locked view. It never retries a missed action.
+
+## Emergency kit activation
+
+Run the phone cases with Chromium on disposable loopback vaults.
+
+```sh
+node --test --test-name-pattern="^Android phone kit " tests/browser/trusted-devices.mjs
+```
+
+The simulated prompts cover cancellation, trial unlock, stale permissions,
+failed writes, lost responses and recovery. The service timing cases
+advance only the disposable service clock when the signed message arrives.
+Check one millisecond before and exactly at the 90-second initial proof
+and ten-minute activation deadlines. In the idle lock cases, reopening
+must require saved-copy confirmation again or discard an expired request.
+Both the phone and the original passphrase must still open the same login. Follow the [signed phone
+checks](../../../clients/android-vault/README.md#emergency-kit-setup-with-a-phone)
+separately to verify actual biometric or device credential prompts.
+
+## Family and company destinations
+
+The browser tests use disposable HTTPS stores and a simulated Android
+account bridge. Run the Family-only checks on the standalone build.
+The membership-only companies must have no Employee button.
+
+```sh
+node --test --test-name-pattern="^Family (picker|grants) " tests/browser/trusted-devices.mjs
+```
+
+For combined qualification, use a candidate that contains the Employee
+service, web assets and `tests/fixtures/employee.ts` as well as the Family
+changes. Setting the option requires the real test service and fixture.
+A build with only the Personal and Family implementation cannot pass
+the combined check.
+
+```sh
+OPENPASS_TEST_EMPLOYEE_PICKER=1 node --test \
+  --test-name-pattern="^(Employee picker|Family picker|Family grants) " tests/browser/trusted-devices.mjs
+```
+
+To exercise the separate Android Home Screen client, use the combined
+build with Chromium installed. This local test uses a Pixel 7 touch
+profile with simulated standalone display and background events. It
+does not install an app, load a device bridge or contact a QA vault.
+
+```sh
+OPENPASS_TEST_HOME_SCREEN_PICKER=1 node --test \
+  --test-name-pattern="^Android Home Screen picker " tests/browser/trusted-devices.mjs
+```
+
+Require both the missing and unreachable openWallet cases. Background
+the app with the Personal and Family pickers open and with a company
+save awaiting confirmation. Check that each vault locks and clears its
+protected view. Only the second company's explicit save may create a
+work revision. Return to Personal and verify revision 1, passphrase
+kit setup and the absence of phone-only controls.
+
+For a desktop browser other than Chromium, set
+`OPENPASS_TEST_APPROVAL_BROWSER=firefox` or
+`OPENPASS_TEST_APPROVAL_BROWSER=msedge` alongside
+`OPENPASS_TEST_EMPLOYEE_PICKER=1`. Select
+`^(Trusted device review|Employee picker|Family picker) `. The Android
+simulation stays in Chromium. The owner uses the keyboard to review and
+cancel a draft in each company. The test checks the initial Cancel focus,
+blank fields on switching and locked Family on return. Only the simulated
+phone confirms a save, in the second company.
+
+To exercise the Linux app, use the same disposable Chromium wrapper and
+Xvfb setup as the Linux desktop job. The launcher needs a private temporary
+profile and the test fixture's certificate pin.
+
+```sh
+OPENPASS_TEST_EMPLOYEE_PICKER=1 OPENPASS_TEST_LINUX_APPROVAL=1 \
+  xvfb-run -a node --test --test-name-pattern="^Linux destination switch " tests/browser/trusted-devices.mjs
+```
+
+On the disposable Windows desktop runner, use the existing launcher
+fixture with `OPENPASS_TEST_WINDOWS_APPROVAL=launcher`, set
+`OPENPASS_TEST_EMPLOYEE_PICKER=1` and choose the test name pattern
+`^Windows launcher destination switch `. Set `OPENPASS_TEST_DESKTOP_LAUNCHER`
+to the published executable. Follow the [Windows picker checks](../../../docs/windows-desktop.md#organization-picker)
+and record the executable, browser and simulated Android results separately.
+
+## Account device and emergency kit rollback
+
+Use a disposable test environment with the browser dependencies installed.
+Export the previous service and its web assets into an empty temporary
+directory under the project so both builds can resolve the test dependencies.
+Only run this check against a trusted revision. The test imports that code
+and creates its own synthetic vault and simulated Android profiles.
+
+```sh
+set -eu
+ref=ef0159c71f70205274c3b10a43e5b90304580bdc
+previous=$(mktemp -d "$PWD/.previous-vault.XXXXXXXX")
+git archive --format=tar --output="$previous/source.tar" "$ref" src package.json package-lock.json extensions
+tar -xf "$previous/source.tar" -C "$previous"
+npm ci --prefix "$previous" --omit=dev --ignore-scripts
+OPENPASS_TEST_ROLLBACK_ROOT="$previous" node --test \
+  --test-name-pattern='^Android (account|kit) rollback ' tests/browser/trusted-devices.mjs
+```
+
+Expect 14 passes. Run four account approval decisions and three
+emergency kit decisions with openWallet absent and again with an
+unreachable adapter. Each case runs the pinned service with its own
+web assets, upgrades to the candidate, rolls back, then upgrades again.
+Both versions must read the same synthetic login at revision 1.
+
+For the emergency kit cases, the pinned version starts with an active
+passphrase kit and a vault-only phone. The candidate adds a second
+phone registered to the account and authorized for Personal.
+
+| Decision | Expected on the pinned service and after upgrading again |
+| --- | --- |
+| Activate and keep the replacement | The passphrase works on the pin. The linked phone needs the candidate, fresh sign-in, account verification and a separate unlock. |
+| Activate and recover | The superseded code fails locally. The new kit recovers the vault on the pin and consumes the renewal. Reopening requires the new passphrase. |
+| Interrupt before activation | Only the original kit recovers the vault. Recovery leaves neither phone authorized for Personal. |
+
+CI runs the Android cases and their complement in separate jobs. The
+accounts job runs rollback as a separate process and checks its pass
+count. With the variable unset, the ordinary suite uses only the current
+service. Discard the temporary environment after the check. Never record
+the test codes, passphrases or keys.
 
 ## Unsigned vault build checks
 
@@ -158,6 +322,42 @@ installation. Run this from the code root.
 ```sh
 python3 tests/qualification/android-vault/check_package.py path/to/signed-vault.apk
 ```
+
+For a separate QA app installed alongside the standard vault, use the
+exact package ID and bare hostname from the approved test deployment.
+The package must use the vault's `.qa` suffix with an optional identifier.
+Do not derive the expected values from the artifact under test.
+
+```sh
+python3 tests/qualification/android-vault/check_package.py "$APK" --isolated-qa "$PACKAGE_ID" "$VAULT_HOST"
+```
+
+This mode also checks that only the vault activity claims the expected
+HTTPS return path `/auth/android/return` with automatic verification.
+
+On a physical test phone, identify the intended Android profile before
+installation. Confirm its ID with the owner and check the profiles that
+already contain the test package. Use the same serial and explicit profile
+for initial installation and every update.
+
+```sh
+adb -s "$SERIAL" shell pm list users
+adb -s "$SERIAL" shell pm list packages --user "$PROFILE_ID" "$PACKAGE_ID"
+adb -s "$SERIAL" install --user "$PROFILE_ID" -r "$APK"
+adb -s "$SERIAL" shell pm list packages --user "$PROFILE_ID" "$PACKAGE_ID"
+```
+
+Avoid a device-wide install. On phones with cloned apps, the same package
+can appear under two icons with separate local keys and app data. Check the
+foreground activity's profile after the sign-in return. If another copy
+already exists, leave it intact and use the originally registered profile.
+A successful fingerprint prompt alone does not prove registration. Check
+the service confirmation and the locked state of Personal separately.
+
+After installation, check `adb -s "$SERIAL" shell pm get-app-links "$PACKAGE_ID"`
+for a verified association with that host. Check that the original vault
+does not also list the isolated host. Without the option the checker still
+requires the standard vault package.
 
 The check verifies the signature and alignment, checks that Key Check is
 private and follows the compiled extraction rules to verify the cloud
