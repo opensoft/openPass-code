@@ -498,14 +498,23 @@ async function verifyLoginPopup(context, vault, loginOrigin, otherOrigin) {
     await approval.getByText("Filled the approved fields on " + loginOrigin + ".").waitFor();
     assert.equal(await site.locator("#account").inputValue(), account);
     assert.ok(await site.locator("#secret").inputValue() === nextSecret);
+    // Closing the approval tab doesn't select a different vault for the extension.
+    await site.bringToFront();
     await approval.close();
+    await vault.bringToFront();
+    await status("Vault unlocked");
 
     await vault.getByRole("button", { name: "127.0.0.2", exact: true }).click();
     vault.once("dialog", dialog => dialog.accept());
     await vault.getByRole("button", { name: "Move to trash" }).click();
     await vault.getByRole("heading", { name: "Deleted item" }).waitFor();
+    const writesBeforeLock = writes;
+    await popup.bringToFront();
     await button("Lock").click();
     await status("Vault locked");
+    await vault.locator("#locked").waitFor();
+    assert.equal(await vault.locator("#unlocked").isVisible(), false);
+    assert.equal(writes, writesBeforeLock, "Locking the original vault must not write a login");
     assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
     assert.equal(await confirmation().isVisible(), false);
   } finally {
