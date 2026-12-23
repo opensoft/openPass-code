@@ -1,7 +1,7 @@
 (() => {
   const extensionApi = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : globalThis.chrome;
   const origin = "https://127.0.0.1:8443";
-  if (window !== window.top || location.origin !== origin || location.pathname !== "/") return;
+  if (window !== window.top || location.origin !== origin || !["/", "/employee/"].includes(location.pathname)) return;
 
   let port;
   let reconnect;
@@ -32,7 +32,7 @@
     const message = event.data;
     if (message?.channel === "openpass-vault-state") {
       connect();
-      post({ state: message.state });
+      post({ state: message.state, selected: document.visibilityState === "visible" });
     }
     if (message?.channel === "openpass-vault-response" && pending.delete(message.id)) {
       post({ id: message.id, result: message.result });

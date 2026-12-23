@@ -104,7 +104,10 @@ export function windowsApproval(t, temp, { origin, issuer, fixturePin }, mode) {
   const throughLauncher = mode === "launcher";
   return {
     async launch(role) {
-      if (throughLauncher && role === "approver") {
+      // Only recovery needs a second profile. Both primary-window
+      // exercises must prove the published executable opened the app.
+      assert.ok(["approver", "picker", "recovery"].includes(role), "Unknown Windows desktop role");
+      if (throughLauncher && role !== "recovery") {
         const executable = process.env.OPENPASS_TEST_DESKTOP_LAUNCHER;
         assert.ok(executable, "Expected the published Windows app");
         const launch = await prepareLauncher(t, executable, origin, profile => profiles.open(profile, true));

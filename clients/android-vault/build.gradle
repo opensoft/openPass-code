@@ -27,8 +27,8 @@ android {
         applicationId 'one.opensoft.openpass.vault'
         minSdk 31
         targetSdk 36
-        versionCode 9
-        versionName '0.1.0-qa.9'
+        versionCode 11
+        versionName '0.1.0-qa.11'
         manifestPlaceholders = [vaultHost: host]
         buildConfigField 'String', 'VAULT_ORIGIN', '"https://' + host + '"'
     }

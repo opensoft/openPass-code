@@ -5,6 +5,12 @@ const reconnect = [
   "Once connected, tap Verify device if needed. Follow the prompts to unlock.",
 ];
 const help = {
+  unregistered: ["Device not registered", "Register this phone for your openPass account before opening a vault.",
+    ["Choose Register device and confirm on this phone.", "To allow device unlock, approve each vault separately."]],
+  otherRegistration: ["This copy of openPass isn’t registered",
+    "Your account has a registered device, but this copy of openPass doesn’t match it.",
+    ["If you have two openPass icons, open the original app in the Android profile you registered.",
+      "Only choose Register device here if you want to register this copy separately."]],
   network: ["Can’t reach openPass", "openPass could not contact the server to verify this device. This does not mean the device was removed.", reconnect],
   registered: ["Device registered", "Verify this phone while Personal stays locked. Compatibility mode requires a strong biometric.",
     ["Verify device checks your registration with openPass. It cannot open your vault.",
@@ -59,6 +65,7 @@ function displayQualification() {
 
 export function deviceStatus() {
   displayQualification();
+  const account = Boolean(globalThis.openPassAccount);
   const bar = byId("verification");
   const label = byId("verification-state");
   const detail = byId("verification-detail");
@@ -68,7 +75,23 @@ export function deviceStatus() {
   let state;
 
   function explain() {
-    const [title, description, steps] = help[state];
+    let [title, description, steps] = help[state];
+    if (account && state === "verified") {
+      description = "This phone is verified for your openPass account. Each vault needs separate authorization.";
+      steps = ["Reverify checks your account registration. It never opens a vault.",
+        "Open Personal, choose Trusted devices for Personal and turn on Allow this phone to unlock Personal."];
+    } else if (account && state === "failed") {
+      description = "The phone could not confirm your account registration. This did not unlock a vault.";
+      steps = ["If you have two openPass icons, use the original app in the Android profile you registered.",
+        "Tap Check registration to refresh this phone’s status. You can still use your vault passphrase."];
+    } else if (account && state === "network") {
+      steps = [...reconnect.slice(0, 2),
+        "Once online, choose Check registration if shown, then Verify device. Verification cannot unlock Personal."];
+    } else if (account && state === "denied") {
+      steps = ["Choose Check registration to refresh the list of account devices.", "You can still use your vault passphrase."];
+    } else if (account && state === "checking") {
+      description = "Checking this phone for your openPass account.";
+    }
     byId("verification-title").textContent = title;
     byId("verification-explanation").textContent = description;
     byId("verification-tips").replaceChildren(...steps.map(step => {
@@ -103,7 +126,10 @@ export function deviceStatus() {
     detail.textContent = checking || verified ? "" : help[next][0];
     action.removeAttribute("aria-disabled");
     action.hidden = !retry;
-    action.textContent = verified ? "Reverify" : "Verify device";
+    if (verified) action.textContent = "Reverify";
+    else if (next === "unregistered" || next === "otherRegistration") action.textContent = "Register device";
+    else if (account && ["failed", "network", "denied"].includes(next)) action.textContent = "Check registration";
+    else action.textContent = "Verify device";
     action.onclick = retry ?? null;
     bar.hidden = false;
     if (dialog.open) explain();

@@ -1,4 +1,16 @@
 import assert from "node:assert/strict";
+import axe from "axe-core";
+
+const wcagTags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+
+export async function scan(page, state) {
+  await page.evaluate(axe.source);
+  const violations = await page.evaluate(async tags => {
+    const result = await window.axe.run({ runOnly: { type: "tag", values: tags } });
+    return result.violations.map(rule => ({ rule: rule.id, elements: rule.nodes.map(node => node.target) }));
+  }, wcagTags);
+  assert.deepEqual(violations, [], state + " accessibility scan");
+}
 
 export async function assertFocus(locator) {
   await locator.waitFor();

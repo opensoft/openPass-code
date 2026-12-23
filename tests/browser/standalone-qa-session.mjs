@@ -35,6 +35,7 @@ test("QA renewal leaves an idle vault locked and provider revocation ends an act
 
   provider.state.allowed = true;
   await signIn(page);
+  await page.locator("#create-personal").click();
   await page.getByRole("heading", { name: "Create your personal vault" }).waitFor();
   const passphrase = randomBytes(24).toString("base64url");
   await page.locator("#passphrase").fill(passphrase);

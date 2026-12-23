@@ -86,17 +86,54 @@ export async function launchWebView(t, { origin, fixtureCert, failures }) {
   return page;
 }
 
-export async function tapInWebView(page, selector) {
-  const button = page.locator(selector);
-  await button.scrollIntoViewIfNeeded();
-  const box = await button.boundingBox();
-  assert.ok(box?.height && box.width);
+// The keyboard can resize the WebView several frames after focus changes.
+// Wait for the viewport and the center of the intended control to settle
+// together. The single touch below must reach that control without retries.
+function stableCenter(state) {
+  const { target } = state;
+  const rect = target.getBoundingClientRect();
+  const x = rect.x + rect.width / 2;
+  const y = rect.y + rect.height / 2;
+  if (y < 0 || y >= visualViewport.height) target.scrollIntoView({ block: "center" });
+  const signature = [x, y, innerHeight, visualViewport.height, visualViewport.offsetTop].join(",");
+  if (signature !== state.last || !target.contains(document.elementFromPoint(x, y))) {
+    state.last = signature;
+    state.since = performance.now();
+    return false;
+  }
+  return performance.now() - state.since >= 250 && { x, y };
+}
+
+export async function tapInWebView(page, selector, destination) {
+  const button = typeof selector === "string" ? page.locator(selector) : selector;
+  await button.click({ trial: true });
+  const receipt = await button.evaluateHandle(target => {
+    const state = { target, clicked: false, touched: false };
+    const once = { once: true, capture: true, passive: true };
+    target.addEventListener("touchstart", event => { state.touched = event.isTrusted; }, once);
+    target.addEventListener("click", event => { state.clicked = event.isTrusted; }, once);
+    return state;
+  });
   const session = await page.context().newCDPSession(page);
+  let point;
   try {
-    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    point = await (await page.waitForFunction(stableCenter, receipt)).jsonValue();
     await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
     await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    // A full navigation destroys the receipt with the old document.
+    // Require the exact destination instead, using the same single touch.
+    if (destination) await page.waitForURL(destination);
+    else await page.waitForFunction(state => state.touched && state.clicked, receipt);
+  } catch (cause) {
+    if (destination) throw new Error("Android WebView destination did not open", { cause });
+    const detail = await receipt.evaluate(state => ({
+      touched: state.touched, clicked: state.clicked, last: state.last,
+      height: visualViewport.height, offset: visualViewport.offsetTop, scale: visualViewport.scale,
+      y: state.target.getBoundingClientRect().y,
+    }));
+    throw new Error("Android WebView tap failed for " + selector + " " + JSON.stringify({ point, detail }), { cause });
   } finally {
+    await receipt.dispose();
     await session.detach();
   }
 }

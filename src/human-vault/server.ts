@@ -1,4 +1,5 @@
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { boundAccount } from "./account-devices.ts";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
@@ -25,6 +26,8 @@ import type { AdditionalVaultProvider, Renewal, VaultOidc } from "./sign-in.ts";
 import { maxAttachmentCiphertext, maxItemVersion, maxVaultItems, openHumanVault } from "./store.ts";
 import type { Actor, Envelope, ItemEnvelope, VaultRotation } from "./store.ts";
 import type { RecoveryKit } from "./recovery.ts";
+import { companyVaults } from "./company-keys.ts";
+import type { OrganizationScope } from "./organizations.ts";
 import { isOrganizationId, organizationScope } from "./organizations.ts";
 import { familyBenefitPolicy } from "./family-benefits.ts";
 import { familyScope } from "./families.ts";
@@ -52,6 +55,7 @@ export interface VaultServerOptions {
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
+  companyVaults?: unknown;
   clock?: () => number;
   oidcFetch?: typeof fetch;
   walletPreview?: WalletPreview;
@@ -63,6 +67,7 @@ interface Session {
   username?: string;
   binding: string;
   assuranceUntil: number;
+  employee?: { company: string; handle: string };
   device?: string;
   actor: Actor;
   renewal?: Renewal;
@@ -78,7 +83,8 @@ interface RequestAudit {
   item: string | null;
   sharedVault?: string | null;
   target?: string;
-  sharedRole?: MemberRole;
+  sharedRole?: MemberRole | "manager";
+  household?: boolean;
 }
 
 interface AuthorizedSession {
@@ -108,6 +114,10 @@ const assetTypes = {
   "/assets/vault-icon-192.png": ["vault-icon-192.png", "image/png"],
   "/assets/vault-icon-512.png": ["vault-icon-512.png", "image/png"],
   "/offline/": ["offline.html", "text/html"],
+  "/employee/": ["employee.html", "text/html"],
+  "/assets/employee-extension.mjs": ["employee-extension.mjs", "text/javascript"],
+  "/assets/employee-crypto.mjs": ["employee-crypto.mjs", "text/javascript"],
+  "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
   "/organization/partners/": ["organization-partners.html", "text/html"],
@@ -133,6 +143,7 @@ const assetTypes = {
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
   "/assets/android-return.mjs": ["android-return.mjs", "text/javascript"],
+  "/assets/account-devices.mjs": ["account-devices.mjs", "text/javascript"],
   "/assets/device-status.mjs": ["device-status.mjs", "text/javascript"],
   "/assets/device-controls.mjs": ["device-controls.mjs", "text/javascript"],
   "/assets/device-crypto.mjs": ["device-crypto.mjs", "text/javascript"],
@@ -254,6 +265,7 @@ export function createVaultServer(options: VaultServerOptions) {
   if (!/^[a-p]{32}$/.test(extensionId)) throw new TypeError("Invalid extension identity");
   const binding = "export const extensionId = " + JSON.stringify(extensionId) + ";\n"
     + "export const vaultOrigin = " + JSON.stringify(extensionOrigin) + ";\n";
+  const companies = companyVaults(options.companyVaults);
   const sessions = new Map<string, Session>();
   const certificate = options.trustedAndroidCertificate;
   if (certificate !== undefined && !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(certificate)) {
@@ -312,8 +324,15 @@ export function createVaultServer(options: VaultServerOptions) {
     return !!account && account.sharedGuest !== true;
   }
 
-  function configuredOrganization(actor: Actor) {
-    return activeAccount(actor)?.organization;
+  function configuredOrganization(actor: Actor): OrganizationScope | undefined {
+    const original = activeAccount(actor)?.organization;
+    if (!original) return;
+    // Departures remain in force when Employee support is switched off.
+    const remains = (id: string) => !db.employees.departed(actor, id);
+    const additional = original.memberOf?.filter(remains) ?? [];
+    if (remains(original.id)) return { ...original, memberOf: additional };
+    // A secondary membership can never inherit the primary administrator role.
+    if (additional[0]) return { id: additional[0], role: "member", memberOf: additional.slice(1) };
   }
 
   const handoffs = browserHandoffs({
@@ -331,6 +350,7 @@ export function createVaultServer(options: VaultServerOptions) {
     actor => activeAccount(actor)?.family, configuredOrganization);
 
   try {
+    db.household.reconcile();
     db.partners.retireUnconfigured(partners.versions);
     if (!browserOfflineAccess) db.retireOfflineDevices();
   } catch (error) {
@@ -345,9 +365,15 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   function presentVault(actor: Actor, vault: ReturnType<typeof db.getVault>) {
-    if (!vault || !activeAccount(actor)?.recoveryScope) return vault;
+    if (!vault) return vault;
     const { recovery, ...key } = vault.key;
-    return { id: vault.id, key, recoveryKitActive: Boolean(recovery) };
+    const visible = activeAccount(actor)?.recoveryScope
+      ? { id: vault.id, key, recoveryKitActive: Boolean(recovery) } : vault;
+    if (!recovery) return visible;
+    // Match the saved copy without returning the managed recovery capsule or verifier.
+    const hex = createHash("sha256").update("openpass-kit-id-v1:" + recovery.x + ":" + recovery.y)
+      .digest("hex").slice(0, 16).toUpperCase();
+    return { ...visible, recoveryKitId: hex.match(/.{4}/g)?.join("-") };
   }
 
   async function servePublic(request: IncomingMessage, response: ServerResponse, path: string, target: string) {
@@ -626,7 +652,7 @@ export function createVaultServer(options: VaultServerOptions) {
   function retireDeviceSessions(access: AuthorizedSession) {
     const { issuer, tenant, subject } = access.session.actor;
     for (const [id, session] of sessions) {
-      if (boundDevice(session) && session.actor.subject === subject && session.actor.tenant === tenant &&
+      if ((boundDevice(session) || boundAccount(session)) && session.actor.subject === subject && session.actor.tenant === tenant &&
           session.actor.issuer === issuer && session !== access.session) sessions.delete(id);
     }
     clearDeviceBinding(access.session);
@@ -961,16 +987,60 @@ export function createVaultServer(options: VaultServerOptions) {
     throw new Problem(400);
   }
 
+  function employeePolicy(actor: Actor, id: string) {
+    const membership = configuredOrganization(actor);
+    if (membership?.id !== id && !membership?.memberOf?.includes(id)) return;
+    return companies.find(entry => entry.tenant === actor.tenant && entry.id === id);
+  }
+
+  async function serveEmployee(request: IncomingMessage, response: ServerResponse, access: AuthorizedSession,
+    action: string) {
+    if (request.method !== "POST" || !/^[a-z]{1,16}$/.test(action)) throw new Problem(400);
+    const { company: id, handle, details } = await readWrite(request, access,
+      ["company", "details"], (action === "save" || action === "confirm") ? 2_010_000 : 8192, ["handle"]);
+    if (!isOrganizationId(id) || !details || typeof details !== "object" || Array.isArray(details)) throw new Problem(400);
+    const { session } = access;
+    const { actor, assuranceUntil } = session;
+    const company = employeePolicy(actor, id);
+    if (!company) throw new Problem(403);
+    if (action !== "unlock" && (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
+    if (action === "lock") {
+      delete session.employee;
+      return sendJson(response, 200, {});
+    }
+    const result = db.employees.request({
+      actor, company, assuranceUntil, handle: session.employee?.handle ?? "",
+      current() {
+        requireCurrentAccess(access);
+        requireTravelAccess(actor);
+      },
+      eligible: subject => Boolean(employeePolicy({ ...actor, subject }, id)),
+    }, action, details as Record<string, unknown>);
+    if (action === "unlock") {
+      session.employee = { company: id, handle: randomUUID() };
+      return sendJson(response, 200, { ...result, handle: session.employee.handle, until: Math.min(assuranceUntil, session.expires) });
+    }
+    return sendJson(response, 200, result);
+  }
+
   async function serveVault(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
+    if (path.startsWith("/v1/employee/")) {
+      audit.action = "employee_request";
+      return serveEmployee(request, response, access, path.slice("/v1/employee/".length));
+    }
     if (path.startsWith("/v1/trusted-devices/")) {
       const operation = path.slice("/v1/trusted-devices/".length) as keyof typeof deviceFields;
       if (request.method !== "POST" || !Object.hasOwn(deviceFields, operation)) throw new Problem(400);
       audit.action = "trusted_device_" + operation;
       const body = await readWrite(request, access, deviceFields[operation], 2048);
+      if (operation === "kit_activate") {
+        body.kit = recoveryKit(body.kit);
+        if (!body.kit) throw new Problem(400);
+      }
       if (!certificate) throw new Problem(403);
       if (typeof body.id === "string" && UUID_PATTERN.test(body.id)) audit.item = body.id;
-      return sendJson(response, 200, db.devices({
+      const result = db.devices({
         origin: options.origin, session: access.session, request: audit.requestId,
         travel: db.travelStatus(access.session.actor).generation,
         auditDevice(id) { audit.item = id; },
@@ -981,10 +1051,19 @@ export function createVaultServer(options: VaultServerOptions) {
           }
           return false;
         },
+        endRegistrationSessions(instance) {
+          for (const [id, session] of sessions) if (boundAccount(session) === instance) sessions.delete(id);
+        },
         revoke(device) {
           for (const [id, session] of sessions) if (boundDevice(session) === device) sessions.delete(id);
         },
-      }, operation, body));
+      }, operation, body);
+      if (operation === "kit_activate") {
+        retireDeviceSessions(access);
+        const actor = access.session.actor;
+        return sendJson(response, 200, presentVault(actor, db.getVault(actor)));
+      }
+      return sendJson(response, 200, result);
     }
     if (path.startsWith("/v1/item-links/")) return serveItemLinks(request, response, path, access, audit);
     if (path === "/v1/organization" || path.startsWith("/v1/organization/")) {
@@ -1037,7 +1116,10 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       case "GET /v1/vault-directory": {
         audit.action = "read_vault_directory";
-        return sendJson(response, 200, db.shared.directory(actor, () => db.family.activeFamily(actor)));
+        const directory = db.shared.directory(actor, () => db.family.activeFamily(actor), () => db.household.directory(actor));
+        const businesses = directory.businesses.map(business => employeePolicy(actor, business.id)
+          ? { ...business, employee: true } : business);
+        return sendJson(response, 200, { ...directory, businesses });
       }
       case "GET /v1/browser-handoff":
         return sendJson(response, 200, handoffs.list(actor));
@@ -1072,7 +1154,8 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   function sharedEvent(audit: RequestAudit) {
-    return { requestId: audit.requestId, action: audit.action, vault: audit.sharedVault ?? null,
+    return { requestId: audit.requestId,
+      action: audit.household ? audit.action.replace("shared", "household") : audit.action, vault: audit.sharedVault ?? null,
       item: audit.item, target: audit.target ?? null, role: audit.sharedRole ?? null };
   }
 
@@ -1082,7 +1165,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method === "GET" && path === "/v1/shared-vaults") {
       return sendJson(response, 200, db.shared.list(actor));
     }
-    const match = /^\/v1\/shared-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
+    const service = audit.household ? db.household : db.shared;
+    const match = /^\/v1\/(?:shared|household)-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
     audit.sharedVault = vault;
@@ -1091,20 +1175,27 @@ export function createVaultServer(options: VaultServerOptions) {
     switch (request.method + " " + section) {
       case "GET vault":
         audit.action = "open_shared_vault";
-        return sendJson(response, 200, db.shared.open(actor, vault, sharedEvent(audit)));
+        return sendJson(response, 200, service.open(actor, vault, sharedEvent(audit)));
       case "PUT vault": {
         audit.action = "create_shared_vault";
-        const { salt, wrapped } = await readWrite(request, access, ["salt", "wrapped"], 512);
-        db.shared.create(actor, vault, { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, sharedEvent(audit));
+        const fields = audit.household ? ["salt", "wrapped", "family", "group"] : ["salt", "wrapped"];
+        const { salt, wrapped, family, group } = await readWrite(request, access, fields, 512);
+        const key = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
+        if (audit.household) {
+          if (typeof family !== "string" || typeof group !== "string") throw new Problem(400);
+          db.household.create(actor, vault, key, sharedEvent(audit), { family, group });
+        } else {
+          db.shared.create(actor, vault, key, sharedEvent(audit));
+        }
         return sendJson(response, 201, { id: vault });
       }
       case "GET members":
         audit.action = "list_shared_members";
-        return sendJson(response, 200, db.shared.members(actor, vault, sharedEvent(audit)));
+        return sendJson(response, 200, service.members(actor, vault, sharedEvent(audit)));
       case "PUT members": {
         const { subject, role } = await readWrite(request, access, ["subject", "role"], 2048);
         audit.action = role === null ? "remove_shared_member" : "set_shared_member";
-        if (role !== null && !isMemberRole(role)) throw new Problem(400);
+        if (role !== null && !isMemberRole(role) && role !== "manager") throw new Problem(400);
         if (typeof subject !== "string" || !subject || subject.length > 512) throw new Problem(400);
         const sameTenant = activeAccount({ ...actor, subject }) !== undefined;
         if (sameTenant) audit.target = subject;
@@ -1112,30 +1203,37 @@ export function createVaultServer(options: VaultServerOptions) {
           audit.sharedRole = role;
           if (!sameTenant) throw new Problem(403);
         }
-        db.shared.setMember(actor, vault, subject, role, sharedEvent(audit));
+        if (audit.household) {
+          if (role === "guest") throw new Problem(400);
+          db.household.setMember(actor, vault, subject, role, sharedEvent(audit));
+        } else {
+          if (role === "manager") throw new Problem(400);
+          db.shared.setMember(actor, vault, subject, role, sharedEvent(audit));
+        }
         return sendJson(response, 200, {});
       }
       case "GET items":
         if (match[3]) throw new Problem(400);
         audit.action = "list_shared_items";
-        return sendJson(response, 200, db.shared.items(actor, vault, sharedEvent(audit)));
+        return sendJson(response, 200, service.items(actor, vault, sharedEvent(audit)));
       case "PUT items": {
         audit.action = "write_shared_item";
         const item = uuid(match[3]);
         audit.item = item;
-        const { expectedVersion, envelope: ciphertext, keyGeneration: generation } =
-          await readWrite(request, access, ["expectedVersion", "envelope"], 49_152, ["keyGeneration"]);
+        const fields = audit.household ? ["expectedVersion", "envelope", "audienceVersion"] : ["expectedVersion", "envelope"];
+        const { expectedVersion, envelope: ciphertext, keyGeneration: generation, audienceVersion } =
+          await readWrite(request, access, fields, 49_152, ["keyGeneration"]);
         if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) ||
             expectedVersion < 0 || expectedVersion >= maxItemVersion) throw new Problem(400);
         const { sealed, attachment } = itemContent(ciphertext);
         if (!sealed || attachment) throw new Problem(400);
-        const version = db.shared.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit),
-          generation === undefined ? 1 : keyGeneration(generation));
+        const version = service.write(actor, vault, item, expectedVersion, sealed, sharedEvent(audit),
+          generation === undefined ? 1 : keyGeneration(generation), audit.household ? encoded(audienceVersion, 32) : undefined);
         return sendJson(response, 201, { version });
       }
       case "PUT rotation": {
         audit.action = "rotate_shared_vault_key";
-        if (db.shared.open(actor, vault).role !== "owner") throw new Problem(403);
+        if (service.open(actor, vault).role !== (audit.household ? "manager" : "owner")) throw new Problem(403);
         const { expectedKeyGeneration, salt, wrapped, items } = await readWrite(request, access,
           ["expectedKeyGeneration", "salt", "wrapped", "items"], maxSharedItems * 49_152 + 1024);
         if (!Array.isArray(items) || items.length > maxSharedItems) throw new Problem(400);
@@ -1149,7 +1247,7 @@ export function createVaultServer(options: VaultServerOptions) {
           if (!sealed || attachment) throw new Problem(400);
           return { id: uuid(id), version, envelope: sealed };
         });
-        const generation = db.shared.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
+        const generation = service.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
           { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, replacements, sharedEvent(audit));
         return sendJson(response, 200, { keyGeneration: generation });
       }
@@ -1250,7 +1348,8 @@ export function createVaultServer(options: VaultServerOptions) {
         await serveTravel(request, response, path, access, audit);
         return;
       }
-      if (path === "/v1/shared-vaults" || path.startsWith("/v1/shared-vaults/")) {
+      if (path === "/v1/shared-vaults" || path.startsWith("/v1/shared-vaults/") || path.startsWith("/v1/household-vaults/")) {
+        audit.household = path.startsWith("/v1/household-vaults/");
         audit.sharedVault = null;
         audit.action = "shared_vault_request";
         requireTravelAccess(access.session.actor);

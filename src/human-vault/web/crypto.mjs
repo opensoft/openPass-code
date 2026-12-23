@@ -5,11 +5,11 @@ import { checkCollections, checkOrganization } from "./organization.mjs";
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
 
-function bytes(value) {
+export function bytes(value) {
   return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), character => character.codePointAt(0));
 }
 
-function encoded(value) {
+export function encoded(value) {
   const data = new Uint8Array(value);
   const chunk = 16 * 1024;
   let binary = "";
@@ -53,17 +53,27 @@ export function importVaultKey(material) {
   return crypto.subtle.importKey("raw", material, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-export async function createKey(id, passphrase) {
+export async function createKey(id, passphrase, prepare) {
   const material = crypto.getRandomValues(new Uint8Array(32));
   try {
     const wrapped = await wrapVaultKey(id, passphrase, material);
-    return { key: await importVaultKey(material), ...wrapped };
+    const key = await importVaultKey(material);
+    if (prepare) await prepare(key, material, id);
+    return { key, ...wrapped };
   } finally {
     material.fill(0);
   }
 }
 
-export async function unlockKey(id, { salt, wrapped }, passphrase) {
+export async function unlockKey(id, { salt, wrapped }, passphrase, prepare) {
+  if (prepare) {
+    const material = await openVaultMaterial(id, { salt, wrapped }, passphrase);
+    try {
+      const key = await importVaultKey(material);
+      await prepare(key, material, id);
+      return key;
+    } finally { material.fill(0); }
+  }
   const wrapKey = await derive(passphrase, bytes(salt), "unwrapKey");
   return crypto.subtle.unwrapKey("raw", bytes(wrapped.data), wrapKey,
     cipher(bytes(wrapped.iv), associatedData(id, "key")), "AES-GCM", false, ["encrypt", "decrypt"]);
@@ -127,6 +137,14 @@ const vaultMaterialBytes = 32;
 const recoveryCodePrefix = "OP1-";
 const recoveryCapsuleData = (id, { x, y }) => associatedData(id, "recovery-capsule", x, y);
 
+// A short label for comparing saved copies. Only the random public verifier
+// contributes to it. It never authorizes recovery or replaces the code.
+export async function recoveryKitId({ x, y }) {
+  const digest = await crypto.subtle.digest("SHA-256", text.encode("openpass-kit-id-v1:" + x + ":" + y));
+  const hex = Array.from(new Uint8Array(digest, 0, 8), byte => byte.toString(16).padStart(2, "0")).join("");
+  return hex.toUpperCase().match(/.{4}/g).join("-");
+}
+
 async function generateRecoveryKit(id, material) {
   const { privateKey, publicKey } = await crypto.subtle.generateKey(rotationAlgorithm, true, ["sign", "verify"]);
   const { x, y } = await crypto.subtle.exportKey("jwk", publicKey);
@@ -148,13 +166,19 @@ async function generateRecoveryKit(id, material) {
 }
 
 export async function prepareRecoveryKit(id, stored, passphrase) {
-  const { rotation } = stored;
   const material = await openVaultMaterial(id, stored, passphrase);
+  return prepareKitFromMaterial(id, stored, material);
+}
+
+// Consume the freshly opened material. A phone signature is valid only for
+// this renewal and cannot be submitted to the passphrase-only endpoint.
+export async function prepareKitFromMaterial(id, { rotation }, material, renewal) {
   try {
     const signer = await openRotationSigner(await importVaultKey(material), id, rotation);
     const { code, kit } = await generateRecoveryKit(id, material);
     const signature = await signVaultPayload(signer, [
       "openpass-vault-recovery-enroll-v1", id, rotation.generation, kit.x, kit.y, kit.capsule.iv, kit.capsule.data,
+      ...(renewal ? ["renew-phone-v1", renewal] : []),
     ]);
     return { code, request: { vault: id, expectedGeneration: rotation.generation, kit, signature } };
   } finally {

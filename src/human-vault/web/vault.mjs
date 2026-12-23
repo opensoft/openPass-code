@@ -1,8 +1,9 @@
 import { deviceControls } from "./device-controls.mjs";
+import { clearPersonalUnlock, preparePersonalUnlock } from "./device-crypto.mjs";
 import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret,
   AttachmentError, attachmentFileLimit, openAttachment, sealAttachment, openCollections, sealCollections,
   enrollVaultRotation, prepareVaultRotation, prepareRecoveryKit, prepareRecoveryKitRetirement,
-  prepareVaultRecovery, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy,
+  prepareVaultRecovery, recoveryKitId, sealSavedKitActivation, openSavedKitActivation, createIPhoneAutoFillCopy,
   createAndroidAutoFillCopy, isAndroidAutoFillTarget } from "./crypto.mjs";
 import { availableTags, filterEntries, OrganizationError, tagsFromInput } from "./organization.mjs";
 import { itemTypes } from "./item-types.mjs";
@@ -47,6 +48,8 @@ let extensionUnlock;
 let stopTotp;
 let checkout;
 let pendingKit;
+let kitExpiryTimer;
+let kitUpdateUnconfirmed = false;
 let replacingKit = false;
 const savedKitActivationKey = "openpass-saved-kit-activation";
 const savedKitActivationMs = 10 * 60_000;
@@ -180,7 +183,15 @@ document.addEventListener("keydown", event => {
   }
 });
 
-const picker = createVaultPicker({
+// Current Android clients can verify the account before selecting a vault.
+// Only an explicitly paired QA page enables the inert directory examples.
+const samples = Boolean(document.querySelector(".vault-build[data-sample-vaults]"));
+const directoryFirst = Boolean(globalThis.openPassAccount) || samples;
+if (directoryFirst) {
+  byId("locked").after(byId("travel-settings"));
+  byId("vault-navigation").classList.add("directory-first");
+}
+const directoryOptions = {
   api,
   onError(error) {
     if (error.statusCode === 401) sessionEnded();
@@ -188,10 +199,53 @@ const picker = createVaultPicker({
   },
   switchVault(id) {
     if (busy || !csrf || !autoLock.check()) return;
-    lock();
-    location.assign("/shared/#vault=" + encodeURIComponent(id));
+    if (id === null) return selectPersonal();
+    lock({ leaving: true });
+    if (id.startsWith("employee:")) location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
+    else location.assign("/shared/#vault=" + encodeURIComponent(id));
   },
-});
+};
+const picker = createVaultPicker(directoryOptions);
+const home = createVaultPicker({ ...directoryOptions, home: true, grouped: directoryFirst, samples });
+
+function refreshHome() {
+  if (!byId("home-memberships").hidden && !document.hidden && autoLock.check()) {
+    void home.load(null, Boolean(vault));
+  }
+}
+byId("retry-directory").onclick = refreshHome;
+
+function canChooseVault() {
+  return csrf && vault !== undefined && !travelClosed && !busy && autoLock.check();
+}
+
+function openAddVault() {
+  if (!canChooseVault()) return;
+  byId("add-personal").hidden = vault !== null;
+  byId("personal-added").hidden = vault === null;
+  byId("add-vault-view").showModal();
+}
+
+function startPersonalSetup() {
+  if (!canChooseVault() || vault !== null) return;
+  byId("add-vault-view").close();
+  byId("vaults-view").close();
+  byId("empty-personal").hidden = true;
+  byId("personal-entry").hidden = false;
+  byId("passphrase").focus();
+}
+
+byId("home-add").onclick = byId("picker-add").onclick = openAddVault;
+byId("create-personal").onclick = byId("add-personal").onclick = startPersonalSetup;
+byId("cancel-setup").onclick = () => {
+  if (vault !== null || busy) return;
+  byId("unlock-form").reset();
+  clearUnlockFeedback();
+  status("");
+  byId("personal-entry").hidden = true;
+  byId("empty-personal").hidden = false;
+  byId("create-personal").focus();
+};
 
 function openAccountView(view) {
   if (!csrf) return;
@@ -203,7 +257,11 @@ function openAccountView(view) {
     byId("profile-password").hidden = !key || byId("vault-key-settings").hidden;
   }
   byId(view).showModal();
-  if (view === "vaults-view") void picker.load(null);
+  if (view === "profile-view") void devices.refreshAccount?.();
+  if (view === "vaults-view") {
+    byId("picker-add").hidden = travelClosed || vault === undefined;
+    void picker.load(directoryFirst && !key ? undefined : null, Boolean(vault), Boolean(key));
+  }
 }
 
 function openVaultSettings(id) {
@@ -215,13 +273,49 @@ function openVaultSettings(id) {
   section.scrollIntoView({ block: "start" });
 }
 
-byId("vaults-button").onclick = byId("choose-vault").onclick = () => openAccountView("vaults-view");
+byId("vaults-button").onclick = () => openAccountView("vaults-view");
+function selectPersonal() {
+  if (!vault || key || !canChooseVault()) return;
+  if (directoryFirst) {
+    home.clear();
+    byId("home-heading").hidden = true;
+    byId("home-memberships").hidden = true;
+    byId("back-to-vaults").hidden = false;
+    byId("personal-entry").hidden = false;
+    byId("locked").hidden = false;
+    byId("unlock-heading").focus();
+    byId("back-to-vaults").scrollIntoView({ block: "nearest" });
+  } else {
+    byId("unlock-current").click();
+  }
+}
+
+byId("choose-vault").onclick = () => {
+  if (key) openAccountView("vaults-view");
+  else selectPersonal();
+};
+byId("back-to-vaults").onclick = () => {
+  if (!key && canChooseVault()) lockWithMessage("", { keepVerification: true });
+};
 byId("profile-button").onclick = () => openAccountView("profile-view");
 byId("profile-devices").onclick = () => openVaultSettings("device-settings");
 byId("profile-password").onclick = () => openVaultSettings("vault-key-settings");
 
 function showCurrentVault(unlocked) {
-  byId("current-vault").hidden = !csrf || !vault || travelClosed;
+  const available = Boolean(csrf) && vault !== undefined && !travelClosed;
+  const onHome = available && !unlocked;
+  home.clear();
+  byId("vault-navigation").hidden = !available;
+  byId("home-heading").hidden = !onHome;
+  byId("home-memberships").hidden = !onHome;
+  byId("current-vault").hidden = !available || !vault;
+  byId("choose-vault").setAttribute("aria-label", unlocked ? "Personal, choose vault" :
+    directoryFirst ? "Personal, show unlock options" : "Unlock Personal");
+  byId("choose-vault").setAttribute("aria-haspopup", unlocked ? "dialog" : "false");
+  byId("empty-personal").hidden = !onHome || vault !== null;
+  byId("back-to-vaults").hidden = true;
+  byId("personal-entry").hidden = !onHome || !vault || directoryFirst;
+  byId("cancel-setup").hidden = vault !== null;
   byId("current-state").textContent = unlocked ? "Unlocked" : "Locked";
   byId("unlock-current").hidden = unlocked;
   byId("lock").hidden = !unlocked;
@@ -229,6 +323,7 @@ function showCurrentVault(unlocked) {
 
 byId("unlock-current").onclick = () => {
   if (!csrf || !vault || travelClosed || busy || key || !autoLock.check()) return;
+  if (directoryFirst && byId("personal-entry").hidden) selectPersonal();
   const device = byId("device-unlock");
   if (!byId("device-options").hidden && !device.hidden) {
     device.click();
@@ -237,8 +332,9 @@ byId("unlock-current").onclick = () => {
   }
 };
 
-function lock({ deviceFailure, keepVerification = false } = {}) {
+function lock({ deviceFailure, keepVerification = false, leaving = false } = {}) {
   showAccount(false);
+  byId("add-vault-view").close();
   picker.clear();
   byId("vaults-view").close();
   byId("profile-view").close();
@@ -246,6 +342,7 @@ function lock({ deviceFailure, keepVerification = false } = {}) {
   byId("search-announcement").textContent = "";
   autoLock.stop({ keepAccessDeadline: Boolean(csrf) });
   epoch++;
+  clearPersonalUnlock(key);
   key = undefined;
   devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
@@ -263,6 +360,8 @@ function lock({ deviceFailure, keepVerification = false } = {}) {
   byId("vault-key-settings").open = false;
   byId("rotation-form").reset();
   byId("kit-settings").open = false;
+  byId("kit-active-id").textContent = "";
+  byId("kit-active-id").hidden = true;
   replacingKit = false;
   byId("kit-form").reset();
   byId("recovery-form").reset();
@@ -275,7 +374,8 @@ function lock({ deviceFailure, keepVerification = false } = {}) {
   concealDetail();
   byId("unlocked").hidden = true;
   showCurrentVault(false);
-  byId("locked").hidden = !csrf || travelClosed;
+  byId("locked").hidden = byId("vault-navigation").hidden || (directoryFirst && Boolean(vault));
+  if (!leaving && sessionReady) refreshHome();
   byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
   byId("sign-in").hidden = Boolean(csrf);
@@ -283,6 +383,7 @@ function lock({ deviceFailure, keepVerification = false } = {}) {
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
+  kitUpdateUnconfirmed = false;
   discardPendingKit();
   clearInterval(travelPoll);
   travelRead++;
@@ -311,9 +412,12 @@ function sessionEnded(restoreFocus = true) {
 }
 
 function configureUnlock() {
-  byId("unlock-heading").textContent = vault ? "Unlock your vault" : "Create your personal vault";
+  byId("unlock-heading").textContent = vault
+    ? (directoryFirst ? "Unlock Personal" : "Unlock your vault") : "Create your personal vault";
+  const help = directoryFirst ? "Your vault passphrase is separate from sign-in."
+    : "This account already has an encrypted vault. Sign-in confirms your account. Unlock separately to read your items. To switch accounts, sign out first.";
   byId("unlock-help").textContent = vault
-    ? "This account already has an encrypted vault. Sign-in confirms your account. Unlock separately to read your items. To switch accounts, sign out first."
+    ? help
     : "Your vault passphrase is separate from sign-in. Choose a long, unique passphrase of at least 16 characters. Save it somewhere safe. Set up an emergency kit after you unlock.";
   byId("unlock").textContent = vault ? "Unlock" : "Create vault";
   byId("confirmation-label").hidden = Boolean(vault);
@@ -351,6 +455,55 @@ function showUnlockError(id, message) {
 }
 
 for (const id of unlockFields) byId(id).addEventListener("input", clearUnlockFeedback);
+
+function addPassphraseToggle(field) {
+  const button = byId("passphrase-toggle").content.firstElementChild.cloneNode(true);
+  const label = field.labels[0].textContent.toLowerCase();
+  field.spellcheck = false;
+  field.autocapitalize = "none";
+  field.setAttribute("autocorrect", "off");
+  button.setAttribute("aria-controls", field.id);
+  field.after(button);
+
+  function reveal(visible) {
+    field.type = visible ? "text" : "password";
+    button.setAttribute("aria-label", (visible ? "Hide " : "Show ") + label);
+  }
+  const conceal = () => reveal(false);
+  conceal();
+  button.addEventListener("pointerdown", event => {
+    // Keep the keyboard and caret in the field when tapping the eye while typing.
+    if (document.activeElement === field) event.preventDefault();
+  });
+  button.addEventListener("click", () => reveal(field.type === "password"));
+  field.form.addEventListener("reset", conceal);
+  field.form.addEventListener("submit", conceal);
+  const details = field.closest("details");
+  details?.addEventListener("toggle", () => { if (!details.open) conceal(); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) conceal(); });
+}
+
+function watchConfirmation(firstId, repeatId) {
+  const first = byId(firstId);
+  const repeat = byId(repeatId);
+  const hint = byId(repeatId + "-hint");
+  function report(mismatch) {
+    if (mismatch) repeat.setAttribute("aria-invalid", "true");
+    else repeat.removeAttribute("aria-invalid");
+    const message = mismatch ? "Passphrases don’t match." : "";
+    if (hint.textContent !== message) hint.textContent = message;
+  }
+  // A matching prefix is still in progress. Submission requires exact equality.
+  const check = () => report(!first.value.startsWith(repeat.value));
+  first.addEventListener("input", check);
+  repeat.addEventListener("input", check);
+  repeat.form.addEventListener("reset", () => report(false));
+}
+
+document.querySelectorAll(".passphrase-field input").forEach(addPassphraseToggle);
+watchConfirmation("passphrase", "confirmation");
+watchConfirmation("rotation-next", "rotation-confirmation");
+watchConfirmation("recovery-next", "recovery-confirmation");
 
 function closeForTravel() {
   if (travelClosed && !vault && !key) return;
@@ -929,7 +1082,8 @@ function lockWithMessage(message, { restoreFocus = true, ...options } = {}) {
   clearCheckout();
   renderCheckout();
   status(message);
-  if (restoreFocus) byId(deviceAccess ? "unlock-heading" : "passphrase").focus();
+  const lockedFocus = directoryFirst ? "choose-vault" : deviceAccess ? "unlock-heading" : "passphrase";
+  if (restoreFocus) byId(vault ? lockedFocus : "create-personal").focus();
 }
 
 byId("lock").onclick = () => lockWithMessage("Vault locked.", { keepVerification: true });
@@ -939,7 +1093,11 @@ const openSession = installSignOut({
   clear: signedOut,
   sessionProof: () => csrf,
 });
-window.addEventListener("pagehide", () => lock());
+window.addEventListener("pagehide", () => lock({ leaving: true }));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) home.clear();
+  else if (sessionReady) refreshHome();
+});
 window.addEventListener("online", observeTravel);
 window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
 byId("search").oninput = renderList;
@@ -1018,9 +1176,11 @@ byId("cancel").onclick = () => {
 };
 
 async function unlockOrCreateVault(active, passphrase, confirmation) {
+  const prepare = deviceAccess && globalThis.openPassDevice && globalThis.openPassAccount
+    ? preparePersonalUnlock : undefined;
   if (vault) {
     try {
-      return await unlockKey(vault.id, vault.key, passphrase);
+      return await unlockKey(vault.id, vault.key, passphrase, prepare);
     } catch {
       if (active()) showUnlockError("passphrase", "Could not unlock the vault. Check your vault passphrase and try again.");
       return;
@@ -1036,7 +1196,7 @@ async function unlockOrCreateVault(active, passphrase, confirmation) {
     return;
   }
   const id = crypto.randomUUID();
-  const { key: created, ...wrapped } = await createKey(id, passphrase);
+  const { key: created, ...wrapped } = await createKey(id, passphrase, prepare);
   if (!active()) return;
 
   const rotation = await enrollVaultRotation(created, id);
@@ -1049,6 +1209,7 @@ async function unlockOrCreateVault(active, passphrase, confirmation) {
 }
 
 byId("unlock-form").onsubmit = run(async active => {
+  if (byId("personal-entry").hidden || travelClosed || !csrf) return;
   const passphrase = byId("passphrase").value;
   const confirmation = byId("confirmation").value;
   byId("unlock-form").reset();
@@ -1068,6 +1229,16 @@ byId("unlock-form").onsubmit = run(async active => {
 
 async function showUnlocked(active, unlocked, device) {
   if (!active()) return;
+  // Passphrase unlock already reads the latest metadata. A device can still
+  // open the renewed grant after the commit response was lost or interrupted.
+  if (device && kitUpdateUnconfirmed) {
+    const latest = await api("/v1/vault");
+    if (!active()) return;
+    if (latest?.id !== vault.id || latest.key.rotation?.x !== vault.key.rotation.x ||
+        latest.key.rotation?.y !== vault.key.rotation.y) throw new Error("Vault changed");
+    vault = latest;
+    configureUnlock();
+  }
   key = unlocked;
   try {
     const [snapshots, saved] = await Promise.all([readEntries(active), readCollections(active)]);
@@ -1081,6 +1252,7 @@ async function showUnlocked(active, unlocked, device) {
     renderList();
   } catch (error) {
     if (active()) {
+      clearPersonalUnlock(key);
       key = undefined;
       devices.configure(deviceAccess);
     }
@@ -1103,6 +1275,13 @@ async function showUnlocked(active, unlocked, device) {
     byId(checkout ? "checkout-context" : "search").focus();
   }
   await resumeKitActivation(active);
+  if (active() && kitUpdateUnconfirmed) {
+    kitUpdateUnconfirmed = false;
+    byId("kit-settings").open = true;
+    status(hasRecoveryKit(vault)
+      ? "Check the active kit ID against your saved copies. Keep both until you find a match."
+      : "No emergency kit is active. Generate a new kit to set up recovery.");
+  }
 }
 
 
@@ -1186,7 +1365,12 @@ function renderKitWizard() {
   }
   byId("kit-steps").hidden = enrolled && !replacingKit && !available;
   byId("kit-form").hidden = available;
+  byId("kit-phone-choice").hidden = available;
+  byId("kit-renewal").hidden = !pendingKit?.request.phone;
   byId("kit-generated").hidden = !available;
+  const proposed = byId("kit-proposed-id");
+  proposed.hidden = !available;
+  proposed.textContent = available ? "New kit ID: " + pendingKit.id + ". Save this ID with your code." : "";
   byId("kit-save-options").hidden = !haveCode;
   byId("kit-saved-copy").hidden = !available || haveCode;
   byId("kit-activation").hidden = !available;
@@ -1198,7 +1382,10 @@ function renderKitWizard() {
 }
 
 function clearPendingKit() {
+  clearTimeout(kitExpiryTimer);
   pendingKit = undefined;
+  byId("kit-feedback").hidden = true;
+  byId("kit-feedback").textContent = "";
   byId("kit-confirm-saved").checked = false;
   byId("kit-code").value = "";
   byId("kit-code-panel").hidden = true;
@@ -1226,19 +1413,53 @@ function recordKitAccess() {
   renderKitWizard();
 }
 
+function kitDeadline(request, expires) {
+  return request.phone ? Math.min(expires, request.phone.renewal.expires) : expires;
+}
+
+function kitExpired(request, expires) {
+  const deadline = kitDeadline(request, expires);
+  if (Number.isFinite(deadline) && Date.now() < deadline) return false;
+  const panel = byId("kit-settings");
+  const moveFocus = panel.contains(document.activeElement);
+  discardPendingKit();
+  const message = "Kit setup expired. Generate a new emergency kit.";
+  if (panel.open) {
+    byId("kit-feedback").hidden = false;
+    byId("kit-feedback").textContent = message;
+    if (moveFocus) panel.querySelector("summary").focus();
+  } else status(message);
+  return true;
+}
+
+// Activity can keep Personal unlocked past the confirmation deadline.
+function displayPendingKit(kit) {
+  const { request, expires } = kit;
+  if (kitExpired(request, expires)) return false;
+  // An idle lock clears the wizard state, including whether this is a replacement.
+  replacingKit = hasRecoveryKit(vault);
+  pendingKit = kit;
+  clearTimeout(kitExpiryTimer);
+  kitExpiryTimer = setTimeout(() => {
+    if (pendingKit === kit && autoLock.check()) displayPendingKit(kit);
+  }, Math.max(1, kitDeadline(request, expires) - Date.now()));
+  renderKitWizard();
+  return true;
+}
+
+function canSaveKit() {
+  // A suspended page may process a tap before the overdue timer runs.
+  return key && !busy && pendingKit?.code && !kitExpired(pendingKit.request, pendingKit.expires);
+}
+
 async function resumeKitActivation(active) {
   try {
     const saved = sessionStorage.getItem(savedKitActivationKey);
     if (!saved) return;
     const { request, expires } = await openSavedKitActivation(key, vault, JSON.parse(saved));
-    if (!active()) return;
-    if (!Number.isFinite(expires) || Date.now() >= expires) {
-      discardPendingKit();
-      return;
-    }
-    pendingKit = { request, expires, accessed: true };
+    const id = await recoveryKitId(request.kit);
+    if (!active() || !displayPendingKit({ request, id, expires, accessed: true })) return;
     byId("kit-settings").open = true;
-    renderKitWizard();
     byId("kit-confirm-saved").focus();
     status("Confirm you saved the emergency kit to activate it.");
   } catch {
@@ -1249,16 +1470,31 @@ async function resumeKitActivation(active) {
 function renderKitSettings() {
   const enrolled = hasRecoveryKit(vault);
   byId("kit-settings").hidden = !vault?.key.rotation;
+  const label = byId("kit-active-id");
+  label.hidden = !enrolled;
+  label.textContent = "";
+  if (enrolled) label.textContent = vault.recoveryKitId
+    ? "Active kit ID: " + vault.recoveryKitId
+    : "Kit ID unavailable. Keep your saved copies until you can confirm the active ID.";
   byId("kit-badge").dataset.active = String(enrolled);
   byId("kit-badge").textContent = enrolled ? "Active" : "Not set up";
   byId("kit-status").textContent = enrolled ? "An emergency kit is active." : "Set up recovery in case you forget your vault passphrase.";
   renderKitWizard();
 }
 
-byId("kit-form").onsubmit = run(async active => {
+function kitFeedback(message) {
+  byId("kit-feedback").hidden = false;
+  byId("kit-feedback").textContent = message;
+  status(message);
+}
+
+byId("kit-phone").onclick = run(active => generateKit(active, true), "Could not start phone verification.");
+byId("kit-form").onsubmit = run(active => generateKit(active, false), "Could not generate an emergency kit.");
+
+async function generateKit(active, usePhone) {
   if (!key || !vault?.key.rotation) return;
   discardPendingKit();
-  const passphrase = byId("kit-passphrase").value;
+  const passphrase = usePhone ? undefined : byId("kit-passphrase").value;
   byId("kit-form").reset();
   const id = vault.id;
   const latest = await api("/v1/vault");
@@ -1268,21 +1504,23 @@ byId("kit-form").onsubmit = run(async active => {
     return;
   }
   try {
-    const prepared = await prepareRecoveryKit(id, latest.key, passphrase);
+    const prepared = usePhone ? await devices.preparePhoneKit(active, latest)
+      : await prepareRecoveryKit(id, latest.key, passphrase);
     if (!active()) return;
-    const expires = Date.now() + savedKitActivationMs;
+    const expires = (prepared.requestedAt ?? Date.now()) + savedKitActivationMs;
+    const kitId = await recoveryKitId(prepared.request.kit);
     const sealed = await sealSavedKitActivation(key, prepared.request, expires);
-    if (!active()) return;
-    pendingKit = { ...prepared, expires, sealed };
-    renderKitWizard();
+    if (!active() || !displayPendingKit({ ...prepared, id: kitId, expires, sealed })) return;
     byId("kit-view").focus();
   } catch {
-    if (active()) showUnlockError("kit-passphrase", "Could not verify the vault passphrase to generate the emergency kit.");
+    if (!active()) return;
+    if (usePhone) kitFeedback("Phone confirmation incomplete. No kit was activated. Try again or use your passphrase.");
+    else showUnlockError("kit-passphrase", "Could not verify the vault passphrase to generate the emergency kit.");
   }
-}, "Could not generate an emergency kit.");
+}
 
 byId("kit-view").onclick = () => {
-  if (!key || !pendingKit?.code || busy) return;
+  if (!canSaveKit()) return;
   const panel = byId("kit-code-panel");
   const reveal = panel.hidden;
   panel.hidden = !reveal;
@@ -1296,7 +1534,7 @@ byId("kit-view").onclick = () => {
 };
 
 byId("kit-copy").onclick = async () => {
-  if (!key || !pendingKit?.code || byId("kit-code-panel").hidden) return;
+  if (!canSaveKit() || byId("kit-code-panel").hidden) return;
   const started = epoch;
   try {
     await navigator.clipboard.writeText(pendingKit.code);
@@ -1309,10 +1547,11 @@ byId("kit-copy").onclick = async () => {
 };
 
 byId("kit-download").onclick = () => {
-  if (!key || !pendingKit?.code || busy) return;
+  if (!canSaveKit()) return;
   const instructions = [
     "openPass Emergency Kit", "Vault site: " + location.origin, "Vault ID: " + vault.id,
-    "Recovery code: " + pendingKit.code, "",
+    "Kit ID: " + pendingKit.id, "Recovery code: " + pendingKit.code, "",
+    "Compare this ID with the active kit ID in Emergency kit after activation.",
     "Keep this file private and separate from your vault.",
     "Sign in to the same openPass account, choose Forgot your vault passphrase, and enter the recovery code.",
     "Recovery uses this kit once. Activate a new kit after you regain access.", "",
@@ -1322,7 +1561,9 @@ byId("kit-download").onclick = () => {
   downloadFile(instructions.join("\n"), "text/plain;charset=utf-8", "openpass-emergency-kit.txt");
 };
 
-byId("kit-confirm-saved").onchange = renderKitWizard;
+byId("kit-confirm-saved").onchange = () => {
+  if (pendingKit && !kitExpired(pendingKit.request, pendingKit.expires)) renderKitWizard();
+};
 
 byId("kit-cancel").onclick = () => {
   if (busy) return;
@@ -1339,9 +1580,29 @@ byId("kit-replace").onclick = () => {
   byId("kit-passphrase").focus();
 };
 
+async function submitKitActivation(active, request, renewal) {
+  // A lost reply can mean either copy is current. Never replay this request.
+  discardPendingKit();
+  kitUpdateUnconfirmed = true;
+  try {
+    const updated = renewal
+      ? await api("/v1/trusted-devices/kit_activate", { method: "POST",
+        payload: { ...renewal, kit: request.kit, kitSignature: request.signature } })
+      : await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
+    if (active()) kitUpdateUnconfirmed = false;
+    return updated;
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
+    lockWithMessage("Could not confirm activation. Keep both copies. Open Personal and check Emergency kit. Compare the active kit ID with your saved copy before trying again.");
+  }
+}
+
 async function saveRecoveryKit(active, request, message) {
-  const updated = await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
-  if (!active()) return false;
+  if (request.phone) return activatePhoneKit(active, request);
+  const updated = request.kit ? await submitKitActivation(active, request)
+    : await api("/v1/vault/recovery-kit", { method: "PUT", payload: request });
+  if (!updated || !active()) return false;
   vault = updated;
   if (deviceAccess) {
     configureUnlock();
@@ -1354,18 +1615,40 @@ async function saveRecoveryKit(active, request, message) {
   return true;
 }
 
+async function activatePhoneKit(active, request) {
+  let renewal;
+  try {
+    renewal = await devices.confirmPhoneKit(active, vault, request.phone);
+  } catch {
+    if (active() && pendingKit?.request === request && !kitExpired(request, pendingKit.expires)) {
+      byId("kit-confirm-saved").checked = false;
+      renderKitWizard();
+      kitFeedback("Activation cancelled or phone access unavailable. Confirm your saved copy to retry.");
+      byId("kit-feedback").scrollIntoView({ block: "nearest" });
+      byId("kit-confirm-saved").focus();
+    }
+    return false;
+  }
+  if (!active() || pendingKit?.request !== request || !byId("kit-confirm-saved").checked) return false;
+  if (kitExpired(request, pendingKit.expires)) return false;
+  const updated = await submitKitActivation(active, request, renewal);
+  if (!updated) return false;
+  vaultChanges?.postMessage("rotation");
+  if (!active()) return false;
+  vault = updated;
+  configureUnlock();
+  lockWithMessage("Emergency kit active. Verify this phone again to unlock Personal, or use your existing passphrase.");
+  return true;
+}
+
 byId("kit-activate").onclick = run(async active => {
   if (!key || !pendingKit?.accessed || !byId("kit-confirm-saved").checked) return;
   const { request, expires } = pendingKit;
-  if (!Number.isFinite(expires) || Date.now() >= expires) {
-    discardPendingKit();
-    status("Kit setup expired. Generate a new emergency kit.");
-    return;
-  }
+  if (kitExpired(request, expires)) return;
   if (await saveRecoveryKit(active, request, "Emergency kit active. Keep the saved copy somewhere safe.")) {
     replacingKit = false;
     discardPendingKit();
-    byId("kit-replace").focus();
+    if (active()) byId("kit-replace").focus();
   }
 }, "Could not confirm kit activation. Lock and unlock to check which kit is active.");
 
@@ -1391,7 +1674,8 @@ async function publishVaultRecovery(active, replacement) {
     vault = updated;
     configureUnlock();
     lockWithMessage("Vault recovered. Unlock with your new passphrase.", { restoreFocus: false });
-    focusUnlockFeedback(byId("passphrase"));
+    // My vaults hides the passphrase until the owner selects Personal.
+    focusUnlockFeedback(byId(directoryFirst ? "choose-vault" : "passphrase"));
   }
 }
 
@@ -1726,18 +2010,36 @@ byId("history-button").onclick = run(async active => {
   byId("history-button").setAttribute("aria-expanded", "true");
 }, "Could not load version history.");
 
+const toolbarContext = crypto.randomUUID();
 function extensionState() {
   if (!csrf || sessionExpires <= Date.now()) return { mode: "signedOut" };
+  const account = byId("account-name").textContent;
   if (extensionUnlock && key && !travelClosed && autoLock.check()) {
-    return { mode: "unlocked", token: extensionUnlock };
+    return { mode: "unlocked", token: extensionUnlock, account, context: toolbarContext };
   }
-  return { mode: "locked" };
+  return { mode: "locked", account, context: toolbarContext };
 }
 
 function announceExtensionState() {
   if (location.origin === extensionDemoOrigin) {
     window.postMessage({ channel: "openpass-vault-state", state: extensionState() }, extensionDemoOrigin);
   }
+}
+
+function activePersonalItem(entry) {
+  return entry.envelope && !entry.archived && entry.summary;
+}
+
+function personalResult({ id, version, summary }) {
+  const item = { id, version, title: summary.title, kind: itemTypes[summary.type].label };
+  if (summary.type === "login") {
+    item.username = summary.username;
+    if (URL.canParse(summary.website)) {
+      const url = new URL(summary.website);
+      if (["https:", "http:"].includes(url.protocol)) item.site = url.origin;
+    }
+  }
+  return item;
 }
 
 function isMatchingLogin(entry, origin, username) {
@@ -1748,10 +2050,16 @@ function isMatchingLogin(entry, origin, username) {
 
 async function extensionRequest({ type, token, origin, item, credential, username }) {
   if (type === "state") return extensionState();
-  if (type === "choose-vault") {
-    if (!sessionReady || !csrf || busy || travelClosed || !autoLock.check() ||
-        document.querySelector("dialog[open]")) return false;
-    openAccountView("vaults-view");
+  if (type === "navigate" || type === "choose-vault") {
+    if (!sessionReady || !csrf || extensionState().mode === "signedOut") return false;
+    if (type === "navigate" && item === "sign-out") {
+      byId("sign-out").click();
+      return true;
+    }
+    if (busy || travelClosed || !autoLock.check() || document.querySelector("dialog[open]")) return false;
+    if (type === "choose-vault") openAccountView("vaults-view");
+    else if (item === "account-view") openAccountView("profile-view");
+    else return false;
     return true;
   }
   if (type === "lock") {
@@ -1772,6 +2080,20 @@ async function extensionRequest({ type, token, origin, item, credential, usernam
     if (type === "verify") return true;
     const snapshots = await readEntries(active);
     if (!active()) return null;
+    if (type === "directory") {
+      // Return display metadata only. No secret, free-form fields or full URLs.
+      return snapshots.filter(activePersonalItem).map(personalResult);
+    }
+    if (type === "show-item") {
+      const current = snapshots.find(entry => activePersonalItem(entry) &&
+        entry.id === item?.id && entry.version === item.version);
+      if (!current || !byId("item-form").hidden || document.querySelector("dialog[open]")) return false;
+      entries = snapshots;
+      clearHealthReport();
+      renderTags();
+      select(current, { focus: true });
+      return true;
+    }
     if (type === "matches") {
       return snapshots.filter(entry => isMatchingLogin(entry, origin, username))
         .map(({ id, version, summary }) => ({ id, version, title: summary.title, username: summary.username }));
@@ -1864,6 +2186,7 @@ await openSession(() => api("/v1/session"), async (active, session) => {
   if (autoLock.setAccessDeadline(session.expires)) {
     // The initial lock invalidates pending work, including a managed member lookup.
     sessionReady = true;
+    refreshHome();
     travelControls.render(travel);
     travelPoll = setInterval(observeTravel, 30_000);
   }

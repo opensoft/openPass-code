@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Employee · openPass</title>
+  <link rel="stylesheet" href="/assets/vault.css">
+  <script type="module" src="/assets/employee-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header>
+    <div><strong>openPass</strong><span>Employee</span></div>
+    <nav aria-label="Session">
+      <button id="vaults-button" aria-haspopup="dialog" hidden>Vaults</button>
+      <a class="primary" href="/">Personal</a>
+      <button id="lock" hidden>Lock Employee</button>
+      <button id="sign-out" hidden>Sign out</button>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <output id="status"></output>
+    <section id="sign-in" hidden>
+      <h1>Open your vault</h1>
+      <a class="primary" id="sign-in-link" href="/auth/login">Sign in</a>
+    </section>
+    <dialog class="account-view" id="vaults-view" aria-labelledby="vaults-title">
+      <form method="dialog">
+        <button class="view-close" aria-label="Close vaults" autofocus>×</button>
+        <h2 id="vaults-title">Vaults</h2>
+        <div id="vault-directory"></div>
+        <output id="directory-status"></output>
+      </form>
+    </dialog>
+    <section id="locked" hidden>
+      <h1>Employee is locked</h1>
+      <p id="destination"></p>
+      <p>Use a recent verified sign-in to open company items. Employee requires an online connection.</p>
+      <div class="actions">
+        <button class="primary" id="unlock">Unlock Employee</button>
+        <a class="primary" href="/auth/login">Sign in again</a>
+      </div>
+    </section>
+    <section id="work" hidden>
+      <h1 id="company">Employee vault</h1>
+      <p id="ownership"></p>
+      <div class="actions">
+        <button class="primary" id="new">New work login</button>
+        <button id="mine">My access</button>
+      </div>
+      <section id="admin" class="work-card" hidden>
+        <h2>Company recovery</h2>
+        <p>Super Admin actions are recorded. Choose a reason before opening the inventory.</p>
+        <label>Reason
+          <select id="reason">
+            <option value="">Choose a reason</option>
+            <option value="departure">Employee departure</option>
+            <option value="lost-device">Lost device</option>
+            <option value="continuity">Business continuity</option>
+            <option value="incident">Incident response</option>
+          </select>
+        </label>
+        <button id="inventory" disabled>Review company inventory</button>
+        <details>
+          <summary>Remove a company member</summary>
+          <p>Access to this company ends immediately. Unassigned work goes to recovery. Personal stays private.</p>
+          <label>Exact employee ID<input id="leaver" autocomplete="off"></label>
+          <button id="depart" disabled>Review removal</button>
+        </details>
+      </section>
+      <div class="workspace">
+        <section class="work-card">
+          <h2 id="list-heading">My access</h2>
+          <div id="records"></div>
+        </section>
+        <section class="work-card">
+          <h2 id="heading">Choose a work login</h2>
+          <p id="summary"></p>
+          <div id="inspect" hidden>
+            <label>Revision<select id="revision"></select></label>
+            <button id="read">Open login</button>
+          </div>
+          <form id="editor" hidden autocomplete="off">
+            <label>Title<input id="title" required maxlength="180"></label>
+            <label>Website<input id="website" type="url" maxlength="2048"></label>
+            <label>Username<input id="username" maxlength="512"></label>
+            <label>Password<input id="password" required type="password" autocomplete="new-password" maxlength="4096"></label>
+            <button id="reveal" type="button">Show password</button>
+            <button id="download" type="button" hidden>Download attachment</button>
+            <div id="write">
+              <label>Attach or replace a file (up to 1 MiB)<input type="file" id="attachment"></label>
+              <p id="audience"></p>
+              <button id="save" class="primary" type="submit">Save company login</button>
+            </div>
+          </form>
+          <div id="access" hidden>
+            <label>Recipient type<select id="kind"><option value="user">Employee</option><option value="group">Group</option></select></label>
+            <label>Exact recipient ID<input id="target" autocomplete="off"></label>
+            <div id="sharing">
+              <label>Access<select id="role"><option value="viewer">View</option><option value="editor">Edit</option><option value="remove">Remove grant</option></select></label>
+              <button id="grant">Review access</button>
+            </div>
+            <details id="batch" hidden>
+              <summary>Include other items in this transfer</summary>
+              <p>Choose up to 19 additional items. Review each change before confirming.</p>
+              <div id="others"></div>
+            </details>
+            <button id="preview">Preview transfer</button>
+          </div>
+        </section>
+      </div>
+    </section>
+    <dialog class="account-view" id="confirm" aria-labelledby="confirm-heading">
+      <h2 id="confirm-heading">Confirm action</h2>
+      <p id="effect"></p>
+      <div class="actions">
+        <button id="cancel" autofocus>Cancel</button>
+        <button class="primary" id="accept">Confirm</button>
+      </div>
+    </dialog>
+  </main>
+</body>
+</html>

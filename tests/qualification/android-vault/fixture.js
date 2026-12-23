@@ -43,6 +43,7 @@ window.fetch = async (path, options) => {
     account: { subject: "phone-test", username: "Jordan Lee", tenant: "synthetic" },
   });
   if (path === "/v1/travel") return jsonReply({ generation: 0, vaultId, restricted: false });
+  if (path === "/v1/vault-directory") return jsonReply({ businesses: [], shared: [] });
   if (path === "/v1/recovery-requests") return jsonReply({ approvals: [] });
   if (path === "/v1/vault") {
     generated ??= sample();
@@ -50,6 +51,7 @@ window.fetch = async (path, options) => {
   }
   if (path === "/v1/vault/" + vaultId + "/items") return jsonReply((await generated).items);
   if (path === "/v1/vault/" + vaultId + "/collections") return jsonReply(null);
+  if (path === "/v1/trusted-devices/account_list") return jsonReply({ scope: "a".repeat(43), devices: [] });
   if (path === "/v1/trusted-devices/list") {
     window.enumerated = true;
     return jsonReply({ scope: "s".repeat(43), devices: [] });

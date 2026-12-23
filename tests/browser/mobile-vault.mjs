@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { chromium, devices, webkit } from "playwright";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
+import { setBackground, simulateBackground, useInstalledAndroidDisplayMode } from "../fixtures/mobile-display.mjs";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { reservePort } from "../fixtures/oidc.ts";
@@ -133,19 +134,6 @@ async function checkAndroidDownload(page, testCase, password, revision, outage) 
   }
 }
 
-async function setBackground(page, hidden) {
-  await page.evaluate(hidden => {
-    if (hidden) Object.defineProperty(document, "hidden", { configurable: true, value: true });
-    else delete document.hidden;
-    document.dispatchEvent(new Event("visibilitychange"));
-  }, hidden);
-}
-
-async function simulateBackground(page) {
-  await setBackground(page, true);
-  await setBackground(page, false);
-}
-
 async function useInstalledDisplayMode(page) {
   if (iphone) {
     // Exercise the iOS Home Screen signal independently of the display-mode media query.
@@ -153,20 +141,7 @@ async function useInstalledDisplayMode(page) {
     assert.equal(await page.evaluate(() => navigator.standalone && !matchMedia("(display-mode: standalone)").matches), true);
     return;
   }
-  // Model the installed Android app with touch support and a fine primary pointer.
-  await page.evaluate(() => {
-    const matchMedia = window.matchMedia.bind(window);
-    window.matchMedia = query => {
-      const queryResult = matchMedia(query);
-      if (query === "(display-mode: standalone)" || query === "(pointer: fine)") {
-        Object.defineProperty(queryResult, "matches", { value: true });
-      }
-      if (query === "(pointer: coarse)") Object.defineProperty(queryResult, "matches", { value: false });
-      return queryResult;
-    };
-  });
-  assert.equal(await page.evaluate(() => navigator.maxTouchPoints > 0 && matchMedia("(pointer: fine)").matches &&
-    !matchMedia("(pointer: coarse)").matches), true);
+  await useInstalledAndroidDisplayMode(page);
 }
 
 async function verifyAndroidHelp(page, origin) {
@@ -221,7 +196,7 @@ async function retryAndroidSignIn(page, issuer, origin, testCase) {
   try {
     await link("Try signing in again").tap();
     await link("Continue as disposable operator").tap();
-    await page.locator("#confirmation").waitFor();
+    await page.locator("#create-personal").waitFor();
     assert.deepEqual(issuer.tokenAttempts, [{ validPkce: true }]);
   } finally {
     issuer.setInteractiveAuthorization(false);
@@ -464,6 +439,7 @@ for (const disconnected of [false, true]) {
       if (iphone) await page.getByRole("link", { name: "Sign in", exact: true }).tap();
       else await retryAndroidSignIn(page, issuer, origin, testCase);
       const passphrase = randomBytes(24).toString("base64url");
+      await page.locator("#create-personal").tap();
       await page.locator("#confirmation").fill(passphrase);
       await unlock(page, passphrase);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));

@@ -57,17 +57,73 @@ async function setBadge() {
   ]).catch(() => {});
 }
 
+// The last selected vault tab owns the toolbar even while locked. Never
+// silently substitute another open tab when that selection disappears.
+let selectedTab;
+const clearActions = new Set();
 function getVault() {
-  const sessions = [...vaults.values()];
-  // A timed-out state read clears the last result but leaves its port available for revalidation.
-  return sessions.find(vault => vault.state?.mode === "unlocked") ??
-    sessions.find(vault => vault.state?.mode === "locked") ??
-    sessions.find(vault => vault.state) ?? sessions[0];
+  return [...vaults.values()].find(vault => vault.port.sender.tab.id === selectedTab);
+}
+
+function selectTab(tabId) {
+  if (selectedTab === tabId) return;
+  selectedTab = tabId;
+  refreshBadges();
 }
 
 function discard(tabId) {
   if (!offers.delete(tabId)) return;
   void extensionApi.tabs.sendMessage(tabId, { type: "hide-login-offer" }).catch(() => {});
+}
+
+// Keep tab IDs, an opaque document binding and a deadline. A new
+// navigation or tab switch cancels the return. No site URL is persisted.
+const returnKey = "personalUnlockReturn";
+
+async function pendingReturn() {
+  const record = (await extensionApi.storage.session.get(returnKey))[returnKey];
+  if (record && record.until <= Date.now()) {
+    await extensionApi.storage.session.remove(returnKey);
+    return;
+  }
+  return record;
+}
+
+async function cancelReturn(matches) {
+  const record = await pendingReturn();
+  if (record && matches(record)) await extensionApi.storage.session.remove(returnKey);
+}
+
+async function returnAfterUnlock(vault) {
+  const record = await pendingReturn();
+  if (!record || record.vault !== vault.port.sender.tab.id) return;
+  await extensionApi.storage.session.remove(returnKey);
+  if (record.context ? record.context !== vault.state?.context : vault.state?.company) return;
+  const source = await extensionApi.tabs.get(record.site);
+  const [current] = await extensionApi.tabs.query({ active: true, lastFocusedWindow: true });
+  if (getVault() !== vault || !vault.state?.token || current?.id !== record.vault ||
+      source.windowId !== current.windowId || current.windowId !== record.windowId ||
+      source.status === "loading" || !link(source.url) || record.until <= Date.now()) return;
+  await extensionApi.tabs.update(source.id, { active: true });
+}
+
+async function openVaultTab(vault, origin, tab, message) {
+  const state = vault?.state?.mode ?? "signedOut";
+  const signIn = message.signIn === true && state === "signedOut";
+  const target = origin + (signIn ? "/auth/login" : "/");
+  const existing = vault?.port.sender.tab;
+  await extensionApi.storage.session.remove(returnKey);
+  const opened = existing
+    ? await extensionApi.tabs.update(existing.id, signIn ? { active: true, url: target } : { active: true })
+    : await extensionApi.tabs.create({ url: target, windowId: message.windowId });
+  if (message.resume && state !== "unlocked" && link(tab?.url)?.origin &&
+      link(tab.url).origin !== origin && tab.windowId === opened.windowId && tab.id !== opened.id) {
+    await extensionApi.storage.session.set({
+      [returnKey]: { windowId: opened.windowId, vault: opened.id, site: tab.id, context: vault?.state?.context, until: Date.now() + 300000 },
+    });
+  }
+  if (existing) await extensionApi.windows.update(opened.windowId, { focused: true });
+  return {};
 }
 
 function refreshBadges() {
@@ -76,18 +132,24 @@ function refreshBadges() {
   for (const [tabId, offer] of offers) if (token !== offer.token) discard(tabId);
   if (pickerToken !== token) {
     pickerToken = token;
+    for (const clear of clearActions) clear();
+    if (token) {
+      const current = getVault();
+      void queue(() => returnAfterUnlock(current)).catch(() => {});
+    }
     inlineRequests.clear();
-    for (const target of pickerTabs.values()) sendPickerState(target, Boolean(token));
+    for (const target of pickerTabs.values()) sendPickerState(target, Boolean(token), true);
   }
 }
 
-function sendPickerState(target, unlocked) {
+function sendPickerState(target, unlocked, clear = false) {
+  if (!unlocked || target.suggestions?.token !== pickerToken) target.suggestions = undefined;
   if (!target.port) {
     void extensionApi.tabs.sendMessage(target.tab, { type: "login-picker-state", unlocked },
       { documentId: target.document }).catch(() => {});
     return;
   }
-  try { target.port.postMessage({ unlocked }); }
+  try { target.port.postMessage({ unlocked, clear }); }
   catch { /* A disconnected page cannot retain its confirmed unlock. */ }
 }
 
@@ -99,25 +161,28 @@ function forgetPicker(tab) {
 }
 
 function vaultCall(vault, type, data = {}) {
-  if (!vault) return Promise.resolve(null);
+  if (!vault || (type !== "lock" && vault !== getVault())) return Promise.resolve(null);
   const id = crypto.randomUUID();
   return new Promise(resolve => {
     const timeout = setTimeout(() => {
       vault.pending.delete(id);
       resolve(null);
     }, type === "state" ? 1200 : 10000);
-    vault.pending.set(id, result => { clearTimeout(timeout); resolve(result); });
+    vault.pending.set(id, result => {
+      clearTimeout(timeout);
+      resolve(vault === getVault() || type === "lock" ? result : null);
+    });
     try { vault.port.postMessage({ id, type, ...data }); }
     catch { vault.pending.get(id)?.(null); vault.pending.delete(id); }
   });
 }
 
 async function freshVault(vault = getVault()) {
-  if (!vault) return null;
+  if (!vault || vault !== getVault()) return null;
   if (vault.stateRead) return vault.stateRead;
   const revision = vault.stateRevision;
   vault.stateRead = vaultCall(vault, "state").then(state => {
-    if (!vaults.has(vault.port)) return null;
+    if (!vaults.has(vault.port) || vault !== getVault()) return null;
     // A newer notification owns the state even if this older read times out.
     if (vault.stateRevision === revision) {
       vault.state = state;
@@ -131,10 +196,16 @@ async function freshVault(vault = getVault()) {
 function connectVault(port) {
   const vault = { port, state: null, stateRead: null, stateRevision: 0, pending: new Map() };
   vaults.set(port, vault);
+  if (selectedTab === undefined || port.sender.tab.active) selectTab(port.sender.tab.id);
   port.onMessage.addListener(message => {
     if (Object.hasOwn(message, "state")) {
       vault.stateRevision++;
       vault.state = message.state;
+      if (message.selected) selectTab(port.sender.tab.id);
+      if (message.state?.company || message.state?.mode === "signedOut") {
+        void queue(() => cancelReturn(record => record.vault === port.sender.tab.id &&
+          (record.context ? record.context !== message.state?.context : Boolean(message.state?.company)))).catch(() => {});
+      }
       refreshBadges();
     } else {
       vault.pending.get(message.id)?.(message.result);
@@ -208,7 +279,7 @@ async function signal(sender) {
   if (!token || !await allowed(url.origin)) return false;
   offer.token = token;
   offer.form = await inspect(offer, "offer");
-  if (!offer.form) return false;
+  if (!offer.form || token !== pickerToken) return false;
   const previous = offers.get(tab);
   offers.set(tab, offer);
   setTimeout(() => {
@@ -256,20 +327,48 @@ function connectPicker(port) {
   });
 }
 
-async function openInlinePicker(sender) {
+// A registered content script receives only exact-site labels and short-lived
+// choice handles. Vault identifiers and versions stay in the worker.
+async function suggestions(sender) {
+  const source = pickerTarget(sender);
+  const target = pickerTabs.get(source?.tab);
+  if (!source || target?.document !== source.document || target.origin !== source.origin ||
+      !await allowed(target.origin) || (await activeTab())?.id !== target.tab) return [];
+  target.suggestions = undefined;
+  const form = await inspect(target, "suggest");
+  if (!form) return [];
+  const vault = await freshVault();
+  const token = vault?.state?.token;
+  if (!token) return [];
+  const items = await vaultCall(vault, "matches", { token, origin: target.origin, username: null });
+  if (!items || !await allowed(target.origin) || (await activeTab())?.id !== target.tab ||
+      !await inspect({ ...target, form }, "check-suggestion") ||
+      pickerTabs.get(target.tab) !== target || vault.state?.token !== token || token !== pickerToken) return [];
+  const rows = items.map(item => ({ handle: crypto.randomUUID(), item }));
+  target.suggestions = { token, form, rows, until: Date.now() + offerMs };
+  return rows.map(({ handle, item }) => ({ handle, title: item.title, username: item.username }));
+}
+
+async function openInlinePicker(sender, handle) {
   const source = pickerTarget(sender);
   const target = pickerTabs.get(source?.tab);
   if (!source || target?.document !== source.document || target.origin !== source.origin ||
       !await allowed(source.origin) || !await inspect(target, "picker-eligible")) return false;
   const vault = await freshVault();
   if (!vault?.state?.token || (await activeTab())?.id !== target.tab) return false;
-  inlineRequests.set(target.tab, { document: target.document, expires: Date.now() + 10000 });
+  const menu = target.suggestions;
+  target.suggestions = undefined;
+  const selected = menu?.rows.find(row => row.handle === handle)?.item;
+  if (handle && (!selected || menu.until <= Date.now() || menu.token !== vault.state.token ||
+      !await inspect({ ...target, form: menu.form }, "check-suggestion"))) return false;
+  inlineRequests.set(target.tab, { document: target.document, selected,
+    form: selected && menu.form, token: vault.state.token, expires: Date.now() + 10000 });
   try {
     await extensionApi.action.openPopup({ windowId: sender.tab.windowId });
     return true;
   } catch {
     // The toolbar picker remains available if this Chrome cannot open a popup programmatically.
-    inlineRequests.delete(target.tab);
+    if (!selected) inlineRequests.delete(target.tab);
     return false;
   }
 }
@@ -331,7 +430,11 @@ function asError(message) { return { error: message }; }
 function connectPopup(port, vaultOrigin, beginCheckout) {
   let review;
   let picker;
+  let directory;
+  let seen;
   let closed = false;
+  const clear = () => { review = picker = directory = undefined; };
+  clearActions.add(clear);
 
   async function dispatch(message) {
     const { windowId } = message;
@@ -350,6 +453,7 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       return {};
     }
     if (message.type === "manual") {
+      if (getVault()?.state?.company) return asError("Open Personal to use Personal form tools.");
       if (site && beginCheckout && await beginCheckout(tab)) return {};
       return asError("Open a supported HTTPS login or checkout form and try again.");
     }
@@ -362,33 +466,58 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
     const boundVault = message.type === "save" ? review?.vault : message.type === "fill" ? picker?.vault : undefined;
     const vault = await freshVault(boundVault);
     const state = vault?.state?.mode ?? "signedOut";
-    if (message.type === "choose-vault") {
-      // Keep directory data in the authenticated vault tab.
-      const target = vault?.port.sender.tab;
-      if (!target || !["locked", "unlocked"].includes(state)) return asError("Open your vault and try again.");
+    const company = vault?.state?.company;
+    const destination = company ? company + " · Employee" : "Personal";
+    if (message.type === "open") return openVaultTab(vault, vaultOrigin, tab, message);
+    if (message.type === "navigate" || message.type === "choose-vault") {
+      if (!vault || seen !== vault || closed || !["locked", "unlocked"].includes(state)) return asError("Sign in again.");
+      const item = message.type === "choose-vault" ? "vaults" : message.item;
       review = undefined;
       picker = undefined;
+      directory = undefined;
       discard(tab?.id);
-      if (!await vaultCall(vault, "choose-vault")) return asError("Finish the current vault action and try again.");
-      await extensionApi.tabs.update(target.id, { active: true });
-      await extensionApi.windows.update(target.windowId, { focused: true });
+      inlineRequests.delete(tab?.id);
+      await extensionApi.storage.session.remove(returnKey);
+      if (item === "offline" && !company) {
+        await extensionApi.tabs.create({ url: vaultOrigin + "/offline/", windowId });
+        return {};
+      }
+      // Both Vaults controls use the same authenticated web picker.
+      const opened = item === "vaults" ? await vaultCall(vault, "choose-vault") :
+        await vaultCall(vault, "navigate", { item });
+      if (!opened) return asError("Finish the current vault action and try again.");
+      return openVaultTab(vault, vaultOrigin, tab, {});
+    }
+    if (message.type === "directory") {
+      directory = undefined;
+      if (state !== "unlocked" || !vault || vault !== seen || closed) return asError("Unlock the selected vault first.");
+      const token = vault.state.token;
+      const items = await vaultCall(vault, "directory", { token });
+      if (!items || closed || vault.state?.token !== token) return asError("Search unavailable. Check the selected vault and try again.");
+      directory = { vault, token, items, id: crypto.randomUUID() };
+      picker = undefined;
+      return { items, id: directory.id };
+    }
+    if (message.type === "close-search") {
+      directory = undefined;
       return {};
     }
-    if (message.type === "open") {
-      const signIn = message.signIn === true && state === "signedOut";
-      const target = vaultOrigin + (signIn ? "/auth/login" : "/");
-      const vaultTab = vault?.port.sender.tab;
-      if (!vaultTab) await extensionApi.tabs.create({ url: target });
-      else {
-        await extensionApi.tabs.update(vaultTab.id, signIn ? { active: true, url: target } : { active: true });
-        await extensionApi.windows.update(vaultTab.windowId, { focused: true });
+    if (message.type === "show-item") {
+      const entry = directory?.items.find(row => row.id === message.item);
+      if (closed || !entry || directory.vault !== vault || directory.token !== vault.state?.token ||
+          directory.id !== message.directory) return asError("Reopen search and select this item again.");
+      const token = directory.token;
+      const item = { id: entry.id, version: entry.version, audience: entry.audience };
+      if (!await vaultCall(vault, "show-item", { token, item }) || vault.state?.token !== token) {
+        return asError("Could not open the item. Check for edits in the selected vault and search again.");
       }
-      return {};
+      return openVaultTab(vault, vaultOrigin, tab, {});
     }
     if (message.type === "lock") {
-      review = undefined;
-      picker = undefined;
-      await Promise.all([...vaults.values()].filter(connection => connection.state?.token)
+      clear();
+      if (!vault || vault !== seen) return asError("Select the vault again.");
+      await Promise.all([...vaults.values()]
+        .filter(connection => connection.state?.token && connection.state.company === company)
         .map(connection => vaultCall(connection, "lock")));
       await freshVault(vault);
       return {};
@@ -400,13 +529,15 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       (siteTarget.port || await inspect(siteTarget, "picker-eligible")) ? siteTarget : null;
     const offer = state === "unlocked" ? await currentOffer(tab, origin) : null;
     if (message.type === "view") {
+      seen = vault;
+      if (directory && (directory.vault !== vault || directory.token !== vault?.state?.token)) directory = undefined;
       if (review && (!offer || review.token !== vault?.state?.token)) review = undefined;
       if (picker && (!target || picker.token !== vault?.state?.token || picker.target.document !== target.document ||
           picker.expires <= Date.now())) {
         picker = undefined;
       }
       const inline = inlineRequests.get(tab?.id);
-      return { state, origin, pattern: site && pattern(site), approved, formTools: Boolean(beginCheckout),
+      return { state, origin, company, destination, account: vault?.state?.account, directory: directory?.id, pattern: site && pattern(site), approved, formTools: Boolean(beginCheckout && !company),
         offer: Boolean(offer), canFill: Boolean(target),
         pickerOpen: Boolean(picker), inlineFill: Boolean(target && inline?.document === target.document && inline.expires > Date.now()) };
     }
@@ -415,6 +546,7 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       return {};
     }
     if (message.type === "picker") {
+      const inline = inlineRequests.get(tab?.id);
       inlineRequests.delete(tab?.id);
       if (!target || closed) return asError(noForm);
       const form = await inspect(target, "pick-target");
@@ -422,8 +554,12 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       const token = vault.state.token;
       const items = await vaultCall(vault, "matches", { token, origin, username: null });
       if (!items || vault.state?.token !== token || closed) return asError(noForm);
+      const choice = inline?.selected;
+      if (choice && (inline.document !== target.document || inline.token !== token || inline.expires <= Date.now() ||
+          !items.some(item => item.id === choice.id && item.version === choice.version && item.audience === choice.audience) ||
+          !await inspect({ ...target, form: inline.form }, "check-suggestion"))) return asError(noForm);
       picker = { target: { ...target, form }, vault, token, items, expires: Date.now() + offerMs };
-      return { origin, items };
+      return { origin, items, selected: choice?.id };
     }
     if (message.type === "fill") {
       const confirmed = picker;
@@ -434,8 +570,8 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
       if (!item || !await inspect(confirmed.target, "fill-target") || closed || !await allowed(origin) ||
           (await currentTab())?.id !== target.tab) return asError(noForm);
       const values = await vaultCall(vault, "fill", { token: confirmed.token, origin, item });
-      if (!values || closed || vault.state?.token !== confirmed.token || !await allowed(origin) ||
-          (await currentTab())?.id !== target.tab) return asError(noForm);
+      if (!values || !await allowed(origin) || (await currentTab())?.id !== target.tab ||
+          closed || getVault() !== vault || vault.state?.token !== confirmed.token) return asError(noForm);
       const result = await inspect(confirmed.target, "fill-selected", values);
       return result?.filled ? {} : asError("Could not fill this form. Clear the password field and try again.");
     }
@@ -449,10 +585,10 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
           (await currentTab())?.id !== offer.tab || closed) return asError(noForm);
       const credential = await inspect(offer, "review");
       if (!credential || closed) return asError(noForm);
-      const items = await vaultCall(vault, "matches", { token, origin, username: credential.username });
+      const items = await vaultCall(vault, "matches", { token, origin, username: credential.username, review: true });
       if (!items || vault.state?.token !== token || closed) return asError(noForm);
       review = { offer, vault, token, credential, items, expires: Date.now() + offerMs };
-      return { origin, username: credential.username, items };
+      return { origin, username: credential.username, items, company };
     }
     if (message.type === "save") {
       const confirmed = review;
@@ -484,8 +620,8 @@ function connectPopup(port, vaultOrigin, beginCheckout) {
   });
   port.onDisconnect.addListener(() => {
     closed = true;
-    review = undefined;
-    picker = undefined;
+    clearActions.delete(clear);
+    clear();
   });
 }
 
@@ -506,11 +642,25 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
     discard(id);
     forgetPicker(id);
   }
-  extensionApi.tabs.onRemoved.addListener(forgetTab);
+  const invalidate = test => void queue(() => cancelReturn(test)).catch(() => {});
+  extensionApi.tabs.onActivated.addListener(({ windowId, tabId }) => {
+    if ([...vaults.values()].some(vault => vault.port.sender.tab.id === tabId)) selectTab(tabId);
+    invalidate(record => windowId === record.windowId && tabId !== record.vault);
+  });
+  extensionApi.tabs.onRemoved.addListener(id => {
+    forgetTab(id);
+    invalidate(record => id === record.site || id === record.vault);
+  });
   extensionApi.tabs.onUpdated.addListener((id, details) => {
     if (details.url || details.status === "loading") {
+      invalidate(record => id === record.site);
       discard(id);
       inlineRequests.delete(id);
+      const target = pickerTabs.get(id);
+      if (target && details.url) {
+        target.suggestions = undefined;
+        sendPickerState(target, Boolean(pickerToken), true);
+      }
       // The port owns the registration. History changes can leave the same form in the same document.
       if (details.status === "loading" && !pickerTabs.get(id)?.port) forgetPicker(id);
     }
@@ -536,15 +686,19 @@ export function installVaultPopup(vaultOrigin, beginCheckout) {
         cancelApproval(message.id)).then(reply, () => reply(asError("Could not change save prompts for this site.")));
       return true;
     }
+    if (type === "login-suggestions") {
+      void queue(() => suggestions(sender)).then(reply, () => reply([]));
+      return true;
+    }
     if (!["login-edited", "choose-login-inline"].includes(type)) return;
-    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender)).then(reply, () => reply(false));
+    void queue(() => type === "login-edited" ? signal(sender) : openInlinePicker(sender, message.handle)).then(reply, () => reply(false));
     return true;
   });
   extensionApi.runtime.onConnect.addListener(port => {
     const { sender } = port;
     if (port.name === "openpass-picker") connectPicker(port);
     if (port.name === "openpass-vault" && sender.frameId === 0 && sender.tab &&
-        sender.origin === vaultOrigin && link(sender.url)?.pathname === "/") connectVault(port);
+        sender.origin === vaultOrigin && ["/", "/employee/"].includes(link(sender.url)?.pathname)) connectVault(port);
     if (port.name === "openpass-popup" && sender.url === extensionApi.runtime.getURL("popup.html")) {
       connectPopup(port, vaultOrigin, beginCheckout);
     }

@@ -99,6 +99,7 @@ for (const throughLauncher of [false, true]) {
     const passphraseField = page => page.getByLabel("Vault passphrase", { exact: true });
     const searchField = page => page.getByRole("searchbox", { name: "Search items", exact: true });
     async function unlock(page, passphrase, creating = false) {
+      if (creating) await activate(page, page.locator("#create-personal"));
       await enterText(page, passphraseField(page), passphrase);
       if (creating) await enterText(page, page.getByLabel("Repeat passphrase", { exact: true }), passphrase);
       await activate(page, page.getByRole("button", { name: creating ? "Create vault" : "Unlock", exact: true }));

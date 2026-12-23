@@ -1,28 +1,39 @@
+import { accountDevices, accountFields, clearAccount } from "./account-devices.ts";
 import { createECDH, createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import { UUID_PATTERN } from "../api/http.ts";
 import { verifyVaultSignature } from "./rotation.ts";
+import type { RecoveryKit } from "./recovery.ts";
 import type { Actor, VaultKey } from "./store.ts";
 
-type Authority = { actor: Actor; binding: string; epoch: string | null; device?: string };
+export type Authority = { actor: Actor; binding: string; epoch: string | null; device?: string };
 type Device = { id: string; label: string; signing: string; agreement: string };
 type Pair = Device & { scope: string; ticket: string; expires: number };
 type Envelope = { ephemeral: string; iv: string; data: string };
-type Enrollment = { pair: Pair; wrap: Envelope; signature: string };
+type Enrollment = { account?: string; pair: Pair; wrap: Envelope; signature: string };
 type Pending = {
-  session: Authority; travel: number; pair: Pair; phase: "enroll" | "waiting" | "unlock" | "verify" | "remove";
-  nonce: string; expires: number; confirmation?: Buffer;
+  session: Authority; travel: number; pair: Pair; phase: "enroll" | "waiting" | "unlock" | "verify" | "remove" | "kit" | "renew";
+  renewal?: Pair;
+  nonce: string; expires: number; confirmation?: Buffer; account?: string;
 };
-type Context = {
+export type Context = {
   origin: string; session: Authority; request: string;
   current: (session: Authority) => boolean; travel: number;
   auditDevice: (id: string) => void;
   revoke: (id: string) => void;
+  endRegistrationSessions: (instance: string) => void;
 };
 const token = () => randomBytes(32).toString("base64url");
 const digest = (data: unknown[]) => createHash("sha256").update(JSON.stringify(data)).digest("base64url");
 const refuse = (): never => { throw new Problem(403); };
+
+// The previous service matches a bare v1 scope. Give linked grants a distinct
+// storage namespace without changing the signed pair or the phone's key lookup.
+const linkedPrefix = "account-v1:";
+function storageScope(scope: string, account?: string) {
+  return account === undefined ? scope : linkedPrefix + scope;
+}
 
 // Keep proof receipts private and tied to the live session object. Only
 // session.device may satisfy the post-unlock check or authorize key use.
@@ -34,6 +45,7 @@ export function boundDevice(session: Authority) {
 }
 
 export function clearDeviceBinding(session: Authority) {
+  clearAccount(session);
   delete session.device;
   verified.delete(session);
 }
@@ -79,8 +91,11 @@ function binding(p: Pair) {
 }
 
 export const deviceFields = {
+  ...accountFields, authorize: ["id", "label", "signing", "agreement"],
   list: [], enroll: ["id", "label", "signing", "agreement"], prove: ["ticket", "proof", "confirmation"],
   inspect: ["code"], approve: ["ticket", "ephemeral", "iv", "data", "signature"],
+  kit_begin: ["id"], kit_open: ["ticket", "proof", "id", "signing", "agreement"],
+  kit_activate: ["ticket", "proof", "ephemeral", "iv", "data", "signature", "kit", "kitSignature"],
   cancel: ["ticket"], unlock: ["id"], finish: ["ticket", "proof"],
   verify: ["id"], confirm: ["ticket", "proof"], observe: ["id"],
   retire: ["id"], remove: ["ticket", "signature"], check: ["id"],
@@ -88,7 +103,9 @@ export const deviceFields = {
 
 export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T>(fn: () => T) => T,
   vaultFor: (actor: Actor) => { id: string; key: VaultKey } | null,
-  audit: (actor: Actor, request: string, action: string, status: number, device: string | null) => void) {
+  audit: (actor: Actor, request: string, action: string, status: number, device: string | null) => void,
+  applyKit: (actor: Actor, vault: string, expected: number, kit: RecoveryKit, signature: string,
+    request: string, renewal: string) => VaultKey) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS vault_trusted_devices (
       id TEXT PRIMARY KEY, vault TEXT NOT NULL REFERENCES vaults(id), scope TEXT NOT NULL,
@@ -98,23 +115,46 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     CREATE TRIGGER IF NOT EXISTS retire_trust_on_key_change AFTER UPDATE OF key ON vaults
     BEGIN DELETE FROM vault_trusted_devices WHERE vault = OLD.id; END;
   `);
+  // Upgrade only the early account preview's untagged rows. Reopening a
+  // database leaves both legacy grants and already tagged records alone.
+  db.prepare(`UPDATE vault_trusted_devices SET scope = ? || scope
+    WHERE CASE WHEN json_valid(record) THEN
+      json_type(record, '$.account') = 'text' AND scope = json_extract(record, '$.pair.scope')
+    END`).run(linkedPrefix);
   // Like the sessions, unfinished requests never survive service restart.
   const pending = new Map<string, Pending>();
+  const accounts = accountDevices(db, clock, point);
   function execute(ctx: Context, action: keyof typeof deviceFields, body: Record<string, unknown>) {
     const { session, current } = ctx;
     const { actor } = session;
+    if (!current(session)) return refuse();
+    if (Object.hasOwn(accountFields, action)) {
+      let id: string | null = typeof body.id === "string" ? body.id : null;
+      const result = accounts.execute({ ...ctx, auditDevice(value) { id = value; ctx.auditDevice(value); } },
+        action as keyof typeof accountFields, body);
+      if (action !== "account_list" && action !== "account_check") {
+        audit(actor, ctx.request, "trusted_device_" + action, 200, id);
+      }
+      return result;
+    }
     const vault = vaultFor(actor);
-    if (!vault?.key.rotation || !current(session)) return refuse();
+    if (!vault?.key.rotation) return refuse();
     const rotation = vault.key.rotation;
-    const scope = digest(["openpass-trust-v1", ctx.origin, actor.issuer, actor.tenant, actor.subject,
-      session.binding, session.epoch, vault.id, rotation.generation, rotation.x, rotation.y]);
+    const scopeFor = (generation: number) => digest(["openpass-trust-v1", ctx.origin, actor.issuer, actor.tenant,
+      actor.subject, session.binding, session.epoch, vault.id, generation, rotation.x, rotation.y]);
+    const scope = scopeFor(rotation.generation);
     const now = clock();
     for (const [ticket, p] of pending) if (p.expires <= now) pending.delete(ticket);
+    const matchesScope = (stored: unknown, entry: Enrollment) =>
+      entry.pair.scope === scope && stored === storageScope(scope, entry.account);
     const device = (id: string) => {
-      const row = db.prepare("SELECT record FROM vault_trusted_devices WHERE id = ? AND vault = ? AND scope = ?")
-        .get(id, vault.id, scope);
+      const row = db.prepare("SELECT scope, record FROM vault_trusted_devices WHERE id = ? AND vault = ?")
+        .get(id, vault.id);
       if (!row) return refuse();
-      return JSON.parse(String(row.record)) as Enrollment;
+      const entry = JSON.parse(String(row.record)) as Enrollment;
+      if (!matchesScope(row.scope, entry)) return refuse();
+      if (entry.account !== undefined) accounts.requireAccount(ctx, entry.account);
+      return entry;
     };
     function issue(phase: Pending["phase"], pair: Pair) {
       if (pending.size >= 256) throw new Problem(503);
@@ -133,6 +173,7 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       ctx.auditDevice(item.pair.id);
       pending.delete(ticket);
       if (!current(item.session) || item.travel !== ctx.travel) return refuse();
+      if (item.account) accounts.requireAccount({ ...ctx, session: item.session }, item.account);
       return item;
     }
     function finish(id: string | null, result: object = {}) {
@@ -143,11 +184,20 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       const rows = db.prepare("SELECT id, enrolled, used, record, scope FROM vault_trusted_devices WHERE vault = ?")
         .all(vault.id);
       return { scope, devices: rows.map(row => {
-        const { pair } = JSON.parse(String(row.record)) as Enrollment;
-        return { id: row.id, label: pair.label, enrolled: row.enrolled, used: row.used, eligible: row.scope === scope };
+        const entry = JSON.parse(String(row.record)) as Enrollment;
+        const { pair, account } = entry;
+        let eligible = matchesScope(row.scope, entry);
+        if (account !== undefined && eligible) {
+          try { accounts.requireAccount(ctx, account); } catch (error) {
+            if (!(error instanceof Problem)) throw error;
+            eligible = false;
+          }
+        }
+        return { id: row.id, label: pair.label, enrolled: row.enrolled, used: row.used, eligible,
+          ...(account && { linked: true }) };
       }) };
     }
-    if (action === "enroll") {
+    if (action === "enroll" || action === "authorize") {
       const id = deviceId(body.id);
       const { label } = body;
       if (typeof label !== "string" || !/^[\p{L}\p{N} ._-]{1,48}$/u.test(label) || label.trim() !== label) throw new Problem(400);
@@ -157,7 +207,9 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       point(agreement);
       if (signing === agreement || db.prepare("SELECT 1 FROM vault_trusted_devices WHERE id = ?").get(id)) return refuse();
       const pair = { id, scope, label, signing, agreement, ticket: token(), expires: now + 180_000 };
+      const account = action === "authorize" ? accounts.link(ctx, signing, agreement, label) : undefined;
       const { item, nonce } = issue("enroll", pair);
+      if (account) item.account = account;
       const ephemeral = createECDH("prime256v1");
       const peer = ephemeral.generateKeys().toString("base64url");
       const shared = ephemeral.computeSecret(Buffer.from(agreement, "base64url"));
@@ -179,16 +231,20 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       if (matches.length !== 1 || !current(matches[0]!.session)) return refuse();
       return finish(matches[0]!.pair.id, { pair: matches[0]!.pair });
     }
-    if (action === "approve") {
-      const { pair, session: target } = take("waiting", false);
-      requireSameDevice(target, pair.id);
+    function approvedEnvelope(pair: Pair) {
       const wrap = { ephemeral: binary(body.ephemeral, 65), iv: binary(body.iv, 12), data: binary(body.data, 48) };
       point(wrap.ephemeral);
       const signature = binary(body.signature, 64);
       if (!verifyVaultSignature(["openpass-approve-v1", ...binding(pair), wrap.ephemeral, wrap.iv, wrap.data], rotation, signature)) return refuse();
+      return { wrap, signature };
+    }
+    if (action === "approve") {
+      const { pair, session: target, account } = take("waiting", false);
+      requireSameDevice(target, pair.id);
+      const { wrap, signature } = approvedEnvelope(pair);
       if (db.prepare("SELECT 1 FROM vault_trusted_devices WHERE vault = ? LIMIT 1 OFFSET 15").get(vault.id)) throw new Problem(409);
       const result = db.prepare("INSERT OR IGNORE INTO vault_trusted_devices VALUES (?, ?, ?, ?, NULL, ?)")
-        .run(pair.id, vault.id, scope, now, JSON.stringify({ pair, wrap, signature }));
+        .run(pair.id, vault.id, storageScope(scope, account), now, JSON.stringify({ pair, wrap, signature, account }));
       if (!result.changes) throw new Problem(409);
       target.device = pair.id;
       return finish(pair.id);
@@ -214,6 +270,56 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       if (prior?.id !== id || prior.travel !== ctx.travel || device(id).pair.ticket !== prior.enrollment) return refuse();
       return { scope };
     }
+    // Re-read the original grant and registration for every step, including
+    // the final write. Neither account verification nor a prior unlock suffices.
+    function kitGrant(id: string, original?: Pair) {
+      const current = device(id);
+      requireSameDevice(session, id);
+      if (!current.account || (original && current.pair.ticket !== original.ticket)) return refuse();
+      return { ...current, account: current.account };
+    }
+    if (action === "kit_begin") {
+      const { pair, wrap } = kitGrant(deviceId(body.id));
+      const { ticket, nonce } = issue("kit", pair);
+      return finish(pair.id, { ticket, nonce, peer: wrap.ephemeral, nextScope: scopeFor(rotation.generation + 1) });
+    }
+    if (action === "kit_open") {
+      const p = take("kit");
+      const entry = kitGrant(p.pair.id, p.pair);
+      checkSignature(p, body.proof);
+      const id = deviceId(body.id);
+      const signing = binary(body.signing, 65);
+      const agreement = binary(body.agreement, 65);
+      point(signing);
+      point(agreement);
+      if (signing === agreement || db.prepare("SELECT 1 FROM vault_trusted_devices WHERE id = ?").get(id) ||
+          accounts.link(ctx, signing, agreement, entry.pair.label) !== entry.account) return refuse();
+      const { ticket, item } = issue("renew", p.pair);
+      item.expires = now + 600_000;
+      item.account = entry.account;
+      item.renewal = { id, signing, agreement, scope: scopeFor(rotation.generation + 1),
+        label: entry.pair.label, ticket, expires: item.expires };
+      item.nonce = digest(["openpass-kit-renew-v1", ...binding(p.pair), ...binding(item.renewal)]);
+      return finish(p.pair.id, { pair: entry.pair, wrap: entry.wrap, signature: entry.signature,
+        renewal: item.renewal, nonce: item.nonce });
+    }
+    if (action === "kit_activate") {
+      const p = take("renew");
+      const { account } = kitGrant(p.pair.id, p.pair);
+      const pair = p.renewal;
+      if (!pair || p.account !== account || pair.scope !== scopeFor(rotation.generation + 1) || !body.kit) return refuse();
+      checkSignature({ ...p, pair }, body.proof);
+      const { wrap, signature } = approvedEnvelope(pair);
+      // The normal key-update trigger retires every old permission. Reinsert
+      // only the phone whose new envelope was opened before activation.
+      applyKit(actor, vault.id, rotation.generation, body.kit as RecoveryKit, binary(body.kitSignature, 64),
+        ctx.request, pair.ticket);
+      const inserted = db.prepare("INSERT INTO vault_trusted_devices VALUES (?, ?, ?, ?, NULL, ?)")
+        .run(pair.id, vault.id, storageScope(pair.scope, account), now, JSON.stringify({ pair, wrap, signature, account }));
+      if (!inserted.changes) throw new Problem(409);
+      audit(actor, ctx.request + ".renew", "trusted_device_kit_activate", 200, pair.id);
+      return {};
+    }
     if (action === "unlock") {
       const { pair, wrap } = device(deviceId(body.id));
       const { ticket, nonce } = issue("unlock", pair);
@@ -227,7 +333,7 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
       checkSignature(p, body.proof);
       db.prepare("UPDATE vault_trusted_devices SET used = ? WHERE id = ?").run(now, p.pair.id);
       session.device = p.pair.id;
-      return finish(p.pair.id, entry);
+      return finish(p.pair.id, { pair: entry.pair, wrap: entry.wrap, signature: entry.signature });
     }
     if (action === "check") {
       const id = deviceId(body.id);
@@ -246,10 +352,15 @@ export function trustedDevices(db: DatabaseSync, clock: () => number, atomic: <T
     }
     const { pair, nonce } = take("remove");
     if (!verifyVaultSignature(["openpass-remove-v1", nonce], rotation, binary(body.signature, 64))) return refuse();
-    if (!db.prepare("DELETE FROM vault_trusted_devices WHERE vault = ? AND id = ? AND json_extract(record,'$.pair.ticket') = ?")
-      .run(vault.id, pair.id, pair.ticket).changes) return refuse();
+    const removed = db.prepare(`DELETE FROM vault_trusted_devices
+      WHERE vault = ? AND id = ? AND json_extract(record,'$.pair.ticket') = ?
+      RETURNING json_extract(record,'$.account') AS registration`).get(vault.id, pair.id, pair.ticket);
+    if (!removed) return refuse();
     for (const [ticket, p] of pending) if (p.pair.id === pair.id) pending.delete(ticket);
     ctx.revoke(pair.id);
+    // A new sign-in may have verified this registration without opening
+    // Personal. End those sessions too, keeping the registration for re-verification.
+    if (typeof removed.registration === "string") ctx.endRegistrationSessions(removed.registration);
     return finish(pair.id);
   }
   return (ctx: Context, action: keyof typeof deviceFields, body: Record<string, unknown>) =>

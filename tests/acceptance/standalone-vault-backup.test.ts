@@ -818,3 +818,72 @@ test("incident restore removes purged attachment ciphertext from the staged file
     "The staged incident restore must exclude ciphertext from purged attachment pages");
   assert.equal(sha256(await readFile(archive)), digest);
 });
+
+test("household configuration withdrawal and restore never revive a previous grant", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-household-backup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sourcePath = join(directory, "family.sqlite");
+  const owner = { issuer: "https://identity.example.test", tenant: "example", subject: "one" };
+  const peer = { ...owner, subject: "two" };
+  const id = randomUUID();
+  const item = randomUUID();
+  const event = (action: string) => ({ action, requestId: randomUUID(), vault: id, item: null, target: null, role: null });
+  const open = (path: string, allowed = true) => openHumanVault(path, Date.now, undefined, undefined, undefined, undefined,
+    account => ({ id: "family", bootstrapOrganizer: account.subject === owner.subject,
+      sharedGroups: allowed || account.subject !== peer.subject ? ["home"] : ["other"] }));
+  const { key, salt, wrapped } = await cryptoClient.createKey(id, randomUUID());
+  const sealed = await cryptoClient.sealLogin(key, id, item, 1, {
+    title: "Fixture", username: "test", website: "https://example.test", password: randomUUID(),
+  });
+  const source = open(sourcePath);
+  try {
+    const entry = source.family.invite(owner, peer.subject, randomUUID());
+    source.family.change(peer, entry.id, "accept", randomUUID());
+    source.household.create(owner, id, { salt, wrapped }, event("create_household_vault"), { family: "family", group: "home" });
+    source.household.setMember(owner, id, peer.subject, "viewer", event("set_household_member"));
+    const audience = source.household.open(owner, id).audience!;
+    source.household.write(owner, id, item, 0, sealed, event("write_household_item"), 1, audience.version);
+    assert.equal(source.household.open(peer, id).role, "viewer");
+  } finally {
+    source.close();
+  }
+  const archive = join(directory, "backup.opb");
+  const target = join(directory, "restored.sqlite");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const { sha256: digest } = await createVaultBackup(sourcePath, archive, publicKey);
+  for (const allowed of [false, true]) {
+    const current = open(sourcePath, allowed);
+    try {
+      current.household.reconcile();
+      assert.throws(() => current.household.open(peer, id), { status: 403 });
+      assert.equal(current.household.open(owner, id).rotationRequired, true);
+    } finally {
+      current.close();
+    }
+  }
+  const { retired } = await restoreVaultBackup(archive, target, privateKey, digest);
+  assert.equal(retired.sharedMemberships, 2);
+  assert.throws(() => open(target), RestoreHoldError);
+  await releaseVaultRestore(target, digest);
+  const restored = open(target);
+  try {
+    const entry = restored.family.invite(owner, peer.subject, randomUUID());
+    restored.family.change(peer, entry.id, "accept", randomUUID());
+    for (const actor of [owner, peer]) {
+      assert.throws(() => restored.household.open(actor, id), { status: 403 });
+      assert.throws(() => restored.shared.open(actor, id), { status: 403 });
+    }
+  } finally {
+    restored.close();
+  }
+  const snapshot = new DatabaseSync(target, { readOnly: true });
+  try {
+    const row = snapshot.prepare("SELECT held, generation FROM household_vaults WHERE id = ?").get(id);
+    assert.equal(row?.held, 1);
+    assert.ok(Number(row?.generation) > 1);
+    const retained = snapshot.prepare("SELECT envelope FROM household_items WHERE vault = ? AND id = ?").get(id, item);
+    assert.deepEqual(JSON.parse(String(retained?.envelope)), sealed);
+  } finally {
+    snapshot.close();
+  }
+});

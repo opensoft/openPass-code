@@ -106,6 +106,21 @@ before release. Use the snapshot-era passphrase. Expect the personal travel
 hold and re-enroll trusted devices after recovery. Restoring a backup and
 opening the original database in place have different effects on device trust.
 
+For a return to the service at `ef0159c`, first verify that the
+account-aware build completed startup. It marks grants from the early
+account preview so the older service can distinguish them from existing
+vault-only approvals. Stop the service before switching versions. The older
+service cannot verify account devices. Expect a fresh sign-in and use the
+vault passphrase for any linked device. A prior vault-only approval can
+still work under its original conditions. After upgrading again, verify
+the account device before using any retained Personal approval. Removal
+and emergency recovery still retire the affected grants.
+
+Keep the account-aware backup tools. The older backup utility rejects
+the additional account device table. Never drop that table to make a
+backup pass. The [local rollback test](../tests/qualification/android-vault/README.md#account-device-rollback)
+covers one service revision and simulated phones.
+
 ## Require provider MFA and lock the vault
 
 Use the identity provider to configure the approved MFA or passkey sign-in flow and its authentication context class. Set the optional `oidc.requiredAcrValues` array to the exact values this issuer returns for those flows. For example, use `["urn:example:assurance:phishing-resistant"]` only when your provider is explicitly configured to return that value for the approved flow. The array accepts one to eight distinct values. Omit it to use the original OIDC sign-in policy.
@@ -303,7 +318,7 @@ Use **Skip to main content** to bypass the header. After unlocking, focus goes t
 
 **Forgot your vault passphrase?** on the unlock screen offers recovery when an emergency kit is active. Restoring an item from trash requires an already unlocked vault. The identity provider handles account sign-in and its own recovery options.
 
-Assign a shortcut for **Activate the extension** under the openPass entry in the browser extension keyboard shortcut settings. On an eligible site, the shortcut opens the normal fill approval in the vault.
+Assign a shortcut for **Activate the extension** under the openPass entry in the browser extension keyboard shortcut settings. On an eligible site, the shortcut opens the toolbar picker. Use the arrow keys to select a login, then choose **Autofill**.
 
 Run the Chromium qualification with `npm ci`, `npx playwright install --no-shell chromium`, and `npm run test:a11y`. It uses disposable loopback HTTPS, a synthetic identity provider, and a temporary browser profile. It checks keyboard flows, Chromium accessibility semantics, axe WCAG A and AA rules, and reflow at 320 CSS pixels. Testing with a screen reader, the browser toolbar command, and native clients remains part of platform qualification.
 
@@ -351,19 +366,26 @@ This development slice covers one standalone personal vault in Chromium. Browser
 
 In a standalone vault login editor, choose a length from 8 to 128, select whether to include symbols, and click **Generate password**. The generator runs locally and includes lowercase letters, uppercase letters, and digits. The value stays masked in the editor until you save the item or discard it.
 
-With the unpacked Chromium extension installed as described below, open the HTTPS page and click **openPass: use vault on this page** in the browser toolbar. Sign in if prompted, unlock the vault, and check the displayed destination.
+Use the matching web vault and unpacked Chromium build together. To start on an HTTPS site, click **openPass** in the toolbar. Choose **Sign in** or **Unlock** and finish in the web vault. openPass reuses an existing vault tab when available. If the site is unchanged and you stay in the vault, unlocking within five minutes returns you to the original tab in the same window. You choose when to fill and submit.
+
+- **Personal** shows the lock state. **Lock** ends vault access. The account menu shows the signed-in name and offers **Vaults**, **Offline Mode**, **Account** and **Sign out**.
+- When you select an Employee vault, check the company name before confirming. [Use Employee in the Chromium toolbar](employee-custody.md#use-employee-in-the-chromium-toolbar) explains company ownership and switching.
+- **Search Personal** finds active items by title, login username or site across the personal vault, even on a page with no login form. Choose **Open in vault** to view a result. Search skips archived and deleted items. If an item changes, search again.
+- On a site you trust, turn on **Save prompts** and approve the browser permission. Click or tab to an eligible username or empty password field to see matching logins for that exact HTTPS origin. Choose with a click or the arrow keys and Enter. Escape dismisses the list. Check the account and site in the popup, then press **Autofill**. If the popup does not open, use the toolbar icon. Entering a login can offer **Save login** or **Update login**. Review and confirm before saving.
+
+For manual actions, choose **Open form tools in vault** and check the displayed destination.
 
 - On a supported registration form, choose **New login for this site**. The editor starts with the form's supported length range. Generate the password, save the login, and choose **Fill new password**. The extension checks the form's native password pattern before filling. Adjust the generator options or enter a site-compatible password for additional requirements.
 - To capture, populate the form, then choose **Capture login from page** in the unlocked vault. To update, select an active login for that origin and choose **Update login from page**. Review the editor and click **Save item** to commit a new login or version. Cancel or lock the vault to discard the draft.
 - To sign in, select an active saved login whose Website has the exact HTTPS origin, including any non-default port, and choose **Fill login**. Review and submit the form from the site.
 
-This Chromium development slice supports a single unambiguous top-level HTML form with an explicitly labeled current or new password field and an optional labeled username field. It preserves populated passwords and refuses a login fill when the form contains a different username. Cross-origin form submissions, navigated documents, and expired or reused requests are refused. Automatic save prompts, inline suggestions, multi-step or unlabeled forms, embedded frames, and desktop and mobile fill are outside this slice. Passkey storage belongs to openWallet.
+This Chromium development slice supports a single unambiguous top-level HTML form with an explicitly labeled current or new password field and an optional labeled username field. It preserves populated passwords and refuses a login fill when the form contains a different username. Cross-origin form submissions, navigated documents, and expired or reused requests are refused. Multi-step or unlabeled forms and embedded frames are outside this flow. Passkey storage belongs to openWallet.
 
 ## Fill a checkout form in Chromium
 
 For development, load `extensions/chromium` as an unpacked extension in Chromium 120 or newer. Run the standalone vault at `https://127.0.0.1:8443` using the trusted certificate and configured OIDC provider described above. Use a disposable account and synthetic records during development.
 
-Open the checkout page over HTTPS and invoke **openPass: use vault on this page** in the browser toolbar. The extension opens the vault. Sign in if prompted, unlock, check the destination origin shown in the vault, and select a shipping address or payment card. Use **Fill shipping address** or **Fill payment card** to confirm. The checkout request expires after two minutes and is consumed on the first accepted fill attempt.
+Open the checkout page over HTTPS and choose **Open form tools in vault** in the openPass popup. The extension opens the vault. Sign in if prompted, unlock, check the destination origin shown in the vault, and select a shipping address or payment card. Use **Fill shipping address** or **Fill payment card** to confirm. The checkout request expires after two minutes and is consumed on the first accepted fill attempt.
 
 The development client fills supported HTML autocomplete fields on a single same-origin form in the original top-level document. It leaves fields with existing values alone and sends only the requested fields from the selected record. Payment forms can use separate month and year fields. Review and submit the form on the checkout page. If the page navigates or the form changes, start again from the checkout tab. The vault can save, search, and restore the same records with the extension absent.
 
@@ -377,13 +399,64 @@ Removing someone revokes their online family membership and removes their organi
 
 This development workflow uses in-app invitations and supports one configured family per account. Email delivery, family-vault entitlement, billing, and native-client workflows are outside this slice. openWallet remains the passkey store.
 
+### Family shared vaults
+
+Family sharing is opt-in. In the protected account configuration, add
+`"sharedGroups": ["utilities"]` inside `family` for each eligible account.
+Configure up to 32 unique group IDs with the same naming rules as Family
+IDs. Omit the field to keep the existing Family membership and Personal
+flows alone. A group limits whom a manager can invite. Joining it gives
+no automatic access to an existing vault.
+
+1. On **Shared vaults**, expand **Create a shared vault** and choose the
+   intended Family and group under **Vault destination**. Check the
+   ownership notice. Changing the destination clears any generated code.
+2. Generate and save the separate unlock code and create the vault.
+   The Family owns its logins. The chosen group is responsible for them.
+   The creator receives the first Manager grant.
+3. Unlock it and use **Manage members** to grant an active group member
+   Viewer, Editor or Manager access by exact subject. Give each recipient
+   the vault's unlock code separately. Everyone granted access to this
+   vault shares the same set of items. Use a separate vault for a different
+   audience. No Family grant opens Personal.
+4. Keep another trusted manager with the current code before removing a
+   manager. Membership removal withdraws access and stops new grants and
+   writes until a remaining manager rotates the key. Share the replacement
+   code only with current recipients. Rejoining requires a fresh grant.
+   Remove group eligibility consistently on every service instance.
+
+Before saving a Family login, check the Family, group and number of
+other recipients beside the login fields. Use **Cancel** and **Vaults**
+to choose a different destination. Switching clears the draft. If a manager
+changes access during review, openPass declines the old save. Review the
+current access before entering the login again. An ordinary shared vault
+keeps its existing save flow.
+
+This is an online development feature. An organizer has no automatic
+right to read or recover the vault. With no remaining manager, new writes
+can stay blocked even though the encrypted items are retained. Restoring
+a backup also retires all household grants, including managers. This
+candidate has no procedure to reassign a manager after that loss.
+Use disposable data until that recovery path is qualified.
+
 ## Choose a vault
 
-Select **Vaults** from the account menu or the shared vault page. Opening the picker keeps the current lock state. An accepted family membership groups Personal under the family. Personal stays yours when you leave. The picker lists shared vaults under their configured Business group or separately when no organization policy applies. Switching locks the previous vault and requires the destination's own unlock. A missing destination leaves the list without a selection.
+On **My vaults**, accepting a Family invitation places Personal under
+the Family name. Only you can open Personal. Your device approvals and
+items stay with you if the organizer removes you. Independently shared
+vaults keep their own unlock codes and permissions. If the membership
+lookup fails, you can open Personal or choose **Retry memberships**.
+
+Select **Vaults** from the account menu or the shared vault page. Opening the picker keeps the current lock state. An accepted family membership groups Personal under the family. Personal stays yours when you leave. The picker lists Family grants under Family sharing, Business grants under their configured group and independent grants separately. Switching locks the previous vault and requires the destination's own unlock. A missing destination leaves the list without a selection.
+
+When the service enables Employee access, **Employee** includes the company
+name and opens locked. Membership alone does not add this entry. Switching
+companies requires a new unlock at the destination. The company owns work
+logins and its authorized Super Admins can recover and transfer them.
 
 The signed-in `GET /v1/vault-directory` response contains the active family ID, Business IDs and permitted shared vault IDs, policy groups and effective roles. It omits other members, item summaries, keys and secrets. Each service checks only its own sign-ins and grants. Accounts and data from separate installations remain independent.
 
-The picker supports existing Personal and shared vaults. Business group policy on a shared vault does not make it company-recoverable. Creating Employee vaults, transferring custody and Super Admin recovery are separate work.
+The picker includes **Employee** for a Business with company custody configured. A Business policy on an existing shared vault leaves the original ownership intact. [Employee vaults and company recovery](employee-custody.md) explains how to set up a company and transfer its work.
 
 ## Manage standalone organization access
 

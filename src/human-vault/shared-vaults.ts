@@ -12,9 +12,9 @@ type VaultRow = {
   id: string; owner: string; key: string; membership: MemberRole | null; generation: number; rotationRequired: number;
 };
 type SharedItem = { id: string; version: number; envelope: ItemEnvelope };
-type Audit = {
+export type SharedAudit = {
   requestId: string; action: string; vault: string | null; item: string | null; target: string | null;
-  role: MemberRole | null;
+  role: MemberRole | "manager" | null;
 };
 
 export function isMemberRole(value: unknown): value is MemberRole {
@@ -75,18 +75,18 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     return guest(actor) === (role === "guest");
   }
 
-  function authorized(actor: Actor, id: string, scope?: "owner" | "editor") {
+  function authorized(actor: Actor, id: string, scope?: "manage" | "editor") {
     const row = readVault.get(actor.subject, actor.issuer, actor.tenant, id) as VaultRow | undefined;
     const granted = row?.owner === actor.subject ? "owner" : row?.membership;
     const role = granted && organization.effectiveRole(actor, id, granted);
     if (!row || !role || !roleAllowed(actor, role) ||
-        (scope === "owner" && role !== "owner") || (scope === "editor" && role !== "owner" && role !== "editor")) {
+        (scope === "manage" && role !== "owner") || (scope === "editor" && role !== "owner" && role !== "editor")) {
       throw new Problem(403);
     }
     return { id, role, key: row.key, keyGeneration: row.generation, rotationRequired: Boolean(row.rotationRequired) };
   }
 
-  function audit(actor: Actor, event: Audit, status: number) {
+  function audit(actor: Actor, event: SharedAudit, status: number) {
     db.prepare("INSERT INTO shared_vault_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(event.requestId, new Date(clock()).toISOString(), actor.issuer, actor.tenant, actor.subject,
         event.action, event.vault, event.item, event.target, event.role, status);
@@ -105,11 +105,11 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     return atomic(() => visible(actor));
   }
 
-  function directory(actor: Actor, family: () => string | null) {
-    return atomic(() => ({ family: family(), ...organization.directory(actor, visible(actor)) }));
+  function directory(actor: Actor, family: () => string | null, household?: () => object) {
+    return atomic(() => ({ family: family(), ...household?.(), ...organization.directory(actor, visible(actor)) }));
   }
 
-  function create(actor: Actor, id: string, key: VaultKeyWrap, event: Audit) {
+  function create(actor: Actor, id: string, key: VaultKeyWrap, event: SharedAudit) {
     if (guest(actor)) throw new Problem(403);
     return atomic(() => {
       const { issuer, tenant, subject } = actor;
@@ -120,7 +120,7 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  function open(actor: Actor, id: string, event?: Audit) {
+  function open(actor: Actor, id: string, event?: SharedAudit) {
     return atomic(() => {
       const { role, key, keyGeneration, rotationRequired } = authorized(actor, id);
       const wrap = JSON.parse(key) as VaultKeyWrap;
@@ -129,18 +129,18 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  function members(actor: Actor, id: string, event?: Audit) {
+  function members(actor: Actor, id: string, event?: SharedAudit) {
     return atomic(() => {
-      authorized(actor, id, "owner");
+      authorized(actor, id, "manage");
       const rows = db.prepare("SELECT subject, role FROM shared_vault_members WHERE vault = ? ORDER BY subject").all(id);
       if (event) audit(actor, event, 200);
       return rows;
     });
   }
 
-  function setMember(actor: Actor, id: string, subject: string, role: MemberRole | null, event: Audit) {
+  function setMember(actor: Actor, id: string, subject: string, role: MemberRole | null, event: SharedAudit) {
     return atomic(() => {
-      authorized(actor, id, "owner");
+      authorized(actor, id, "manage");
       if (subject === actor.subject) throw new Problem(403);
       const target = { ...actor, subject };
       if (role !== null && (!roleAllowed(target, role) || !organization.canGrant(target, id, role))) throw new Problem(403);
@@ -161,30 +161,51 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
     });
   }
 
-  function items(actor: Actor, id: string, event: Audit) {
+  function replaceKey(vault: string, key: VaultKeyWrap, generation: number) {
+    db.prepare("UPDATE shared_vaults SET key = ? WHERE id = ?").run(JSON.stringify(key), vault);
+    db.prepare("UPDATE shared_vault_key_state SET generation = ?, rotation_required = 0 WHERE vault = ?")
+      .run(generation, vault);
+  }
+
+  const contents = encryptedVaultContents(db, "shared", authorized, replaceKey, audit, atomic);
+  return { audit, list, directory, create, open, members, setMember, ...contents };
+}
+
+// The two destinations share the encrypted item and rotation protocol, never their authority or rows.
+export function encryptedVaultContents(db: DatabaseSync, destination: "shared" | "household",
+  authorized: (actor: Actor, id: string, scope?: "manage" | "editor") =>
+    { key: string; keyGeneration: number; rotationRequired: boolean; audience?: { version: string } },
+  replaceKey: (vault: string, key: VaultKeyWrap, generation: number) => void,
+  audit: (actor: Actor, event: SharedAudit, status: number) => void, atomic: <T>(operation: () => T) => T) {
+  const table = destination === "household" ? "household_items" : "shared_vault_items";
+
+  function items(actor: Actor, id: string, event: SharedAudit) {
     return atomic(() => {
       authorized(actor, id);
-      const rows = db.prepare("SELECT id, version, envelope FROM shared_vault_items WHERE vault = ? ORDER BY id").all(id);
+      const rows = db.prepare(`SELECT id, version, envelope FROM ${table} WHERE vault = ? ORDER BY id`).all(id);
       audit(actor, event, 200);
       return rows.map(row => ({ id: row.id, version: row.version, envelope: JSON.parse(String(row.envelope)) as ItemEnvelope }));
     });
   }
 
-  function write(actor: Actor, vault: string, item: string, expected: number, envelope: ItemEnvelope, event: Audit,
-    expectedKeyGeneration = 1) {
+  function write(actor: Actor, vault: string, item: string, expected: number, envelope: ItemEnvelope, event: SharedAudit,
+    expectedKeyGeneration = 1, expectedAudience?: string) {
     return atomic(() => {
-      const { keyGeneration, rotationRequired } = authorized(actor, vault, "editor");
-      if (rotationRequired || keyGeneration !== expectedKeyGeneration) throw new Problem(409);
+      const { keyGeneration, rotationRequired, audience } = authorized(actor, vault, "editor");
+      if (rotationRequired || keyGeneration !== expectedKeyGeneration || audience?.version !== expectedAudience) {
+        throw new Problem(409);
+      }
       const version = expected + 1;
       const sealed = JSON.stringify(envelope);
       if (expected === 0) {
+        const creator = destination === "household" ? [actor.subject] : [];
         const created = db.prepare(`
-          INSERT OR IGNORE INTO shared_vault_items
-          SELECT ?, ?, 1, ? WHERE (SELECT COUNT(*) FROM shared_vault_items WHERE vault = ?) < ?
-        `).run(vault, item, sealed, vault, maxSharedItems);
+          INSERT OR IGNORE INTO ${table}
+          SELECT ?, ?, 1, ?${creator.length ? ", ?" : ""} WHERE (SELECT COUNT(*) FROM ${table} WHERE vault = ?) < ?
+        `).run(vault, item, sealed, ...creator, vault, maxSharedItems);
         if (!created.changes) throw new Problem(409);
       } else {
-        const updated = db.prepare("UPDATE shared_vault_items SET version = ?, envelope = ? WHERE vault = ? AND id = ? AND version = ?")
+        const updated = db.prepare(`UPDATE ${table} SET version = ?, envelope = ? WHERE vault = ? AND id = ? AND version = ?`)
           .run(version, sealed, vault, item, expected);
         if (!updated.changes) throw new Problem(409);
       }
@@ -194,16 +215,16 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
   }
 
   function rotate(actor: Actor, vault: string, expectedKeyGeneration: number, key: VaultKeyWrap,
-    replacements: readonly SharedItem[], event: Audit) {
+    replacements: readonly SharedItem[], event: SharedAudit) {
     return atomic(() => {
-      const current = authorized(actor, vault, "owner");
+      const current = authorized(actor, vault, "manage");
       const previous = JSON.parse(current.key) as VaultKeyWrap;
       if (!current.rotationRequired || current.keyGeneration !== expectedKeyGeneration ||
           previous.salt === key.salt || previous.wrapped.data === key.wrapped.data) throw new Problem(409);
-      const rows = db.prepare("SELECT id, version, envelope FROM shared_vault_items WHERE vault = ?").all(vault);
+      const rows = db.prepare(`SELECT id, version, envelope FROM ${table} WHERE vault = ?`).all(vault);
       const updates = new Map(replacements.map(row => [row.id, row]));
       if (updates.size !== replacements.length || updates.size !== rows.length) throw new Problem(409);
-      const replace = db.prepare("UPDATE shared_vault_items SET envelope = ? WHERE vault = ? AND id = ?");
+      const replace = db.prepare(`UPDATE ${table} SET envelope = ? WHERE vault = ? AND id = ?`);
       for (const row of rows) {
         const next = updates.get(String(row.id));
         const old = JSON.parse(String(row.envelope)) as ItemEnvelope;
@@ -212,13 +233,11 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
         replace.run(JSON.stringify(next.envelope), vault, next.id);
       }
       const keyGeneration = current.keyGeneration + 1;
-      db.prepare("UPDATE shared_vaults SET key = ? WHERE id = ?").run(JSON.stringify(key), vault);
-      db.prepare("UPDATE shared_vault_key_state SET generation = ?, rotation_required = 0 WHERE vault = ?")
-        .run(keyGeneration, vault);
+      replaceKey(vault, key, keyGeneration);
       audit(actor, event, 200);
       return keyGeneration;
     });
   }
 
-  return { audit, list, directory, create, open, members, setMember, items, write, rotate };
+  return { items, write, rotate };
 }

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { decodeJwt } from "jose";
 import type { JWTPayload } from "jose";
 import { createIdentityFixture } from "../fixtures/identity.ts";
 import { signWithWrongAlgorithm } from "../fixtures/oidc-issuer.ts";
-import { oidcPilot, sessionCookieName, transactionCookieName } from "../fixtures/oidc.ts";
+import { oidcPilot, reservePort, sessionCookieName, transactionCookieName } from "../fixtures/oidc.ts";
 
 type Pilot = Awaited<ReturnType<typeof oidcPilot>>;
 type Reply = Awaited<ReturnType<Pilot["send"]>>;
@@ -37,6 +39,23 @@ function checkNoArtifacts(pilot: Pilot, extra: readonly string[] = []) {
   }
   assert.ok(!observed.includes(pilot.secret), "The disposable credential appeared in an application response");
 }
+
+test("OIDC fixture rebuilds its callback after a loopback port collision", async t => {
+  const occupied = createServer().listen(0, "127.0.0.1");
+  t.after(() => new Promise<void>(resolve => occupied.close(() => resolve())));
+  await once(occupied, "listening");
+  const address = occupied.address();
+  assert.ok(address && typeof address !== "string");
+  let attempts = 0;
+  const pilot = await oidcPilot({}, async () => ++attempts === 1 ? address.port : reservePort());
+  t.after(pilot.close);
+  assert.equal(attempts, 2);
+  assert.notEqual(new URL(pilot.origin).port, String(address.port));
+  const { authorization } = await pilot.begin();
+  assert.equal(authorization.searchParams.get("redirect_uri"), pilot.origin + "/auth/callback");
+  const callback = await pilot.authorize(authorization);
+  assert.equal(callback.origin, pilot.origin);
+});
 
 test("OIDC-01 authenticates with a one-time HTTPS code exchange and a bounded Strict session", async t => {
   const now = Math.floor(Date.now() / 1000) * 1000;

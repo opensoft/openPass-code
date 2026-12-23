@@ -9,4 +9,5 @@
     <string name="compat_setup">Protect the device key for openPass</string>
     <string name="compat_sign">1 of 2 · Confirm this device</string>
     <string name="compat_open">2 of 2 · Open the protected agreement key</string>
+    <string name="account_verify">Confirm this phone for your openPass account</string>
 </resources>

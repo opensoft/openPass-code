@@ -31,6 +31,33 @@ the scope, registration and both public keys. It keeps the signing and AES
 keys in the TEE or StrongBox. Cancelling either unlock prompt releases no
 partial proof to the vault page. Device removal still ends access online.
 
+## Version in the vault header
+
+For a QA host paired with one Android build, render the header after signing.
+Run this from the code root with the package ID used in the site's App Link.
+
+```sh
+python3 tests/qualification/android-vault/render_header.py "$APK" "$PACKAGE_ID" "$STAGING/index.html"
+```
+
+Ship the generated page with the matching `src/human-vault/web/vault.css`.
+The header uses the signed APK's label and version name. It identifies the
+build paired with the site, including before sign-in. Regenerate it whenever
+that build changes. Leave the original page in place on multi-version hosts.
+
+### Android vault directory
+
+In an isolated QA pairing, append `--sample-vaults` to the header command
+to show the Family, Company A and Organization B examples. The flag requires
+a separate QA package. Sample rows are display-only. No demo account or
+second Personal vault is created. A current family replaces the sample.
+Use the normal command without the flag for a directory of real memberships.
+
+After signing in, verify the account device from My vaults before selecting
+a vault. Select Personal to see unlock options. Use the back arrow to discard
+the inputs. The closed padlock still starts the authorized device prompt or
+focuses the passphrase field. Locking returns to the directory.
+
 ## Build and qualify
 
 1. From this directory use JDK 17, Android SDK 36 and Gradle 8.13. Run
@@ -57,26 +84,73 @@ partial proof to the vault page. Device removal still ends access online.
    minute to follow the verified App Link. If association fails or the
    request expires, restart from the app. Never copy a return URL or
    disable link verification.
-4. With a disposable unlocked vault, open **Trusted devices**, choose
-   **Trust this device**, name the phone and verify locally. Check its name,
-   enter the vault passphrase and choose **Approve this device** within three
-   minutes. The same phone verifies the returned request against its own
-   enrollment, so there is no code to manually compare. Confirm that a wrong
-   passphrase leaves the device unapproved. Lock the vault, then choose
-   **Unlock with this device**. Test both a strong biometric and screen-lock
-   credential where supported. On a second device use **Ask another device to
-   approve**. Compare the code on the already unlocked client within three
-   minutes. Confirm, check approval on the target and verify locally.
-5. Rotate the unlocked vault in both directions. On a foldable, switch
+4. If Android shows two copies of the same test app, use the original
+   icon in the profile where you registered. A clone has its own local
+   keys. Leave it closed for this test. In **My vaults**, choose
+   **Register device**, check the suggested name, edit it if needed
+   and tap **Register and verify**. Returning
+   owners choose **Verify device** instead. Complete the phone prompt.
+   Confirm **Device verified** with Personal still locked and no vault
+   passphrase prompt. A local **Device qualified** result alone cannot
+   grant access.
+5. Select **Personal** and unlock it with the disposable vault passphrase.
+   Open **Trusted devices for Personal**. Check the displayed account
+   device name. Turn on **Allow this phone to unlock Personal** and cancel
+   the system prompt. The switch must stay off. Retry and confirm locally.
+   The switch must turn on without another name, sign-in or passphrase.
+   Check that Personal has exactly one linked permission. Turning it off
+   revokes Personal access and ends linked sessions. Verify the phone
+   stays registered and can still sign in and open Personal by passphrase.
+   Lock, select **Personal** and tap **Unlock with this device**. Test a
+   strong biometric and a screen-lock credential where supported. Keep the
+   app in front for both a manual lock and five minutes of inactivity.
+   Each lock should return to **My vaults** with **Device verified** green,
+   a recurring 15-second check and Personal locked. Opening Personal again
+   should require a fresh prompt. If the check fails, confirm that device
+   unlock stays hidden until you verify again.
+6. Register a second phone. With Personal locked on that phone, select
+   **Personal** and **Ask another device to approve**. Compare the code
+   on the unlocked phone within three minutes. Confirm, check approval on
+   the second phone and verify locally. Open **Account** on the original
+   phone and check that the new registration appears. Test the
+   [two removal options](#check-removal-while-personal-is-locked) separately.
+7. Rotate the unlocked vault in both directions. On a foldable, switch
    between the inner and cover displays while the app stays visible. The
    same unlocked page should reflow without restarting the idle timer.
    Leaving the app or turning the screen off must still lock it, including
    when folding turns the screen off.
-6. Check denial, app switching, five-minute idle lock, sign-out, loss of
+8. Check denial, app switching, five-minute idle lock, sign-out, loss of
    connectivity, provider expiry, revocation during an unlock, and recovery
    with a previously activated kit. Verify the original item and its revision.
-   Use only synthetic data for evidence. Recovery, kit and key changes retire
-   device trust. Retire the disposable enrollments after qualification.
+   Use only synthetic data for evidence. After recovery, passphrase
+   changes or passphrase-based kit setup, verify the account again and
+   check that Personal requires a fresh grant. Phone-based activation
+   renews the initiating phone's permission as described below. Retire
+   disposable grants and registrations after qualification.
+
+### Emergency kit setup with a phone
+
+Use an isolated, disposable vault with a known passphrase and a synthetic
+login at revision 1. Keep all codes, prompts and login contents private.
+
+1. Verify the account device and open Personal. A registered phone needs
+   **Allow this phone to unlock Personal** enabled for phone setup.
+2. Open **Emergency kit**, tap **Use fingerprint or PIN** and cancel the
+   system prompt. Personal should stay open. No code should appear.
+3. Retry and confirm. Use **View recovery code** and save the **New kit ID**
+   with the code somewhere accessible without openPass. Generating the
+   code alone must leave the current kit and permissions unchanged.
+4. Confirm that you saved it, tap **Activate saved kit** and cancel the
+   second prompt. Check that activation stops and the checkbox clears.
+5. Confirm the saved copy again and accept the fresh phone prompt. This
+   tests the replacement permission before activation. Expect Personal
+   to lock and other devices to lose their Personal unlock permissions.
+6. Verify this phone again and unlock Personal with it. Compare the
+   **Active kit ID** with the saved copy and check the login. Lock and use
+   the original passphrase. Confirm the login still matches revision 1.
+   If the activation reply was lost, keep both copies until the active ID
+   identifies one of them. An active badge alone cannot distinguish the
+   copies. Do not redeem a code during this check or include it in evidence.
 
 ### Qualification after a restart
 
@@ -91,6 +165,33 @@ partial proof to the vault page. Device removal still ends access online.
    check Personal stays locked. Retry both prompts, then remove the device
    from another client. Confirm a new sign-in offers passphrase access only,
    regardless of the local qualification label.
+
+## Check removal while Personal is locked
+
+Use disposable accounts and data. Sign out and back in on the second
+phone. Choose **Verify device** and leave Personal locked. Keep the app
+in front and online. Start the first two cases with an active Personal
+grant on that phone.
+
+- **Remove Personal access.** On the first phone open Personal and
+  remove the second phone from **Trusted devices for Personal**. Check
+  that the second phone returns to sign-in at the next 15-second check.
+  Sign in again. **Verify device** should work, but opening Personal
+  should need its passphrase or a new approval.
+- **Remove from account.** On the first phone choose **Account**, select
+  the second phone and confirm removal. The first phone can do this
+  while Personal is locked. Check that the second phone returns to
+  sign-in. After signing back in, expect **Register device**. Confirm
+  that the old Personal permission is gone.
+- **Pending approval.** Register the second phone again, request
+  Personal access and review it on a separate unlocked client. Before
+  confirming, remove the requesting phone from the account. Check that
+  the review can no longer grant access and the phone clears the displayed
+  code on its next check.
+
+In each case confirm that the first phone keeps its session and the
+original login still opens at the same revision. Leave provider sign-in
+and passphrases out of any test receipt.
 
 ## Security boundaries
 

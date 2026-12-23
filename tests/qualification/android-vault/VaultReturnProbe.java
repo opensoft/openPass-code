@@ -187,6 +187,8 @@ public final class VaultReturnProbe extends Instrumentation {
         checkFallback();
         checkPersonal();
         checkKeyboard("#passphrase", false);
+        tap("#back-to-vaults");
+        until("document.getElementById('locked').hidden && !document.getElementById('home-heading').hidden");
         checkBackgroundLock();
         openMenu();
         tap("#sign-out");
@@ -340,7 +342,7 @@ public final class VaultReturnProbe extends Instrumentation {
         stage = channel + " / waiting for redemption";
         until("sessionStorage.returned === 'yes'");
         stage = channel + " / checking locked vault";
-        until("window.enumerated && !document.getElementById('locked').hidden && document.getElementById('unlocked').hidden");
+        until("window.enumerated && !document.getElementById('home-heading').hidden && document.getElementById('locked').hidden && document.getElementById('unlocked').hidden");
         until("sessionStorage.attempts === '1' && document.getElementById('vault-account').textContent.includes('Jordan Lee')");
     }
 
@@ -436,8 +438,12 @@ public final class VaultReturnProbe extends Instrumentation {
         until("document.querySelector('#vaults-view').open && document.querySelector('#account-panel').hidden");
         require("true".equals(js("document.querySelectorAll('.vault-choice').length === 1 "
             + "&& document.querySelector('.vault-choice').innerText.includes('Personal') "
-            + "&& document.querySelector('.vault-choice').getAttribute('aria-current') === 'true' "
-            + "&& document.querySelector('.vault-add').disabled")));
+            + "&& !document.querySelector('.vault-choice').hasAttribute('aria-current') "
+            + "&& !document.querySelector('.vault-add').disabled")));
+        tap("#picker-add");
+        until("document.querySelector('#add-vault-view').open && document.querySelector('#add-personal').hidden "
+            + "&& !document.querySelector('#personal-added').hidden");
+        tap("#add-vault-view .view-close");
         tap(".vault-choice");
         until("!document.querySelector('#vaults-view').open && !document.querySelector('#locked').hidden "
             + "&& document.querySelector('#unlocked').hidden && !document.querySelector('#items').childElementCount");
@@ -524,7 +530,7 @@ public final class VaultReturnProbe extends Instrumentation {
     private void watchHandoff() throws Exception {
         js("window.hiddenDuringFold = false; window.clearedDuringFold = true; "
             + "window.recordFold = () => { if (document.hidden) { hiddenDuringFold = true; "
-            + "clearedDuringFold &&= !document.getElementById('locked').hidden "
+            + "clearedDuringFold &&= document.getElementById('locked').hidden && !document.getElementById('home-heading').hidden "
             + "&& document.getElementById('unlocked').hidden && !document.getElementById('items').childElementCount "
             + "&& !document.getElementById('protected-fields').childElementCount && !document.getElementById('passphrase').value; }};"
             + "document.addEventListener('visibilitychange', recordFold)");
@@ -561,7 +567,7 @@ public final class VaultReturnProbe extends Instrumentation {
         js("document.removeEventListener('visibilitychange', recordFold)");
         if ("true".equals(js("window.hiddenDuringFold"))) {
             stage = direction + " / lock on hidden display";
-            require("true".equals(js("window.clearedDuringFold && !document.getElementById('locked').hidden "
+            require("true".equals(js("window.clearedDuringFold && document.getElementById('locked').hidden && !document.getElementById('home-heading').hidden "
                 + "&& document.getElementById('unlocked').hidden && !document.getElementById('items').childElementCount")));
             checkKeyboard("#unlock-current", true);
             results.putString(direction, "hidden display locked immediately, fresh passphrase reopened Personal");
@@ -649,7 +655,7 @@ public final class VaultReturnProbe extends Instrumentation {
         until("location.href === 'about:blank' && !document.getElementById('items')");
         stage = "return after unlock";
         deliver(null);
-        until("window.enumerated && !document.hidden && !document.getElementById('locked').hidden "
+        until("window.enumerated && !document.hidden && document.getElementById('locked').hidden && !document.getElementById('home-heading').hidden "
             + "&& document.getElementById('unlocked').hidden && !document.getElementById('items').childElementCount "
             + "&& !document.getElementById('passphrase').value");
         results.putString("lifecycle", "decrypted a synthetic item summary, cleared page in background and returned locked");

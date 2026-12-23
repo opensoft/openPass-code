@@ -100,7 +100,10 @@ export async function selectPersonal(page, expectedState) {
   const selected = picker.locator('li [aria-current="true"]');
   assert.equal(await picker.locator("li").count(), 1);
   assert.match(await selected.innerText(), /Personal/);
-  assert.equal(await picker.getByRole("button", { name: "Add vault" }).isDisabled(), true);
+  await picker.getByRole("button", { name: "Add vault" }).click();
+  const add = page.getByRole("dialog", { name: "Add vault" });
+  await add.getByText("Already added").waitFor();
+  await add.getByRole("button", { name: "Back to vaults" }).click();
   await activate(page, selected);
   await picker.waitFor({ state: "hidden" });
   await assertFocus(menu);
@@ -165,6 +168,7 @@ export async function exerciseClientRecovery(t, { client, launch, outage }) {
   }
 
   await signIn(page);
+  await page.locator("#create-personal").click();
   await passphraseInput(page).fill(passphrase);
   await page.getByLabel("Repeat passphrase", { exact: true }).fill(passphrase);
   await page.getByRole("button", { name: "Create vault", exact: true }).click();

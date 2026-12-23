@@ -44,6 +44,7 @@ function vaultUI(driver) {
     ([s, value]) => document.querySelector(s)?.textContent.trim() === value, [selector, expected],
   ));
   async function unlock(value, create = false) {
+    if (create) await click("#create-personal");
     await type("#passphrase", value);
     if (create) await type("#confirmation", value);
     await click("#unlock");

@@ -63,8 +63,9 @@ async function readServiceItems(page) {
 }
 
 async function seedVault(page, passphrase, versions, outage, credentials) {
+  await button(page, "Create personal vault").click();
   await page.getByLabel("Vault passphrase", { exact: true }).fill(passphrase);
-  await page.getByLabel("Repeat passphrase").fill(passphrase);
+  await page.getByLabel("Repeat passphrase", { exact: true }).fill(passphrase);
   await button(page, "Create vault").click();
   await saveServiceItems(page, credentials, { createFor: outage.website });
   await button(page, "New item").click();

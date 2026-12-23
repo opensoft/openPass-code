@@ -7,10 +7,11 @@ export interface RecoveryKit extends RotationVerifier {
 }
 
 export function verifyKitUpdate(vault: string, generation: number, kit: RecoveryKit | null,
-  verifier: RotationVerifier, signature: string): boolean {
+  verifier: RotationVerifier, signature: string, renewal?: string): boolean {
   const payload = kit
     ? ["openpass-vault-recovery-enroll-v1", vault, generation, kit.x, kit.y, kit.capsule.iv, kit.capsule.data]
     : ["openpass-vault-recovery-retire-v1", vault, generation];
+  if (renewal) payload.push("renew-phone-v1", renewal);
   return verifyVaultSignature(payload, verifier, signature);
 }
 

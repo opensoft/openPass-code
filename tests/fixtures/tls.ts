@@ -47,7 +47,9 @@ export async function createFixtureTls(profile: Profile) {
   try {
     const keyPath = join(directory, "key.pem");
     const certPath = join(directory, "cert.pem");
-    if (profile === "oidc" && process.platform === "win32") {
+    // Windows treats a WSL checkout as a network share. Use the existing
+    // OpenSSL fixture there so no remote PowerShell script needs to run.
+    if (profile === "oidc" && process.platform === "win32" && !new URL(import.meta.url).hostname) {
       const generator = fileURLToPath(new URL("./new-oidc-tls.ps1", import.meta.url));
       await run("pwsh", ["-NoProfile", "-NonInteractive", "-File", generator,
         "-KeyPath", keyPath, "-CertificatePath", certPath], { timeout: 15_000, windowsHide: true });

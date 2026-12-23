@@ -45,6 +45,12 @@
       <details id="creation" hidden>
         <summary>Create a shared vault</summary>
         <form id="create-form">
+          <div id="shared-destination" hidden>
+            <label for="shared-target">Vault destination</label>
+            <select id="shared-target" aria-describedby="family-ownership"></select>
+            <p id="family-ownership" hidden>The Family owns these logins. Only people you add from this group can open them.
+              Give another trusted member the Manager role before leaving so they can rotate the key.</p>
+          </div>
           <p>Save the generated unlock code in a secure place. Give it separately to people you add to this vault.</p>
           <label>New unlock code<input id="new-code" type="text" readonly autocomplete="off"></label>
           <div class="actions">
@@ -64,11 +70,13 @@
       </div>
       <details id="membership" hidden>
         <summary>Manage members</summary>
+        <p id="family-roles" hidden>Managers can add and remove people, rotate the key and edit logins. Organizers have no automatic access.</p>
         <form id="member-form">
           <label>Account subject<input id="member-subject" maxlength="512" autocomplete="off" required></label>
           <label for="member-role">Role</label>
           <select id="member-role">
             <option value="viewer">Viewer</option><option value="editor">Editor</option><option value="guest">Guest</option>
+            <option value="manager" hidden disabled>Manager</option>
           </select>
           <button type="submit">Save member role</button>
         </form>
@@ -100,6 +108,7 @@
             <dl id="secret" hidden><dt>Password</dt><dd id="revealed"></dd></dl>
           </section>
           <form id="item-form" aria-label="Shared login fields" hidden>
+            <p id="login-audience" hidden></p>
             <label>Title<input id="title" maxlength="120" required></label>
             <label>Username<input id="input-username" maxlength="240" autocomplete="off"></label>
             <label>Website<input id="input-website" maxlength="500" autocomplete="off"></label>
