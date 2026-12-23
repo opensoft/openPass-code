@@ -2,12 +2,38 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { chromium } from "playwright";
+import { chromium, firefox } from "playwright";
+import { assertFocus, scan } from "../fixtures/browser-accessibility.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
 
-test("Employee selection, private save, recovery and transfer to a separate signed-in recipient", { timeout: 60_000 }, async t => {
+const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
+assert.ok(["chromium", "firefox"].includes(engine));
+
+function custody(db) {
+  const items = db.prepare("SELECT holder, revision FROM employee_items ORDER BY rowid").all();
+  const events = db.prepare(`SELECT action, outcome, reason FROM employee_events
+    WHERE action IN ('transfer', 'recover') AND outcome <> 'authorized' ORDER BY rowid`).all();
+  return {
+    items: items.map(row => [row.holder, row.revision]),
+    outcomes: events.map(row => [row.action, row.outcome, row.reason]),
+  };
+}
+
+async function cancelReview(page, action, name, message) {
+  const dialog = page.getByRole("dialog", { name, exact: true });
+  await page.click(action);
+  await dialog.waitFor();
+  await assertFocus(dialog.getByRole("button", { name: "Cancel", exact: true }));
+  await scan(page, name);
+  assert.match(await dialog.innerText("#effect"), message);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.inputValue("#password"), "");
+}
+
+test("Employee selection, private save, recovery and transfer to a separate signed-in recipient in " + engine, { timeout: 60_000 }, async t => {
   const fixture = await employeeFixture(t);
-  const browser = await chromium.launch({ channel: "chromium" });
+  const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
   const errors = [];
   async function enter(subject) {
@@ -73,9 +99,10 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await admin.fill("#target", "bob");
   await admin.click("#batch summary");
   await admin.check("#others input");
+  await cancelReview(admin, "#preview", "Transfer custody?", /bob.*Ownership stays with studio/s);
+  assert.deepEqual(custody(fixture.db), { items: [["user:alice", 1], ["user:alice", 1]], outcomes: [] });
   await admin.click("#preview");
   await admin.getByRole("dialog", { name: "Transfer custody?" }).waitFor();
-  assert.match(await admin.innerText("#effect"), /bob/);
   assert.equal(await admin.inputValue("#password"), "");
   // The original employee changes the other item after the admin reviewed it.
   await alice.click("#unlock");
@@ -90,16 +117,28 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await admin.click("#accept");
   await admin.getByText(/Custody transferred.*Unchanged/).waitFor();
   assert.equal(await admin.inputValue("#password"), "");
+  // Only the first preview was current. Transfer and recovery are separate decisions.
+  const transferred = {
+    items: [["user:bob", 1], ["user:alice", 2]],
+    outcomes: [["transfer", "transferred", "continuity"], ["transfer", "denied", "continuity"]],
+  };
+  assert.deepEqual(custody(fixture.db), transferred);
   const bob = await enter("bob");
   await bob.click("#records button");
   await bob.click("#read");
   await bob.locator("#editor").waitFor();
   assert.ok(await bob.inputValue("#password") === secret);
   await firstButton.click();
+  await cancelReview(admin, "#read", "Recover this revision?", /reveals the login.*attachment.*recovery event/);
+  assert.deepEqual(custody(fixture.db), transferred);
   await admin.click("#read");
   await admin.click("#accept");
   await admin.locator("#editor").waitFor();
   assert.ok(await admin.inputValue("#password") === secret);
+  assert.deepEqual(custody(fixture.db), {
+    items: transferred.items,
+    outcomes: [...transferred.outcomes, ["recover", "released", "continuity"]],
+  });
   const received = admin.waitForEvent("download");
   await admin.getByRole("button", { name: "Download sample.bin" }).click();
   const download = await received;
@@ -121,5 +160,6 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await bob.context().setOffline(true);
   await bob.locator("#locked").waitFor();
   assert.equal(await bob.inputValue("#password"), "");
+  assert.equal(fixture.db.prepare("SELECT COUNT(*) AS n FROM vault_wallet_passkeys").get().n, 0);
   assert.deepEqual(errors, []);
 });
