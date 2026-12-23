@@ -4579,8 +4579,7 @@ async function checkAfterRollback(fixture, decision, { phone, approved }, curren
   await outage?.verifyLookup(phone);
 }
 
-async function replaceKitOnUpgrade(fixture, linked, original, activateKit) {
-  const { phone, approved } = linked;
+async function proposeKitOnUpgrade(fixture, phone, original) {
   await phone.click("#choose-vault");
   await phone.click("#device-unlock");
   await phone.click("#kit-settings summary");
@@ -4588,6 +4587,11 @@ async function replaceKitOnUpgrade(fixture, linked, original, activateKit) {
   const code = await generatePhoneKit(phone);
   assert.deepEqual(vaultSnapshot(fixture.database), original);
   assert.equal(phoneGrantState(fixture.database).count, 2);
+  return code;
+}
+
+async function replaceKitOnUpgrade(fixture, { phone, approved }, original, activateKit) {
+  const code = await proposeKitOnUpgrade(fixture, phone, original);
   if (!activateKit) return { code, approved };
   await phone.click("#kit-activate");
   await phone.getByText(/Emergency kit active.*Verify this phone again/).waitFor();
@@ -4606,9 +4610,8 @@ async function replaceKitOnUpgrade(fixture, linked, original, activateKit) {
   return { code, approved: renewed };
 }
 
-async function checkKitOnPin(fixture, previous, decision, phone, before, proposed) {
+async function inspectKitOnPin(fixture, previous, phone, before, activated) {
   const { restart, secret, password, outage, database } = fixture;
-  const activated = decision !== "interrupted";
   const expected = vaultSnapshot(database);
   assert.equal(expected.login, before.original.login);
   assert.equal(expected.key !== before.original.key, activated);
@@ -4619,7 +4622,8 @@ async function checkKitOnPin(fixture, previous, decision, phone, before, propose
   assert.equal(await before.legacy.isVisible("#device-unlock"), !activated);
   const devices = await signInAndListDevices(phone);
   assert.equal(devices.length, activated ? 1 : 2);
-  assert.equal(devices.find(d => d.id === proposed.approved.id)?.eligible, false);
+  const approved = devices.find(d => d.label === "Account phone");
+  assert.equal(approved?.eligible, false);
   assert.equal(devices.find(d => d.label === "Work phone")?.eligible, activated ? undefined : true);
   await phone.waitForSelector("#passphrase");
   assert.equal(await phone.isVisible("#device-unlock"), false);
@@ -4629,6 +4633,14 @@ async function checkKitOnPin(fixture, previous, decision, phone, before, propose
   await outage?.verifyLookup(phone);
   await phone.click("#lock");
   assert.deepEqual(vaultSnapshot(database), expected);
+  return { approved, expected };
+}
+
+async function checkKitOnPin(fixture, previous, decision, phone, before, proposed) {
+  const { secret, password, outage, database } = fixture;
+  const activated = decision !== "interrupted";
+  const { approved, expected } = await inspectKitOnPin(fixture, previous, phone, before, activated);
+  assert.equal(approved.id, proposed.approved.id);
   if (decision === "retain") return secret;
   // Only the confirmed kit can recover the vault, even on the older service.
   const valid = activated ? proposed.code : before.recovery;
@@ -4667,6 +4679,35 @@ if (process.env.OPENPASS_TEST_ROLLBACK_ROOT) {
         assert.equal(await linked.phone.innerText("#kit-badge"), retained ? "Active" : "Not set up");
         assert.deepEqual(vaultSnapshot(fixture.database), rolledBack);
         assert.deepEqual(fixture.failures, []);
+      });
+    }
+    for (const commit of [false, true]) {
+      const timing = commit ? "after" : "before";
+      test("Android kit rollback on lost reply " + timing + " commit with openWallet " +
+        (offline ? "unreachable" : "absent"), { timeout: 110_000 }, async t => {
+        const fixture = await deviceFixture(t, offline, { configured: true, initialServer: previous });
+        const before = await prepareRollback(fixture);
+        const linked = await linkRollbackPhone(fixture, "retain");
+        const { phone } = linked;
+        const proposal = await proposeKitOnUpgrade(fixture, phone, before.original);
+        await phone.waitForSelector("#kit-active-id");
+        const prior = await phone.innerText("#kit-active-id");
+        const proposed = "Active kit ID: " + await proposedKitId(phone);
+        assert.match(prior, /^Active kit ID: /);
+        assert.notEqual(prior, proposed);
+        await loseActivationReply(phone, true, commit);
+
+        // The previous release only reports “Active”. Switch back before
+        // selecting a saved copy, without retrying the uncertain activation.
+        const { approved, expected } = await inspectKitOnPin(fixture, previous, phone, before, commit);
+        assert.equal(approved.id !== linked.approved.id, commit);
+        await checkAfterRollback(fixture, "retain", { phone, approved }, fixture.secret, commit ? 1 : 2);
+        await phone.click("#kit-settings summary");
+        await phone.waitForSelector("#kit-active-id");
+        assert.equal(await phone.innerText("#kit-active-id"), commit ? proposed : prior);
+        assert.equal(await phone.isVisible("#kit-activate"), false);
+        assert.deepEqual(vaultSnapshot(fixture.database), expected);
+        await checkKitRecovery(phone, fixture, commit ? proposal : before.recovery, before.original.login);
       });
     }
     for (const decision of ["retain", "remove", "recover", "revoke"]) {
