@@ -48,6 +48,7 @@ let extensionUnlock;
 let stopTotp;
 let checkout;
 let pendingKit;
+let kitExpiryTimer;
 let kitUpdateUnconfirmed = false;
 let replacingKit = false;
 const savedKitActivationKey = "openpass-saved-kit-activation";
@@ -1381,6 +1382,7 @@ function renderKitWizard() {
 }
 
 function clearPendingKit() {
+  clearTimeout(kitExpiryTimer);
   pendingKit = undefined;
   byId("kit-feedback").hidden = true;
   byId("kit-feedback").textContent = "";
@@ -1411,12 +1413,43 @@ function recordKitAccess() {
   renderKitWizard();
 }
 
+function kitDeadline(request, expires) {
+  return request.phone ? Math.min(expires, request.phone.renewal.expires) : expires;
+}
+
 function kitExpired(request, expires) {
-  const deadline = request.phone ? Math.min(expires, request.phone.renewal.expires) : expires;
+  const deadline = kitDeadline(request, expires);
   if (Number.isFinite(deadline) && Date.now() < deadline) return false;
+  const panel = byId("kit-settings");
+  const moveFocus = panel.contains(document.activeElement);
   discardPendingKit();
-  status("Kit setup expired. Generate a new emergency kit.");
+  const message = "Kit setup expired. Generate a new emergency kit.";
+  if (panel.open) {
+    byId("kit-feedback").hidden = false;
+    byId("kit-feedback").textContent = message;
+    if (moveFocus) panel.querySelector("summary").focus();
+  } else status(message);
   return true;
+}
+
+// Activity can keep Personal unlocked past the confirmation deadline.
+function displayPendingKit(kit) {
+  const { request, expires } = kit;
+  if (kitExpired(request, expires)) return false;
+  // An idle lock clears the wizard state, including whether this is a replacement.
+  replacingKit = hasRecoveryKit(vault);
+  pendingKit = kit;
+  clearTimeout(kitExpiryTimer);
+  kitExpiryTimer = setTimeout(() => {
+    if (pendingKit === kit && autoLock.check()) displayPendingKit(kit);
+  }, Math.max(1, kitDeadline(request, expires) - Date.now()));
+  renderKitWizard();
+  return true;
+}
+
+function canSaveKit() {
+  // A suspended page may process a tap before the overdue timer runs.
+  return key && !busy && pendingKit?.code && !kitExpired(pendingKit.request, pendingKit.expires);
 }
 
 async function resumeKitActivation(active) {
@@ -1425,10 +1458,8 @@ async function resumeKitActivation(active) {
     if (!saved) return;
     const { request, expires } = await openSavedKitActivation(key, vault, JSON.parse(saved));
     const id = await recoveryKitId(request.kit);
-    if (!active() || kitExpired(request, expires)) return;
-    pendingKit = { request, id, expires, accessed: true };
+    if (!active() || !displayPendingKit({ request, id, expires, accessed: true })) return;
     byId("kit-settings").open = true;
-    renderKitWizard();
     byId("kit-confirm-saved").focus();
     status("Confirm you saved the emergency kit to activate it.");
   } catch {
@@ -1479,9 +1510,7 @@ async function generateKit(active, usePhone) {
     const expires = (prepared.requestedAt ?? Date.now()) + savedKitActivationMs;
     const kitId = await recoveryKitId(prepared.request.kit);
     const sealed = await sealSavedKitActivation(key, prepared.request, expires);
-    if (!active() || kitExpired(prepared.request, expires)) return;
-    pendingKit = { ...prepared, id: kitId, expires, sealed };
-    renderKitWizard();
+    if (!active() || !displayPendingKit({ ...prepared, id: kitId, expires, sealed })) return;
     byId("kit-view").focus();
   } catch {
     if (!active()) return;
@@ -1491,7 +1520,7 @@ async function generateKit(active, usePhone) {
 }
 
 byId("kit-view").onclick = () => {
-  if (!key || !pendingKit?.code || busy) return;
+  if (!canSaveKit()) return;
   const panel = byId("kit-code-panel");
   const reveal = panel.hidden;
   panel.hidden = !reveal;
@@ -1505,7 +1534,7 @@ byId("kit-view").onclick = () => {
 };
 
 byId("kit-copy").onclick = async () => {
-  if (!key || !pendingKit?.code || byId("kit-code-panel").hidden) return;
+  if (!canSaveKit() || byId("kit-code-panel").hidden) return;
   const started = epoch;
   try {
     await navigator.clipboard.writeText(pendingKit.code);
@@ -1518,7 +1547,7 @@ byId("kit-copy").onclick = async () => {
 };
 
 byId("kit-download").onclick = () => {
-  if (!key || !pendingKit?.code || busy) return;
+  if (!canSaveKit()) return;
   const instructions = [
     "openPass Emergency Kit", "Vault site: " + location.origin, "Vault ID: " + vault.id,
     "Kit ID: " + pendingKit.id, "Recovery code: " + pendingKit.code, "",
@@ -1532,7 +1561,9 @@ byId("kit-download").onclick = () => {
   downloadFile(instructions.join("\n"), "text/plain;charset=utf-8", "openpass-emergency-kit.txt");
 };
 
-byId("kit-confirm-saved").onchange = renderKitWizard;
+byId("kit-confirm-saved").onchange = () => {
+  if (pendingKit && !kitExpired(pendingKit.request, pendingKit.expires)) renderKitWizard();
+};
 
 byId("kit-cancel").onclick = () => {
   if (busy) return;

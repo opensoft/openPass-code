@@ -3701,6 +3701,91 @@ for (const expired of [false, true]) {
   });
 }
 
+for (const [method, delayedTap] of [["phone", false], ["passphrase", false], ["phone", true]]) {
+  const scenario = delayedTap ? "refuses a download before the expiry timer runs" : "clears the expired " + method + " copy";
+  test("Android phone kit active screen " + scenario, { timeout: 45_000 }, async t => {
+    let offset = 0;
+    const { fixture, phone } = await emergencyPhone(t, { clock: () => Date.now() + offset });
+    const before = vaultSnapshot(fixture.database);
+    const grant = phoneGrantState(fixture.database);
+    await phone.clock.install();
+    if (method === "phone") await generatePhoneKit(phone);
+    else await generateByPassphrase(phone, fixture.secret);
+    const id = await proposedKitId(phone);
+    let commits = 0;
+    phone.on("request", req => {
+      if (req.url().endsWith("/kit_activate") || req.url().endsWith("/recovery-kit")) commits++;
+    });
+
+    // Trusted activity keeps Personal open without renewing the confirmation.
+    for (let step = 0; step < 2; step++) {
+      offset += 200_000;
+      await phone.clock.fastForward(200_000);
+      await phone.keyboard.press("Tab");
+      assert.equal(await phone.isEnabled("#kit-activate"), true);
+    }
+    await phone.focus("#kit-download");
+    offset += 201_000;
+    if (delayedTap) {
+      await phone.clock.setSystemTime(await phone.evaluate(() => Date.now() + 201_000));
+      const downloaded = await phone.evaluate(() => {
+        let clicked = false;
+        const original = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = () => { clicked = true; };
+        try { document.querySelector("#kit-download").click(); }
+        finally { HTMLAnchorElement.prototype.click = original; }
+        return clicked;
+      });
+      assert.equal(downloaded, false);
+    } else await phone.clock.fastForward(201_000);
+    await phone.getByText("Kit setup expired. Generate a new emergency kit.", { exact: true }).waitFor();
+    await assertFocus(phone.locator("#kit-settings summary"));
+    assert.equal(await phone.isVisible("#unlocked"), true);
+    assert.equal(await phone.inputValue("#kit-code"), "");
+    assert.equal(await phone.isVisible("#kit-download"), false);
+    assert.equal(await phone.isVisible("#kit-activate"), false);
+    assert.equal(await phone.isChecked("#kit-confirm-saved"), false);
+    assert.equal(await phone.evaluate(() => sessionStorage.getItem("openpass-saved-kit-activation")), null);
+    assert.equal(commits, 0);
+    assert.deepEqual(vaultSnapshot(fixture.database), before);
+    assert.deepEqual(phoneGrantState(fixture.database), grant);
+    await generatePhoneKit(phone);
+    assert.notEqual(await proposedKitId(phone), id);
+    assert.deepEqual(fixture.failures, []);
+  });
+}
+
+test("Android phone kit resumed replacement expires with the original kit still active", { timeout: 55_000 }, async t => {
+  let offset = 0;
+  const { fixture, phone, originalId, activeKit, originalGrant } =
+    await startKitReplacement(t, { clock: () => Date.now() + offset });
+  await phone.clock.install();
+  await generatePhoneKit(phone);
+  const advance = async elapsed => {
+    offset += elapsed;
+    const checked = phone.waitForResponse("**/v1/trusted-devices/account_check");
+    await phone.clock.fastForward(elapsed);
+    assert.equal((await checked).status(), 200);
+  };
+  await advance(301_000);
+  await phone.getByText("Vault locked after inactivity.", { exact: true }).waitFor();
+  await phone.click("#choose-vault");
+  await phone.fill("#passphrase", fixture.secret);
+  await phone.click("#unlock");
+  await phone.waitForSelector("#kit-saved-copy");
+  await phone.check("#kit-confirm-saved");
+  await advance(200_000);
+  await phone.keyboard.press("Tab");
+  await advance(100_000);
+  await phone.getByText("Kit setup expired. Generate a new emergency kit.", { exact: true }).waitFor();
+  assert.equal(await phone.innerText("#kit-active-id"), "Active kit ID: " + originalId);
+  assert.equal(await phone.isVisible("#kit-activate"), false);
+  assert.equal(await phone.isVisible("#kit-phone"), true);
+  assert.deepEqual(vaultSnapshot(fixture.database), activeKit);
+  assert.deepEqual(phoneGrantState(fixture.database), originalGrant);
+  assert.deepEqual(fixture.failures, []);
+});
+
 async function expireDuringKitPrompt(phone, advance) {
   await phone.exposeFunction("delayKitPrompt", advance);
   await phone.evaluate(() => {
@@ -4029,8 +4114,8 @@ for (const offline of [false, true]) {
   });
 }
 
-async function startKitReplacement(t) {
-  const { fixture, phone } = await emergencyPhone(t);
+async function startKitReplacement(t, options) {
+  const { fixture, phone } = await emergencyPhone(t, options);
   const original = await generatePhoneKit(phone);
   const originalId = await proposedKitId(phone);
   await phone.click("#kit-activate");
