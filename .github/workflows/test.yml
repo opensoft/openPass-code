@@ -197,6 +197,11 @@ jobs:
           OPENPASS_TEST_OPERATOR_BROWSER=chromium node --test tests/browser/operator-lifecycle.mjs
           OPENPASS_TEST_OPERATOR_BROWSER=firefox node --test tests/browser/operator-lifecycle.mjs
 
+      - name: Test Employee vault recovery and custody transfer in Chromium and Firefox
+        run: |
+          OPENPASS_TEST_EMPLOYEE_BROWSER=chromium node --test tests/browser/employee-custody.mjs
+          OPENPASS_TEST_EMPLOYEE_BROWSER=firefox node --test tests/browser/employee-custody.mjs
+
       - name: Test the Linux desktop launcher with the standalone vault
         run: |
           if test -e /usr/local/bin/chromium || test -L /usr/local/bin/chromium; then
