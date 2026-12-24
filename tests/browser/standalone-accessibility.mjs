@@ -2072,12 +2072,14 @@ async function verifySharedVaults(issuer, now, dbPath) {
   }
 }
 
-async function verifyItemLinks(issuer, now, dbPath, setClock) {
-  const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+const sharedLoginSite = "https://share-fixture.example.test";
+
+async function verifyItemLinks(t, { issuer, now, dbPath, setClock }, outage) {
+  const browser = await launchTestBrowser(t, offlineBrowser);
   const originalTitle = "Item link fixture login";
   const laterTitle = "Updated item link fixture";
   const originalPassword = randomBytes(24).toString("base64url");
-  const originalSite = "https://share-fixture.example.test";
+  const revisedPassword = randomBytes(24).toString("base64url");
   const sharePath = "/v1/item-links/";
   const recipient = "item-link-recipient";
   const ownerSubject = "item-link-owner";
@@ -2114,6 +2116,7 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     await activate(page, page.getByRole("button", { name: "New item", exact: true }));
     await enterText(page, page.locator("#title"), title);
     await enterText(page, page.getByLabel("Website", { exact: true }), website);
+    await enterText(page, page.locator("#item-field-username"), "synthetic-recipient-login");
     await enterText(page, page.locator("#item-field-password"), password);
     await activate(page, page.getByRole("button", { name: "Save item", exact: true }));
     await page.getByRole("heading", { name: title, exact: true }).waitFor();
@@ -2140,14 +2143,106 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     await field.waitFor();
     const url = await field.inputValue();
     const [id, code] = new URL(url).hash.slice(1).split(".");
-    assert.match(code, /^[A-Za-z0-9_-]{43}$/);
+    assert.ok(/^[A-Za-z0-9_-]{43}$/.test(code));
     return { url, id, code };
+  }
+
+  async function checkHidden(page, message = denial) {
+    if (message) await page.getByText(message, { exact: true }).waitFor();
+    assert.equal(await page.isVisible("#detail"), false);
+    for (const field of ["title", "username", "website", "password"]) {
+      assert.ok(await page.textContent("#" + field) === "", field + " must be cleared");
+    }
+  }
+
+  async function followLink(page, link, expectedStatus) {
+    await page.goto(link.url);
+    await page.waitForFunction(() => !location.hash);
+    await checkHidden(page, "");
+    assert.equal(await page.textContent("#status"), "");
+    const delivery = page.waitForResponse(origin + sharePath + link.id + "/open");
+    await activate(page, page.getByRole("button", { name: "Reveal shared login" }));
+    const response = await delivery;
+    assert.equal(response.status(), expectedStatus);
+    if (expectedStatus === 403) {
+      await checkHidden(page);
+      const denied = await request(page, sharePath + link.id + "/open", "POST", {});
+      assert.equal(denied.status, 403);
+      assert.equal(Object.hasOwn(denied.value, "sealed"), false);
+      return;
+    }
+    await page.getByRole("heading", { name: laterTitle, exact: true }).waitFor();
+    assert.equal(await page.textContent("#username"), "synthetic-recipient-login");
+    assert.equal(await page.textContent("#website"), sharedLoginSite);
+    assert.ok(await page.textContent("#password") === revisedPassword);
+  }
+
+  async function checkLateDelivery(page, current, retired) {
+    await page.click("#hide");
+    const endpoint = origin + sharePath + current.id + "/open";
+    const pending = Promise.withResolvers();
+    await page.route(endpoint, route => pending.resolve(route), { times: 1 });
+    await page.click("#open");
+    const route = await pending.promise;
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    // Hold a real delivery until a different link has finished its own check.
+    try {
+      await followLink(page, retired, 403);
+    } finally {
+      const arrived = page.waitForResponse(endpoint);
+      await route.fulfill({ response });
+      await (await arrived).finished();
+    }
+    await scan(page, "replacement link after delayed delivery");
+    await checkHidden(page);
+  }
+
+  async function restoreSource(owner, mode) {
+    if (mode === "archive") {
+      await owner.getByLabel("Show", { exact: true }).selectOption("archive");
+      await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
+    }
+    await activate(owner, owner.getByRole("button", { name: "Restore item", exact: true }));
+    if (mode === "archive") {
+      await owner.getByText("Item restored from archive.", { exact: true }).waitFor();
+      await owner.getByLabel("Show", { exact: true }).selectOption("items");
+      await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
+    }
+    await owner.getByRole("heading", { name: laterTitle, exact: true }).waitFor();
+  }
+
+  async function checkRetirement(owner, receiving, history, mode) {
+    const link = await createLink(owner);
+    await followLink(receiving, link, 200);
+    if (mode === "archive") {
+      await activate(owner, owner.getByRole("button", { name: "Archive item", exact: true }));
+      await owner.getByText("Item archived.", { exact: true }).waitFor();
+    } else {
+      owner.once("dialog", dialog => { void dialog.accept(); });
+      await activate(owner, owner.getByRole("button", { name: "Move to trash", exact: true }));
+      await owner.getByRole("heading", { name: "Deleted item", exact: true }).waitFor();
+    }
+    await receiving.clock.fastForward(15_000);
+    await checkHidden(receiving);
+    assert.equal((await request(receiving, sharePath + link.id + "/open", "POST", {})).status, 403);
+    const readRecord = async () => (await request(owner, history)).value.find(row => row.id === link.id);
+    const retired = await readRecord();
+    assert.equal(retired.status, "revoked");
+    assert.equal(retired.version, 2);
+    assert.equal(retired.openCount, 1);
+    assert.ok(Number.isFinite(retired.revokedAt));
+    await restoreSource(owner, mode);
+    await followLink(receiving, link, 403);
+    assert.deepEqual(await readRecord(), retired);
+    return link;
   }
 
   try {
     const owner = await signIn(ownerSubject, await newProfile());
     await unlock(owner, true);
-    await createLogin(owner, originalTitle, originalPassword, originalSite);
+    await createLogin(owner, originalTitle, originalPassword, sharedLoginSite);
+    await outage?.verifyLookup(owner);
     const { value: { id: vault } } = await request(owner, "/v1/vault");
     const { value: [source] } = await request(owner, "/v1/vault/" + vault + "/items");
     const history = sharePath + "owned/" + source.id;
@@ -2155,7 +2250,7 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
 
     await activate(owner, owner.getByRole("button", { name: "Edit", exact: true }));
     await enterText(owner, owner.locator("#title"), laterTitle);
-    await enterText(owner, owner.locator("#item-field-password"), randomBytes(24).toString("base64url"));
+    await enterText(owner, owner.locator("#item-field-password"), revisedPassword);
     await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
     await owner.getByRole("heading", { name: laterTitle, exact: true }).waitFor();
     assert.equal(await owner.getByLabel("New item link", { exact: true }).inputValue(), "");
@@ -2184,7 +2279,7 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
         " " + (outgoing.headers()["referer"] ?? ""));
     });
     await receiving.goto(first.url);
-    assert.equal(new URL(receiving.url()).hash, "");
+    await receiving.waitForFunction(() => !location.hash);
     await activate(receiving, receiving.getByRole("button", { name: "Reveal shared login" }));
     await receiving.getByText("Sign in with the receiving account, then return to this tab.").waitFor();
     issuer.setClaims({ sub: recipient, acr: providerAcr, auth_time: now, exp: now + 1200 });
@@ -2198,9 +2293,8 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     await receiving.bringToFront();
     await activate(receiving, receiving.getByRole("button", { name: "Reveal shared login" }));
     await receiving.getByRole("heading", { name: originalTitle, exact: true }).waitFor();
-    assert.equal(await receiving.locator("#password").textContent(), originalPassword);
-    assert.equal(await receiving.locator("#website").textContent(), originalSite);
-    assert.ok(requests.every(entry => !entry.includes(first.code) && !entry.includes(originalPassword)));
+    assert.ok(await receiving.locator("#password").textContent() === originalPassword);
+    assert.equal(await receiving.locator("#website").textContent(), sharedLoginSite);
     await scan(receiving, "recipient item link");
     const { value: [record] } = await request(owner, history);
     assert.equal(record.recipient, recipient);
@@ -2219,27 +2313,36 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
     assert.equal((await request(owner, history)).value[0].status, "revoked");
     assert.equal((await request(receiving, sharePath + first.id + "/open", "POST", {})).status, 403);
     await receiving.clock.fastForward(15_000);
-    await receiving.getByText(denial, { exact: true }).waitFor();
-    assert.equal(await receiving.locator("#password").textContent(), "");
+    await checkHidden(receiving);
 
-    const archived = await createLink(owner);
-    await activate(owner, owner.getByRole("button", { name: "Archive item", exact: true }));
-    await owner.getByText("Item archived.", { exact: true }).waitFor();
-    assert.equal((await request(receiving, sharePath + archived.id + "/open", "POST", {})).status, 403);
-    assert.equal((await request(owner, history)).value.find(row => row.id === archived.id).status, "revoked");
-    await owner.getByLabel("Show", { exact: true }).selectOption("archive");
-    await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
-    await activate(owner, owner.getByRole("button", { name: "Restore item", exact: true }));
-    await owner.getByText("Item restored from archive.", { exact: true }).waitFor();
-    await owner.getByLabel("Show", { exact: true }).selectOption("items");
-    await activate(owner, owner.getByRole("button", { name: laterTitle, exact: true }));
-
+    const archived = await checkRetirement(owner, receiving, history, "archive");
+    const trashed = await checkRetirement(owner, receiving, history, "trash");
+    // Confirm that access still works with a new share of the restored revision.
     const expiring = await createLink(owner);
+    const ownerHistory = owner.getByRole("list", { name: "Item link history" });
+    await ownerHistory.getByText(/active · revision 4 ·/).waitFor();
+    assert.equal(await ownerHistory.getByText(/revoked · revision 2 · .*deliveries 1$/).count(), 2);
+    await followLink(receiving, expiring, 200);
+    await receiving.goto(origin + "/share/#main");
+    assert.ok(await receiving.textContent("#password") === revisedPassword);
+    // A malformed replacement cannot leave the old fields or its reveal action.
+    await receiving.goto(origin + "/share/#incomplete");
+    await checkHidden(receiving, "Open the complete link provided by the sender.");
+    assert.equal(await receiving.isVisible("#open"), false);
+    await receiving.waitForFunction(() => !location.hash);
+    await followLink(receiving, expiring, 200);
+    await checkLateDelivery(receiving, expiring, archived);
+    await followLink(receiving, expiring, 200);
     const { value: entries } = await request(owner, history);
-    const expiry = entries.find(entry => entry.id === expiring.id).expiresAt;
+    const current = entries.find(entry => entry.id === expiring.id);
+    assert.equal(current.version, 4);
+    assert.equal(current.openCount, 4);
+    const expiry = current.expiresAt;
     setClock(expiry - 1);
     assert.equal((await request(receiving, sharePath + expiring.id)).status, 200);
     setClock(expiry);
+    await receiving.clock.fastForward(15_000);
+    await checkHidden(receiving);
     assert.equal((await request(receiving, sharePath + expiring.id + "/open", "POST", {})).status, 403);
     assert.equal((await request(owner, history)).value.find(row => row.id === expiring.id).status, "expired");
 
@@ -2252,7 +2355,9 @@ async function verifyItemLinks(issuer, now, dbPath, setClock) {
         ["item-link-other", "open_item_link", 403], [recipient, "open_item_link", 403],
       ]) assert.ok(audit.some(row => row.subject === subject && row.action === action && row.status === code));
       const persisted = JSON.stringify([db.prepare("SELECT * FROM item_links").all(), audit]);
-      for (const value of [first.code, archived.code, expiring.code, originalTitle, originalPassword, originalSite]) {
+      for (const value of [first.code, archived.code, trashed.code, expiring.code, originalTitle, originalPassword,
+        laterTitle, revisedPassword, sharedLoginSite, "synthetic-recipient-login"]) {
+        assert.ok(requests.every(entry => !entry.includes(value)));
         assert.equal(persisted.includes(value), false);
       }
     } finally {
@@ -2492,7 +2597,7 @@ async function verifyMigration(t, outage) {
 }
 
 
-async function withAccessibilityVault(exercise) {
+async function withAccessibilityVault(exercise, walletLookup) {
   const tempRoot = resolve(tmpdir());
   const directory = await mkdtemp(join(tempRoot, "openpass-v11-browser-"));
   assert.equal(dirname(resolve(directory)), tempRoot);
@@ -2510,7 +2615,7 @@ async function withAccessibilityVault(exercise) {
     vault = createVaultServer({
       dbPath, tls, origin, oidc: { ...issuer, requiredAcrValues: [providerAcr] }, jwks: identities.operatorJwks,
       oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-      clock: () => testClock ?? Date.now(),
+      clock: () => testClock ?? Date.now(), walletLookup,
       accounts: [{ subject: identities.ids.operatorSubject, tenant: "synthetic-accessibility" },
         { subject: "item-link-owner", tenant: "synthetic-item-links" },
         { subject: "item-link-recipient", tenant: "synthetic-item-links" },
@@ -2768,14 +2873,21 @@ test(chromiumClient + " standalone vault supports accessible sign-in, lock, and 
 });
 
 test(chromiumClient + " standalone vault supports accessible recovery, travel, health and sharing", { timeout: 120_000 }, async () => {
-  await withAccessibilityVault(async ({ issuer, now, dbPath, setClock }) => {
+  await withAccessibilityVault(async ({ issuer, now, dbPath }) => {
     await verifyScopedRecovery(issuer, now);
     await verifyTravel(issuer, now);
     await verifyCredentialHealth(issuer, now);
     await verifySharedVaults(issuer, now, dbPath);
-    await verifyItemLinks(issuer, now, dbPath, setClock);
   });
 });
+
+for (const disconnected of [false, true]) {
+  test("standalone " + browserNames.get(offlineBrowser) + " keeps retired item links revoked after restore with openWallet " +
+    (disconnected ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
+    const outage = disconnected ? unreachableWallet(sharedLoginSite) : undefined;
+    await withAccessibilityVault(fixture => verifyItemLinks(t, fixture, outage), outage?.adapter);
+  });
+}
 
 async function verifyInterruptedUnlock(page, vault) {
   // Deliver an offline signal during the owner's last successful request.
