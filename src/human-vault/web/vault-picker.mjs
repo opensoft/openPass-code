@@ -24,10 +24,11 @@ function addChoice(list, label, detail, selected, choose) {
   button.onclick = choose;
   item.append(button);
   list.append(item);
+  return button;
 }
 
 function directoryRow(kind, title, detail, sample = false) {
-  const row = element("div", "", "directory-row");
+  const row = element("span", "", "directory-row");
   const icon = document.getElementById("directory-icons").content.querySelector('[data-icon="' + kind + '"]');
   row.append(icon.cloneNode(true), element("strong", title));
   if (sample) row.append(element("span", "Sample", "sample-tag"));
@@ -48,8 +49,13 @@ function groupedDirectory({ family, businesses, organizations = [] }, samples, a
     for (const member of members) {
       const item = element("li");
       const vaults = element("ul", "", "vault-list");
-      addDestinations(vaults, member, kind === "company");
-      item.append(directoryRow(kind, member.id, vaults.childElementCount ? "" : "No vaults assigned"));
+      const employee = addDestinations(vaults, member, kind === "company");
+      if (employee) {
+        const label = employee.querySelector("strong");
+        label.replaceWith(directoryRow(kind, label.textContent));
+      } else {
+        item.append(directoryRow(kind, member.id, vaults.childElementCount ? "" : "No vaults assigned"));
+      }
       if (vaults.childElementCount) item.append(vaults);
       list.append(item);
     }
@@ -114,7 +120,7 @@ export function createVaultPicker({ api, onError, switchVault, home = false, gro
     const choice = (list, title, detail, id) => {
       const selected = id === selectedId;
       const state = selected && unlocked ? "Unlocked" : "Locked";
-      addChoice(list, title, [selected && "Selected", state, detail].filter(Boolean).join(" · "), selected, choose(id));
+      return addChoice(list, title, [selected && "Selected", state, detail].filter(Boolean).join(" · "), selected, choose(id));
     };
     const personal = section("Private", "Only you control your Personal vault.");
     if (!home && hasPersonal) {
@@ -138,10 +144,13 @@ export function createVaultPicker({ api, onError, switchVault, home = false, gro
       // Both presentations use the service's explicit Employee permission. A
       // membership alone, a family name or a sample never implies access.
       const addDestinations = (list, business, company) => {
+        let employee;
         if (company && business.employee === true) {
-          choice(list, "Employee · " + business.id, "Company owned", "employee:" + business.id);
+          employee = choice(list, "Employee · " + business.id, "Company owned", "employee:" + business.id);
+          employee.classList.add("employee-choice");
         }
         for (const vault of business.vaults) addShared(list, vault);
+        return employee;
       };
       if (family && memberships.household?.vaults.length) {
         const household = section("Family sharing · " + family, "The Family owns these logins. Personal stays private.");
@@ -155,7 +164,13 @@ export function createVaultPicker({ api, onError, switchVault, home = false, gro
           const hint = business.vaults.length ? "Shared access follows your group permissions." : "No shared vaults assigned.";
           const group = section("Business · " + business.id, business.employee === true
             ? "The company owns Employee logins. Its authorized Super Admins can recover and transfer them." : hint);
-          addDestinations(group.list, business, true);
+          const employee = addDestinations(group.list, business, true);
+          if (employee) {
+            // Keep the heading navigable and leave group vaults as separate choices.
+            employee.parentElement.remove();
+            group.heading.replaceChildren(employee);
+            if (!group.list.childElementCount) group.list.remove();
+          }
           groups.append(group.container);
         }
       }

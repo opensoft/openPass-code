@@ -12,6 +12,27 @@ import { createKey, sealLogin, unlockKey, openItemSecret } from "../../src/human
 
 const work = { title: "Synthetic work", username: "fixture", password: "fixture-only-secret", website: "https://example.test",
   attachment: { name: "sample.txt", data: "aGVsbG8=" } };
+test("Employee activity and repeated unlock cannot restart the original sign-in window", async t => {
+  const { signIn, advance, db } = await employeeFixture(t);
+  const user = await signIn("alice", "studio");
+  const start = await user.act("unlock");
+  for (let i = 0; i < 14; i++) {
+    advance(20_000);
+    await user.act("list");
+  }
+  advance(19_000);
+  assert.equal((await user.act("unlock")).until, start.until);
+  await user.act("list");
+  advance(1000);
+  await user.act("list", {}, 403);
+  await user.act("unlock", {}, 403);
+  await user.request("/v1/session", 200);
+  await user.request("/v1/vault-directory", 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM employee_items").get()?.n, 0);
+  const renewed = await signIn("alice", "studio");
+  assert.equal((await renewed.act("unlock")).until - start.until, 300_000);
+});
+
 test("company recovery binds each sealed revision to one tenant, company, item and current key", async t => {
   const key = await keyFile(t);
   const config = { id: "studio", tenant: "test", superAdmins: ["custodian"], keys: [key] };

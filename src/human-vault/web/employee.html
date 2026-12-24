@@ -38,11 +38,16 @@
       <p>Use a recent verified sign-in to open company items. Employee requires an online connection.</p>
       <div class="actions">
         <button class="primary" id="unlock">Unlock Employee</button>
-        <a class="primary" href="/auth/login">Sign in again</a>
+        <a class="primary" id="sign-in-again" href="/auth/login">Sign in again</a>
       </div>
     </section>
     <section id="work" hidden>
       <h1 id="company">Employee vault</h1>
+      <div class="employee-access">
+        <span>Employee access left <strong role="timer" id="access-left"></strong></span>
+        <button id="renew" aria-haspopup="dialog">Sign in again</button>
+        <output class="time-warning" id="access-warning"></output>
+      </div>
       <p id="ownership"></p>
       <div class="actions">
         <button class="primary" id="new">New work login</button>
@@ -81,6 +86,10 @@
             <button id="read">Open login</button>
           </div>
           <form id="editor" hidden autocomplete="off">
+            <div class="login-destination">
+              <div><span id="editor-purpose"></span><strong id="editor-company"></strong></div>
+              <div><span>Access left</span><strong role="timer" id="editor-left"></strong></div>
+            </div>
             <label>Title<input id="title" required maxlength="180"></label>
             <label>Website<input id="website" type="url" maxlength="2048"></label>
             <label>Username<input id="username" maxlength="512"></label>
@@ -90,7 +99,12 @@
             <div id="write">
               <label>Attach or replace a file (up to 1 MiB)<input type="file" id="attachment"></label>
               <p id="audience"></p>
-              <button id="save" class="primary" type="submit">Save company login</button>
+              <p>Time left <strong role="timer" id="save-left"></strong></p>
+              <p class="time-warning" id="save-warning"></p>
+              <div class="actions">
+                <button id="save" class="primary" type="submit" aria-describedby="save-warning">Save company login</button>
+                <button id="renew-editor" type="button" aria-haspopup="dialog" hidden>Sign in again</button>
+              </div>
             </div>
           </form>
           <div id="access" hidden>
@@ -113,9 +127,19 @@
     <dialog class="account-view" id="confirm" aria-labelledby="confirm-heading">
       <h2 id="confirm-heading">Confirm action</h2>
       <p id="effect"></p>
+      <p>Employee access left <strong role="timer" id="review-left"></strong></p>
+      <output class="time-warning" id="review-warning"></output>
       <div class="actions">
         <button id="cancel" autofocus>Cancel</button>
-        <button class="primary" id="accept">Confirm</button>
+        <button class="primary" id="accept" aria-describedby="review-warning">Confirm</button>
+      </div>
+    </dialog>
+    <dialog class="account-view" id="renew-dialog" aria-labelledby="renew-title" aria-describedby="renew-note">
+      <h2 id="renew-title">Sign in again?</h2>
+      <p id="renew-note">This locks Employee and clears any unsaved changes. After signing in, choose your company again.</p>
+      <div class="actions">
+        <button id="keep-working" autofocus>Keep working</button>
+        <button id="continue-sign-in" class="primary">Continue to sign in</button>
       </div>
     </dialog>
   </main>

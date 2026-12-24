@@ -8,12 +8,19 @@ const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
 const status = message => { el("status").textContent = message; };
 const channel = new BroadcastChannel("openpass-offline-vault");
-let session, access, selection, attachment, timer, pending;
+let session, access, selection, attachment, timer, countdown, pending;
 let epoch = 0;
 let busy = false;
 let recovery = false;
 let listing = "";
-const autoLock = createVaultAutoLock(() => lock("Employee locked. Check your sign-in before reopening."));
+const autoLock = createVaultAutoLock(reason => {
+  if (reason === "expired") {
+    lock("Employee access expired. Unsaved changes were cleared. Sign in again, then choose your company.");
+    el("sign-in-again").focus();
+  } else {
+    lock("Employee locked. Check your sign-in before reopening.");
+  }
+});
 const fields = ["title", "website", "username", "password"];
 const reason = () => el("reason").value;
 const recipient = () => el("kind").value + ":" + el("target").value.trim();
@@ -81,6 +88,7 @@ el("vaults-button").onclick = () => {
 function clearEditor() {
   attachment = undefined;
   el("editor").reset();
+  el("editor-company").textContent = el("editor-purpose").textContent = "";
   el("editor").hidden = true;
   el("password").type = "password";
   el("reveal").textContent = "Show password";
@@ -106,6 +114,34 @@ function clearSelection() {
   for (const node of el("records").children) node.removeAttribute("aria-current");
 }
 
+// A display of the existing grant, never a new five-minute lease. Keep ticking
+// text out of live regions and announce only the change to the last minute.
+function renderAccessTime() {
+  if (!access || !autoLock.check()) return;
+  const seconds = Math.max(0, Math.ceil((access.until - Date.now()) / 1000));
+  const time = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  for (const id of ["access-left", "editor-left", "save-left", "review-left"]) el(id).textContent = time;
+  el("renew-editor").hidden = seconds > 60;
+  const warning = seconds <= 60 ? "One minute or less left. Unsaved changes will be cleared when access expires." : "";
+  for (const id of ["access-warning", "save-warning", "review-warning"]) {
+    if (el(id).textContent !== warning) el(id).textContent = warning;
+  }
+}
+
+// Android sign-in must originate on the home page to use the app's Auth Tab.
+if (globalThis.openPassDevice) {
+  for (const id of ["sign-in-link", "sign-in-again"]) el(id).href = "/#employee-sign-in";
+}
+el("renew").onclick = el("renew-editor").onclick = () => {
+  if (access && autoLock.check()) el("renew-dialog").showModal();
+};
+el("keep-working").onclick = () => el("renew-dialog").close();
+el("continue-sign-in").onclick = () => {
+  if (!access || !autoLock.check()) return;
+  lock("Employee locked.");
+  location.replace(el("sign-in-again").href);
+};
+
 function lock(message) {
   epoch++;
   directory.clear();
@@ -116,6 +152,9 @@ function lock(message) {
   listing = "";
   recovery = false;
   clearInterval(timer);
+  clearInterval(countdown);
+  el("renew-dialog").close();
+  for (const node of document.querySelectorAll('[role="timer"], .time-warning')) node.textContent = "";
   autoLock.stop();
   clearSelection();
   el("records").replaceChildren();
@@ -260,6 +299,8 @@ el("unlock").onclick = () => run(async active => {
   el("locked").hidden = true;
   el("lock").hidden = el("work").hidden = false;
   timer = setInterval(monitor, 15_000);
+  countdown = setInterval(renderAccessTime, 1000);
+  renderAccessTime();
 });
 el("lock").onclick = () => lock("Employee locked.");
 el("mine").onclick = () => run(async active => {
@@ -285,6 +326,8 @@ function editor(value, writable) {
   el("download").hidden = !attachment;
   el("download").textContent = attachment ? "Download " + attachment.name : "";
   el("write").hidden = !writable;
+  el("editor-purpose").textContent = writable ? "Save to Employee" : "Viewing Employee";
+  el("editor-company").textContent = company;
   el("editor").hidden = false;
   el("audience").textContent = "Save to Employee at " + company + ". " +
     (selection ? "Existing permissions stay in effect." : "Only you have ordinary access.") +
