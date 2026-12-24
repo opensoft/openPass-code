@@ -225,6 +225,26 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.equal(restored[0]!.version, 4);
   assert.equal(await openPassword(reopened, vault, item, restored[0]!), password);
 
+  await t.test("export reads are owner-only and the final check returns just the snapshot marker", async () => {
+    const path = "/v1/vault/" + vault + "/migration/";
+    const foreign = await signIn("foreign-owner");
+    for (const view of ["export", "marker"]) {
+      assert.equal((await send(path + view)).status, 401);
+      assert.equal((await foreign.get(path + view)).status, 403);
+      assert.equal((await signedIn.write(path + view, "POST", {})).status, 400);
+    }
+    const response = await signedIn.get(path + "export");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    const snapshot = await response.json() as { marker: string };
+    assert.match(snapshot.marker, /^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual(snapshot, { marker: snapshot.marker, rows: restored });
+    const check = await signedIn.get(path + "marker");
+    assert.equal(check.status, 200);
+    assert.equal(check.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await check.json(), { marker: snapshot.marker });
+  });
+
   await t.test("offline browser enrollment is scoped and a removed proof cannot refresh or sync", async () => {
     const devices = "/v1/offline-devices";
     const current = devices + "/current";
@@ -667,11 +687,16 @@ async function verifyRotationApi(owner: VaultClient, foreign: VaultClient, legac
   assert.equal((await legacy.write(vaultPath + "/" + legacyId + "/key", "PUT", first)).status, 403);
   assert.deepEqual(await (await owner.get(vaultPath)).json(), created);
 
+  const exportMarker = vaultPath + "/" + id + "/migration/marker";
+  const before = await (await owner.get(exportMarker)).json() as { marker: string };
   const writes = await Promise.all([owner.write(keyPath, "PUT", first), owner.write(keyPath, "PUT", second)]);
   assert.deepEqual(writes.map(response => response.status).sort((a, b) => a - b), [200, 409]);
   const winner = writes.findIndex(response => response.status === 200);
   const current = await writes[winner]!.json() as { id: string; key: VaultKey };
   assert.equal(current.key.rotation?.generation, 2);
+  const after = await (await owner.get(exportMarker)).json() as { marker: string };
+  assert.match(after.marker, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(after.marker, before.marker);
   assert.notEqual(current.key.salt, created.key.salt);
   assert.notEqual(current.key.wrapped.iv, created.key.wrapped.iv);
   assert.deepEqual(current.key.rotation?.signer, created.key.rotation?.signer);
@@ -883,7 +908,9 @@ async function verifyTravelPolicy(traveler: VaultClient, admin: VaultClient, oth
   assert.deepEqual(await personalOn.json(), expected);
   assert.deepEqual(await (await traveler.write(personal, "PUT", { enabled: true })).json(), expected);
   assert.equal((await traveler.get("/v1/session")).status, 200);
-  for (const path of [vaultPath, itemPath, itemPath + "/attachment/1", "/v1/recovery-requests", "/v1/offline-devices", "/v1/vault-directory"]) {
+  const migration = vaultPath + "/" + vault + "/migration/";
+  for (const path of [vaultPath, itemPath, itemPath + "/attachment/1", migration + "export", migration + "marker",
+    "/v1/recovery-requests", "/v1/offline-devices", "/v1/vault-directory"]) {
     const denied = await traveler.get(path, scoped);
     assert.equal(denied.status, 423);
     assert.equal(denied.headers.get("x-openpass-travel-vault"), vault);

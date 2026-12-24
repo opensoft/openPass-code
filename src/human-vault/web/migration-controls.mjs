@@ -2,6 +2,7 @@ import { unlockKey } from "./crypto.mjs";
 import { MigrationFileError, readMigrationFile, prepareImport, prepareExport } from "./migration.mjs";
 
 const byId = id => document.getElementById(id);
+const validMarker = value => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
 const labels = {
   imported: "Imported.",
   "already-present": "Already imported or an exact copy exists in this vault.",
@@ -106,6 +107,23 @@ export function createMigrationControls({ api, run, status, currentVault, curren
     if (active()) await applyImport(vault, key, source, active);
   }, "Could not complete the import. Select the same file to retry.");
 
+  async function confirmExport(path, current, marker, active) {
+    const verified = await api("/v1/vault");
+    if (!active()) return false;
+    if (verified?.id !== current.id || verified.key.salt !== current.key.salt ||
+        verified.key.wrapped.data !== current.key.wrapped.data || verified.key.wrapped.iv !== current.key.wrapped.iv) {
+      status("The vault key changed. Enter the current passphrase and try again.");
+      return false;
+    }
+    // An edit or archive in another tab leaves the key wrap unchanged.
+    const latest = await api(path + "/marker");
+    if (!active()) return false;
+    if (!validMarker(latest?.marker)) throw new Error("Invalid export marker");
+    if (latest.marker === marker) return true;
+    status("Vault contents changed. Review your items and try the export again.");
+    return false;
+  }
+
   byId("export-form").onsubmit = run(async unlocked => {
     const vault = currentVault();
     const passphrase = byId("export-passphrase").value;
@@ -125,22 +143,17 @@ export function createMigrationControls({ api, run, status, currentVault, curren
       return;
     }
     if (!active()) return;
-    const rows = await api("/v1/vault/" + vault.id + "/items");
+    const path = "/v1/vault/" + vault.id + "/migration";
+    const { rows, marker } = await api(path + "/export");
     if (!active()) return;
+    if (!validMarker(marker)) throw new Error("Invalid export marker");
     const result = await prepareExport(key, vault.id, rows, active);
-    if (!active()) return;
-    const verified = await api("/v1/vault");
-    if (!active()) return;
-    if (verified?.id !== current.id || verified.key.salt !== current.key.salt ||
-        verified.key.wrapped.data !== current.key.wrapped.data || verified.key.wrapped.iv !== current.key.wrapped.iv) {
-      status("The vault key changed. Enter the current passphrase and try again.");
-      return;
-    }
+    if (!active() || !await confirmExport(path, current, marker, active)) return;
     if (result.file.items.length) {
       download(JSON.stringify(result.file, null, 2), "application/json", "openpass-personal-vault.json");
     }
     render(result.outcomes, "exported");
-  }, "Could not prepare the export.");
+  }, "Could not prepare the export. Check your connection and try again.");
 
   return { reset };
 }
