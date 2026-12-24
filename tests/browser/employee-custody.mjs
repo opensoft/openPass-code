@@ -46,7 +46,7 @@ test("Employee selection, private save, recovery and transfer to a separate sign
     await page.locator("#account-button").waitFor();
     await page.click("#account-button");
     await page.click("#vaults-button");
-    const section = page.locator("#vault-directory section").filter({ hasText: "Business · studio" });
+    const section = page.locator("#vault-directory section").filter({ hasText: "Employee · studio" });
     await section.getByRole("button", { name: /Employee/ }).click();
     await page.waitForURL(fixture.origin + "/employee/#company=studio");
     await page.locator("#locked").waitFor();
@@ -150,7 +150,7 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   assert.equal(await alice.locator("#records button").count(), 1);
   assert.equal(await alice.locator("#records button").filter({ hasText: first.slice(-8) }).count(), 0);
   await alice.click("#vaults-button");
-  const alternative = alice.locator("#vault-directory section").filter({ hasText: "Business · other" });
+  const alternative = alice.locator("#vault-directory section").filter({ hasText: "Employee · other" });
   await alternative.getByRole("button", { name: /Employee/ }).click();
   await alice.getByText("Company · other").waitFor();
   assert.equal(await alice.isHidden("#work"), true);

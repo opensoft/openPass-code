@@ -2141,8 +2141,18 @@ if (location.origin === extensionDemoOrigin && window === window.top) {
 
 let checkoutExpired = false;
 const pendingCheckout = checkoutRequest(() => { checkoutExpired = true; });
+// The Android bridge accepts sign-in only at the exact home URL. Show the
+// normal, user-initiated sign-in action even if the account session is still valid.
+const employeeSignIn = globalThis.openPassDevice && location.hash === "#employee-sign-in";
+if (employeeSignIn) history.replaceState(null, "", "/");
 await openSession(() => api("/v1/session"), async (active, session) => {
   if (!active()) return;
+  if (employeeSignIn) {
+    signedOut();
+    status("Sign in again, then choose your company in My vaults.");
+    byId("sign-in-link").focus();
+    return;
+  }
   if (session.sharedGuest) {
     location.replace("/shared/");
     return;

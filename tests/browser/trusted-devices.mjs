@@ -5801,6 +5801,8 @@ async function reviewWorkLogin(page, company, tap) {
   const press = tap ?? (selector => activate(page, page.locator(selector)));
   const fill = (selector, value) => tap ? page.fill(selector, value) : enterText(page, page.locator(selector), value);
   await press("#new");
+  assert.equal(await page.innerText("#editor-company"), company);
+  assert.equal(await page.innerText("#editor-purpose"), "Save to Employee");
   await fill("#title", "Work fixture");
   await fill("#username", "sample");
   await fill("#password", randomUUID());
@@ -5850,7 +5852,7 @@ async function checkBusinessSwitch(phone, view) {
   async function choose(panel, company) {
     const button = employeeButton(panel, company);
     if (view) await view.tapInWebView(phone, button, view.fixture.origin + "/employee/#company=" + company);
-    else await button.tap();
+    else await button.getByText("Employee · " + company, { exact: true }).tap();
     await assertLockedWork(phone, company, press);
     await reviewWorkLogin(phone, company, press);
   }
@@ -5912,7 +5914,7 @@ async function checkHomeScreenPicker(fixture) {
   await panel.getByText("Family · home", { exact: true }).waitFor();
   await household.waitFor();
   for (const company of ["studio", "lab"]) {
-    const group = panel.locator("section").filter({ hasText: "Business · " + company });
+    const group = panel.locator("section").filter({ hasText: "Employee · " + company });
     await employeeButton(group, company).waitFor();
     await group.getByText(/authorized Super Admins can recover and transfer/).waitFor();
   }
@@ -6045,6 +6047,59 @@ async function checkMixedPicker(fixture, companies, view) {
   assert.deepEqual(vaultSnapshot(database), before);
   fixture.outage?.assertNoFurtherRequests();
   assert.deepEqual(fixture.failures, []);
+}
+
+if (process.env.OPENPASS_TEST_EMPLOYEE_PICKER === "1") {
+  test("Employee picker warns before the original access deadline and discards an expired review", { timeout: 90_000 }, async t => {
+    const fixture = await organizationProfile(t, true, true);
+    const baseline = vaultSnapshot(fixture.database);
+    await createSharedFixture(fixture.owner, "utilities");
+    const phone = await openAccountProfile(fixture, { provider: "Primary sign-in", authTab: false });
+    const tap = selector => phone.tap(selector);
+    await employeeButton(phone.locator("#home-directory"), "lab").tap();
+    await phone.locator("#locked").getByText("Company · lab", { exact: true }).waitFor();
+    await phone.clock.install({ time: new Date() });
+    const response = phone.waitForResponse(r => r.url().endsWith("/v1/employee/unlock") && r.ok());
+    await assertLockedWork(phone, "lab", tap);
+    const { until } = await (await response).json();
+    const remaining = async () => until - await phone.evaluate(() => Date.now());
+    assert.ok(await remaining() > 250_000);
+    assert.match(await phone.innerText("#access-left"), /^[45]:[0-5]\d$/);
+    assert.equal(await phone.isVisible("#access-warning"), false);
+    await tap("#new");
+    await phone.fill("#title", "Unsaved");
+    await phone.fill("#password", randomUUID());
+    await tap("#renew");
+    await assertFocus(phone.locator("#keep-working"));
+    await tap("#keep-working");
+    assert.equal(await phone.inputValue("#title"), "Unsaved");
+    await phone.clock.fastForward(await remaining() - 25_000);
+    await phone.locator("#save-warning").waitFor();
+    assert.match(await phone.innerText("#save-warning"), /Unsaved changes/);
+    assert.match(await phone.innerText("#save-left"), /^0:[12]\d$/);
+    await tap("#renew-editor");
+    await tap("#keep-working");
+    await tap("#save");
+    await phone.locator("#confirm").waitFor();
+    assert.match(await phone.innerText("#effect"), /lab.*Only you.*Super Admins/);
+    assert.match(await phone.innerText("#review-warning"), /Unsaved changes/);
+    assert.ok(await phone.evaluate(() => document.getElementById("review-left").textContent ===
+      document.getElementById("save-left").textContent));
+    assert.ok(await remaining() > 0);
+    await phone.clock.fastForward(await remaining() + 50);
+    await phone.locator("#locked").waitFor();
+    assert.match(await phone.innerText("#status"), /access expired.*Sign in again/);
+    for (const id of ["confirm", "work", "renew-dialog"]) assert.equal(await phone.isVisible("#" + id), false);
+    for (const id of ["title", "website", "username", "password"]) assert.equal(await phone.inputValue("#" + id), "");
+    for (const id of ["effect", "editor-company", "review-left"]) assert.equal(await phone.textContent("#" + id), "");
+    await tap("#sign-in-again");
+    await phone.locator("#sign-in-link").waitFor();
+    assert.equal(phone.url(), fixture.origin + "/");
+    assert.match(await phone.innerText("#status"), /choose your company/);
+    checkStoredDestinations(fixture.database, true, false);
+    assert.deepEqual(vaultSnapshot(fixture.database), baseline);
+    assert.deepEqual(fixture.failures, []);
+  });
 }
 
 for (const offline of [false, true]) {
