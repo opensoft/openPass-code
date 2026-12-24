@@ -4,12 +4,11 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
 const fragment = /^#([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.([A-Za-z0-9_-]{43})$/;
-let link = fragment.exec(location.hash);
-if (location.hash || location.search) history.replaceState(null, "", "/share/");
+let link;
 
 const changes = new BroadcastChannel("openpass-offline-vault");
 let epoch = 0;
-let busy = false;
+let openingEpoch;
 let recheck;
 let expiration;
 const autoLock = createVaultAutoLock(reason => hide(reason === "background"
@@ -56,10 +55,10 @@ async function verifyOpen(started, id) {
 }
 
 byId("open").onclick = async () => {
-  if (busy || !link) return;
+  if (!link || openingEpoch === epoch) return;
   const started = epoch;
   const [, id, code] = link;
-  busy = true;
+  openingEpoch = started;
   status("");
   try {
     const session = await fetchJson("/v1/session");
@@ -92,7 +91,7 @@ byId("open").onclick = async () => {
   } catch {
     if (started === epoch) hide("Could not open the shared login. Check the original link and your connection.");
   } finally {
-    busy = false;
+    if (openingEpoch === started) openingEpoch = undefined;
   }
 };
 
@@ -108,4 +107,17 @@ window.addEventListener("pagehide", () => invalidate(""));
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && link && !byId("detail").hidden) void verifyOpen(epoch, link[1]);
 });
-if (!link) invalidate("Open the complete link provided by the sender.");
+
+function loadLink() {
+  link = fragment.exec(location.hash);
+  if (location.hash || location.search) history.replaceState(null, "", "/share/");
+  byId("sign-in").hidden = true;
+  hide(link ? "" : "Open the complete link provided by the sender.");
+}
+
+// A second share in this tab can change only the fragment. Ignore obsolete
+// navigations and the page's own skip link. Never reveal a replacement on arrival.
+window.addEventListener("hashchange", event => {
+  if (event.newURL === location.href && location.hash !== "#main") loadLink();
+});
+loadLink();
