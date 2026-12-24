@@ -11,8 +11,11 @@ let epoch = 0;
 let openingEpoch;
 let recheck;
 let expiration;
-const autoLock = createVaultAutoLock(reason => hide(reason === "background"
-  ? "Shared login hidden in the background." : "Shared login hidden after inactivity."));
+const autoLock = createVaultAutoLock(reason => {
+  if (reason === "expired") return unavailable();
+  hide(reason === "background"
+    ? "Shared login hidden in the background." : "Shared login hidden after inactivity.");
+});
 
 function hide(message = "") {
   epoch++;
@@ -43,6 +46,23 @@ function unavailable() {
   hide("This link is unavailable for your account. It may have expired or been revoked.");
 }
 
+function scheduleExpiry(began, remainingMs, sessionExpires) {
+  // The elapsed clock can pause during sleep. Count delivery and decryption
+  // against the server's lifetime even if only the wall clock advanced.
+  const now = Date.now();
+  const elapsed = Math.max(now - began.wall, performance.now() - began.elapsed);
+  const remaining = Math.min(remainingMs - elapsed, sessionExpires - now);
+  if (now < began.wall || !Number.isFinite(remaining) || remaining <= 0) {
+    unavailable();
+    return false;
+  }
+  // Check the deadline on resume and before input. Keep the relative timer
+  // too, so changing the wall clock cannot extend an already open view.
+  if (!autoLock.setAccessDeadline(now + remaining)) return false;
+  expiration = setTimeout(unavailable, remaining);
+  return true;
+}
+
 async function verifyOpen(started, id) {
   let result;
   try {
@@ -70,7 +90,7 @@ byId("open").onclick = async () => {
     }
     if (session.code !== 200) return unavailable();
     byId("sign-in").hidden = true;
-    const began = performance.now();
+    const began = { wall: Date.now(), elapsed: performance.now() };
     const delivery = await fetchJson(pathFor(id) + "/open", {
       method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": session.value.csrf }, body: "{}",
     });
@@ -79,14 +99,12 @@ byId("open").onclick = async () => {
     const { remainingMs, sealed } = delivery.value;
     const shared = await openItemLink(id, code, sealed);
     if (started !== epoch) return;
-    const remaining = Math.min(remainingMs - (performance.now() - began), session.value.expires - Date.now());
-    if (remaining <= 0) return unavailable();
+    if (!scheduleExpiry(began, remainingMs, session.value.expires)) return;
     for (const field of ["title", "username", "website", "password"]) byId(field).textContent = shared[field];
     byId("detail").hidden = false;
     byId("open").hidden = true;
     byId("title").focus();
     autoLock.start();
-    expiration = setTimeout(unavailable, remaining);
     recheck = setInterval(() => { void verifyOpen(started, id); }, 15_000);
   } catch {
     if (started === epoch) hide("Could not open the shared login. Check the original link and your connection.");
