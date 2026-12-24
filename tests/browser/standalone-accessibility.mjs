@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { backup, DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { chromium, firefox } from "playwright";
+import { chromium, devices, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, scan, tabTo } from "../fixtures/browser-accessibility.mjs";
@@ -21,6 +21,7 @@ import { reservePort } from "../fixtures/oidc.ts";
 import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
 import { providerCredential, providerPasskeyAcr, providerPasskeyInteraction } from "../fixtures/provider-passkey.ts";
 import { unreachableWallet } from "../fixtures/unreachable-wallet.mjs";
+import { setBackground, useInstalledAndroidDisplayMode } from "../fixtures/mobile-display.mjs";
 import { openFixtureKey } from "../fixtures/vault-key.ts";
 
 const origin = "https://127.0.0.1:8443";
@@ -2085,8 +2086,8 @@ async function verifyItemLinks(t, { issuer, now, dbPath, setClock }, outage) {
   const ownerSubject = "item-link-owner";
   const denial = "This link is unavailable for your account. It may have expired or been revoked.";
 
-  async function newProfile() {
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  async function newProfile(device) {
+    const context = await browser.newContext({ ...device, ignoreHTTPSErrors: true });
     context.setDefaultTimeout(8000);
     return context;
   }
@@ -2177,25 +2178,101 @@ async function verifyItemLinks(t, { issuer, now, dbPath, setClock }, outage) {
     assert.ok(await page.textContent("#password") === revisedPassword);
   }
 
-  async function checkLateDelivery(page, current, retired) {
-    await page.click("#hide");
-    const endpoint = origin + sharePath + current.id + "/open";
+  async function duringDelivery(page, link, interrupt) {
+    const endpoint = origin + sharePath + link.id + "/open";
     const pending = Promise.withResolvers();
     await page.route(endpoint, route => pending.resolve(route), { times: 1 });
     await page.click("#open");
     const route = await pending.promise;
     const response = await route.fetch();
     assert.equal(response.status(), 200);
-    // Hold a real delivery until a different link has finished its own check.
     try {
-      await followLink(page, retired, 403);
+      await interrupt();
     } finally {
       const arrived = page.waitForResponse(endpoint);
       await route.fulfill({ response });
       await (await arrived).finished();
     }
+  }
+
+  async function checkLateDelivery(page, current, retired) {
+    await page.click("#hide");
+    await duringDelivery(page, current, () => followLink(page, retired, 403));
     await scan(page, "replacement link after delayed delivery");
     await checkHidden(page);
+  }
+
+  async function hiddenOnFocus(page) {
+    return page.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      return document.querySelector("#detail").hidden;
+    });
+  }
+
+  async function checkPhoneResume(link) {
+    const phone = await newProfile(devices["Pixel 7"]);
+    try {
+      const page = await signIn(recipient, phone);
+      const { value: { expires } } = await request(page, "/v1/session");
+      // Simulate a recipient with less time on their session than on the link.
+      await page.clock.install({ time: new Date(expires - 60_000) });
+      await page.goto(link.url);
+      await page.waitForFunction(() => !location.hash);
+      await useInstalledAndroidDisplayMode(page);
+      const reveal = page.getByRole("button", { name: "Reveal shared login" });
+      const background = "Shared login hidden in the background.";
+      const tapToReveal = async () => {
+        await reveal.tap();
+        await page.getByRole("heading", { name: laterTitle, exact: true }).waitFor();
+        assert.ok(await page.textContent("#password") === revisedPassword);
+      };
+      await tapToReveal();
+      await setBackground(page, true);
+      await checkHidden(page, background);
+      await setBackground(page, false);
+      await checkHidden(page, background);
+      await duringDelivery(page, link, () => setBackground(page, true));
+      await setBackground(page, false);
+      await scan(page, "shared login after mobile resume");
+      await checkHidden(page, background);
+      await tapToReveal();
+      await page.clock.setSystemTime(expires);
+      assert.equal(await hiddenOnFocus(page), true);
+      await checkHidden(page);
+      assert.equal((await request(page, sharePath + link.id)).status, 200);
+      t.diagnostic("Emulated Android Home Screen cleared visible and pending shares on background and enforced the session deadline");
+    } finally {
+      await phone.close();
+    }
+  }
+
+  async function checkLinkResume(context, link, expiry) {
+    // One tab has already revealed the login. A second tab is waiting for
+    // a real, authorized delivery. Simulate sleep without firing browser timers.
+    setClock(expiry - 30_000);
+    const shown = await context.newPage();
+    await followLink(shown, link, 200);
+    assert.equal(await hiddenOnFocus(shown), false);
+    const waiting = await context.newPage();
+    await waiting.goto(link.url);
+    await waiting.waitForFunction(() => !location.hash);
+    let clearedOnFocus;
+    await duringDelivery(waiting, link, async () => {
+      setClock(expiry - 1);
+      assert.equal((await request(shown, sharePath + link.id)).status, 200);
+      setClock(expiry);
+      await shown.clock.setSystemTime(await shown.evaluate(() => Date.now() + 30_000));
+      clearedOnFocus = await hiddenOnFocus(shown);
+    });
+    await waiting.waitForFunction(() => document.querySelector("#status").textContent ||
+      !document.querySelector("#detail").hidden);
+    assert.deepEqual({ clearedOnFocus, lateReplyHidden: !await waiting.isVisible("#detail") },
+      { clearedOnFocus: true, lateReplyHidden: true });
+    await checkHidden(shown);
+    await checkHidden(waiting);
+    await shown.close();
+    await waiting.close();
+    t.diagnostic("Link expiry on resume cleared a visible login and suppressed a delayed delivery");
   }
 
   async function restoreSource(owner, mode) {
@@ -2338,9 +2415,8 @@ async function verifyItemLinks(t, { issuer, now, dbPath, setClock }, outage) {
     assert.equal(current.version, 4);
     assert.equal(current.openCount, 4);
     const expiry = current.expiresAt;
-    setClock(expiry - 1);
-    assert.equal((await request(receiving, sharePath + expiring.id)).status, 200);
-    setClock(expiry);
+    if (offlineBrowser === "chromium" && !braveExecutable) await checkPhoneResume(expiring);
+    await checkLinkResume(recipientContext, expiring, expiry);
     await receiving.clock.fastForward(15_000);
     await checkHidden(receiving);
     assert.equal((await request(receiving, sharePath + expiring.id + "/open", "POST", {})).status, 403);
