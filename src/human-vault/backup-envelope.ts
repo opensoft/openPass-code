@@ -73,8 +73,12 @@ export async function sealBackup(snapshot: string, target: string, recipient: Ke
   }
 }
 
+export function isBackupDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
 export function requireBackupDigest(digest: string) {
-  if (!/^[0-9a-f]{64}$/.test(digest)) {
+  if (!isBackupDigest(digest)) {
     throw new BackupFormatError("Supply the lowercase SHA-256 from the protected backup receipt.");
   }
 }

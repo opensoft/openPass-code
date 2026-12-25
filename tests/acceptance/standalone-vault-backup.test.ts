@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import type { webcrypto } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { unsealBackup } from "../../src/human-vault/backup-envelope.ts";
@@ -746,6 +746,79 @@ test("incident restore replaces the data key and can be backed up and restored a
   } finally {
     restored.close();
   }
+});
+
+test("restore needs an intact receipt before release and startup", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-restore-hold-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = join(directory, "live.sqlite");
+  const archive = join(directory, "backup.opb");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  openHumanVault(source).close();
+  const { sha256: digest } = await createVaultBackup(source, archive, publicKey);
+  const staged = join(directory, "held.sqlite");
+  await restoreVaultBackup(archive, staged, privateKey, digest);
+  assert.throws(() => openHumanVault(staged), RestoreHoldError);
+
+  async function copyWith(name: string, sql: string) {
+    const target = join(directory, name + ".sqlite");
+    await copyFile(staged, target);
+    const copy = new DatabaseSync(target);
+    try {
+      copy.exec(sql);
+      assert.equal(copy.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+    } finally {
+      copy.close();
+    }
+    return target;
+  }
+
+  const cases = [
+    ["missing row", "DELETE FROM vault_restore_receipt"],
+    ["missing table", "DROP TABLE vault_restore_receipt"],
+    ["invalid digest", "UPDATE vault_restore_receipt SET sha256='invalid', released_at=restored_at"],
+    ["invalid staging time", "UPDATE vault_restore_receipt SET restored_at=0"],
+    ["premature release", "UPDATE vault_restore_receipt SET released_at=restored_at-1"],
+    ["duplicate receipts", `ALTER TABLE vault_restore_receipt RENAME TO original;
+      CREATE TABLE vault_restore_receipt AS SELECT * FROM original UNION ALL SELECT * FROM original;
+      DROP TABLE original;`],
+  ] as const;
+  for (const [name, sql] of cases) {
+    await t.test(name, async () => {
+      const target = await copyWith(name, sql);
+      assert.throws(() => openHumanVault(target).close(), RestoreHoldError);
+      await assert.rejects(releaseVaultRestore(target, digest), RestoreHoldError);
+      assert.throws(() => openHumanVault(target).close(), RestoreHoldError);
+    });
+  }
+  await t.test("a clock behind staging leaves the restore held", async () => {
+    const future = await copyWith("future", "UPDATE vault_restore_receipt SET restored_at=restored_at+86400000");
+    await assert.rejects(releaseVaultRestore(future, digest), /clock/);
+    assert.throws(() => openHumanVault(future).close(), RestoreHoldError);
+  });
+
+  await t.test("old receipts still require release and retry preserves the first release time", async () => {
+    const legacy = await copyWith("legacy", "PRAGMA application_id = 0");
+    assert.throws(() => openHumanVault(legacy).close(), RestoreHoldError);
+    await releaseVaultRestore(legacy, digest);
+    openHumanVault(legacy).close();
+    const receipt = new DatabaseSync(legacy, { readOnly: true });
+    try {
+      const read = () => receipt.prepare("SELECT released_at FROM vault_restore_receipt").get()?.released_at;
+      const first = read();
+      assert.equal(typeof first, "number");
+      await assert.rejects(releaseVaultRestore(legacy, "0".repeat(64)), /does not match/);
+      await releaseVaultRestore(legacy, digest);
+      assert.equal(read(), first);
+    } finally {
+      receipt.close();
+    }
+  });
+  assert.throws(() => openHumanVault(staged).close(), RestoreHoldError);
+  await releaseVaultRestore(staged, digest);
+  openHumanVault(staged).close();
+  await assert.rejects(releaseVaultRestore(source, digest), /staged/);
+  openHumanVault(source).close();
 });
 
 test("standalone restore accepts a pre-family S12 archive", async t => {

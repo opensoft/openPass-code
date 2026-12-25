@@ -36,7 +36,17 @@ npm run vault:backup -- restore /protected/backups/vault-2026-12-03.opb /protect
 npm run vault:backup -- release /protected/recovery/recovered.sqlite <trusted-sha256>
 ```
 
-Replace `<trusted-sha256>` with the lowercase digest. Restore requires the authenticated archive and a matching receipt. It refuses existing destinations and SQLite sidecars. The service refuses to open a staged database until the operator releases its recorded hold.
+Replace `<trusted-sha256>` with the lowercase digest. Restore requires the authenticated archive and a matching receipt. It refuses existing destinations and SQLite sidecars. The service refuses to open a staged database until the operator releases its recorded hold. Repeating release with the original digest keeps the first release time.
+
+### If a restore stays on hold
+
+- If the digest does not match, check the archive and the receipt in your protected inventory. Use the receipt for the exact archive you staged.
+- If the recovery host clock is behind the recorded staging time, check the clock before retrying release.
+- If openPass reports a missing or invalid receipt, preserve the affected database for review. Stage the verified archive at a fresh path and repeat the access checks before release. Never edit the receipt or the database header to clear a hold.
+
+New restores carry a SQLite file identifier so openPass can detect a lost receipt table. Older restores depend on the table alone. If an older copy has lost the entire table, openPass cannot distinguish it from an ordinary database. Use a fresh restore from the verified archive in that case. Keep database write access restricted and retain the independent backup inventory.
+
+### Access to reconcile after recovery
 
 Restore retires recorded offline enrollments, shared memberships, family memberships, invitations, and benefit links, organization group memberships, item links, and emergency kits and requests before publishing the recovered database. Organization group definitions and vault policies stay in force. The snapshot retains its redacted event history and the protected family benefit audit. Obtain a fresh offer and personal acceptance to restore sponsorship. A subscriber cursor for an event created after the snapshot is unavailable on the restored database. Directory-managed accounts start suspended. Use a higher directory revision to reconcile approved access before service cutover. It assigns a fresh rotation generation to invalidate signed key updates from before recovery. Current client sessions are established again through the configured provider. Restored owners unlock using the passphrase or shared code that matched the snapshot. A disconnected or copied client can retain material it obtained previously. This workflow covers a standalone service recovery drill. Scheduling, off-site copy management, external key service integration, and production cutover qualification remain separate.
 
