@@ -25,6 +25,7 @@ let editing;
 let busy = false;
 let epoch = 0;
 let accessTimer;
+let accessCheck = 0;
 let observedOnline = false;
 const disconnected = "Shared vault locked while disconnected.";
 const autoLock = createVaultAutoLock(reason => {
@@ -244,7 +245,10 @@ async function refreshVaults(active, preferred = byId("vault").value) {
 
 function renderRole(role) {
   view.role = role;
-  byId("vault-title").textContent = vaultLabel({ ...choices.find(entry => entry.id === view.id), id: view.id, role });
+  const label = vaultLabel({ ...choices.find(entry => entry.id === view.id), id: view.id, role });
+  byId("vault-title").textContent = label;
+  const selectedOption = byId("vault").selectedOptions[0];
+  if (selectedOption?.value === view.id) selectedOption.textContent = label;
   const family = Boolean(view.family);
   byId("family-roles").hidden = !family;
   for (const option of byId("member-role").options) {
@@ -268,20 +272,33 @@ function renderRole(role) {
   if (!canWrite(view)) closeEditor();
 }
 
+function lockAfterAccessLoss(id, error) {
+  lockWithMessage("Shared vault locked because access could not be confirmed.");
+  if (!(error instanceof RequestError) || error.code !== 403) return;
+  choices = choices.filter(entry => entry.id !== id);
+  const picker = byId("vault");
+  picker.selectedOptions[0]?.remove();
+  // Revoking this grant must not silently select another vault.
+  picker.selectedIndex = -1;
+  updateUnlockControls();
+}
+
 async function recheck(current) {
-  const generationBeforeRequest = current.keyGeneration;
+  // A background poll may return after a newer check for a save or reveal.
+  const check = ++accessCheck;
+  const generation = current.keyGeneration;
+  const stillCurrent = () => view === current && check === accessCheck && current.keyGeneration === generation;
   let latest;
   try {
     latest = await api(vaultPath(current.id));
   } catch (error) {
-    if (view === current && current.keyGeneration === generationBeforeRequest) {
+    if (stillCurrent()) {
       if (error instanceof RequestError && error.code === 401) signedOut("Your session ended. Sign in again.");
-      else lockWithMessage("Shared vault locked because access could not be confirmed.");
+      else lockAfterAccessLoss(current.id, error);
     }
     return false;
   }
-  if (view !== current || !autoLock.check() || !checkConnection()) return false;
-  if (current.keyGeneration !== generationBeforeRequest) return false;
+  if (!stillCurrent() || !autoLock.check() || !checkConnection()) return false;
   if (current.keyGeneration !== latest.keyGeneration) {
     lockWithMessage("The shared vault key changed. Unlock with the replacement code.");
     return false;
@@ -292,6 +309,11 @@ async function recheck(current) {
   if (current.role !== latest.role || current.rotationRequired !== latest.rotationRequired) {
     current.rotationRequired = latest.rotationRequired;
     renderRole(latest.role);
+  }
+  if (reviewing && current.role === "viewer") {
+    status("This vault is now read-only. Your unsaved changes were cleared.");
+    byId("vault-title").focus();
+    return false;
   }
   if (changed && reviewing) {
     closeEditor();

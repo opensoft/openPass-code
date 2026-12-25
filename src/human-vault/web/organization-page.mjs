@@ -1,29 +1,41 @@
 const byId = id => document.getElementById(id);
 const endpoint = "/v1/organization";
-const accessChanges = new BroadcastChannel("openpass-offline-vault");
-let page, session, expiry, policies;
+const accessChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("openpass-offline-vault") : null;
+const expired = "Your session ended. Sign in again.";
+let page, session, expiry, poll, policies;
 let saving = false;
 
 const status = message => { byId("status").textContent = message; };
 
 function clear() {
   clearTimeout(expiry);
+  clearInterval(poll);
   session = policies = undefined;
   saving = false;
   byId("organization").hidden = true;
   byId("title").textContent = "Organization access";
   byId("groups").replaceChildren();
+  byId("policy-empty").textContent = "";
   for (const id of ["membership-group", "policy-group", "policy-vault"]) byId(id).replaceChildren();
   for (const id of ["create-group", "membership", "policy"]) byId(id).reset();
 }
 
+function checkExpiry() {
+  if (session && Date.now() >= session.expires) unavailable(expired, true);
+}
+
 async function request(path, signal, method = "GET", payload) {
-  const headers = payload === undefined ? {} :
-    { "Content-Type": "application/json", "X-CSRF-Token": session.csrf };
+  checkExpiry();
+  signal.throwIfAborted();
+  const headers = session ? { "X-CSRF-Token": session.csrf } : {};
+  if (payload !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, { method, headers, signal, cache: "no-store", redirect: "error",
     body: payload === undefined ? undefined : JSON.stringify(payload) });
   if (!response.ok) throw Object.assign(new Error("Organization request failed"), { status: response.status });
-  return response.json();
+  const result = await response.json();
+  checkExpiry();
+  signal.throwIfAborted();
+  return result;
 }
 
 function options(select, values) {
@@ -64,10 +76,25 @@ async function refresh(signal) {
 }
 
 function unavailable(message, needsSignIn) {
+  const hadFocus = byId("organization").contains(document.activeElement);
   page.abort();
   clear();
   byId("sign-in").hidden = !needsSignIn;
   status(message);
+  if (hadFocus && needsSignIn) byId("sign-in").querySelector("a").focus();
+}
+
+// Verify the session without repainting the forms or discarding edits in another tab.
+async function confirmAdmin() {
+  if (!session) return;
+  const lifetime = page.signal;
+  try {
+    const current = await request("/v1/session", AbortSignal.any([lifetime, AbortSignal.timeout(5000)]));
+    if (current.organizationAdmin && current.csrf === session?.csrf) return;
+  } catch {
+    // Close just this view when the original sign-in cannot be confirmed.
+  }
+  if (!lifetime.aborted) unavailable("This tab could not confirm its session. Reload to check the current account.", true);
 }
 
 async function start() {
@@ -83,7 +110,8 @@ async function start() {
     }
     session = current;
     byId("sign-in").hidden = true;
-    expiry = setTimeout(() => unavailable("Your session ended. Sign in again.", true), Math.max(0, current.expires - Date.now()));
+    expiry = setTimeout(() => unavailable(expired, true), Math.max(0, current.expires - Date.now()));
+    poll = setInterval(confirmAdmin, 15_000);
     await refresh(signal);
   } catch (error) {
     if (lifetime.aborted) return;
@@ -104,10 +132,12 @@ async function save(path, method, payload, message) {
     status(message);
   } catch (error) {
     if (lifetime.aborted) return;
-    if (error.status === 401) unavailable("Your session ended. Sign in again.", true);
+    if (error.status === 401) unavailable(expired, true);
     else if (error.status === 423) unavailable("Organization administration is unavailable for this account.", false);
-    else if (error.status === 403) status("This organization action was denied.");
-    else if (error.status === 409) status("The group already exists or the organization has reached its group limit.");
+    else if (error.status === 403) {
+      await confirmAdmin();
+      if (!lifetime.aborted) status("This organization action was denied.");
+    } else if (error.status === 409) status("The group already exists or the organization has reached its group limit.");
     else status("Could not confirm the change. Reload to check current access.");
   } finally {
     if (!lifetime.aborted) saving = false;
@@ -131,9 +161,13 @@ byId("policy").onsubmit = event => {
   }, "Shared vault policy saved.");
 };
 byId("policy-vault").onchange = currentPolicy;
-accessChanges.onmessage = event => {
-  if (page && event.data === "sign-out") unavailable("Signed out of openPass.", true);
-};
+accessChanges?.addEventListener("message", ({ data }) => {
+  if (!page || page.signal.aborted) return;
+  if (data === "sign-out" || data?.type === "sign-out-start") unavailable("Organization access closed. Sign in again.", true);
+  else if (data === "session-opened") void confirmAdmin();
+});
+window.addEventListener("focus", checkExpiry);
+document.addEventListener("visibilitychange", checkExpiry);
 window.addEventListener("pageshow", () => { void start(); });
 window.addEventListener("pagehide", () => {
   page?.abort();

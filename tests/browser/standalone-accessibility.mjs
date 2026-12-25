@@ -3436,11 +3436,11 @@ test(walletClient + " Family roster clears on resume at session expiry", { timeo
   await assertFamilyCleared(family);
 });
 
-test("standalone " + browserNames.get(offlineBrowser) + " applies organization policy changes to an open shared vault", { timeout: 60_000 }, async t => {
+async function organizationBrowser(t, walletLookup) {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const policyOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, policyOrigin + "/auth/callback", identities);
-  let vault, browser;
+  t.after(issuer.close);
   const org = { id: "browser-org" };
   const tenant = "org-fixture";
   const member = "test-member";
@@ -3459,19 +3459,30 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     const page = await context.newPage();
     await page.goto(policyOrigin);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    await page.locator("#account-button").waitFor();
     return page;
   }
 
-  try {
-    vault = createVaultServer({
-      dbPath: ":memory:", origin: policyOrigin, tls, oidc: issuer, jwks: identities.operatorJwks,
-      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-      accounts: [{ subject: "test-admin", tenant, organization: { ...org, role: "administrator" } },
-        { subject: member, tenant, organization: { ...org, role: "member" } }],
-    });
-    vault.listen(port, "127.0.0.1");
-    await once(vault, "listening");
-    browser = await launchTestBrowser(t, offlineBrowser);
+  const vault = createVaultServer({
+    dbPath: ":memory:", origin: policyOrigin, tls, oidc: issuer, jwks: identities.operatorJwks,
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    walletLookup,
+    accounts: [{ subject: "test-admin", tenant, organization: { ...org, role: "administrator" } },
+      { subject: "foreign-admin", tenant: "other-tenant", organization: { ...org, role: "administrator" } },
+      { subject: member, tenant, organization: { ...org, role: "member" } }],
+  });
+  vault.listen(port, "127.0.0.1");
+  await once(vault, "listening");
+  t.after(() => closeHttpsServer(vault));
+  const browser = await launchTestBrowser(t, offlineBrowser);
+  t.after(() => browser.close());
+  t.after(() => assert.deepEqual(unexpected, []));
+  return { policyOrigin, org, member, issuer, signIn };
+}
+
+test("standalone " + browserNames.get(offlineBrowser) + " applies organization policy changes to an open shared vault",
+  { timeout: 60_000 }, async t => {
+    const { policyOrigin, org, member, signIn } = await organizationBrowser(t);
     const admin = await signIn("test-admin");
     await activate(admin, admin.getByRole("button", { name: "Account menu", exact: true }));
     await activate(admin, admin.getByRole("button", { name: "Vaults", exact: true }));
@@ -3503,6 +3514,10 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await scan(admin, "organization access administration");
 
     const user = await signIn(member);
+    const separate = await user.context().newPage();
+    await separate.goto(policyOrigin + "/shared/");
+    const unrelated = await createSharedVault(separate);
+    await separate.close();
     await user.clock.install();
     await activate(user, user.getByRole("button", { name: "Account menu", exact: true }));
     await activate(user, user.getByRole("button", { name: "Vaults", exact: true }));
@@ -3521,20 +3536,50 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await user.locator("#secret").waitFor();
     assert.equal(await user.locator("#revealed").textContent(), password);
 
+    const writes = [];
+    user.on("request", request => {
+      if (request.method() === "PUT" && request.url().includes("/items/")) writes.push(request.method());
+    });
+    await user.click("#edit");
+    await user.fill("#title", "Unsubmitted change");
+    await user.fill("#password", password);
+    // Hold an editor poll across a newer check made by Save.
+    const access = policyOrigin + "/v1/shared-vaults/" + sharedVault.id;
+    const poll = await holdOrganizationReply(user, access, () => user.clock.fastForward(15_000));
+    assert.equal((await poll.reply.json()).role, "editor");
     await admin.getByRole("combobox", { name: "Maximum access", exact: true }).selectOption("viewer");
     const save = admin.waitForResponse(response => response.url().endsWith("/v1/organization/policy") && response.status() === 200);
     await activate(admin, admin.getByRole("button", { name: "Save policy" }));
     await save;
     await admin.locator("#policy-vault option").filter({ hasText: "qa-readers · viewer" }).waitFor({ state: "attached" });
-    await user.clock.fastForward(15_000);
+    await user.getByRole("button", { name: "Save shared login" }).click();
     await user.getByRole("heading", { name: /Shared vault .* viewer/ }).waitFor();
     assert.equal(await user.getByRole("button", { name: "Edit shared login" }).isVisible(), false);
 
+    assert.equal(await user.isVisible("#item-form"), false);
+    assert.equal(await user.inputValue("#title"), "");
+    assert.equal(await user.inputValue("#password"), "");
+    assert.deepEqual(writes, []);
+    await assertFocus(user.locator("#vault-title"));
+    assert.match(await user.textContent("#status"), /read-only/);
+    const completed = user.waitForEvent("requestfinished", req => req === poll.route.request());
+    await poll.route.fulfill({ response: poll.reply });
+    await completed;
+    assert.match(await user.innerText("#vault option:checked"), /viewer$/);
+    await user.getByRole("button", { name: "Policy test login" }).click();
+    await user.click("#reveal");
+    await user.locator("#secret").waitFor();
+    assert.match(await user.innerText("#vault-title"), /viewer$/);
+    assert.equal(await user.isVisible("#edit"), false);
     await activate(admin, admin.getByRole("button", { name: "Remove member" }));
     await admin.getByText("Group member removed.").waitFor();
     await user.clock.fastForward(15_000);
     await user.getByText("Shared vault locked because access could not be confirmed.").waitFor();
     assert.equal(await user.locator("#revealed").textContent(), "");
+    assert.deepEqual(await user.locator("#vault option").evaluateAll(options => options.map(o => o.value)), [unrelated.id]);
+    assert.equal(await user.inputValue("#vault"), "");
+    assert.equal(await user.isDisabled("#open"), true);
+    assert.equal(await user.isDisabled("#unlock-code"), true);
 
     await activate(admin, admin.getByRole("link", { name: "Reports", exact: true }));
     await admin.getByRole("heading", { name: org.id, exact: true }).waitFor();
@@ -3553,12 +3598,165 @@ test("standalone " + browserNames.get(offlineBrowser) + " applies organization p
     await activate(account, account.getByRole("button", { name: "Sign out", exact: true }));
     await admin.getByText("Signed out of openPass.").waitFor();
     assert.equal(await admin.locator("#managed-vaults").textContent(), "");
-    assert.deepEqual(unexpected, []);
-  } finally {
-    await browser?.close();
-    if (vault?.listening) await closeHttpsServer(vault);
-    await issuer.close();
+  });
+
+async function holdOrganizationReply(page, url, trigger) {
+  const held = Promise.withResolvers();
+  await page.route(url, route => held.resolve(route), { times: 1 });
+  await trigger();
+  const route = await held.promise;
+  return { route, reply: await route.fetch() };
+}
+
+async function openOrganization(admin, origin) {
+  await admin.goto(origin + "/organization/");
+  await admin.fill("#group-id", "qa-readers");
+  await admin.getByRole("button", { name: "Create group" }).click();
+  await admin.getByText("Group created.").waitFor();
+  await admin.fill("#subject", "test-member");
+}
+
+async function assertOrganizationClosed(admin) {
+  await admin.locator("#sign-in").waitFor({ timeout: 3000 });
+  assert.equal(await admin.isVisible("#organization"), false);
+  assert.equal(await admin.textContent("#title"), "Organization access");
+  for (const id of ["groups", "membership-group", "policy-group", "policy-vault", "policy-empty"]) {
+    assert.equal(await admin.textContent("#" + id), "");
   }
+  assert.equal(await admin.inputValue("#subject"), "");
+  assert.equal(await admin.inputValue("#group-id"), "");
+}
+
+testWithWalletUnavailable(browserNames.get(offlineBrowser) + " Organization admin isolates tenants and preserves Personal",
+  "https://organization.example.test", { timeout: 45_000 }, async (t, outage) => {
+    const { policyOrigin, issuer, signIn } = await organizationBrowser(t, outage.adapter);
+    const admin = await signIn("test-admin");
+    await unlock(admin, true);
+    await seedPersonalItem(admin, title, outage.website, "organization-owner");
+    await outage.verifyLookup(admin);
+    const { id } = await (await admin.request.get(policyOrigin + "/v1/vault")).json();
+    const items = policyOrigin + "/v1/vault/" + id + "/items";
+    const before = await (await admin.request.get(items)).json();
+    assert.deepEqual(before.map(row => row.version), [1]);
+
+    await openOrganization(admin, policyOrigin);
+    const other = await admin.context().newPage();
+    const check = admin.waitForResponse(policyOrigin + "/v1/session");
+    await other.goto(policyOrigin);
+    await other.locator("#account-button").waitFor();
+    assert.equal((await check).status(), 200);
+    assert.equal(await admin.inputValue("#subject"), "test-member");
+    await admin.getByRole("button", { name: "Add member" }).click();
+    await admin.getByText("Group member added.").waitFor();
+    await admin.fill("#group-id", "unfinished");
+    // The second tenant deliberately uses the same organization ID.
+    issuer.setClaims({ sub: "foreign-admin" });
+    await other.goto(policyOrigin + "/auth/login");
+    await other.locator("#account-button").waitFor();
+    await assertOrganizationClosed(admin);
+    assert.equal((await other.request.get(items)).status(), 403);
+    const current = await (await other.request.get(policyOrigin + "/v1/organization")).json();
+    assert.deepEqual(current, { organization: "browser-org", vaults: [], groups: [] });
+
+    const owner = await signIn("test-admin");
+    assert.deepEqual(await (await owner.request.get(items)).json(), before);
+    await unlock(owner);
+    await owner.getByRole("button", { name: title, exact: true }).click();
+    await outage.verifyLookup(owner);
+    await owner.click("#show");
+    assert.ok(await owner.textContent("#protected-fields dd") === password, "Owner's Personal login must survive the switch");
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization admin rechecks the session after a missed account change", { timeout: 30_000 }, async t => {
+  const { policyOrigin, issuer, signIn } = await organizationBrowser(t);
+  const admin = await signIn("test-admin");
+  await admin.clock.install();
+  await openOrganization(admin, policyOrigin);
+  issuer.setClaims({ sub: "test-member" });
+  assert.equal((await admin.request.get(policyOrigin + "/auth/login")).status(), 200);
+  const check = admin.waitForResponse(policyOrigin + "/v1/session");
+  await admin.clock.fastForward(15_000);
+  assert.equal((await check).status(), 401);
+  await assertOrganizationClosed(admin);
+  await assertFocus(admin.locator("#sign-in a"));
+  assert.equal((await admin.request.get(policyOrigin + "/v1/organization")).status(), 403);
+  await admin.goto(policyOrigin + "/organization/");
+  await admin.getByText("Organization administration is unavailable for this account.").waitFor();
+  assert.equal(await admin.isVisible("#organization"), false);
+});
+
+test(browserNames.get(offlineBrowser) + " Organization admin expires on resume before a membership change", { timeout: 30_000 }, async t => {
+  const { policyOrigin, signIn } = await organizationBrowser(t);
+  const admin = await signIn("test-admin");
+  await openOrganization(admin, policyOrigin);
+  const { expires } = await (await admin.request.get(policyOrigin + "/v1/session")).json();
+  await admin.clock.setFixedTime(expires);
+  await admin.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await assertOrganizationClosed(admin);
+  await assertFocus(admin.locator("#sign-in a"));
+  const { groups } = await (await admin.request.get(policyOrigin + "/v1/organization")).json();
+  assert.deepEqual(groups, [{ id: "qa-readers", members: [] }]);
+});
+
+test(browserNames.get(offlineBrowser) + " Organization admin distinguishes an ineligible member from a stale write",
+  { timeout: 30_000 }, async t => {
+    const { policyOrigin, issuer, signIn } = await organizationBrowser(t);
+    const admin = await signIn("test-admin");
+    await openOrganization(admin, policyOrigin);
+    const url = policyOrigin + "/v1/organization";
+    await admin.fill("#subject", "foreign-admin");
+    const denied = admin.waitForResponse(url + "/membership");
+    await admin.getByRole("button", { name: "Add member" }).click();
+    assert.equal((await denied).status(), 403);
+    await admin.getByText("This organization action was denied.").waitFor();
+    assert.equal(await admin.inputValue("#subject"), "foreign-admin");
+    assert.deepEqual((await (await admin.request.get(url)).json()).groups, [{ id: "qa-readers", members: [] }]);
+
+    // Replace the cookie without notifying the old tab, then submit a valid group name.
+    await admin.fill("#group-id", "unsent");
+    issuer.setClaims({ sub: "foreign-admin" });
+    assert.equal((await admin.request.get(policyOrigin + "/auth/login")).status(), 200);
+    const stale = admin.waitForResponse(url + "/group");
+    await admin.getByRole("button", { name: "Create group" }).click();
+    assert.equal((await stale).status(), 403);
+    await assertOrganizationClosed(admin);
+    assert.deepEqual((await (await admin.request.get(url)).json()).groups, []);
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization admin binds the post-save refresh to the original sign-in", { timeout: 30_000 }, async t => {
+  const { policyOrigin, issuer, signIn } = await organizationBrowser(t);
+  const admin = await signIn("test-admin");
+  await openOrganization(admin, policyOrigin);
+  const url = policyOrigin + "/v1/organization";
+  const { route, reply } = await holdOrganizationReply(admin, url + "/membership",
+    () => admin.getByRole("button", { name: "Add member" }).click());
+  assert.equal(reply.status(), 200);
+  issuer.setClaims({ sub: "foreign-admin" });
+  assert.equal((await admin.request.get(policyOrigin + "/auth/login")).status(), 200);
+  const read = admin.waitForResponse(url);
+  await route.fulfill({ response: reply });
+  assert.equal((await read).status(), 401);
+  await assertOrganizationClosed(admin);
+  assert.deepEqual((await (await admin.request.get(url)).json()).groups, []);
+});
+
+test(browserNames.get(offlineBrowser) + " Organization admin discards a delayed group list after sign-out", { timeout: 30_000 }, async t => {
+  const { policyOrigin, signIn } = await organizationBrowser(t);
+  const admin = await signIn("test-admin");
+  await openOrganization(admin, policyOrigin);
+  const account = await admin.context().newPage();
+  await account.goto(policyOrigin);
+  await account.locator("#account-button").waitFor();
+  const { route, reply } = await holdOrganizationReply(admin, policyOrigin + "/v1/organization",
+    () => admin.getByRole("button", { name: "Add member" }).click());
+  assert.deepEqual((await reply.json()).groups, [{ id: "qa-readers", members: ["test-member"] }]);
+  await account.click("#account-button");
+  await account.click("#sign-out");
+  await account.locator("#sign-in-link").waitFor();
+  await assertOrganizationClosed(admin);
+  await route.fulfill({ response: reply });
+  await assertOrganizationClosed(admin);
+  assert.equal(await admin.textContent("#status"), "Organization access closed. Sign in again.");
 });
 
 test("standalone " + chromiumClient + " opens the same vault through approved SSO and primary fallback", { timeout: 60_000 }, async () => {
