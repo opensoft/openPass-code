@@ -3208,11 +3208,11 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
   assert.equal(await locked.locator("#locked").isVisible(), false);
 });
 
-test("standalone " + chromiumClient + " family invitations and organizer controls", { timeout: 60_000 }, async () => {
+async function familyBrowser(t, outage = {}) {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const familyOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, familyOrigin + "/auth/callback", identities);
-  let vault, browser;
+  t.after(issuer.close);
   const family = { id: "browser-family" };
   const tenant = "family-fixture";
   const organizer = "test-organizer";
@@ -3235,53 +3235,205 @@ test("standalone " + chromiumClient + " family invitations and organizer control
     await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
     await activate(page, page.getByRole("button", { name: "Account", exact: true }));
     await activate(page, page.getByRole("link", { name: "Family", exact: true }));
-    return { page, unexpected };
+    await page.locator("#family").waitFor();
+    t.after(() => assert.deepEqual(unexpected, []));
+    return page;
   }
 
-  try {
-    vault = createVaultServer({
-      dbPath: ":memory:", origin: familyOrigin, tls, oidc: issuer, jwks: identities.operatorJwks,
-      oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
-      accounts: [{ subject: organizer, tenant, family: { ...family, bootstrapOrganizer: true } },
-        { subject: member, tenant, family }],
-    });
-    vault.listen(port, "127.0.0.1");
-    await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+  const vault = createVaultServer({
+    dbPath: ":memory:", origin: familyOrigin, tls, oidc: issuer, jwks: identities.operatorJwks,
+    oidcFetch: trustedLoopbackFetch(tls.cert, [issuer.issuer]),
+    walletLookup: outage.adapter,
+    accounts: [{ subject: organizer, tenant, family: { ...family, bootstrapOrganizer: true } },
+      { subject: member, tenant, family }, { subject: "test-candidate", tenant, family }],
+  });
+  vault.listen(port, "127.0.0.1");
+  await once(vault, "listening");
 
-    const admin = await openFamily(organizer);
-    await admin.page.getByRole("heading", { name: "Manage members" }).waitFor();
-    await enterText(admin.page, admin.page.getByLabel("Configured account subject"), member);
-    await activate(admin.page, admin.page.getByRole("button", { name: "Invite member" }));
-    await admin.page.getByText("Invitation created for the account.").waitFor();
-    await assertFocus(admin.page.locator("#status"));
-    await assertReflow(admin.page);
-    await scan(admin.page, "family organizer");
+  t.after(() => closeHttpsServer(vault));
+  const browser = await launchTestBrowser(t, walletBrowser);
+  t.after(() => browser.close());
+  return { origin: familyOrigin, openFamily, organizer, member, issuer };
+}
 
-    const invited = await openFamily(member);
-    await activate(invited.page, invited.page.getByRole("button", { name: "Accept invitation" }));
-    await invited.page.getByText("Invitation accepted.").waitFor();
-    assert.equal(await invited.page.getByRole("heading", { name: "Manage members" }).isVisible(), false);
+testWithWalletUnavailable("standalone " + walletClient + " family invitations and organizer controls",
+  "https://family.example.test", { timeout: 60_000 }, verifyFamilyAccess);
 
-    await admin.page.reload();
-    await activate(admin.page, admin.page.getByRole("button", { name: "Make organizer for " + member }));
-    await admin.page.getByText("Organizer role granted.").waitFor();
-    await invited.page.reload();
-    await invited.page.getByRole("heading", { name: "Manage members" }).waitFor();
+async function delegateFamilyOrganizer({ openFamily, organizer, member }) {
+  const admin = await openFamily(organizer);
 
-    await activate(admin.page, admin.page.getByRole("button", { name: "Remove member for " + member }));
-    await admin.page.getByText("Access removed.").waitFor();
-    await invited.page.reload();
-    await invited.page.getByText(/No active membership/).waitFor();
-    assert.equal(await invited.page.getByRole("heading", { name: "Manage members" }).isVisible(), false);
-    await activate(invited.page, invited.page.getByRole("link", { name: "Personal vault" }));
-    await invited.page.locator("#locked").waitFor();
-    assert.deepEqual([...admin.unexpected, ...invited.unexpected], []);
-  } finally {
-    await browser?.close();
-    if (vault?.listening) await closeHttpsServer(vault);
-    await issuer.close();
-  }
+  await admin.getByRole("heading", { name: "Manage members" }).waitFor();
+  await enterText(admin, admin.getByLabel("Configured account subject"), member);
+  await activate(admin, admin.getByRole("button", { name: "Invite member" }));
+  await admin.getByText("Invitation created for the account.").waitFor();
+  await assertFocus(admin.locator("#status"));
+  await assertReflow(admin);
+  await scan(admin, "family organizer");
+
+  const invited = await openFamily(member);
+  await activate(invited, invited.getByRole("button", { name: "Accept invitation" }));
+  await invited.getByText("Invitation accepted.").waitFor();
+  assert.equal(await invited.getByRole("heading", { name: "Manage members" }).isVisible(), false);
+
+  await admin.reload();
+  await activate(admin, admin.getByRole("button", { name: "Make organizer for " + member }));
+  await admin.getByText("Organizer role granted.").waitFor();
+  return { admin, invited };
+}
+
+async function verifyFamilyAccess(t, outage) {
+  const fixture = await familyBrowser(t, outage);
+  const { origin, member } = fixture;
+  const { admin, invited } = await delegateFamilyOrganizer(fixture);
+  await invited.reload();
+  await invited.getByRole("heading", { name: "Manage members" }).waitFor();
+
+  const personal = await invited.context().newPage();
+  await personal.goto(origin);
+  await unlock(personal, true);
+  await personal.click("#add");
+  await personal.fill("#title", title);
+  await personal.fill("#item-field-website", outage.website);
+  await personal.fill("#item-field-password", password);
+  await personal.getByRole("button", { name: "Save item", exact: true }).click();
+  await personal.getByRole("heading", { name: title, exact: true }).waitFor();
+  await outage.verifyLookup(personal);
+  const { id } = await (await personal.request.get(origin + "/v1/vault")).json();
+  const items = origin + "/v1/vault/" + id + "/items";
+  const before = await (await personal.request.get(items)).json();
+  assert.deepEqual(before.map(item => item.version), [1]);
+  assert.equal((await admin.request.get(items)).status(), 403);
+  await personal.close();
+
+  // Deliver the former organizer's submission only after the removal commits.
+  await invited.bringToFront();
+  await invited.fill("#subject", "test-candidate");
+  const invite = origin + "/v1/family/invite";
+  const pending = Promise.withResolvers();
+  await invited.route(invite, route => pending.resolve(route), { times: 1 });
+  await invited.getByRole("button", { name: "Invite member" }).click();
+  const submission = await pending.promise;
+  await activate(admin, admin.getByRole("button", { name: "Remove member for " + member }));
+  await admin.getByText("Access removed.").waitFor();
+  const denied = invited.waitForResponse(invite);
+  await submission.continue();
+  assert.equal((await denied).status(), 403);
+  await invited.getByText(/No active membership/).waitFor();
+  await invited.getByText("This family action was denied.").waitFor();
+  await assertFocus(invited.locator("#status"));
+  assert.equal(await invited.isVisible("#organizer"), false);
+  assert.equal(await invited.inputValue("#subject"), "");
+  assert.equal(await invited.textContent("#members"), "");
+  assert.deepEqual((await (await admin.request.get(origin + "/v1/family")).json()).members, []);
+  assert.equal((await admin.request.get(items)).status(), 403);
+  assert.deepEqual(await (await invited.request.get(items)).json(), before);
+
+  await activate(invited, invited.getByRole("link", { name: "Personal vault" }));
+  await unlock(invited);
+  await invited.getByRole("button", { name: title, exact: true }).click();
+  await outage.verifyLookup(invited);
+  await invited.click("#show");
+  assert.ok(await invited.textContent("#protected-fields dd") === password, "The owner's login must survive removal");
+}
+
+async function assertFamilyCleared(page) {
+  await page.locator("#sign-in").waitFor({ timeout: 3000 });
+  assert.equal(await page.isVisible("#family"), false);
+  assert.equal(await page.isVisible("#organizer"), false);
+  assert.equal(await page.textContent("#membership"), "");
+  assert.equal(await page.textContent("#members"), "");
+  assert.equal(await page.inputValue("#subject"), "");
+}
+
+test(walletClient + " Family roster clears on sign-out despite a delayed refresh", { timeout: 45_000 }, async t => {
+  const { origin, openFamily, organizer, member } = await familyBrowser(t);
+  const family = await openFamily(organizer);
+  await family.fill("#subject", member);
+  const owner = await family.context().newPage();
+  const same = family.waitForResponse(origin + "/v1/session");
+  await owner.goto(origin);
+  await owner.locator("#account-button").waitFor();
+  assert.equal((await same).status(), 200);
+  assert.equal(await family.inputValue("#subject"), member);
+  const pending = Promise.withResolvers();
+  await family.route(origin + "/v1/family", route => pending.resolve(route), { times: 1 });
+  await family.getByRole("button", { name: "Invite member" }).click();
+  const route = await pending.promise;
+  const response = await route.fetch();
+  assert.equal(response.status(), 200);
+  assert.equal((await response.json()).members[0].subject, member);
+  await owner.bringToFront();
+  await owner.click("#account-button");
+  await owner.click("#sign-out");
+  await owner.locator("#sign-in-link").waitFor();
+  await assertFamilyCleared(family);
+  await route.fulfill({ response });
+  await assertFamilyCleared(family);
+  assert.equal(await family.textContent("#status"), "Sign in to check family access.");
+});
+
+test(walletClient + " Family roster clears after session replacement", { timeout: 45_000 }, async t => {
+  const { origin, openFamily, organizer, member, issuer } = await familyBrowser(t);
+  const family = await openFamily(organizer);
+  await family.fill("#subject", "unsent");
+  const replacement = await family.context().newPage();
+  issuer.setClaims({ sub: member });
+  const check = family.waitForResponse(origin + "/v1/session");
+  await replacement.goto(origin + "/auth/login");
+  await replacement.locator("#account-button").waitFor();
+  assert.equal((await check).status(), 401);
+  await assertFamilyCleared(family);
+  const current = await replacement.request.get(origin + "/v1/session");
+  assert.equal(current.status(), 200);
+  assert.equal((await current.json()).account.subject, member);
+});
+
+test(walletClient + " Family roster rejects a different account on a poll without a tab notification", { timeout: 45_000 }, async t => {
+  const { origin, openFamily, organizer, member, issuer } = await familyBrowser(t);
+  const family = await openFamily(organizer);
+  await family.clock.install();
+  await family.reload();
+  await family.fill("#subject", "unsent");
+
+  // Complete sign-in through the shared cookie jar without running the landing page script.
+  issuer.setClaims({ sub: member });
+  assert.equal((await family.request.get(origin + "/auth/login")).status(), 200);
+  const refreshed = family.waitForResponse(origin + "/v1/family");
+  await family.clock.fastForward(15_000);
+  assert.equal((await refreshed).status(), 401);
+  await assertFamilyCleared(family);
+  await assertFocus(family.locator("#sign-in a"));
+  assert.equal((await (await family.request.get(origin + "/v1/session")).json()).account.subject, member);
+});
+
+test(walletClient + " Family roster drops organizer controls when a poll sees demotion", { timeout: 45_000 }, async t => {
+  const fixture = await familyBrowser(t);
+  const { origin, member } = fixture;
+  const { admin, invited } = await delegateFamilyOrganizer(fixture);
+  await invited.clock.install();
+  await invited.reload();
+  await invited.fill("#subject", "unsent");
+  await admin.getByRole("button", { name: "Make member for " + member }).click();
+  await admin.getByText("Organizer role removed.").waitFor();
+  await invited.bringToFront();
+  const refreshed = invited.waitForResponse(origin + "/v1/family");
+  await invited.clock.fastForward(15_000);
+  assert.equal((await refreshed).status(), 200);
+  await invited.getByText("Your organizer access has ended.").waitFor();
+  await assertFocus(invited.locator("#status"));
+  assert.equal(await invited.inputValue("#subject"), "");
+  assert.equal(await invited.isVisible("#organizer"), false);
+  assert.match(await invited.textContent("#membership"), /· member$/);
+});
+
+test(walletClient + " Family roster clears on resume at session expiry", { timeout: 45_000 }, async t => {
+  const { origin, openFamily, organizer } = await familyBrowser(t);
+  const family = await openFamily(organizer);
+  await family.fill("#subject", "unsent");
+  const { expires } = await (await family.request.get(origin + "/v1/session")).json();
+  await family.clock.setFixedTime(expires);
+  await family.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await assertFamilyCleared(family);
 });
 
 test("standalone " + browserNames.get(offlineBrowser) + " applies organization policy changes to an open shared vault", { timeout: 60_000 }, async t => {
