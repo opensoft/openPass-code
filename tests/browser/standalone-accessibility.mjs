@@ -2475,6 +2475,7 @@ async function verifyMigration(t, outage) {
   const password = randomBytes(24).toString("base64url");
   const x = randomBytes(20).toString("base64url");
   const csvSecret = 'fixture,"name"\r\n' + x;
+  const replacementPassword = randomBytes(24).toString("base64url");
   const anchor = "Migration fixture login";
   const changed = "Migration fixture edited";
   const copied = { summary: { type: "login", title: anchor, username: "fixture@example.test", website: outage.website,
@@ -2510,7 +2511,7 @@ async function verifyMigration(t, outage) {
     });
     const page = await context.newPage();
     page.on("request", request => {
-      if (!new URL(request.url()).pathname.endsWith("/migration")) return;
+      if (!/\/migration(?:\/(export|marker))?$/.test(new URL(request.url()).pathname)) return;
       const payload = request.postData();
       if (request.method() === "POST" && firstRequest === undefined) firstRequest = payload;
       if (payload) transport.push(payload);
@@ -2535,14 +2536,47 @@ async function verifyMigration(t, outage) {
     await activate(page, page.getByRole("button", { name: "Import vault records", exact: true }));
   }
 
-  async function exportFile(page) {
+  async function startExport(page, value = passphrase) {
     await openMigrationPanel(page);
-    await enterText(page, page.locator("#export-passphrase"), passphrase);
-    const pending = page.waitForEvent("download");
+    await enterText(page, page.locator("#export-passphrase"), value);
     await activate(page, page.getByRole("button", { name: "Download plaintext JSON", exact: true }));
+  }
+
+  async function exportFile(page) {
+    const pending = page.waitForEvent("download");
+    await startExport(page);
     const file = await pending;
     assert.equal(file.suggestedFilename(), "openpass-personal-vault.json");
     return JSON.parse(await readFile(await file.path(), "utf8"));
+  }
+
+  async function duringExport(page, view, update) {
+    // Hold a real response while the owner changes the vault or locks it.
+    const endpoint = "**/v1/vault/*/migration/" + view;
+    const pending = Promise.withResolvers();
+    await page.route(endpoint, route => pending.resolve(route), { times: 1 });
+    await startExport(page);
+    const intercepted = await pending.promise;
+    const response = await intercepted.fetch();
+    assert.equal(response.status(), 200);
+    try {
+      await update();
+    } finally {
+      const delivered = page.waitForResponse(endpoint);
+      await intercepted.fulfill({ response });
+      await (await delivered).finished();
+      await page.bringToFront();
+    }
+  }
+
+  async function changeDuringExport(page, update) {
+    await duringExport(page, "export", update);
+    await page.waitForFunction(() => document.querySelector("#migration-result").textContent ||
+      document.querySelector("#status").textContent);
+    assert.equal(await page.textContent("#migration-result"), "", "Stale items must not be exported");
+    assert.equal(await page.textContent("#status"), "Vault contents changed. Review your items and try the export again.");
+    assert.equal(await page.locator("#export-passphrase").inputValue(), "");
+    assert.equal(await page.locator("#migration-report li").count(), 0);
   }
 
   async function checkImportedLogin(page, name) {
@@ -2606,32 +2640,66 @@ async function verifyMigration(t, outage) {
     }, { route, payload: firstRequest });
     assert.equal(stale, 409);
 
-    await checkImportedLogin(owner, anchor);
-    await activate(owner, owner.getByRole("button", { name: "Edit", exact: true }));
-    await enterText(owner, owner.locator("#title"), changed);
-    await activate(owner, owner.getByRole("button", { name: "Save item", exact: true }));
-    await owner.getByRole("heading", { name: changed, exact: true }).waitFor();
+    let downloads = 0;
+    owner.on("download", () => downloads++);
+    await startExport(owner, "wrong-test-passphrase");
+    await owner.getByText("Could not verify the vault passphrase.", { exact: true }).waitFor();
+    assert.equal(downloads, 0);
+
+    const peer = await owner.context().newPage();
+    await peer.goto(origin);
+    await unlock(peer);
+    await checkImportedLogin(peer, anchor);
+    await activate(peer, peer.getByRole("button", { name: "Edit", exact: true }));
+    await enterText(peer, peer.locator("#title"), changed);
+    await enterText(peer, peer.locator("#item-field-password"), replacementPassword);
+    await owner.bringToFront();
+    await changeDuringExport(owner, async () => {
+      await peer.bringToFront();
+      await activate(peer, peer.getByRole("button", { name: "Save item", exact: true }));
+      await peer.getByRole("heading", { name: changed, exact: true }).waitFor();
+    });
+    assert.equal(downloads, 0);
     await importFile(owner, mixed);
     outcomes = await assertMigrationReport(owner, "0 of 8 records imported.", 8);
     assert.match(outcomes[0], /Already imported/);
     assert.equal(await owner.getByRole("button", { name: anchor, exact: true }).count(), 0);
-    await activate(owner, owner.getByRole("button", { name: archived.summary.title, exact: true }));
-    await activate(owner, owner.getByRole("button", { name: "Archive item", exact: true }));
-    await owner.getByText("Item archived.", { exact: true }).waitFor();
-
-    let downloads = 0;
-    owner.on("download", () => downloads++);
-    await openMigrationPanel(owner);
-    await enterText(owner, owner.locator("#export-passphrase"), "wrong-test-passphrase");
-    await activate(owner, owner.getByRole("button", { name: "Download plaintext JSON", exact: true }));
-    await owner.getByText("Could not verify the vault passphrase.", { exact: true }).waitFor();
+    await changeDuringExport(owner, async () => {
+      await peer.bringToFront();
+      await activate(peer, peer.getByRole("button", { name: archived.summary.title, exact: true }));
+      await activate(peer, peer.getByRole("button", { name: "Archive item", exact: true }));
+      await peer.getByText("Item archived.", { exact: true }).waitFor();
+    });
+    await peer.close();
     assert.equal(downloads, 0);
+    t.diagnostic("Concurrent edit and archive both blocked plaintext export");
+
+    for (const interrupt of [route => route.abort("failed"), route => route.fulfill({ json: {} })]) {
+      await owner.route(target + "/marker", interrupt, { times: 1 });
+      await startExport(owner);
+      await owner.getByText("Could not prepare the export. Check your connection and try again.", { exact: true }).waitFor();
+      assert.equal(downloads, 0);
+      assert.equal(await owner.textContent("#migration-result"), "");
+      assert.equal(await owner.locator("#export-passphrase").inputValue(), "");
+    }
+    t.diagnostic("Lost final check and missing marker blocked plaintext export");
+
+    await duringExport(owner, "marker", async () => {
+      await activate(owner, owner.getByRole("button", { name: "Lock vault", exact: true }));
+      await owner.locator("#locked").waitFor();
+    });
+    await unlock(owner);
+    assert.equal(downloads, 0);
+    assert.equal(await owner.textContent("#migration-result"), "");
+    assert.equal(await owner.locator("#migration-report li").count(), 0);
+    t.diagnostic("Lock before the final response prevented a download after unlock");
 
     const exported = await exportFile(owner);
     await assertMigrationReport(owner, "5 of 6 records exported.", 6);
+    assert.equal(downloads, 1);
     assert.equal(exported.format, format);
     assert.equal(exported.version, 1);
-    const edited = { ...copied, summary: { ...copied.summary, title: changed } };
+    const edited = { summary: { ...copied.summary, title: changed }, secret: { password: replacementPassword } };
     const order = entries => [...entries].sort((a, b) => a.summary.title.localeCompare(b.summary.title));
     assert.deepEqual(order(exported.items), order([edited, note, otp, recovered, csvItem]));
 
@@ -2653,7 +2721,7 @@ async function verifyMigration(t, outage) {
       assert.ok(audit.some(row => row.action === "import_migration" && row.status === 409));
       const stored = JSON.stringify([receipts, db.prepare("SELECT envelope FROM revisions").all(), audit]);
       assert.deepEqual([...unexpected], [], "Migration must stay on the vault and identity provider");
-      for (const secret of [passphrase, password, x, skipped.secret.privateKey, "synthetic-passkey-csv"]) {
+      for (const secret of [passphrase, password, replacementPassword, x, skipped.secret.privateKey, "synthetic-passkey-csv"]) {
         assert.equal(stored.includes(secret), false);
         assert.ok(transport.every(payload => !payload.includes(secret)));
       }

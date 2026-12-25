@@ -833,13 +833,16 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   async function serveMigration(request: IncomingMessage, response: ServerResponse, vault: string,
-    access: AuthorizedSession, audit: RequestAudit) {
+    access: AuthorizedSession, audit: RequestAudit, view?: string) {
     const { actor } = access.session;
     if (request.method === "GET") {
       audit.action = "read_migration";
-      return sendJson(response, 200, db.readMigration(actor, vault, audit.requestId));
+      const snapshot = db.readMigration(actor, vault, audit.requestId);
+      if (view === "marker") return sendJson(response, 200, { marker: snapshot.marker });
+      if (view === "export") return sendJson(response, 200, { marker: snapshot.marker, rows: snapshot.rows });
+      return sendJson(response, 200, snapshot);
     }
-    if (request.method !== "POST") throw new Problem(400);
+    if (view || request.method !== "POST") throw new Problem(400);
     audit.action = "import_migration";
     const { marker, items } = await readWrite(request, access, ["marker", "items"], maxVaultItems * 49_152 + 1024);
     if (!Array.isArray(items) || !items.length || items.length > maxVaultItems) throw new Problem(400);
@@ -1075,8 +1078,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (path === "/v1/family" || path.startsWith("/v1/family/")) {
       return serveFamily(request, response, path, access, audit);
     }
-    const migration = /^\/v1\/vault\/([^/]+)\/migration$/.exec(path);
-    if (migration) return serveMigration(request, response, uuid(migration[1]), access, audit);
+    const migration = /^\/v1\/vault\/([^/]+)\/migration(?:\/(export|marker))?$/.exec(path);
+    if (migration) return serveMigration(request, response, uuid(migration[1]), access, audit, migration[2]);
     const rotation = /^\/v1\/vault\/([^/]+)\/key$/.exec(path);
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);

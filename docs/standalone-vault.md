@@ -205,6 +205,8 @@ Unlock your personal vault and open **Vault migration**. Choose a UTF-8 password
 
 To export, enter your current **vault passphrase** in the same panel and choose **Download plaintext JSON**. The browser writes the file locally with readable passwords and other exported secrets. Store it privately and remove it when finished with the migration. The report lists omitted records. An import into another personal vault uses the same JSON file.
 
+If the vault changes during export, openPass cancels the download. Lock and unlock Personal to review the latest items, then enter the current vault passphrase to export again. If openPass cannot confirm the export, check your connection and retry. A file you already downloaded stays on your device even if you later change or remove an item.
+
 This slice covers current personal records. Documents and attachment-bearing records, archived and trashed records, item history, shared vaults, 1PUX archives, and native clients require separate migration paths. Passkeys stay in openWallet.
 
 ## Check credential health
