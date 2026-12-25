@@ -399,6 +399,8 @@ Sign in and open **Family**. A configured organizer can invite an eligible accou
 
 Removing someone revokes their online family membership and removes their organizer actions. The personal vault remains available under their own sign-in and unlock credentials. Family roles are independent of shared-vault membership and recovery approval. Successful changes are recorded with the actor, target, family, entry ID, and action in the protected SQLite audit. Restore retires saved invitations and dynamic roles.
 
+An open Family page checks membership every 15 seconds. If you lose organizer access, the page clears any unfinished invitation and removes the management controls on the next refresh. The server checks your current role on every submission. Signing out, switching accounts or reaching session expiry clears the previous account's roster. Reload the page to check access for the current account.
+
 This development workflow uses in-app invitations and supports one configured family per account. Email delivery, family-vault entitlement, billing, and native-client workflows are outside this slice. openWallet remains the passkey store.
 
 ### Family shared vaults
