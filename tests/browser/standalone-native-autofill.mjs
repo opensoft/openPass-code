@@ -364,7 +364,15 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.fail("Toolbar did not identify the current site");
   }
   async function closePopup(popup) {
-    if (await popupTarget()) await popup.close();
+    const current = await popupTarget();
+    if (!current) return;
+    assert.equal(current.targetId, popup.targetId, "Refuse to close a replacement popup");
+    try {
+      await popup.close();
+    } catch (error) {
+      // Edge can dismiss a completed review between getTargets and closeTarget.
+      if (!installedEdge || !error.message.includes("No target with given id found") || await popupTarget()) throw error;
+    }
     await waitFor(popupTarget, target => !target, "Chrome did not dismiss the popup");
   }
   async function changeSiteApproval(popup, approved) {
@@ -421,10 +429,26 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   }
   async function clickInlineSuggestion() {
+    await site.bringToFront();
     await inline.waitFor();
     await site.locator("#account").click();
     const suggestions = site.locator("[data-openpass-suggestions]");
     await suggestions.waitFor();
+    if (installedEdge) {
+      // The option is in a closed shadow root. Verify which button has focus
+      // before activating it instead of guessing a row from the panel height.
+      await site.keyboard.press("ArrowDown");
+      await waitFor(async () => {
+        const { nodes } = await devtools.send("Accessibility.getFullAXTree");
+        return nodes.some(node => !node.ignored && node.role?.value === "button" &&
+          node.name?.value.includes(testAccount) &&
+          node.properties?.some(property => property.name === "focused" && property.value?.value === true));
+      }, Boolean, "Edge did not focus the expected inline login");
+      await assertUnfilled();
+      await site.keyboard.press("Enter");
+      await suggestions.waitFor({ state: "hidden" });
+      return;
+    }
     const list = await suggestions.boundingBox();
     assert.ok(list, "The matching login must appear below the approved form");
     await site.mouse.click(list.x + list.width / 2, list.y + list.height - 24);
@@ -634,6 +658,10 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         }
         popup = await openToolbar();
         await reviewCapture(popup, password, action);
+        if (installedEdge && !diagnostic.speech) {
+          await waitFor(() => popup.evaluate(() => document.hasFocus()), Boolean,
+            "The Edge capture review must own focus before confirmation");
+        }
         if (transientOrigin) {
           assert.equal(await worker.evaluate(() => globalThis.fixtureDropNextTabUrl), false);
           diagnostic.log("The pending capture remained usable after the browser reported the tab origin again.");
