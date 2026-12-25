@@ -4,6 +4,7 @@ import { link, lstat, mkdtemp, open, realpath, rm, rmdir, stat } from "node:fs/p
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { BackupFormatError, requireBackupDigest, requireRecoveryKey, sealBackup, unsealBackup } from "./backup-envelope.ts";
+import { restoredVaultId, restoreReceipt } from "./restore-hold.ts";
 import { rekeyIncidentVault } from "./incident-rekey.ts";
 import type { IncidentRestore } from "./incident-rekey.ts";
 import { walletPasskeyTables } from "./wallet-passkeys.ts";
@@ -146,6 +147,7 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
   db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; BEGIN IMMEDIATE;");
   try {
     db.exec(`
+      PRAGMA application_id = ${restoredVaultId};
       CREATE TABLE IF NOT EXISTS vault_restore_receipt (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sha256 TEXT NOT NULL,
         restored_at INTEGER NOT NULL, released_at INTEGER
@@ -245,17 +247,23 @@ export async function releaseVaultRestore(path: string, digest: string) {
   await requireFile(path);
   const db = new DatabaseSync(path);
   try {
-    db.exec("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2500;");
+    db.exec("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2500; BEGIN IMMEDIATE;");
     checkStandalone(db);
     checkIntegrity(db);
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vault_restore_receipt'").get()) {
-      throw new BackupFormatError("Choose a database staged by the standalone restore command.");
+    const receipt = restoreReceipt(db);
+    if (!receipt) throw new BackupFormatError("Choose a database staged by the standalone restore command.");
+    if (receipt.digest !== digest) throw new BackupFormatError("The release digest does not match the staged restore.");
+    if (receipt.releasedAt === null) {
+      const now = Date.now();
+      if (now < receipt.restoredAt) throw new BackupFormatError("Check the recovery host clock before release.");
+      db.prepare("UPDATE vault_restore_receipt SET released_at = ? WHERE singleton = 1").run(now);
+      if (restoreReceipt(db)?.releasedAt !== now) throw new BackupFormatError("Could not confirm the restore release.");
     }
-    const { changes } = db.prepare(`
-      UPDATE vault_restore_receipt SET released_at = COALESCE(released_at, ?) WHERE singleton = 1 AND sha256 = ?
-    `).run(Date.now(), digest);
-    if (!changes) throw new BackupFormatError("The release digest does not match the staged restore.");
+    db.exec("COMMIT");
     return { sha256: digest, hold: "released" };
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
   } finally {
     db.close();
   }
