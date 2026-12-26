@@ -72,16 +72,27 @@ async function simulatePhone(page, login, missingHardware = false) {
 
 // Emulate only the Android intent boundary. The two browser contexts use
 // separate cookies and the actual issuer, callback, return page and redemption.
-async function signInPhone(newPage, origin, { missingHardware = false, provider, authTab = false, touch = false, phonePage, directoryFirst = false } = {}) {
+async function signInPhone(newPage, origin, {
+  missingHardware = false, provider, authTab = false, touch = false, phonePage, directoryFirst = false, firstProvider,
+} = {}) {
   const phone = phonePage ?? await newPage({ hasTouch: touch });
   const external = await newPage();
   let attempt = 0;
+  let initialChallenge;
   let authCallback = authTab ? "/auth/callback" : null;
   await phone.goto(origin);
   const cancelVerification = await simulatePhone(phone, async () => {
-    if (++attempt === 1) return null;
     const verifier = randomBytes(32).toString("base64url");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
+    if (++attempt === 1) {
+      if (firstProvider) {
+        initialChallenge = challenge;
+        await external.goto(origin + "/auth/android/start/" + challenge);
+        await external.getByRole("link", { name: firstProvider, exact: true }).click();
+      }
+      return null;
+    }
+    assert.ok(challenge !== initialChallenge, "An explicit retry must use a new app challenge");
     // Auth Tab delivers the callback's HTTPS redirect directly. Do not read the
     // fallback page's link or pass any provider session to the simulated phone.
     const callback = authCallback && external.waitForResponse(response =>
@@ -107,6 +118,13 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider,
   await phone.click("#sign-in-link");
   await phone.getByText(/Sign-in expired or was cancelled/).waitFor();
   assert.equal(await phone.isVisible("#locked"), false);
+  if (firstProvider) {
+    await external.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    await external.getByText(/return to the openPass app and tap Sign in/).waitFor();
+    assert.equal(await external.locator('a[href^="/auth/"]').count(), 0);
+    assert.equal(await sessionStatus(external), 401);
+    assert.equal(await sessionStatus(phone), 401);
+  }
   const redeemed = phone.waitForResponse("**/auth/android/redeem");
   await phone.click("#sign-in-link");
   assert.equal((await redeemed).status(), 200);
@@ -116,7 +134,10 @@ async function signInPhone(newPage, origin, { missingHardware = false, provider,
   assert.equal(await phone.isVisible("#device-unlock"), false);
   await external.goto(origin);
   await external.waitForSelector("#sign-in-link");
-  return { phone, external, cancelVerification, useAuthTab(path) { authCallback = path; } };
+  return { phone, external, cancelVerification, useAuthTab(path, selected = provider) {
+    authCallback = path;
+    provider = selected;
+  } };
 }
 
 // The native bridge still signs in when hardware key agreement is unavailable.
@@ -2619,6 +2640,22 @@ for (const offline of [false, true]) {
       t.diagnostic("Suspension rejected the pending proof and new sign-in. Reactivation did not reinstate trust.");
     });
 
+  test("Android retries configured SSO in the app after a Work outage with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 40_000 }, async t => {
+      const { newPage, origin, work, secret, password, outage, failures } = await deviceFixture(t, offline, { configured: true });
+      work.setMode("failure");
+      const { phone, external } = await signInPhone(newPage, origin, {
+        firstProvider: "Work", provider: "Primary sign-in", authTab: true,
+      });
+      assert.equal(await sessionStatus(external), 401);
+      assert.equal(await sessionStatus(phone), 200);
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      assert.deepEqual(failures, []);
+    });
+
   test("Android keeps the enrolled phone across a service restart and switch to Auth Tab with openWallet " +
     (offline ? "unreachable" : "absent"), { timeout: 65_000 }, async t => {
       const { newPage, origin, owner, secret, password, failures, outage, restart } =
@@ -5067,6 +5104,31 @@ for (const offline of [false, true]) {
     }
     assert.deepEqual(finishes, ["POST", "POST"]);
     assert.deepEqual(fixture.failures, []);
+  });
+
+  test("Android primary fallback cannot inherit a Work unlock grant with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
+    const { newPage, origin, secret, password, outage, restart, failures } = await deviceFixture(t, offline, { configured: true });
+    const phonePage = await newPage({ hasTouch: true });
+    await simulateAccountPhone(phonePage);
+    const { phone, useAuthTab } = await signInPhone(newPage, origin, { phonePage, directoryFirst: true, provider: "Work" });
+    const grant = await registerAndGrantPersonal(phone, secret, "Work registration");
+
+    // Keep the same phone keys, account and vault. Only the provider changes.
+    await restart("original");
+    useAuthTab("/auth/callback", "Primary sign-in");
+    const grants = await signInAndListDevices(phone);
+    assert.deepEqual(grants.map(({ id, linked, eligible }) => [id, linked, eligible]), [[grant, true, false]]);
+    await phone.getByText("Device not registered", { exact: true }).waitFor();
+    await phone.click("#choose-vault");
+    await phone.waitForSelector("#passphrase");
+    assert.equal(await phone.isVisible("#device-unlock"), false);
+    assert.equal(await phone.locator("#items button, #protected-fields dd").count(), 0);
+    await phone.fill("#passphrase", secret);
+    await phone.click("#unlock");
+    await checkSavedLogin(phone, password);
+    await outage?.verifyLookup(phone);
+    assert.deepEqual(failures, []);
   });
 
   test("Android account registration stays bound to the SSO subject with openWallet " +

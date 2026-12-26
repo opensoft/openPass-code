@@ -69,6 +69,7 @@ test("configured providers bind exact subjects to canonical vault accounts and e
     { subject: "unrelated", tenant: "separate-tenant" },
   ];
   const options: VaultServerOptions = { origin, tls, dbPath: join(directory, "vault.sqlite"), accounts,
+    trustedAndroidCertificate: Array(32).fill("BA").join(":"),
     oidc: primaryConfig, jwks: primaryConfig.jwks, providers, oidcFetch: trusted };
   assert.throws(() => createVaultServer({ ...options, providers: [...providers, ...providers] }), /Duplicate provider/);
   assert.throws(() => createVaultServer({ ...options, providers: [] }), /Unknown provider/);
@@ -90,8 +91,9 @@ test("configured providers bind exact subjects to canonical vault accounts and e
     const value = response.headers.getSetCookie().find(line => line.startsWith(prefix));
     return value?.split(";", 1)[0];
   }
-  async function begin(provider: "work" | "primary", previous?: string) {
-    const authorization = await fetch("/auth/login/" + provider, previous ? { Cookie: previous } : undefined);
+  async function begin(provider: "work" | "primary", previous?: string, challenge?: string) {
+    const start = challenge ? "/auth/android/start/" + challenge : "/auth/login";
+    const authorization = await fetch(start + "/" + provider, previous ? { Cookie: previous } : undefined);
     assert.equal(authorization.status, 303);
     const url = new URL(authorization.headers.get("Location")!);
     const callback = await fetch(url.href);
@@ -173,6 +175,27 @@ test("configured providers bind exact subjects to canonical vault accounts and e
   const fallback = await outage.text();
   assert.match(fallback, /href="\/auth\/login"/);
   assert.ok(!fallback.includes("synthetic-provider-detail"));
+  async function failedAppSignIn(status: 401 | 503) {
+    const challenge = randomBytes(32).toString("base64url");
+    const tx = await begin("work", undefined, challenge);
+    const { result } = await finish(tx, status);
+    const body = await result.text();
+    assert.doesNotMatch(body, /href="\/auth\//);
+    assert.match(body, /return to the openPass app and tap Sign in/);
+    assert.match(body, /href="\/help\/#sign-in"/);
+    assert.equal(result.headers.get("Location"), null);
+    assert.equal(result.headers.get("Cache-Control"), "no-store");
+    assert.equal(result.headers.get("Referrer-Policy"), "no-referrer");
+    for (const value of [challenge, tx.callback.searchParams.get("state")!, secret, "synthetic-provider-detail"]) {
+      assert.ok(!body.includes(value));
+    }
+    const replay = await finish(tx, 401);
+    assert.doesNotMatch(await replay.result.text(), /href="\/auth\//);
+  }
+  await failedAppSignIn(503);
+  enterprise.setAuthorizationError(true);
+  await failedAppSignIn(401);
+  enterprise.setAuthorizationError(false);
   primary.setClaims({ sub: employee });
   await finish(await begin("primary"), 303);
   enterprise.setMode("valid");

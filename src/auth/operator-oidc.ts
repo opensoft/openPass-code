@@ -63,6 +63,16 @@ function correlation(request: IncomingMessage): string | undefined {
   return cookies?.length === 1 && value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
 }
 
+function readAuthorizationCode(params: URLSearchParams, issuer: string): string {
+  const issuers = params.getAll("iss");
+  if (issuers.length > 1 || (issuers.length === 1 && issuers[0] !== issuer)) throw new Problem(401);
+  if (params.has("error") || params.has("id_token") || params.has("access_token")) throw new Problem(401);
+  const codes = params.getAll("code");
+  const code = codes[0];
+  if (codes.length !== 1 || !code || code.length > 4096) throw new Problem(401);
+  return code;
+}
+
 function tokenValue(value: unknown): string {
   if (typeof value !== "string" || !value.length || value.length > 16_384) throw new Problem(503);
   return value;
@@ -187,7 +197,8 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       response.end();
     },
 
-    async finish(request: IncomingMessage, response: ServerResponse, params: URLSearchParams): Promise<void> {
+    async finish(request: IncomingMessage, response: ServerResponse, params: URLSearchParams,
+      onCorrelated?: (client: "app" | "browser") => void): Promise<void> {
       baseHeaders(response);
       if (request.method !== "GET") throw new Problem(400);
       const browser = correlation(request);
@@ -197,12 +208,10 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       // Consume synchronously before contacting the issuer, including provider errors and expired transactions.
       transactions.delete(browser);
       response.setHeader("Set-Cookie", clearCookie);
-      const issuers = params.getAll("iss");
-      const codes = params.getAll("code");
-      const code = codes[0];
-      if (tx.expiresAt <= clock() || issuers.length > 1 || issuers.length === 1 && issuers[0] !== issuer
-        || params.has("error") || params.has("id_token") || params.has("access_token")
-        || codes.length !== 1 || !code || code.length > 4096) throw new Problem(401);
+      // Only a matched, consumed transaction can identify the client for retry guidance.
+      onCorrelated?.(tx.appChallenge ? "app" : "browser");
+      if (tx.expiresAt <= clock()) throw new Problem(401);
+      const code = readAuthorizationCode(params, issuer);
       const { assertion, refresh } = await exchange(new URLSearchParams({
         grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: tx.verifier,
       }));

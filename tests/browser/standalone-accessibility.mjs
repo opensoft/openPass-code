@@ -3759,7 +3759,10 @@ test(browserNames.get(offlineBrowser) + " Organization admin discards a delayed 
   assert.equal(await admin.textContent("#status"), "Organization access closed. Sign in again.");
 });
 
-test("standalone " + chromiumClient + " opens the same vault through approved SSO and primary fallback", { timeout: 60_000 }, async () => {
+testWithWalletUnavailable("standalone " + browserNames.get(offlineBrowser) + " opens the same vault through approved SSO and primary fallback",
+  "https://sso.example.test", { timeout: 60_000 }, verifyConfiguredSignIn);
+
+async function verifyConfiguredSignIn(t, outage) {
   const [port, tls, originalKeys, workKeys] = await Promise.all([
     reservePort(), createOidcTls(), createIdentityFixture(), createIdentityFixture(),
   ]);
@@ -3787,17 +3790,35 @@ test("standalone " + chromiumClient + " opens the same vault through approved SS
     return page;
   }
 
+  async function verifyRequiredProvider(items) {
+    primary.setClaims({ sub: "work-only" });
+    const restricted = await openBrowser();
+    await activate(restricted, restricted.getByRole("link", { name: "Primary sign-in", exact: true }));
+    await restricted.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    assert.equal((await restricted.request.get(vaultOrigin + "/v1/session")).status(), 401);
+    work.setMode("valid");
+    work.setClaims({ sub: "work-only-binding" });
+    await activate(restricted, restricted.getByRole("link", { name: "Choose a sign-in provider" }));
+    await activate(restricted, restricted.getByRole("link", { name: "Work SSO" }));
+    await restricted.locator("#create-personal").waitFor();
+    assert.equal((await restricted.request.get(items)).status(), 403);
+  }
+
   try {
     vault = createVaultServer({
       dbPath: ":memory:", origin: vaultOrigin, tls, oidc: primary, jwks: originalKeys.operatorJwks,
       providers: [{ ...work, id: "work", label: "Work SSO", algorithm: "ES256", jwks: workKeys.operatorJwks }],
       accounts: [{ tenant: "sign-in-fixture", subject: "primary-owner",
-        signIn: { allowPrimary: true, bindings: [{ issuer: work.issuer, subject: "work-owner" }] } }],
+        signIn: { allowPrimary: true, bindings: [{ issuer: work.issuer, subject: "work-owner" }] } },
+        { tenant: "sign-in-fixture", subject: "work-only",
+          signIn: { allowPrimary: false, bindings: [{ issuer: work.issuer, subject: "work-only-binding" }] } }],
+      walletLookup: outage.adapter,
+      trustedAndroidCertificate: new Array(32).fill("BA").join(":"),
       oidcFetch: trustedLoopbackFetch(tls.cert, allowed),
     });
     vault.listen(port, "127.0.0.1");
     await once(vault, "listening");
-    browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
+    browser = await launchTestBrowser(t, offlineBrowser);
     primary.setClaims({ sub: "primary-owner" });
     work.setClaims({ sub: "work-owner" });
     const setup = await openBrowser();
@@ -3807,32 +3828,53 @@ test("standalone " + chromiumClient + " opens the same vault through approved SS
     await unlock(setup, true);
     await activate(setup, setup.getByRole("button", { name: "New item", exact: true }));
     await enterText(setup, setup.locator("#title"), item);
+    await enterText(setup, setup.locator("#item-field-website"), outage.website);
     await enterText(setup, setup.locator("#item-field-password"), password);
     await activate(setup, setup.getByRole("button", { name: "Save item" }));
     await setup.getByRole("heading", { name: item, exact: true }).waitFor();
+
+    await outage.verifyLookup(setup);
+    const { id } = await (await setup.request.get(vaultOrigin + "/v1/vault")).json();
+    const items = vaultOrigin + "/v1/vault/" + id + "/items";
+    const before = await (await setup.request.get(items)).json();
+    assert.deepEqual(before.map(row => row.version), [1]);
 
     work.setMode("failure");
     const fallback = await openBrowser();
     await activate(fallback, fallback.getByRole("link", { name: "Work SSO" }));
     await fallback.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    assert.equal((await fallback.request.get(vaultOrigin + "/v1/session")).status(), 401);
     await readLocalHelp(fallback, vaultOrigin, "Get help with sign-in", async () => {
       await expectHelpTarget(fallback, vaultOrigin, "sign-in", "Trouble signing in");
+      await fallback.getByText(/If you started in the Android app/).waitFor();
       assert.equal(await fallback.evaluate(() => document.referrer), "");
     });
+    // Returning from help can replay an already consumed callback. Force a
+    // new request even when Back restored the original page from memory.
     await fallback.goBack();
-    await activate(fallback, fallback.getByRole("link", { name: "Choose a sign-in provider" }));
+    const replay = await fallback.reload();
+    assert.equal(replay.status(), 401);
+    assert.equal(await fallback.locator('a[href^="/auth/"]').count(), 0);
+    await activate(fallback, fallback.getByRole("link", { name: "return to the web vault" }));
+    await activate(fallback, fallback.getByRole("link", { name: "Sign in", exact: true }));
     await activate(fallback, fallback.getByRole("link", { name: "Primary sign-in", exact: true }));
     await fallback.locator("#unlock").waitFor();
     assert.equal(await fallback.getByText(item, { exact: true }).isVisible(), false);
     await unlock(fallback);
-    await fallback.getByRole("button", { name: item, exact: true }).waitFor();
+    await activate(fallback, fallback.getByRole("button", { name: item, exact: true }));
+    await fallback.getByRole("heading", { name: item, exact: true }).waitFor();
+    await outage.verifyLookup(fallback);
+    await fallback.click("#show");
+    assert.ok(await fallback.textContent("#protected-fields dd") === password, "Expected the original login after fallback");
+    await verifyRequiredProvider(items);
+    assert.deepEqual(await (await fallback.request.get(items)).json(), before);
     assert.deepEqual(unexpected, []);
   } finally {
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await Promise.all([primary.close(), work.close()]);
   }
-});
+}
 
 test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline window and locks on directory suspension",
   { timeout: 60_000 }, async t => {

@@ -79,13 +79,24 @@ function html(response: ServerResponse, status: number, title: string, body: str
     + title + '</h1>' + body + '</main></body></html>');
 }
 
-function showSignInFailure(response: ServerResponse, status: 401 | 503, selectProvider: boolean) {
+type SignInClient = "app" | "browser" | "unknown";
+
+function retrySignIn(client: SignInClient, selectProvider: boolean) {
+  if (client === "app") return "Close this tab, return to the openPass app and tap Sign in.";
+  if (client === "unknown") {
+    return 'If you started in the openPass app, close this tab and tap Sign in there. '
+      + 'For browser sign-in, <a href="/">return to the web vault</a>.';
+  }
   const retry = selectProvider ? "Choose a sign-in provider" : "Try signing in again";
-  let message = "Start a new sign-in with an approved account.";
-  if (selectProvider) message = "Try again or use another provider approved for your account.";
-  else if (status === 503) message = "The sign-in service is temporarily unavailable. Try again in a moment.";
+  return '<a href="/auth/login">' + retry + '</a>';
+}
+
+function showSignInFailure(response: ServerResponse, status: 401 | 503, selectProvider: boolean, client: SignInClient) {
+  const message = status === 503 ? "The sign-in service is temporarily unavailable. Try again in a moment."
+    : "Start a new sign-in with an approved account.";
+  const choice = selectProvider ? " You can use another provider if your account allows it." : "";
   html(response, status, "Could not sign in",
-    '<p>' + message + '</p><p><a href="/auth/login">' + retry + '</a></p>'
+    '<p>' + message + choice + '</p><p>' + retrySignIn(client, selectProvider) + '</p>'
     + '<p><a href="/help/#sign-in">Get help with sign-in</a></p>');
 }
 
@@ -218,15 +229,17 @@ export function createVaultSignIn(options: {
     }
     const finish = callbacks.get(path);
     if (!finish) return false;
+    let client: SignInClient = options.android ? "unknown" : "browser";
     try {
-      await finish.finish(request, response, new URLSearchParams(target.slice(path.length + 1)));
+      const params = new URLSearchParams(target.slice(path.length + 1));
+      await finish.finish(request, response, params, matched => { client = matched; });
     } catch (error) {
       if (!(error instanceof Problem) || (error.status !== 401 && error.status !== 503)) throw error;
       const navigation = request.headers["sec-fetch-mode"] === "navigate" &&
         request.headers["sec-fetch-dest"] === "document";
       if (!selectProvider && !navigation) throw error;
 
-      showSignInFailure(response, error.status, selectProvider);
+      showSignInFailure(response, error.status, selectProvider, client);
     }
     return true;
   }
