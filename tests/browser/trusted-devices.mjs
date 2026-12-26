@@ -2602,6 +2602,44 @@ for (const offline of [false, true]) {
       assert.deepEqual(failures, []);
     });
 
+  test("Android rejects a pending Work sign-in after directory reactivation with openWallet " +
+    (offline ? "unreachable" : "absent"), { timeout: 45_000 }, async t => {
+      const { newPage, origin, owner, secret, password, directory, failures, outage } =
+        await deviceFixture(t, offline, { managed: true, configured: true });
+      const { phone, external, useAuthTab } = await signInPhone(newPage, origin, { provider: "Work" });
+      await phone.click("#account-button");
+      await phone.click("#sign-out");
+      await phone.waitForSelector("#sign-in-link");
+      useAuthTab("/auth/callback/work");
+
+      // Hold the real return after provider approval but before the app gets a session.
+      const pending = Promise.withResolvers();
+      await phone.route("**/auth/android/redeem", pending.resolve, { times: 1 });
+      const denied = phone.waitForResponse("**/auth/android/redeem");
+      await phone.click("#sign-in-link");
+      const redemption = await pending.promise;
+      await directory.reconcile(2, false);
+      await directory.reconcile(3, true);
+      await redemption.continue();
+      assert.equal((await denied).status(), 401);
+      await phone.getByText("Sign-in is no longer valid. Start sign-in again from this app.", { exact: true }).waitFor();
+      for (const page of [phone, external, owner]) assert.equal(await sessionStatus(page), 401);
+      assert.equal(await phone.isVisible("#locked"), false);
+      assert.equal(await phone.isVisible("#unlocked"), false);
+
+      const fresh = phone.waitForResponse("**/auth/android/redeem");
+      await phone.click("#sign-in-link");
+      assert.equal((await fresh).status(), 200);
+      await phone.waitForSelector("#locked");
+      assert.equal(await phone.isVisible("#unlocked"), false);
+      assert.equal(await sessionStatus(external), 401);
+      await phone.fill("#passphrase", secret);
+      await phone.click("#unlock");
+      await checkSavedLogin(phone, password);
+      await outage?.verifyLookup(phone);
+      assert.deepEqual(failures, []);
+    });
+
   test("Android device trust across directory suspension with openWallet " + (offline ? "unreachable" : "absent"),
     { timeout: 60_000 }, async t => {
       const { owner, newPage, origin, secret, password, failures, outage, directory } =
