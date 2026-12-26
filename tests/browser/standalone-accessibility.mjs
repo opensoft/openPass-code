@@ -3813,7 +3813,7 @@ async function verifyConfiguredSignIn(t, outage) {
         { tenant: "sign-in-fixture", subject: "work-only",
           signIn: { allowPrimary: false, bindings: [{ issuer: work.issuer, subject: "work-only-binding" }] } }],
       walletLookup: outage.adapter,
-      trustedAndroidCertificate: Array(32).fill("BA").join(":"),
+      trustedAndroidCertificate: new Array(32).fill("BA").join(":"),
       oidcFetch: trustedLoopbackFetch(tls.cert, allowed),
     });
     vault.listen(port, "127.0.0.1");
