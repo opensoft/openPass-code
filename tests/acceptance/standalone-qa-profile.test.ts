@@ -294,9 +294,23 @@ test("Android QA sign-in renews only the app session and cannot reuse the browse
   t.after(() => closeHttpsServer(vault));
   await once(vault, "listening");
   const send = trustedLoopbackFetch(tls.cert, [local]);
+  // A single-provider Auth Tab must restart in the app too.
+  const startUrl = local + "/auth/android/start/";
+  const denied = await send(startUrl + randomBytes(32).toString("base64url"), { headers: { host } });
+  const state = new URL(denied.headers.get("location")!).searchParams.get("state");
+  const failed = await send(local + "/auth/callback?error=access_denied&state=" + state, { headers: {
+    host, cookie: denied.headers.getSetCookie()[0]!.split(";", 1)[0]!,
+    "sec-fetch-mode": "navigate", "sec-fetch-dest": "document",
+  } });
+  assert.equal(failed.status, 401);
+  const guidance = await failed.text();
+  assert.match(guidance, /return to the openPass app and tap Sign in/);
+  assert.doesNotMatch(guidance, /href="\/auth\/|another provider/);
+  assert.equal(grants.length, 0);
+
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
-  const begin = await send(local + "/auth/android/start/" + challenge, { headers: { host } });
+  const begin = await send(startUrl + challenge, { headers: { host } });
   const query = new URL(begin.headers.get("location")!).searchParams;
   nonce = query.get("nonce")!;
   const browser = begin.headers.getSetCookie()[0]!.split(";", 1)[0]!;

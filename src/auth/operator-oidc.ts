@@ -187,7 +187,8 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       response.end();
     },
 
-    async finish(request: IncomingMessage, response: ServerResponse, params: URLSearchParams): Promise<void> {
+    async finish(request: IncomingMessage, response: ServerResponse, params: URLSearchParams,
+      onCorrelated?: (client: "app" | "browser") => void): Promise<void> {
       baseHeaders(response);
       if (request.method !== "GET") throw new Problem(400);
       const browser = correlation(request);
@@ -197,6 +198,8 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       // Consume synchronously before contacting the issuer, including provider errors and expired transactions.
       transactions.delete(browser);
       response.setHeader("Set-Cookie", clearCookie);
+      // Only a matched, consumed transaction can identify the client for retry guidance.
+      onCorrelated?.(tx.appChallenge ? "app" : "browser");
       const issuers = params.getAll("iss");
       const codes = params.getAll("code");
       const code = codes[0];

@@ -497,7 +497,9 @@ For example, this account is eligible for the configured work provider and prima
 
 Bind the exact issuer and subject confirmed for the configured client. Preserve the original issuer, tenant and primary subject to keep the existing vault and sharing identity. Each additional identity can map to only one openPass account. Set `allowPrimary` to `false` for an account that must use its configured SSO identity. Accounts without a `signIn` policy keep their existing primary sign-in.
 
-The browser offers the configured providers at **Sign in**. If an issuer fails during sign-in, start a fresh attempt with a provider already approved for the account. The provider verifies identity and openPass still requires the existing vault passphrase to decrypt the records. First-party passkey storage belongs to openWallet.
+The browser offers the configured providers at **Sign in**. If an issuer fails, choose an approved provider for a fresh attempt. An account that requires work SSO cannot fall back to primary sign-in. After sign-in, unlock Personal separately with its passphrase or an authorized device. First-party passkey storage belongs to openWallet.
+
+If you started on Android, close the failed sign-in tab and tap **Sign in** in the app to start a new request. A sign-in started on the web only opens a browser session. If you return from Help and openPass can no longer identify the original request, restart in the app or follow **return to the web vault** for browser sign-in.
 
 To deprovision someone from online access, remove the account or the affected provider binding from protected configuration and restart the standalone service. Restart ends existing online sessions. Retire any other grants that should end before restoring or reassigning access. Previously enrolled disconnected browsers continue under the documented offline window. The development profile uses pinned provider settings and keys. Live provider qualification, discovery and automatic key refresh, and directory-driven lifecycle remain separate.
 
