@@ -119,7 +119,7 @@ export function createOpenPass(options: OpenPassOptions) {
   }
 
   const oidc = options.oidc && createOperatorOidc(
-    { ...options.oidc, operatorOrigin: options.operatorOrigin }, openOperatorSession,
+    { ...options.oidc, operatorOrigin: options.operatorOrigin }, () => openOperatorSession,
     { clock, fetch: options.oidcFetch },
   );
 

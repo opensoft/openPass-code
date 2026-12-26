@@ -23,7 +23,16 @@ type ProviderBinding = { issuer: string; subject: string };
 export type SignInPolicy = { allowPrimary: boolean; bindings: ProviderBinding[] };
 type SignInAccount = Omit<Actor, "issuer"> & { signIn?: SignInPolicy };
 export type Renewal = { expires: number; refresh: () => Promise<number>; pending?: Promise<void> };
-type OpenSession = (actor: Actor, tokenExpires: number, now: number, binding: string, assuranceUntil: number, renewal?: Renewal, username?: string) => { setCookie: string };
+type Admission = (actor: Actor) => string | null;
+interface VerifiedSignIn {
+  actor: Actor;
+  epoch: string | null;
+  tokenExpires: number;
+  binding: string;
+  assuranceUntil: number;
+  renewal?: Renewal;
+  username?: string;
+}
 type Provider = AdditionalVaultProvider & { callbackPath: string };
 
 const primaryId = "primary";
@@ -122,7 +131,8 @@ export function createVaultSignIn(options: {
   clock: () => number;
   fetch?: typeof fetch;
   android?: boolean;
-  openSession: OpenSession;
+  beginAdmission: () => Admission;
+  openSession: (signIn: VerifiedSignIn, now: number) => { setCookie: string };
   renewPrimarySession?: boolean;
 }) {
   const { origin, primary, jwks, accounts, clock, openSession } = options;
@@ -167,7 +177,7 @@ export function createVaultSignIn(options: {
         typeof value === "string" && value.length <= 128 && Boolean(value.trim()) && !/[\p{Cc}\p{Bidi_Control}]/u.test(value));
       return { actor, expires: payload.exp! * 1000, now, binding, assuranceUntil, username: username?.trim() };
     }
-    const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, async (token, nonce, renew, appChallenge) => {
+    async function finishSignIn(admit: Admission, token: string, nonce: string, renew?: () => Promise<string>, appChallenge?: string) {
       const { actor, expires, now, binding, assuranceUntil, username } = await verify(token, nonce, true);
       const renewal = renew && { expires, async refresh() {
         const assertion = await renew();
@@ -180,14 +190,18 @@ export function createVaultSignIn(options: {
           throw new Problem(401);
         }
       } };
-      const open = () => openSession(actor, expires, clock(), binding, assuranceUntil, renewal, username);
+      const verified = { actor, epoch: admit(actor), tokenExpires: expires, binding, assuranceUntil, renewal, username };
+      const open = () => openSession(verified, clock());
       if (!appChallenge) return open();
       for (const [code, entry] of returns) if (entry.until <= now) returns.delete(code);
       if (!options.android || returns.size >= 128) throw new Problem(403);
       const appCode = randomBytes(32).toString("base64url");
       returns.set(appCode, { challenge: appChallenge, until: Math.min(now + 60_000, expires, assuranceUntil), open });
       return { appCode };
-    }, { clock, fetch: options.fetch, callbackPath, clientSecret,
+    }
+    const begin = () => finishSignIn.bind(null, options.beginAdmission());
+    const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, begin, {
+      clock, fetch: options.fetch, callbackPath, clientSecret,
       renewPrimarySession: provider.id === primaryId && options.renewPrimarySession,
       authenticationContext: allowedAcr && { acrValues: allowedAcr, maxAgeSeconds: vaultAuthenticationMaxAgeSeconds } });
     return { provider, handler, available: subjects.size > 0 };

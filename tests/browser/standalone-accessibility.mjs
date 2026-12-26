@@ -3876,8 +3876,10 @@ async function verifyConfiguredSignIn(t, outage) {
   }
 }
 
-test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline window and locks on directory suspension",
-  { timeout: 60_000 }, async t => {
+testWithWalletUnavailable("standalone " + browserNames.get(offlineBrowser) + " enforces the offline window and locks on directory suspension",
+  "https://directory.example.test", { timeout: 60_000 }, verifyDirectorySuspension);
+
+async function verifyDirectorySuspension(t, outage) {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const directoryOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, directoryOrigin + "/auth/callback", identities);
@@ -3908,9 +3910,11 @@ test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline w
       await unlock(page, true);
       await activate(page, page.getByRole("button", { name: "New item", exact: true }));
       await enterText(page, page.locator("#title"), "Directory offline fixture");
+      await enterText(page, page.locator("#item-field-website"), outage.website);
       await enterText(page, page.locator("#item-field-password"), password);
       await activate(page, page.getByRole("button", { name: "Save item" }));
       await page.getByRole("heading", { name: "Directory offline fixture" }).waitFor();
+      await outage.verifyLookup(page);
     }
     await page.goto(directoryOrigin + "/offline/");
     await page.getByRole("button", { name: "Enable offline access" }).waitFor();
@@ -3925,6 +3929,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline w
   try {
     vault = createVaultServer({
       origin: directoryOrigin, tls, dbPath: ":memory:", oidc: issuer, jwks: identities.operatorJwks, oidcFetch: https,
+      walletLookup: outage.adapter,
       directories: [{ id: "work", tenant, organization, groups: [], token }],
       accounts: [{ subject, tenant, organization: { id: organization, role: "member" },
         directory: { connector: "work", externalId } }],
@@ -3938,6 +3943,14 @@ test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline w
     const expiry = await enroll();
     const resumed = await enroll();
 
+    // Hold a real authorization code at the issuer until the account has been reactivated.
+    const pending = await browser.newPage({ ignoreHTTPSErrors: true });
+    pending.setDefaultTimeout(8000);
+    issuer.setInteractiveAuthorization(true);
+    await pending.goto(directoryOrigin + "/auth/login");
+    const finish = pending.getByRole("link", { name: "Continue as disposable operator" });
+    await finish.waitFor();
+    issuer.setInteractiveAuthorization(false);
     await reconcile(2, false);
     if (offlineBrowser === "firefox") await reconnect.page.clock.install();
     await reconnect.page.reload();
@@ -3988,12 +4001,28 @@ test("standalone " + browserNames.get(offlineBrowser) + " enforces the offline w
     await reconnect.page.reload();
     await reconnect.page.getByText("Connect and sign in to enable or renew offline access.", { exact: true }).waitFor();
     assert.equal(await reconnect.page.locator("#offline-unlock").isVisible(), false);
+
+    await reconcile(3, true);
+    await activate(pending, finish);
+    await pending.getByRole("heading", { name: "Could not sign in" }).waitFor();
+    assert.equal((await pending.request.get(directoryOrigin + "/v1/session")).status(), 401);
+    await activate(pending, pending.getByRole("link", { name: "Try signing in again" }));
+    await pending.locator("#locked").waitFor();
+    assert.equal(await pending.isVisible("#unlocked"), false);
+    await unlock(pending);
+    await activate(pending, pending.getByRole("button", { name: "Directory offline fixture", exact: true }));
+    await outage.verifyLookup(pending);
+    await pending.click("#history-button");
+    await pending.waitForSelector("#history li");
+    assert.deepEqual(await pending.locator("#history li span").allTextContents(), ["Version 1 · current"]);
+    await pending.click("#show");
+    assert.ok(await pending.textContent("#protected-fields dd") === password, "Expected the original directory login");
   } finally {
     await browser?.close();
     if (vault?.listening) await closeHttpsServer(vault);
     await issuer.close();
   }
-});
+}
 
 test("standalone " + chromiumClient + " links a family benefit and keeps the personal vault after work offboarding", { timeout: 60_000 }, async () => {
   const [port, tls, personalKeys, workKeys] = await Promise.all([

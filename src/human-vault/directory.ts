@@ -120,6 +120,20 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
     WHERE issuer = ? AND tenant = ? AND connector = ? AND external_id = ?
   `);
 
+  // A provider redirect starts before the account is known. Share one immutable
+  // snapshot across pending sign-ins until a directory activation changes.
+  const active = db.prepare("SELECT epoch FROM vault_directory_users WHERE active = 1 AND epoch IS NOT NULL");
+  const version = db.prepare("PRAGMA data_version");
+  let cached: { version: number; epochs: ReadonlySet<string> } | undefined;
+  function activeEpochs() {
+    // SQLite reports commits by other connections. Local writes invalidate below.
+    const current = version.get()!.data_version as number;
+    if (cached?.version !== current) {
+      cached = { version: current, epochs: new Set(active.all().map(row => row.epoch as string)) };
+    }
+    return cached.epochs;
+  }
+
   function epoch(target: Target) {
     const row = query.get(...targetKey(target)) as Row | undefined;
     return row && matchesAccount(row, target) ? row.epoch : null;
@@ -193,6 +207,7 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
       if (state.active) setGroups(target, current ? JSON.parse(current.groups) as string[] : [], state.groups);
       else suspend(target, now, request);
       const generation = state.active ? current?.epoch ?? randomUUID() : null;
+      if (generation !== current?.epoch) cached = undefined;
       const { organization } = target.scope;
       const { subject } = target.account;
       db.prepare(`
@@ -206,5 +221,5 @@ export function directoryUsers(db: DatabaseSync, clock: () => number, atomic: <T
     });
   }
 
-  return { epoch, reconcile };
+  return { epoch, activeEpochs, reconcile };
 }

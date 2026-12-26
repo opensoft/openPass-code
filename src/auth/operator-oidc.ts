@@ -25,6 +25,7 @@ type Renew = () => Promise<string>;
 type OpenSession = (assertion: string, nonce: string, renew?: Renew, appChallenge?: string) => Promise<{ setCookie: string } | { appCode: string }>;
 
 interface Transaction {
+  openSession: OpenSession;
   appChallenge?: string;
   state: string;
   verifier: string;
@@ -108,7 +109,7 @@ async function readAssertion(response: Response, renewal: boolean) {
   return { assertion, refresh };
 }
 
-export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSession: OpenSession,
+export function createOperatorOidc(config: OperatorOidcConfig, beginSession: () => OpenSession,
   options: OperatorOidcOptions = {}) {
   const { issuer, clientId, operatorOrigin } = config;
   const issuerOrigin = httpsUrl(issuer).origin;
@@ -181,7 +182,7 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       if (transactions.size >= 128) throw new Problem(503);
       const browser = randomValue();
       const tx = { appChallenge, state: randomValue(), verifier: randomValue(), nonce: randomValue(), expiresAt: now + ttl };
-      transactions.set(browser, tx);
+      transactions.set(browser, { ...tx, openSession: beginSession() });
       const url = new URL(authorizationEndpoint);
       url.search = new URLSearchParams({ response_type: "code", scope: "openid", client_id: clientId,
         redirect_uri: redirectUri, state: tx.state, nonce: tx.nonce, code_challenge_method: "S256",
@@ -219,7 +220,7 @@ export function createOperatorOidc(config: OperatorOidcConfig, openOperatorSessi
       if (tx.expiresAt <= clock()) throw new Problem(401);
       let session;
       try {
-        session = await openOperatorSession(assertion, tx.nonce, refresh ? renewal(refresh) : undefined, tx.appChallenge);
+        session = await tx.openSession(assertion, tx.nonce, refresh ? renewal(refresh) : undefined, tx.appChallenge);
       } catch (error) {
         throw error instanceof Problem ? error : new Problem(401);
       }

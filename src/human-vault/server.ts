@@ -290,10 +290,18 @@ export function createVaultServer(options: VaultServerOptions) {
     accounts: options.accounts, clock, fetch: options.oidcFetch,
     renewPrimarySession: options.qa?.renew,
     android: Boolean(certificate),
-    openSession(actor, tokenExpires, now, binding, assuranceUntil, renewal, username) {
+    beginAdmission() {
+      const active = directories.length ? db.directory.activeEpochs() : undefined;
+      return actor => {
+        const epoch = accountEpoch(actor);
+        if (epoch === undefined || (epoch !== null && !active?.has(epoch))) throw new Problem(401);
+        return epoch;
+      };
+    },
+    openSession({ actor, epoch, tokenExpires, binding, assuranceUntil, renewal, username }, now) {
       const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
-      const epoch = accountEpoch(actor);
-      if (tokenExpires <= now || expires <= now || epoch === undefined) throw new Problem(401);
+      // Android can redeem a previously approved return after the directory changes.
+      if (tokenExpires <= now || expires <= now || epoch !== accountEpoch(actor)) throw new Problem(401);
       for (const [key, session] of sessions) {
         if (session.expires <= now) sessions.delete(key);
       }
