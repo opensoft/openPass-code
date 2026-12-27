@@ -19,6 +19,21 @@
     <output id="status" aria-atomic="true">Checking family benefit…</output>
     <p id="sign-in" hidden><a class="primary" href="/">Go to sign-in</a></p>
     <p id="family" hidden><a href="/family/">Manage family</a></p>
+    <section aria-labelledby="pair-heading">
+      <h2 id="pair-heading">Link work and personal accounts</h2>
+      <p>A link does not share vaults, keys, household access, or recovery rights. Work must offer the benefit and your personal account must accept it afterward.</p>
+      <div id="pair-work" hidden>
+        <button id="pair-issue" type="button">Create pairing code</button>
+        <output id="pair-code" hidden></output>
+        <button id="pair-copy" type="button" hidden>Copy pairing code</button>
+      </div>
+      <form id="pair-personal" hidden>
+        <label for="pair-input">Pairing code from your work account</label>
+        <input id="pair-input" type="text" autocomplete="off" spellcheck="false" maxlength="43" required>
+        <button id="pair-redeem" type="submit">Link accounts</button>
+      </form>
+      <button id="pair-unlink" type="button" hidden>Remove account link</button>
+    </section>
     <div>
       <button id="offer" type="button" hidden>Offer family benefit</button>
       <button id="accept" type="button" hidden>Accept family benefit</button>

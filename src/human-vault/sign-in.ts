@@ -29,6 +29,7 @@ interface VerifiedSignIn {
   epoch: string | null;
   tokenExpires: number;
   binding: string;
+  providerId: string;
   assuranceUntil: number;
   renewal?: Renewal;
   username?: string;
@@ -175,10 +176,11 @@ export function createVaultSignIn(options: {
       // Only a display label. Account selection always uses the configured subject binding.
       const username = [payload.preferred_username, payload.name].find((value): value is string =>
         typeof value === "string" && value.length <= 128 && Boolean(value.trim()) && !/[\p{Cc}\p{Bidi_Control}]/u.test(value));
-      return { actor, expires: payload.exp! * 1000, now, binding, assuranceUntil, username: username?.trim() };
+      return { actor, expires: payload.exp! * 1000, now, binding, providerId: provider.id,
+        assuranceUntil, username: username?.trim() };
     }
     async function finishSignIn(admit: Admission, token: string, nonce: string, renew?: () => Promise<string>, appChallenge?: string) {
-      const { actor, expires, now, binding, assuranceUntil, username } = await verify(token, nonce, true);
+      const { actor, expires, now, binding, providerId, assuranceUntil, username } = await verify(token, nonce, true);
       const renewal = renew && { expires, async refresh() {
         const assertion = await renew();
         try {
@@ -190,7 +192,8 @@ export function createVaultSignIn(options: {
           throw new Problem(401);
         }
       } };
-      const verified = { actor, epoch: admit(actor), tokenExpires: expires, binding, assuranceUntil, renewal, username };
+      const verified = { actor, epoch: admit(actor), tokenExpires: expires, binding, providerId,
+        assuranceUntil, renewal, username };
       const open = () => openSession(verified, clock());
       if (!appChallenge) return open();
       for (const [code, entry] of returns) if (entry.until <= now) returns.delete(code);

@@ -358,7 +358,7 @@ try {
   await context("content");
   await execute("document.forms[0].action = '/different';");
   await context("chrome");
-  await popupClick("#fill");
+  await popupKeyboardActivate("#fill");
   await popupText("#feedback", "The form or vault changed. Return to the populated login page and start again.");
   await closeToolbarPopup();
   assert.ok(await execute("return !document.querySelector('#username').value && !document.querySelector('#password').value;"),

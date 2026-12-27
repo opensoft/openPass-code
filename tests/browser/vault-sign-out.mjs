@@ -27,7 +27,8 @@ async function signOutFixture(t, memberships) {
 async function openPersonal(context, origin) {
   const personal = await context.newPage();
   await personal.goto(origin);
-  await personal.locator("#sign-in-link").click();
+  // Hosted Firefox and Edge can take longer to finish the initial session read under load.
+  await personal.locator("#sign-in-link").click({ timeout: 20_000 });
   const value = randomBytes(24).toString("base64url");
   await personal.locator("#create-personal").click();
   await personal.locator("#confirmation").fill(value);

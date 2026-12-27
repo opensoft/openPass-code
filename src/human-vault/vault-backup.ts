@@ -10,7 +10,7 @@ import type { IncidentRestore } from "./incident-rekey.ts";
 import { walletPasskeyTables } from "./wallet-passkeys.ts";
 import { partnerTables } from "./partner-integrations.ts";
 import { browserHandoffTables } from "./browser-handoff.ts";
-import { familyBenefitTables } from "./family-benefits.ts";
+import { familyBenefitTables, familyPairTables } from "./family-benefits.ts";
 import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
 import { employeeTables } from "./employee-schema.ts";
@@ -33,7 +33,8 @@ function checkStandalone(db: DatabaseSync) {
   tables.delete("vault_trusted_devices");
   tables.delete("account_devices");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables, familyBenefitTables,
+  const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
+    familyBenefitTables, familyPairTables,
     browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
@@ -175,6 +176,8 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ? db.prepare("DELETE FROM vault_partner_approvals WHERE active = 1").run().changes : 0;
     const familyEntries = hasTable.get("vault_family_members") ? db.prepare("DELETE FROM vault_family_members").run().changes : 0;
     const familyBenefits = hasTable.get("vault_family_benefits") ? db.prepare("DELETE FROM vault_family_benefits").run().changes : 0;
+    const familyPairs = hasTable.get("vault_family_pairs") ? db.prepare("DELETE FROM vault_family_pairs").run().changes : 0;
+    if (hasTable.get("vault_family_pair_requests")) db.prepare("DELETE FROM vault_family_pair_requests").run();
     const directoryUsers = hasTable.get("vault_directory_users") ? db.prepare(
       "UPDATE vault_directory_users SET epoch = NULL WHERE epoch IS NOT NULL",
     ).run().changes : 0;
@@ -205,7 +208,8 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (singleton) DO UPDATE SET sha256 = excluded.sha256, restored_at = excluded.restored_at, released_at = NULL
     `).run(digest, now);
     db.exec("COMMIT");
-    return { offlineEnrollments, sharedMemberships, familyEntries, familyBenefits, directoryUsers, organizationMemberships, recoveryRequests, emergencyKits,
+    return { offlineEnrollments, sharedMemberships, familyEntries, familyBenefits, familyPairs, directoryUsers,
+      organizationMemberships, recoveryRequests, emergencyKits,
       rotationGenerations, links, travelHolds, partnerApprovals, walletPasskeyLinks };
   } catch (error) {
     db.exec("ROLLBACK");

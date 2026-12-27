@@ -66,6 +66,7 @@ export interface VaultServerOptions {
 interface Session {
   username?: string;
   binding: string;
+  providerId: string;
   assuranceUntil: number;
   employee?: { company: string; handle: string };
   device?: string;
@@ -298,7 +299,7 @@ export function createVaultServer(options: VaultServerOptions) {
         return epoch;
       };
     },
-    openSession({ actor, epoch, tokenExpires, binding, assuranceUntil, renewal, username }, now) {
+    openSession({ actor, epoch, tokenExpires, binding, providerId, assuranceUntil, renewal, username }, now) {
       const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
       // Android can redeem a previously approved return after the directory changes.
       if (tokenExpires <= now || expires <= now || epoch !== accountEpoch(actor)) throw new Problem(401);
@@ -307,7 +308,8 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       if (sessions.size >= 128) throw new Problem(503);
       const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, epoch, binding, assuranceUntil, renewal, username, csrf: randomBytes(32).toString("base64url") });
+      sessions.set(id, { actor, expires, epoch, binding, providerId, assuranceUntil, renewal, username,
+        csrf: randomBytes(32).toString("base64url") });
       return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
     },
   });
@@ -356,6 +358,20 @@ export function createVaultServer(options: VaultServerOptions) {
   const db = openHumanVault(options.dbPath, clock, actor => activeAccount(actor)?.recoveryScope,
     actor => activeAccount(actor)?.managedTravel, sharedGuest, regularAccount,
     actor => activeAccount(actor)?.family, configuredOrganization);
+
+  function familyParticipant(actor: Actor) {
+    const pair = db.familyBenefits.pairFor(actor);
+    if (!pair) return familyBenefit(actor);
+    if (pair.work.issuer === actor.issuer && pair.work.tenant === actor.tenant && pair.work.subject === actor.subject) {
+      return { pair, side: "work" as const };
+    }
+    return { pair, side: "personal" as const };
+  }
+
+  function familyPairEligible(participant: NonNullable<ReturnType<typeof familyParticipant>>) {
+    return !db.familyBenefits.pairFor(participant.pair[participant.side]) ||
+      familyBenefit.eligible(participant.pair.work, participant.pair.personal);
+  }
 
   try {
     db.household.reconcile();
@@ -928,26 +944,73 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
+  async function serveFamilyPair(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit, candidate: "work" | "personal" | undefined) {
+    const { actor } = access.session;
+    switch (request.method + " " + path) {
+      case "POST /v1/family-benefit/pair": {
+        audit.action = "family_pair_issue";
+        await readWrite(request, access, [], 32);
+        if (candidate !== "work" || access.session.providerId === "primary" ||
+            typeof accountEpoch(actor) !== "string" || familyParticipant(actor)) throw new Problem(403);
+        return sendJson(response, 201, db.familyBenefits.issuePair(actor, audit.requestId));
+      }
+      case "POST /v1/family-benefit/pair/redeem": {
+        audit.action = "family_pair_redeem";
+        const { code } = await readWrite(request, access, ["code"], 256);
+        if (candidate !== "personal" || typeof code !== "string" || familyParticipant(actor)) throw new Problem(403);
+        db.familyBenefits.redeemPair(actor, code, familyBenefit.eligible,
+          work => typeof accountEpoch(work) === "string", audit.requestId);
+        return sendJson(response, 201, {});
+      }
+      case "POST /v1/family-benefit/pair/unlink": {
+        audit.action = "family_pair_unlink";
+        await readWrite(request, access, [], 32);
+        const current = familyParticipant(actor);
+        if (!current || !db.familyBenefits.pairFor(actor)) throw new Problem(403);
+        db.familyBenefits.unpair(current, audit.requestId);
+        return sendJson(response, 200, {});
+      }
+      default:
+        throw new Problem(400);
+    }
+  }
+
   async function serveFamilyBenefit(request: IncomingMessage, response: ServerResponse, path: string,
     access: AuthorizedSession, audit: RequestAudit) {
     audit.action = "family_benefit_request";
-    const participant = familyBenefit(access.session.actor);
-    if (!participant) throw new Problem(403);
-    const eligibility = () => accountEpoch(participant.pair.work);
+    const { actor } = access.session;
+    const participant = familyParticipant(actor);
+    const candidate = familyBenefit.candidate(actor);
+    if (!participant && !candidate) throw new Problem(403);
+    if (path.startsWith("/v1/family-benefit/pair")) {
+      return serveFamilyPair(request, response, path, access, audit, candidate);
+    }
+    const eligibility = () => participant && familyPairEligible(participant)
+      ? accountEpoch(participant.pair.work) : undefined;
     switch (request.method + " " + path) {
       case "GET /v1/family-benefit":
-        return sendJson(response, 200, db.familyBenefits.view(participant, eligibility));
+        return sendJson(response, 200, participant
+          ? { ...db.familyBenefits.view(participant, eligibility),
+            ...(db.familyBenefits.pairFor(actor) && { pairing: "self-service" }) }
+          : { side: candidate, phase: "unpaired" });
       case "POST /v1/family-benefit/offer":
         audit.action = "family_benefit_offer";
         await readWrite(request, access, [], 32);
-        db.familyBenefits.offer(participant, eligibility, audit.requestId);
+        {
+          const current = familyParticipant(actor);
+          if (!current || !familyPairEligible(current)) throw new Problem(403);
+          db.familyBenefits.offer(current, () => accountEpoch(current.pair.work), audit.requestId);
+        }
         return sendJson(response, 201, {});
       case "POST /v1/family-benefit/accept":
       case "POST /v1/family-benefit/unlink": {
         const action = path.endsWith("/accept") ? "accept" : "unlink";
         audit.action = "family_benefit_" + action;
         const { id } = await readWrite(request, access, ["id"], 256);
-        db.familyBenefits.change(participant, eligibility, uuid(id), action, audit.requestId);
+        const current = familyParticipant(actor);
+        if (!current || !familyPairEligible(current)) throw new Problem(403);
+        db.familyBenefits.change(current, () => accountEpoch(current.pair.work), uuid(id), action, audit.requestId);
         return sendJson(response, 200, {});
       }
       default:
@@ -1121,7 +1184,7 @@ export function createVaultServer(options: VaultServerOptions) {
           ...(personalTransfer && options.iphoneAutoFill && { iphoneAutoFillAvailable: true }),
           ...(personalTransfer && options.androidAutoFill && { androidAutoFillAvailable: true }),
           ...(activeAccount(actor)?.family && { familyAvailable: true }),
-          ...(familyBenefit(actor) && { familyBenefitAvailable: true }),
+          ...((familyParticipant(actor) || familyBenefit.candidate(actor)) && { familyBenefitAvailable: true }),
           ...(handoffs.available(actor) && { browserHandoffAvailable: true }),
           ...(configuredOrganization(actor)?.role === "administrator" && { organizationAdmin: true }) });
       }

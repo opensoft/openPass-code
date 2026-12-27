@@ -683,13 +683,14 @@ Run the existing repository checks with `npm run typecheck` and `npm test`. The 
 
 ## Link a work-sponsored family benefit
 
-In the protected account configuration, give the eligible work account a non-admin organization role and an explicit directory binding. Use an approved work sign-in provider with `"allowPrimary": false`, and set `"familyBenefit": { "personalSubject": "PERSONAL_ORGANIZER_SUBJECT" }`. The matching account must be a configured bootstrap family organizer in a separate tenant and use only the independent primary provider. Keep the primary identity outside employer control. A directory connector must activate the work account before it can offer the benefit.
+In the protected account configuration, give the eligible work account a non-admin organization role and an explicit directory binding. Use an approved work sign-in provider with `"allowPrimary": false`. The matching personal account must be a configured bootstrap family organizer in a separate tenant and use only the independent primary provider. Keep the primary identity outside employer control. A directory connector must activate the work account before pairing or offering the benefit. Operators may retain a fixed pairing by setting `"familyBenefit": { "personalSubject": "PERSONAL_ORGANIZER_SUBJECT" }` on the work account. Leave that field out for self-service pairing between the separately configured accounts.
 
-1. Sign in through work SSO, open **Family benefit**, and choose **Offer family benefit**.
-2. Sign in separately as the configured personal organizer. Open **Family benefit** and choose **Accept family benefit** within 48 hours.
-3. From the personal account, choose **Manage family** to use the existing household invitations and roster. The sponsor sees the benefit state. The household roster and personal vault are visible only through their existing authorizations.
+1. For self-service pairing, sign in through work SSO, open **Family benefit**, and choose **Create pairing code**. The code works once for ten minutes; issuing another retires the previous one. Do not send it in a URL or store it with vault contents.
+2. Sign in separately as the personal organizer and enter the code under **Link accounts**. Pairing grants no household or vault access. A fixed operator pairing skips these first two steps.
+3. From the work account, choose **Offer family benefit**. From the personal account, choose **Accept family benefit** within 48 hours.
+4. From the personal account, choose **Manage family** to use the existing household invitations and roster. The sponsor sees the benefit state. The household roster and personal vault are visible only through their existing authorizations.
 
-Either participant can cancel a pending offer or unlink an active benefit. Directory suspension ends sponsorship and work access. The personal organizer can still sign in, unlock the same vault, and manage the household. Reactivation requires a fresh offer and acceptance. The current implementation links preconfigured identities and records their sponsorship state. Account registration, billing and conversion to a paid personal plan, and live provider qualification are future work.
+Either participant can cancel a pending offer or unlink an active benefit. Either self-service participant can also remove the account link; this ends any pending or active benefit and requires a new code, offer, and acceptance to start again. Directory suspension ends sponsorship and work access and retires any unused pairing code. The personal organizer can still sign in, unlock the same vault, and manage the household. Reactivation requires a fresh offer and acceptance. Account registration, billing and conversion to a paid personal plan, and live provider qualification are future work.
 
 ## Review an agent browser sign-in request
 
