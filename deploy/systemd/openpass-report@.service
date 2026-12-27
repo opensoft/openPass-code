@@ -1,0 +1,24 @@
+[Unit]
+Description=openPass scoped daily activity report for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=10min
+User=openpass-report
+Group=openpass-report
+EnvironmentFile=/etc/openpass/reports/%i.env
+LoadCredential=token:/etc/openpass/reports/%i.token
+StateDirectory=openpass-report-%i
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/bin/sh /opt/openpass-code/scripts/export-daily-report.sh ${OPENPASS_FEED_URL} /var/lib/openpass-report-%i/events.sqlite %d/token
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
