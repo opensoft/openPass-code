@@ -109,7 +109,7 @@ async function readAssertion(response: Response, renewal: boolean) {
   return { assertion, refresh };
 }
 
-export function createOperatorOidc(config: OperatorOidcConfig, beginSession: () => OpenSession,
+export function createOperatorOidc(config: OperatorOidcConfig, beginSession: (register?: boolean) => OpenSession,
   options: OperatorOidcOptions = {}) {
   const { issuer, clientId, operatorOrigin } = config;
   const issuerOrigin = httpsUrl(issuer).origin;
@@ -173,16 +173,16 @@ export function createOperatorOidc(config: OperatorOidcConfig, beginSession: () 
     clear(): void { transactions.clear(); },
     cancel,
 
-    start(request: IncomingMessage, response: ServerResponse, appChallenge?: string): void {
+    start(request: IncomingMessage, response: ServerResponse, appChallenge?: string, register = false): void {
       baseHeaders(response);
-      if (request.method !== "GET") throw new Problem(400);
+      if (request.method !== (register ? "POST" : "GET")) throw new Problem(400);
       const now = clock();
       for (const [key, tx] of transactions) if (tx.expiresAt <= now) transactions.delete(key);
       cancel(request);
       if (transactions.size >= 128) throw new Problem(503);
       const browser = randomValue();
       const tx = { appChallenge, state: randomValue(), verifier: randomValue(), nonce: randomValue(), expiresAt: now + ttl };
-      transactions.set(browser, { ...tx, openSession: beginSession() });
+      transactions.set(browser, { ...tx, openSession: beginSession(register) });
       const url = new URL(authorizationEndpoint);
       url.search = new URLSearchParams({ response_type: "code", scope: "openid", client_id: clientId,
         redirect_uri: redirectUri, state: tx.state, nonce: tx.nonce, code_challenge_method: "S256",

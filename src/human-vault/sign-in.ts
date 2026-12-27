@@ -129,6 +129,8 @@ export function createVaultSignIn(options: {
   jwks: JSONWebKeySet;
   providers?: readonly AdditionalVaultProvider[];
   accounts: SignInAccount[];
+  resolvePrimary?: (subject: string, register: boolean) => Actor | undefined;
+  registrationEnabled?: boolean;
   clock: () => number;
   fetch?: typeof fetch;
   android?: boolean;
@@ -161,16 +163,26 @@ export function createVaultSignIn(options: {
     const trustedKeys = createLocalJWKSet(provider.jwks);
     const allowedAcr = requiredAcrValues(provider.requiredAcrValues);
     const subjects = bindings.get(issuer)!;
-    async function verify(token: string, nonce: string, initial: boolean) {
+    async function verify(token: string, nonce: string, initial: boolean, register = false) {
       const now = clock();
       const { payload } = await jwtVerify(token, trustedKeys, {
         algorithms: [algorithm], issuer, audience: clientId, requiredClaims: ["sub", "iat", "exp", ...(initial ? ["nonce"] : [])],
         maxTokenAge: "10 minutes", currentDate: new Date(now),
       });
-      const actor = payload.sub === undefined ? undefined : subjects.get(payload.sub);
-      if (!actor || ((initial || payload.nonce !== undefined) && payload.nonce !== nonce) || payload.aud !== clientId ||
+      const subject = payload.sub;
+      if (typeof subject !== "string" || ((initial || payload.nonce !== undefined) && payload.nonce !== nonce) || payload.aud !== clientId ||
           (payload.azp !== undefined && payload.azp !== clientId)) throw new Problem(401);
       requireVaultAssurance(payload, allowedAcr, now);
+      let actor: Actor | undefined;
+      if (register) {
+        if (provider.id !== primaryId || !options.registrationEnabled || !options.resolvePrimary) throw new Problem(401);
+        actor = options.resolvePrimary(subject, true);
+      } else {
+        actor = subjects.get(subject);
+        if (!actor && provider.id === primaryId) actor = options.resolvePrimary?.(subject, false);
+      }
+      if (!actor) throw new Problem(401);
+      if (provider.id === primaryId) subjects.set(subject, actor);
       const binding = createHash("sha256").update(JSON.stringify([provider.id, issuer, clientId, payload.sub])).digest("base64url");
       const assuranceUntil = allowedAcr ? (Number(payload.auth_time) + vaultAuthenticationMaxAgeSeconds) * 1000 : Infinity;
       // Only a display label. Account selection always uses the configured subject binding.
@@ -179,8 +191,9 @@ export function createVaultSignIn(options: {
       return { actor, expires: payload.exp! * 1000, now, binding, providerId: provider.id,
         assuranceUntil, username: username?.trim() };
     }
-    async function finishSignIn(admit: Admission, token: string, nonce: string, renew?: () => Promise<string>, appChallenge?: string) {
-      const { actor, expires, now, binding, providerId, assuranceUntil, username } = await verify(token, nonce, true);
+    async function finishSignIn(admit: Admission, register: boolean, token: string, nonce: string,
+      renew?: () => Promise<string>, appChallenge?: string) {
+      const { actor, expires, now, binding, providerId, assuranceUntil, username } = await verify(token, nonce, true, register);
       const renewal = renew && { expires, async refresh() {
         const assertion = await renew();
         try {
@@ -202,7 +215,7 @@ export function createVaultSignIn(options: {
       returns.set(appCode, { challenge: appChallenge, until: Math.min(now + 60_000, expires, assuranceUntil), open });
       return { appCode };
     }
-    const begin = () => finishSignIn.bind(null, options.beginAdmission());
+    const begin = (register = false) => finishSignIn.bind(null, options.beginAdmission(), register);
     const handler = createOperatorOidc({ ...provider, operatorOrigin: origin }, begin, {
       clock, fetch: options.fetch, callbackPath, clientSecret,
       renewPrimarySession: provider.id === primaryId && options.renewPrimarySession,
@@ -210,7 +223,8 @@ export function createVaultSignIn(options: {
     return { provider, handler, available: subjects.size > 0 };
   });
 
-  const available = methods.filter(method => method.available);
+  const available = methods.filter(method => method.available ||
+    (method.provider.id === primaryId && options.registrationEnabled));
   const signInRoutes = new Map(available.map(method => ["/auth/login/" + method.provider.id, method.handler]));
   if (!selectProvider) signInRoutes.set("/auth/login", methods[0]!.handler);
   const callbacks = new Map(methods.map(method => [method.provider.callbackPath, method.handler]));
@@ -229,6 +243,20 @@ export function createVaultSignIn(options: {
       if (!method) throw new Problem(403);
       for (const other of methods) other.handler.cancel(request);
       method.handler.start(request, response, app[1]);
+      return true;
+    }
+    if (path === "/auth/register") {
+      if (!options.registrationEnabled) throw new Problem(403);
+      html(response, 200, "Create a Personal account",
+        '<p>Your primary sign-in will create a new Personal account. You will create a separate vault and passphrase afterward.</p>'
+        + '<form method="post" action="/auth/register/start"><button class="primary" type="submit">Continue to sign-in</button></form>'
+        + '<p><a href="/">Cancel</a></p>');
+      return true;
+    }
+    if (path === "/auth/register/start" && request.method === "POST") {
+      if (!options.registrationEnabled) throw new Problem(403);
+      for (const { handler } of methods) if (handler !== methods[0]!.handler) handler.cancel(request);
+      methods[0]!.handler.start(request, response, undefined, true);
       return true;
     }
     if (path === "/auth/login" && selectProvider) {

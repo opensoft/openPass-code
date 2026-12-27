@@ -11,6 +11,7 @@ import { walletPasskeyTables } from "./wallet-passkeys.ts";
 import { partnerTables } from "./partner-integrations.ts";
 import { browserHandoffTables } from "./browser-handoff.ts";
 import { familyBenefitTables, familyPairTables } from "./family-benefits.ts";
+import { personalRegistrationTables } from "./personal-registration.ts";
 import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
 import { employeeTables } from "./employee-schema.ts";
@@ -34,7 +35,7 @@ function checkStandalone(db: DatabaseSync) {
   tables.delete("account_devices");
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
-    familyBenefitTables, familyPairTables,
+    familyBenefitTables, familyPairTables, personalRegistrationTables,
     browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;

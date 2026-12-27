@@ -77,6 +77,11 @@ export function familyBenefitPolicy(accounts: readonly VaultAccount[], issuer: s
     if (actor.issuer === issuer && found?.tenant === actor.tenant) return found;
   }
   return Object.assign(resolved, {
+    register(account: VaultAccount) {
+      const existing = configured.get(account.subject);
+      if (existing && existing.tenant !== account.tenant) throw new TypeError("Conflicting personal account binding");
+      configured.set(account.subject, account);
+    },
     candidate(actor: Actor): Side | undefined {
       const found = account(actor);
       if (!found || participants.has(actor.subject)) return;
