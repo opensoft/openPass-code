@@ -581,6 +581,36 @@ can use this crontab entry to run daily at 01:15 in the host time zone.
 15 1 * * * /bin/sh /opt/openpass/scripts/export-daily-report.sh https://vault.example.test/v1/events/siem /srv/reports/events.sqlite /srv/secrets/siem-token
 ```
 
+On a Linux host with systemd, the checked-in
+`deploy/systemd/openpass-report@.service` and `.timer` are the preferred
+installation template. They schedule at 01:15 **UTC** and keep each
+subscriber in a separate `0700` state directory. Install the code at a
+pinned revision under `/opt/openpass-code`, provide system-wide Node 24,
+and create a dedicated non-login `openpass-report` account. For an
+instance named `main`, put only
+`OPENPASS_FEED_URL=https://vault.example.test/v1/events/siem` in
+`/etc/openpass/reports/main.env`. Store its subscriber token outside the
+repository at `/etc/openpass/reports/main.token`, owned by root with mode
+`0600`. The unit's `LoadCredential` delivers the token as a temporary
+file; neither the token nor a vault key belongs in the environment,
+service command line or report directory. Restrict network egress from
+the host to the configured feed and approved system services.
+
+After checking the instance files and feed scope, install the two units
+under `/etc/systemd/system`, run `systemd-analyze verify` on both, reload
+the manager and enable `openpass-report@main.timer`. Check its next UTC
+trigger with `systemctl list-timers openpass-report@main.timer`, the
+service result with `systemctl status openpass-report@main.service`, and
+the `0600` report in `/var/lib/openpass-report-main/`. Do not mark a day
+delivered from the timer alone: confirm the service exited successfully
+and the expected dated file exists. `Persistent=true` triggers one run
+after host downtime; backfill additional missed UTC dates explicitly.
+Use a distinct instance, token and database for each subscriber.
+
+These units are deployment templates. Installing them, issuing a
+subscriber token, exercising a live feed and delivering a report to a
+SIEM remain separate operator steps.
+
 Monitor the exit status. A refused, interrupted or incomplete pull
 produces no report. If the collector reaches its 20-page limit, rerun it
 with the same database and pass the original UTC date as the wrapper's

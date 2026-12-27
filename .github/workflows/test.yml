@@ -166,6 +166,11 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Verify the Linux daily report service and UTC timer
+        run: |
+          systemd-analyze verify deploy/systemd/openpass-report@.service deploy/systemd/openpass-report@.timer
+          systemd-analyze calendar '*-*-* 01:15:00 UTC'
+
       - name: Test the Phase 2 acceptance client
         run: python3 tests/qualification/phase2-workflow.test.py
 

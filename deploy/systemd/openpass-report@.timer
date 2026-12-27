@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule openPass scoped daily activity report for %i
+
+[Timer]
+OnCalendar=*-*-* 01:15:00 UTC
+Persistent=true
+Unit=openpass-report@%i.service
+
+[Install]
+WantedBy=timers.target
