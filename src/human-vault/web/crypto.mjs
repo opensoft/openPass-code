@@ -340,6 +340,12 @@ export async function openUpgradePending(key, vaultId, itemId, sealed) {
   return pending;
 }
 
+export async function rekeyUpgradePending(key, replacement, vaultId, itemId, sealed) {
+  const { target, previousPassword, candidatePassword, stage } =
+    await openUpgradePending(key, vaultId, itemId, sealed);
+  return sealUpgradePending(replacement, vaultId, target, { previousPassword, candidatePassword, stage });
+}
+
 export function sealWalletPasskey(key, vault, item, reference) {
   return seal(key, reference, associatedData(vault, item, "wallet-passkey-preview"));
 }

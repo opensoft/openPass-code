@@ -1,13 +1,26 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { Problem } from "../../src/api/problems.ts";
+import { rekeyIncidentVault } from "../../src/human-vault/incident-rekey.ts";
+import { openHumanVault } from "../../src/human-vault/store.ts";
+import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 
-const { importVaultKey, openUpgradePending, sealUpgradePending } = await import(
+const { createKey, importVaultKey, openUpgradePending, sealLogin, sealUpgradePending, unlockKey } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 
 const target = { id: "login-1", version: 3, account: "owner@example.test",
   origin: "https://example.test", adapterId: "synthetic-site", adapterVersion: "2" };
 const passwords = { previousPassword: "old-synthetic-secret", candidatePassword: "new-synthetic-secret-123" };
 const newKey = async () => importVaultKey(crypto.getRandomValues(new Uint8Array(32)));
+const actor = { issuer: "https://fixture.invalid", tenant: "fixture", subject: "owner" };
+const outsider = { ...actor, subject: "outsider" };
+const refused = (error: unknown) => error instanceof Problem && error.status === 403;
+const conflict = (error: unknown) => error instanceof Problem && error.status === 409;
 
 test("pending upgrade encrypts both passwords and its account, origin and stage across serialization", async () => {
   const key = await newKey();
@@ -44,5 +57,137 @@ test("pending upgrade refuses invalid target, stage and passwords before storage
     [target, { ...passwords, candidatePassword: passwords.previousPassword }],
   ] as const) {
     assert.throws(() => sealUpgradePending(key, "vault-1", bound, values), TypeError);
+  }
+});
+
+test("sealed pending upgrade survives service restart, rejects overlap and stays owner scoped", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-upgrade-pending-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "vault.sqlite");
+  const vault = randomUUID();
+  const item = randomUUID();
+  const bound = { ...target, id: item };
+  const passphrase = "fixture-passphrase-0123456789";
+  const { key, ...wrap } = await createKey(vault, passphrase);
+  const stored = openHumanVault(path);
+  let attempt: string;
+  let sealed: { iv: string; data: string };
+  try {
+    stored.createVault(actor, vault, wrap, randomUUID());
+    const login = await sealLogin(key, vault, item, 1, {
+      title: "Synthetic", username: bound.account, website: bound.origin, password: passwords.previousPassword,
+    });
+    stored.put(actor, vault, item, 0, login, undefined, randomUUID());
+    sealed = await sealUpgradePending(key, vault, bound, passwords);
+    assert.throws(() => stored.beginUpgrade(actor, vault, item, 2, sealed, randomUUID()), conflict);
+    assert.throws(() => stored.beginUpgrade(outsider, vault, item, 1, sealed, randomUUID()), refused);
+    const started = stored.beginUpgrade(actor, vault, item, 1, sealed, randomUUID());
+    attempt = started.attempt;
+    assert.equal(started.stateVersion, 1);
+    assert.throws(() => stored.beginUpgrade(actor, vault, item, 1, sealed, randomUUID()), conflict);
+    assert.throws(() => stored.replaceUpgrade(actor, vault, randomUUID(), 1, sealed, randomUUID()), conflict);
+    const uncertain = await sealUpgradePending(key, vault, bound, { ...passwords, stage: "submitted-unverified" });
+    assert.deepEqual(stored.replaceUpgrade(actor, vault, attempt, 1, uncertain, randomUUID()), { stateVersion: 2 });
+    assert.throws(() => stored.replaceUpgrade(actor, vault, attempt, 1, sealed, randomUUID()), conflict);
+  } finally {
+    stored.close();
+  }
+
+  const bytes = await readFile(path);
+  for (const secret of Object.values(passwords)) assert.equal(bytes.includes(secret), false);
+  const resumed = openHumanVault(path);
+  try {
+    assert.throws(() => resumed.pendingUpgrade(outsider, vault, randomUUID()), refused);
+    const record = resumed.pendingUpgrade(actor, vault, randomUUID());
+    assert.equal(record?.attempt, attempt!);
+    assert.equal(record?.item, item);
+    assert.equal(record?.expectedVersion, 1);
+    assert.equal(record?.stateVersion, 2);
+    assert.equal(record?.requiresVerification, false);
+    assert.equal((await openUpgradePending(key, vault, item, record!.sealed)).stage, "submitted-unverified");
+    assert.throws(() => resumed.retireUpgrade(actor, vault, randomUUID(), 2, randomUUID()), conflict);
+    assert.throws(() => resumed.retireUpgrade(actor, vault, attempt!, 1, randomUUID()), conflict);
+    resumed.retireUpgrade(actor, vault, attempt!, 2, randomUUID());
+    assert.equal(resumed.pendingUpgrade(actor, vault, randomUUID()), null);
+  } finally {
+    resumed.close();
+  }
+});
+
+test("incident data-key rotation keeps pending recovery decryptable only with the replacement key", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-upgrade-rekey-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "vault.sqlite");
+  const vault = randomUUID();
+  const item = randomUUID();
+  const bound = { ...target, id: item };
+  const previousPassphrase = "previous-passphrase-0123456789";
+  const replacementPassphrase = "replacement-passphrase-0123456789";
+  const { key, ...wrap } = await createKey(vault, previousPassphrase);
+  const stored = openHumanVault(path);
+  try {
+    stored.createVault(actor, vault, wrap, randomUUID());
+    stored.put(actor, vault, item, 0, await sealLogin(key, vault, item, 1, {
+      title: "Synthetic", username: bound.account, website: bound.origin, password: passwords.previousPassword,
+    }), undefined, randomUUID());
+    stored.beginUpgrade(actor, vault, item, 1, await sealUpgradePending(key, vault, bound, passwords), randomUUID());
+  } finally {
+    stored.close();
+  }
+  const database = new DatabaseSync(path);
+  try {
+    await rekeyIncidentVault(database, { vault, previousPassphrase, replacementPassphrase }, Date.now());
+  } finally {
+    database.close();
+  }
+  const rotated = openHumanVault(path);
+  try {
+    const record = rotated.pendingUpgrade(actor, vault, randomUUID())!;
+    assert.equal(record.requiresVerification, true);
+    assert.ok(record.stateVersion > 1);
+    assert.throws(() => rotated.replaceUpgrade(actor, vault, record.attempt, 1, record.sealed, randomUUID()), conflict);
+    await assert.rejects(openUpgradePending(key, vault, item, record.sealed));
+    const newKey = await unlockKey(vault, rotated.getVault(actor)!.key, replacementPassphrase);
+    assert.deepEqual(await openUpgradePending(newKey, vault, item, record.sealed),
+      { format: "openpass-upgrade-pending-v1", target: bound, ...passwords, stage: "prepared" });
+  } finally {
+    rotated.close();
+  }
+});
+
+test("restoring a snapshot preserves pending ciphertext but requires site outcome verification", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-upgrade-restore-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const sourcePath = join(folder, "source.sqlite");
+  const backupPath = join(folder, "source.opb");
+  const restoredPath = join(folder, "restored.sqlite");
+  const vault = randomUUID();
+  const item = randomUUID();
+  const bound = { ...target, id: item };
+  const { key, ...wrap } = await createKey(vault, "fixture-passphrase-0123456789");
+  const source = openHumanVault(sourcePath);
+  try {
+    source.createVault(actor, vault, wrap, randomUUID());
+    source.put(actor, vault, item, 0, await sealLogin(key, vault, item, 1, {
+      title: "Synthetic", username: bound.account, website: bound.origin, password: passwords.previousPassword,
+    }), undefined, randomUUID());
+    source.beginUpgrade(actor, vault, item, 1, await sealUpgradePending(key, vault, bound, passwords), randomUUID());
+  } finally {
+    source.close();
+  }
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const { sha256 } = await createVaultBackup(sourcePath, backupPath, publicKey);
+  await restoreVaultBackup(backupPath, restoredPath, privateKey, sha256);
+  await releaseVaultRestore(restoredPath, sha256);
+  const restored = openHumanVault(restoredPath);
+  try {
+    const record = restored.pendingUpgrade(actor, vault, randomUUID())!;
+    assert.equal(record.requiresVerification, true);
+    assert.ok(record.stateVersion > 1);
+    assert.throws(() => restored.replaceUpgrade(actor, vault, record.attempt, 1, record.sealed, randomUUID()), conflict);
+    assert.equal((await openUpgradePending(key, vault, item, record.sealed)).candidatePassword,
+      passwords.candidatePassword);
+  } finally {
+    restored.close();
   }
 });

@@ -134,6 +134,12 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL, sealed TEXT NOT NULL,
         PRIMARY KEY (vault, item)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS upgrade_pending (
+        vault TEXT PRIMARY KEY REFERENCES vaults(id), attempt TEXT NOT NULL UNIQUE,
+        item TEXT NOT NULL, expected_version INTEGER NOT NULL, state_version INTEGER NOT NULL,
+        sealed TEXT NOT NULL,
+        created_at INTEGER NOT NULL, requires_verification INTEGER NOT NULL DEFAULT 0 CHECK (requires_verification IN (0, 1))
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS vault_audit (
         request TEXT PRIMARY KEY, at TEXT NOT NULL, issuer TEXT NOT NULL, tenant TEXT NOT NULL,
         subject TEXT NOT NULL, item TEXT, action TEXT NOT NULL, status INTEGER NOT NULL
@@ -428,6 +434,62 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     `).get(vault, item);
   }
 
+  function pendingUpgrade(actor: Actor, vault: string, request: string) {
+    prepareItems(actor, vault);
+    const row = db.prepare("SELECT attempt, item, expected_version, state_version, sealed, requires_verification FROM upgrade_pending WHERE vault = ?")
+      .get(vault) as { attempt: string; item: string; expected_version: number; sealed: string;
+        state_version: number; requires_verification: number } | undefined;
+    audit(actor, request, "read_upgrade_pending", 200, row?.item ?? null);
+    return row ? { attempt: row.attempt, item: row.item, expectedVersion: row.expected_version,
+      stateVersion: row.state_version,
+      requiresVerification: row.requires_verification === 1,
+      sealed: JSON.parse(row.sealed) as Envelope } : null;
+  }
+
+  function beginUpgrade(actor: Actor, vault: string, item: string, expectedVersion: number,
+    sealed: Envelope, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const current = currentRevision(vault, item);
+      const unavailable = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND (archived = 1 OR purged = 1)")
+        .get(vault, item);
+      if (!current || current.envelope === null || current.version !== expectedVersion || unavailable ||
+          db.prepare("SELECT 1 FROM upgrade_pending WHERE vault = ?").get(vault)) throw new Problem(409);
+      const attempt = randomUUID();
+      db.prepare("INSERT INTO upgrade_pending (vault, attempt, item, expected_version, state_version, sealed, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)")
+        .run(vault, attempt, item, expectedVersion, JSON.stringify(sealed), clock());
+      audit(actor, request, "begin_upgrade_pending", 201, item);
+      return { attempt, stateVersion: 1 };
+    });
+  }
+
+  function replaceUpgrade(actor: Actor, vault: string, attempt: string, expectedStateVersion: number,
+    sealed: Envelope, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const row = db.prepare("SELECT item, state_version FROM upgrade_pending WHERE vault = ? AND attempt = ?")
+        .get(vault, attempt) as { item: string; state_version: number } | undefined;
+      if (!row || row.state_version !== expectedStateVersion || row.state_version === Number.MAX_SAFE_INTEGER) {
+        throw new Problem(409);
+      }
+      db.prepare("UPDATE upgrade_pending SET sealed = ?, state_version = ? WHERE vault = ? AND attempt = ?")
+        .run(JSON.stringify(sealed), row.state_version + 1, vault, attempt);
+      audit(actor, request, "replace_upgrade_pending", 200, row.item);
+      return { stateVersion: row.state_version + 1 };
+    });
+  }
+
+  function retireUpgrade(actor: Actor, vault: string, attempt: string, expectedStateVersion: number, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const row = db.prepare("SELECT item, state_version FROM upgrade_pending WHERE vault = ? AND attempt = ?")
+        .get(vault, attempt) as { item: string; state_version: number } | undefined;
+      if (!row || row.state_version !== expectedStateVersion) throw new Problem(409);
+      db.prepare("DELETE FROM upgrade_pending WHERE vault = ? AND attempt = ?").run(vault, attempt);
+      audit(actor, request, "retire_upgrade_pending", 200, row.item);
+    });
+  }
+
   function setArchive(actor: Actor, vault: string, item: string, expectedVersion: number, archived: boolean, request: string) {
     prepareItems(actor, vault);
     return atomic(() => {
@@ -631,6 +693,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     employees: employeeVaults(db, clock, atomic),
     devices: trustedDevices(db, clock, atomic, getVault, audit, applyKit),
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
+    pendingUpgrade, beginUpgrade, replaceUpgrade, retireUpgrade,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,

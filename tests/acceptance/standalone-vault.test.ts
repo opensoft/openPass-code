@@ -32,7 +32,7 @@ type VaultClient = {
 };
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
-const { createKey, unlockKey, sealLogin, openSummary, openPassword,
+const { createKey, unlockKey, sealLogin, openSummary, openPassword, sealUpgradePending, openUpgradePending,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
   sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation,
   prepareRecoveryKit, prepareRecoveryKitRetirement, prepareVaultRecovery } =
@@ -56,6 +56,11 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealLogin: (key: webcrypto.CryptoKey, vault: string, item: string, version: number, login: Login) => Promise<ItemEnvelope>;
   openSummary: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision) => Promise<LoginSummary>;
   openPassword: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision) => Promise<string>;
+  sealUpgradePending: (key: webcrypto.CryptoKey, vault: string, target: object,
+    passwords: { previousPassword: string; candidatePassword: string; stage?: string }) => Promise<Envelope>;
+  openUpgradePending: (key: webcrypto.CryptoKey, vault: string, item: string, sealed: Envelope) => Promise<{
+    target: { account: string }; candidatePassword: string; stage: string;
+  }>;
   sealItem: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
     record: VaultItem) => Promise<ItemEnvelope>;
   openItemSummary: (key: webcrypto.CryptoKey, vault: string, item: string, revision: Revision) => Promise<ItemSummary>;
@@ -181,6 +186,58 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     expectedVersion: 0, envelope: { ...first, plaintext: password },
   })).status, 400);
   assert.equal((await signedIn.write(itemPath, "PUT", { expectedVersion: 0, envelope: first })).status, 201);
+  await t.test("pending upgrade API stores only owner-scoped ciphertext and survives an uncertain stage", async () => {
+    const pendingPath = "/v1/vault/" + vault + "/upgrade-pending";
+    const target = { id: item, version: 1, account: username, origin: new URL(website).origin,
+      adapterId: "synthetic-site", adapterVersion: "1" };
+    const candidatePassword = "candidate-" + randomUUID();
+    const sealed = await sealUpgradePending(key, vault, target,
+      { previousPassword: password, candidatePassword });
+    assert.equal((await send(pendingPath)).status, 401);
+    assert.equal(await (await signedIn.get(pendingPath)).json(), null);
+    const foreign = await signIn("foreign-owner");
+    assert.equal((await foreign.get(pendingPath)).status, 403);
+    assert.equal((await signedIn.write(pendingPath, "POST",
+      { item, expectedVersion: 1, sealed }, "https://wrong.invalid")).status, 403);
+    assert.equal((await foreign.write(pendingPath, "POST", { item, expectedVersion: 1, sealed })).status, 403);
+    const start = await signedIn.write(pendingPath, "POST", { item, expectedVersion: 1, sealed });
+    assert.equal(start.status, 201);
+    const { attempt, stateVersion } = await start.json() as { attempt: string; stateVersion: number };
+    assert.match(attempt, /^[0-9a-f-]{36}$/);
+    assert.equal(stateVersion, 1);
+    assert.equal((await signedIn.write(pendingPath, "POST", { item, expectedVersion: 1, sealed })).status, 409);
+    const current = await (await signedIn.get(pendingPath)).json() as {
+      item: string; sealed: Envelope; requiresVerification: boolean; stateVersion: number;
+    };
+    assert.equal(current.item, item);
+    assert.equal(current.requiresVerification, false);
+    assert.equal(current.stateVersion, 1);
+    assert.equal(current.sealed.data, sealed.data);
+    assert.equal(JSON.stringify(current).includes(password), false);
+    assert.equal(JSON.stringify(current).includes(candidatePassword), false);
+    const unchanged = await (await signedIn.get(itemPath)).json() as Revision[];
+    assert.equal(unchanged[0]?.version, 1);
+    assert.equal(await openPassword(key, vault, item, unchanged[0]!), password);
+    const uncertain = await sealUpgradePending(key, vault, target,
+      { previousPassword: password, candidatePassword, stage: "submitted-unverified" });
+    assert.equal((await signedIn.write(pendingPath, "PUT", { attempt, sealed: uncertain })).status, 400);
+    const replaced = await signedIn.write(pendingPath, "PUT", { attempt, sealed: uncertain }, origin,
+      { "If-Match": '"1"' });
+    assert.equal(replaced.status, 200);
+    assert.deepEqual(await replaced.json(), { stateVersion: 2 });
+    assert.equal((await signedIn.write(pendingPath, "PUT", { attempt, sealed }, origin,
+      { "If-Match": '"1"' })).status, 409);
+    const readback = await (await signedIn.get(pendingPath)).json() as { sealed: Envelope };
+    assert.equal((await openUpgradePending(key, vault, item, readback.sealed)).stage, "submitted-unverified");
+    assert.equal(await openPassword(key, vault, item, (await (await signedIn.get(itemPath)).json() as Revision[])[0]!), password);
+    assert.equal((await signedIn.write(pendingPath + "/" + randomUUID(), "DELETE", undefined, origin,
+      { "If-Match": '"2"' })).status, 409);
+    assert.equal((await signedIn.write(pendingPath + "/" + attempt, "DELETE", undefined, origin,
+      { "If-Match": '"1"' })).status, 409);
+    assert.equal((await signedIn.write(pendingPath + "/" + attempt, "DELETE", undefined, origin,
+      { "If-Match": '"2"' })).status, 200);
+    assert.equal(await (await signedIn.get(pendingPath)).json(), null);
+  });
   const brokerRequest = { request_id: randomUUID(), item_id: item, grant_id: "test-grant", operation: identities.ids.operation };
   const brokerProof = await identities.signExercise({ itemId: item, requestId: brokerRequest.request_id,
     grantId: brokerRequest.grant_id, destination: "https://synthetic-upstream.invalid/v1/status" });

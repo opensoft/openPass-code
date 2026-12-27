@@ -164,6 +164,7 @@ const assetTypes = {
   "/assets/totp.mjs": ["totp.mjs", "text/javascript"],
   "/assets/checkout-client.mjs": ["checkout-client.mjs", "text/javascript"],
   "/assets/password-generator.mjs": ["password-generator.mjs", "text/javascript"],
+  "/assets/automatic-upgrades.mjs": ["automatic-upgrades.mjs", "text/javascript"],
   "/assets/vault.css": ["vault.css", "text/css"],
   "/help/": ["help.html", "text/html"],
 } as const;
@@ -693,6 +694,49 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, result);
   }
 
+  async function serveUpgradePending(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit, attemptId?: string) {
+    const { actor } = access.session;
+    requireTravelAccess(actor);
+    const stateVersion = () => {
+      const match = typeof request.headers["if-match"] === "string" &&
+        /^"([1-9][0-9]{0,15})"$/.exec(request.headers["if-match"]);
+      const value = match ? Number(match[1]) : NaN;
+      if (!Number.isSafeInteger(value)) throw new Problem(400);
+      return value;
+    };
+    if (attemptId !== undefined) {
+      if (request.method !== "DELETE") throw new Problem(400);
+      audit.action = "retire_upgrade_pending";
+      requireCurrentAccess(access);
+      db.retireUpgrade(actor, vault, uuid(attemptId), stateVersion(), audit.requestId);
+      return sendJson(response, 200, {});
+    }
+    if (request.method === "GET") {
+      audit.action = "read_upgrade_pending";
+      return sendJson(response, 200, db.pendingUpgrade(actor, vault, audit.requestId));
+    }
+    if (request.method === "POST") {
+      audit.action = "begin_upgrade_pending";
+      const { item, expectedVersion, sealed } = await readWrite(request, access,
+        ["item", "expectedVersion", "sealed"], 12_000);
+      const id = uuid(item);
+      audit.item = id;
+      if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+          expectedVersion < 1 || expectedVersion > maxItemVersion) throw new Problem(400);
+      const result = db.beginUpgrade(actor, vault, id, expectedVersion, envelope(sealed, 18, 8192), audit.requestId);
+      return sendJson(response, 201, result);
+    }
+    if (request.method === "PUT") {
+      audit.action = "replace_upgrade_pending";
+      const body = await readWrite(request, access, ["attempt", "sealed"], 12_000);
+      const attempt = uuid(body.attempt);
+      const result = db.replaceUpgrade(actor, vault, attempt, stateVersion(), envelope(body.sealed, 18, 8192), audit.requestId);
+      return sendJson(response, 200, result);
+    }
+    throw new Problem(400);
+  }
+
   async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (request.method !== "PUT") throw new Problem(400);
@@ -1188,6 +1232,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    const pending = /^\/v1\/vault\/([^/]+)\/upgrade-pending(?:\/([^/]+))?$/.exec(path);
+    if (pending) return serveUpgradePending(request, response, uuid(pending[1]), access, audit, pending[2]);
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       if (!browserOfflineAccess) {
         audit.action = "offline_access_disabled";
