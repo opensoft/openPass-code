@@ -695,7 +695,7 @@ export function createVaultServer(options: VaultServerOptions) {
   }
 
   async function serveUpgradePending(request: IncomingMessage, response: ServerResponse, vault: string,
-    access: AuthorizedSession, audit: RequestAudit, attemptId?: string) {
+    access: AuthorizedSession, audit: RequestAudit, attemptId?: string, action?: string) {
     const { actor } = access.session;
     requireTravelAccess(actor);
     const stateVersion = () => {
@@ -706,6 +706,21 @@ export function createVaultServer(options: VaultServerOptions) {
       return value;
     };
     if (attemptId !== undefined) {
+      if (action === "commit") {
+        if (request.method !== "PUT") throw new Problem(400);
+        audit.action = "promote_upgrade";
+        requireCurrentAccess(access);
+        const { item, expectedVersion, envelope: ciphertext } = await readWrite(request, access,
+          ["item", "expectedVersion", "envelope"], maxItemWrite);
+        const id = uuid(item);
+        audit.item = id;
+        if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 1 ||
+            expectedVersion >= maxItemVersion) throw new Problem(400);
+        const { sealed, attachment } = itemContent(ciphertext);
+        if (!sealed) throw new Problem(400);
+        return sendJson(response, 201, db.promoteUpgrade(actor, vault, uuid(attemptId), stateVersion(),
+          id, expectedVersion, sealed, attachment, audit.requestId));
+      }
       if (request.method !== "DELETE") throw new Problem(400);
       audit.action = "retire_upgrade_pending";
       requireCurrentAccess(access);
@@ -1232,8 +1247,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
-    const pending = /^\/v1\/vault\/([^/]+)\/upgrade-pending(?:\/([^/]+))?$/.exec(path);
-    if (pending) return serveUpgradePending(request, response, uuid(pending[1]), access, audit, pending[2]);
+    const pending = /^\/v1\/vault\/([^/]+)\/upgrade-pending(?:\/([^/]+)(?:\/(commit))?)?$/.exec(path);
+    if (pending) return serveUpgradePending(request, response, uuid(pending[1]), access, audit, pending[2], pending[3]);
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       if (!browserOfflineAccess) {
         audit.action = "offline_access_disabled";

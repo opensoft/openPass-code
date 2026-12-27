@@ -713,6 +713,39 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
       db.close();
     }
   });
+  await t.test("upgrade commit atomically writes a client-submitted revision and retires the pending attempt", async () => {
+    const commitOwner = await signIn(owner);
+    const upgradeItem = randomUUID();
+    const path = "/v1/vault/" + vault + "/items/" + upgradeItem;
+    const pendingPath = "/v1/vault/" + vault + "/upgrade-pending";
+    const original = { title: "Upgrade fixture", username, website, password };
+    const candidatePassword = "candidate-" + randomUUID();
+    assert.equal((await commitOwner.write(path, "PUT", { expectedVersion: 0,
+      envelope: await sealLogin(key, vault, upgradeItem, 1, original) })).status, 201);
+    const target = { id: upgradeItem, version: 1, account: username, origin: new URL(website).origin,
+      adapterId: "synthetic-site", adapterVersion: "1" };
+    const sealed = await sealUpgradePending(key, vault, target,
+      { previousPassword: password, candidatePassword, stage: "verified" });
+    const started = await commitOwner.write(pendingPath, "POST", { item: upgradeItem, expectedVersion: 1, sealed });
+    assert.equal(started.status, 201);
+    const { attempt } = await started.json() as { attempt: string };
+    const commitPath = pendingPath + "/" + attempt + "/commit";
+    const envelope = await sealLogin(key, vault, upgradeItem, 2,
+      { ...original, password: candidatePassword });
+    const request = { item: upgradeItem, expectedVersion: 1, envelope };
+    const foreign = await signIn("foreign-owner");
+    assert.equal((await commitOwner.write(commitPath, "PUT", request)).status, 400);
+    assert.equal((await commitOwner.write(commitPath, "PUT", request, origin, { "If-Match": '"2"' })).status, 409);
+    assert.equal((await foreign.write(commitPath, "PUT", request, origin, { "If-Match": '"1"' })).status, 403);
+    assert.equal(await openPassword(key, vault, upgradeItem,
+      (await (await commitOwner.get(path)).json() as Revision[])[0]!), password);
+    assert.deepEqual(await (await commitOwner.write(commitPath, "PUT", request, origin,
+      { "If-Match": '"1"' })).json(), { version: 2 });
+    assert.equal(await (await commitOwner.get(pendingPath)).json(), null);
+    assert.equal(await openPassword(key, vault, upgradeItem,
+      (await (await commitOwner.get(path)).json() as Revision[])[0]!), candidatePassword);
+    assert.equal((await commitOwner.write(commitPath, "PUT", request, origin, { "If-Match": '"1"' })).status, 409);
+  });
 });
 
 

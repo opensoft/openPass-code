@@ -10,7 +10,8 @@ import { rekeyIncidentVault } from "../../src/human-vault/incident-rekey.ts";
 import { openHumanVault } from "../../src/human-vault/store.ts";
 import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 
-const { createKey, importVaultKey, openUpgradePending, sealLogin, sealUpgradePending, unlockKey } = await import(
+const { createKey, importVaultKey, openAttachment, openPassword, openUpgradePending,
+  sealAttachment, sealLogin, sealUpgradePending, unlockKey } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 
 const target = { id: "login-1", version: 3, account: "owner@example.test",
@@ -112,6 +113,96 @@ test("sealed pending upgrade survives service restart, rejects overlap and stays
   } finally {
     resumed.close();
   }
+});
+
+test("promotion atomically replaces the client-submitted item and retires only its current pending attempt", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-upgrade-promotion-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const vault = randomUUID();
+  const item = randomUUID();
+  const { key, ...wrap } = await createKey(vault, "fixture-passphrase-0123456789");
+  const store = openHumanVault(join(folder, "vault.sqlite"));
+  try {
+    store.createVault(actor, vault, wrap, randomUUID());
+    const login = { title: "Synthetic", username: target.account, website: target.origin,
+      password: passwords.previousPassword };
+    store.put(actor, vault, item, 0, await sealLogin(key, vault, item, 1, login), undefined, randomUUID());
+    const pending = store.beginUpgrade(actor, vault, item, 1,
+      await sealUpgradePending(key, vault, { ...target, id: item, version: 1 }, passwords), randomUUID());
+    const replacement = await sealLogin(key, vault, item, 2,
+      { ...login, password: passwords.candidatePassword });
+    const commit = (attempt: string, stateVersion: number, expectedVersion = 1) =>
+      store.promoteUpgrade(actor, vault, attempt, stateVersion, item, expectedVersion,
+        replacement, undefined, randomUUID());
+    assert.throws(() => commit(randomUUID(), 1), conflict);
+    assert.throws(() => commit(pending.attempt, 2), conflict);
+    assert.throws(() => commit(pending.attempt, 1, 2), conflict);
+    assert.throws(() => store.promoteUpgrade(outsider, vault, pending.attempt, 1, item, 1,
+      replacement, undefined, randomUUID()), refused);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID())?.attempt, pending.attempt);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), passwords.previousPassword);
+    assert.deepEqual(commit(pending.attempt, 1), { version: 2 });
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), passwords.candidatePassword);
+    assert.throws(() => commit(pending.attempt, 1), conflict);
+  } finally { store.close(); }
+});
+
+test("a concurrent item edit or archive blocks promotion and keeps pending recovery", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-upgrade-stale-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const vault = randomUUID();
+  const { key, ...wrap } = await createKey(vault, "fixture-passphrase-0123456789");
+  const store = openHumanVault(join(folder, "vault.sqlite"));
+  try {
+    store.createVault(actor, vault, wrap, randomUUID());
+    for (const change of ["edit", "archive"] as const) {
+      const item = randomUUID();
+      const login = { title: "Synthetic", username: target.account, website: target.origin,
+        password: passwords.previousPassword };
+      store.put(actor, vault, item, 0, await sealLogin(key, vault, item, 1, login), undefined, randomUUID());
+      const pending = store.beginUpgrade(actor, vault, item, 1,
+        await sealUpgradePending(key, vault, { ...target, id: item, version: 1 }, passwords), randomUUID());
+      if (change === "edit") store.put(actor, vault, item, 1,
+        await sealLogin(key, vault, item, 2, login), undefined, randomUUID());
+      else store.setArchive(actor, vault, item, 1, true, randomUUID());
+      const replacement = await sealLogin(key, vault, item, 2,
+        { ...login, password: passwords.candidatePassword });
+      assert.throws(() => store.promoteUpgrade(actor, vault, pending.attempt, 1, item, 1,
+        replacement, undefined, randomUUID()), conflict);
+      assert.equal(store.pendingUpgrade(actor, vault, randomUUID())?.attempt, pending.attempt);
+      store.retireUpgrade(actor, vault, pending.attempt, 1, randomUUID());
+    }
+  } finally { store.close(); }
+});
+
+test("promotion refuses to drop an attached file and accepts a re-encrypted next revision", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-upgrade-attachment-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const vault = randomUUID();
+  const item = randomUUID();
+  const { key, ...wrap } = await createKey(vault, "fixture-passphrase-0123456789");
+  const store = openHumanVault(join(folder, "vault.sqlite"));
+  try {
+    store.createVault(actor, vault, wrap, randomUUID());
+    const login = { title: "Synthetic", username: target.account, website: target.origin,
+      password: passwords.previousPassword };
+    const file = { name: "fixture.txt", data: new TextEncoder().encode("synthetic attachment") };
+    store.put(actor, vault, item, 0, await sealLogin(key, vault, item, 1, login),
+      await sealAttachment(key, vault, item, 1, file), randomUUID());
+    const pending = store.beginUpgrade(actor, vault, item, 1,
+      await sealUpgradePending(key, vault, { ...target, id: item, version: 1 }, passwords), randomUUID());
+    const replacement = await sealLogin(key, vault, item, 2,
+      { ...login, password: passwords.candidatePassword });
+    assert.throws(() => store.promoteUpgrade(actor, vault, pending.attempt, 1, item, 1,
+      replacement, undefined, randomUUID()), conflict);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID())?.attempt, pending.attempt);
+    const nextFile = await sealAttachment(key, vault, item, 2, file);
+    assert.deepEqual(store.promoteUpgrade(actor, vault, pending.attempt, 1, item, 1,
+      replacement, nextFile, randomUUID()), { version: 2 });
+    assert.deepEqual(await openAttachment(key, vault, item, 2,
+      store.readAttachment(actor, vault, item, 2)), file);
+  } finally { store.close(); }
 });
 
 test("incident data-key rotation keeps pending recovery decryptable only with the replacement key", async t => {

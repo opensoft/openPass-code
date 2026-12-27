@@ -490,6 +490,34 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     });
   }
 
+  // The client verifies the bound site's outcome before requesting this write.
+  // Storage cannot inspect the site or the encrypted pending state; it can
+  // atomically reject a stale attempt and keep the old revision on failure.
+  function promoteUpgrade(actor: Actor, vault: string, attempt: string, expectedStateVersion: number,
+    item: string, expectedVersion: number, envelope: ItemEnvelope, attachment: Envelope | undefined, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      const pending = db.prepare("SELECT item, expected_version, state_version FROM upgrade_pending WHERE vault = ? AND attempt = ?")
+        .get(vault, attempt) as { item: string; expected_version: number; state_version: number } | undefined;
+      const current = currentRevision(vault, item);
+      const unavailable = db.prepare("SELECT 1 FROM item_lifecycle WHERE vault = ? AND item = ? AND (archived = 1 OR purged = 1)")
+        .get(vault, item);
+      const priorAttachment = db.prepare("SELECT 1 FROM attachments WHERE vault = ? AND item = ? AND version = ?")
+        .get(vault, item, expectedVersion);
+      if (!pending || pending.item !== item || pending.expected_version !== expectedVersion ||
+          pending.state_version !== expectedStateVersion || !current || current.envelope === null ||
+          current.version !== expectedVersion || current.version >= normalRevisionLimit || unavailable ||
+          Boolean(priorAttachment) !== Boolean(attachment)) throw new Problem(409);
+      const version = expectedVersion + 1;
+      db.prepare("INSERT INTO revisions VALUES (?, ?, ?, ?)")
+        .run(vault, item, version, JSON.stringify(envelope));
+      if (attachment) insertAttachment(vault, item, version, attachment);
+      db.prepare("DELETE FROM upgrade_pending WHERE vault = ? AND attempt = ?").run(vault, attempt);
+      audit(actor, request, "promote_upgrade", 201, item);
+      return { version };
+    });
+  }
+
   function setArchive(actor: Actor, vault: string, item: string, expectedVersion: number, archived: boolean, request: string) {
     prepareItems(actor, vault);
     return atomic(() => {
@@ -693,7 +721,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     employees: employeeVaults(db, clock, atomic),
     devices: trustedDevices(db, clock, atomic, getVault, audit, applyKit),
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
-    pendingUpgrade, beginUpgrade, replaceUpgrade, retireUpgrade,
+    pendingUpgrade, beginUpgrade, replaceUpgrade, retireUpgrade, promoteUpgrade,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,
