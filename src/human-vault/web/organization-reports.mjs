@@ -6,58 +6,115 @@ const fields = {
   "denied-access": "deniedSharedAccess",
   "directory-suspensions": "directorySuspensions",
 };
-const changes = new BroadcastChannel("openpass-offline-vault");
-let pending, timer;
+const changes = typeof BroadcastChannel === "function" ? new BroadcastChannel("openpass-offline-vault") : null;
+let session, pending, timer, expiry, signingOut;
 
-function clear(message = "", signIn = false) {
+function clear(message = "") {
   byId("report").hidden = true;
   for (const id of ["organization", "period", ...Object.keys(fields)]) byId(id).textContent = "";
-  byId("sign-in").hidden = !signIn;
   byId("status").textContent = message;
 }
 
+function discard(message) {
+  pending?.abort();
+  pending = undefined;
+  clear(message);
+}
+
+function stop(message, signIn = false) {
+  const focused = document.activeElement === byId("refresh");
+  clearInterval(timer);
+  clearTimeout(expiry);
+  timer = undefined;
+  session = undefined;
+  discard(message);
+  byId("refresh").hidden = true;
+  byId("sign-in").hidden = !signIn;
+  if (focused && signIn) byId("sign-in").querySelector("a").focus();
+}
+
+function expire() {
+  stop("Your session ended. Sign in again.", true);
+}
+
+function checkExpiry() {
+  if (session && Date.now() >= session.expires) expire();
+}
+
+async function read(path, signal) {
+  const headers = session ? { "X-CSRF-Token": session.csrf } : {};
+  const response = await fetch(path, { headers, cache: "no-store", redirect: "error", signal });
+  if (!response.ok) throw Object.assign(new Error("Report unavailable"), { status: response.status });
+  return response.json();
+}
+
+function bindSession({ organizationAdmin, csrf, expires }) {
+  if (!organizationAdmin) return stop("Reports are unavailable for this account.");
+  if (!csrf || !Number.isSafeInteger(expires) || expires <= Date.now()) return expire();
+  session = { csrf, expires };
+  expiry = setTimeout(expire, expires - Date.now());
+}
+
+function show(report) {
+  byId("organization").textContent = report.organization;
+  byId("period").textContent = "Activity for the seven days ending " + new Date(report.through).toLocaleString();
+  for (const [id, key] of Object.entries(fields)) byId(id).textContent = report[key];
+  byId("status").textContent = "";
+  byId("report").hidden = false;
+}
+
 async function refresh() {
-  if (pending) return;
+  checkExpiry();
+  if (!timer || pending) return;
   const request = new AbortController();
   pending = request;
+  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5000)]);
   try {
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5000)]);
-    const response = await fetch("/v1/organization/reports", { cache: "no-store", redirect: "error", signal });
-    if (response.status === 401) return clear("Sign in to view your organization's reports.", true);
-    if (response.status === 403 || response.status === 423) return clear("Reports are unavailable for this account.");
-    if (!response.ok) throw new Error("Report unavailable");
-    const report = await response.json();
+    if (!session) {
+      const current = await read("/v1/session", signal);
+      signal.throwIfAborted();
+      bindSession(current);
+      if (!session) return;
+    }
+    const report = await read("/v1/organization/reports", signal);
+    checkExpiry();
     signal.throwIfAborted();
-    byId("organization").textContent = report.organization;
-    byId("period").textContent = "Activity for the seven days ending " + new Date(report.through).toLocaleString();
-    for (const [id, key] of Object.entries(fields)) byId(id).textContent = report[key];
-    byId("sign-in").hidden = true;
-    byId("status").textContent = "";
-    byId("report").hidden = false;
-  } catch {
-    if (!request.signal.aborted) clear("Unable to load the report.");
+    show(report);
+  } catch (error) {
+    if (request.signal.aborted) return;
+    if (error.status === 401) stop("Sign in to view your organization's reports.", true);
+    else if (error.status === 403 || error.status === 423) stop("Reports are unavailable for this account.");
+    else clear("Unable to load the report.");
   } finally {
     if (pending === request) pending = undefined;
   }
 }
 
-function stop() {
-  pending?.abort();
-  pending = undefined;
-  clearInterval(timer);
-}
-
 byId("refresh").onclick = () => { void refresh(); };
-changes.onmessage = event => {
-  if (event.data !== "sign-out") return;
-  stop();
-  clear("Signed out of openPass.", true);
-};
+changes?.addEventListener("message", ({ data }) => {
+  if (signingOut && data?.type === "sign-out-result" && data.id === signingOut) {
+    signingOut = undefined;
+    byId("status").textContent = data.result === "confirmed"
+      ? "Signed out of openPass." : "Report closed. Check the other tab for the sign-out result.";
+  }
+  if (!timer) return;
+  if (data === "sign-out" || data?.type === "sign-out-start") {
+    signingOut = data.id;
+    stop("Report closed following a sign-out request.", true);
+  } else if (data === "session-opened") {
+    // Another tab may have replaced the cookie. Keep the original proof for this read.
+    discard();
+    void refresh();
+  }
+});
+window.addEventListener("focus", checkExpiry);
+document.addEventListener("visibilitychange", checkExpiry);
 window.addEventListener("pageshow", () => {
-  void refresh();
+  byId("refresh").hidden = false;
   timer = setInterval(refresh, 30_000);
+  void refresh();
 });
 window.addEventListener("pagehide", () => {
+  signingOut = undefined;
   stop();
-  clear();
 });

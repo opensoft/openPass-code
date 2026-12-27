@@ -50,6 +50,14 @@ function scopeKey({ issuer, tenant, organization }: ReportScope) {
   return [issuer, tenant, organization] as const;
 }
 
+// Both the dashboard and daily subscriber exports count the same recorded activity.
+export const activityCountsSql = `
+  COUNT(CASE WHEN action = 'list_shared_items' AND outcome = 'succeeded' THEN 1 END) AS sharedReads,
+  COUNT(CASE WHEN action = 'write_shared_item' AND outcome = 'succeeded' THEN 1 END) AS sharedWrites,
+  COUNT(CASE WHEN category = 'shared_vault' AND outcome = 'denied' THEN 1 END) AS deniedSharedAccess,
+  COUNT(CASE WHEN action = 'suspend_user' THEN 1 END) AS directorySuspensions
+`;
+
 export function organizationReporting(db: DatabaseSync, clock: () => number) {
   function report(scope: ReportScope) {
     const now = clock();
@@ -58,10 +66,7 @@ export function organizationReporting(db: DatabaseSync, clock: () => number) {
     const key = scopeKey(scope);
     const counts = db.prepare(`
       SELECT (SELECT COUNT(*) FROM vault_organization_policies WHERE issuer = ? AND tenant = ? AND organization = ?) AS managedVaults,
-        COUNT(CASE WHEN action = 'list_shared_items' AND outcome = 'succeeded' THEN 1 END) AS sharedReads,
-        COUNT(CASE WHEN action = 'write_shared_item' AND outcome = 'succeeded' THEN 1 END) AS sharedWrites,
-        COUNT(CASE WHEN category = 'shared_vault' AND outcome = 'denied' THEN 1 END) AS deniedSharedAccess,
-        COUNT(CASE WHEN action = 'suspend_user' THEN 1 END) AS directorySuspensions
+        ${activityCountsSql}
       FROM vault_report_events
       WHERE issuer = ? AND tenant = ? AND organization = ? AND at >= ? AND at <= ?
     `).get(...key, ...key, since, through);
