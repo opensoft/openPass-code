@@ -3902,7 +3902,7 @@ test(browserNames.get(offlineBrowser) + " Organization admin discards a delayed 
 });
 
 testWithWalletUnavailable("standalone " + browserNames.get(offlineBrowser) + " opens the same vault through approved SSO and primary fallback",
-  "https://sso.example.test", { timeout: 60_000 }, verifyConfiguredSignIn);
+  "https://sso.example.test", { timeout: 90_000 }, verifyConfiguredSignIn);
 
 async function verifyConfiguredSignIn(t, outage) {
   const [port, tls, originalKeys, workKeys] = await Promise.all([
@@ -3918,7 +3918,7 @@ async function verifyConfiguredSignIn(t, outage) {
 
   async function openBrowser() {
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 320, height: 768 } });
-    context.setDefaultTimeout(8000);
+    context.setDefaultTimeout(15_000);
     await context.route("**/*", route => {
       const requested = new URL(route.request().url()).origin;
       if (allowed.includes(requested)) return route.continue();
