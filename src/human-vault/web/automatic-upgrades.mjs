@@ -1,0 +1,80 @@
+import { matchesLoginOrigin } from "./checkout-client.mjs";
+
+function exactOrigin(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && url.origin === value && !url.username && !url.password) return value;
+  } catch {
+    // Unsupported or malformed site rules cannot authorize a change.
+  }
+  throw new TypeError("Upgrade adapter needs an exact HTTPS origin");
+}
+
+function target(entry, adapter) {
+  if (!entry || typeof entry.id !== "string" || !entry.id ||
+      !Number.isSafeInteger(entry.version) || entry.version < 1 ||
+      !entry.envelope || entry.archived || entry.summary?.type !== "login" ||
+      typeof entry.summary.username !== "string" || !entry.summary.username.trim() ||
+      typeof entry.summary.website !== "string" || !adapter ||
+      typeof adapter.id !== "string" || !adapter.id ||
+      typeof adapter.version !== "string" || !adapter.version ||
+      typeof adapter.origin !== "string") {
+    throw new TypeError("Login is not eligible for an automatic upgrade");
+  }
+  const origin = exactOrigin(adapter.origin);
+  if (!matchesLoginOrigin(entry.summary.website, origin)) {
+    throw new TypeError("Login and adapter origins differ");
+  }
+  return Object.freeze({ id: entry.id, version: entry.version,
+    account: entry.summary.username, origin, adapterId: adapter.id, adapterVersion: adapter.version });
+}
+
+// Call only after the owner has reviewed and explicitly approved the selected
+// accounts. This binds the decision, but does not generate or submit a password.
+export function bindApprovedUpgradeBatch(vaultId, entries, selectedIds, adapters) {
+  if (typeof vaultId !== "string" || !vaultId || !Array.isArray(entries) ||
+      !Array.isArray(selectedIds) || !selectedIds.length || !(adapters instanceof Map)) {
+    throw new TypeError("Invalid upgrade selection");
+  }
+  const byId = new Map();
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== "string" || byId.has(entry.id)) {
+      throw new TypeError("Ambiguous upgrade item");
+    }
+    byId.set(entry.id, entry);
+  }
+  const selected = new Set();
+  const accounts = new Set();
+  const targets = [];
+  for (const id of selectedIds) {
+    if (typeof id !== "string" || selected.has(id)) throw new TypeError("Duplicate upgrade selection");
+    selected.add(id);
+    const entry = byId.get(id);
+    if (!entry || typeof entry.summary?.website !== "string") throw new TypeError("Unknown upgrade item");
+    let origin;
+    try { origin = new URL(entry.summary.website).origin; }
+    catch { throw new TypeError("Invalid login website"); }
+    const bound = target(entry, adapters.get(origin));
+    const account = JSON.stringify([bound.origin, bound.account]);
+    if (accounts.has(account)) throw new TypeError("Account already selected for upgrade");
+    accounts.add(account);
+    targets.push(bound);
+  }
+  return Object.freeze({ vaultId, targets: Object.freeze(targets) });
+}
+
+// Recheck this immediately before the approved adapter sends anything to the
+// site. A changed item, account, origin, adapter or vault needs new approval.
+export function revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, currentOrigin) {
+  const approved = batch?.targets?.find(candidate => candidate.id === id);
+  if (!approved || batch.vaultId !== vaultId || currentOrigin !== approved.origin) {
+    throw new TypeError("Upgrade approval is outside its scope");
+  }
+  const current = target(entry, adapter);
+  if (current.id !== approved.id || current.version !== approved.version ||
+      current.account !== approved.account || current.origin !== approved.origin ||
+      current.adapterId !== approved.adapterId || current.adapterVersion !== approved.adapterVersion) {
+    throw new TypeError("Upgrade target changed since approval");
+  }
+  return approved;
+}
