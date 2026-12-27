@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,7 +19,7 @@ type RedactedEvent = { id: string; at: string; category: string; action: string;
 type EventPage = { events: RedactedEvent[]; nextCursor: string | null; hasMore: boolean };
 
 test("organization reports and retryable event pages expose only scoped redacted activity", async t => {
-  let now = Date.now();
+  let now = Date.now() - 2 * 86_400_000;
   const [port, tls, identity] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture(() => now)]);
   const origin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, origin + "/auth/callback", identity);
@@ -215,10 +215,41 @@ test("organization reports and retryable event pages expose only scoped redacted
     assert.deepEqual(saved(), firstCommit);
     sink.exec("DROP TRIGGER refuse_collector_write");
 
-    assert.deepEqual(await collectEvents(args), { inserted: all.events.length - first.events.length, pages: 4, caughtUp: true });
-    assert.deepEqual(saved(), { ids: all.events.map(event => event.id), cursor: all.nextCursor });
+    await child.test("the collector refuses extra fields and conflicting replays without committing a partial page", async () => {
+      const [firstEvent, lastEvent] = second.events;
+      const earlier = first.events[0]!;
+      const replay = { ...earlier, action: "remove_member" };
+      await assert.rejects(collectEvents({ ...args, fetch: async () =>
+        Response.json({ ...second, events: [firstEvent, { ...lastEvent, actor: adminSubject }] }) }), /redacted contract/);
+      assert.deepEqual(saved(), firstCommit);
+      await assert.rejects(collectEvents({ ...args, fetch: async () =>
+        Response.json({ ...second, events: [firstEvent, replay], nextCursor: earlier.id }) }), /different content/);
+      assert.deepEqual(saved(), firstCommit);
+    });
+
+    await child.test("a slower collector cannot rewind a checkpoint after another worker catches up", async () => {
+      let winner: Awaited<ReturnType<typeof collectEvents>> | undefined;
+      const slow = collectEvents({
+        ...args,
+        fetch: async (target, options) => {
+          const delayed = await https(target, options);
+          winner = await collectEvents(args);
+          return delayed;
+        },
+      });
+      await assert.rejects(slow, /Another collector advanced the checkpoint/);
+      assert.deepEqual(winner, { inserted: all.events.length - first.events.length, pages: 4, caughtUp: true });
+      assert.deepEqual(saved(), { ids: all.events.map(event => event.id), cursor: all.nextCursor });
+    });
     assert.deepEqual(await collectEvents(args), { inserted: 0, pages: 1, caughtUp: true });
     const complete = saved();
+
+    await child.test("a replay ending at an older cursor cannot publish a report or rewind the feed", async () => {
+      await assert.rejects(collectEvents({
+        ...args, reportDay: "yesterday", fetch: async () => Response.json({ ...first, hasMore: false }),
+      }), /previously collected cursor/);
+      assert.deepEqual(saved(), complete);
+    });
 
     await assert.rejects(collectEvents({ ...args, endpoint: origin + "/v1/events/sibling" }), /different event feed/);
     await assert.rejects(collectEvents({
@@ -248,10 +279,136 @@ test("organization reports and retryable event pages expose only scoped redacted
     });
     assert.deepEqual(JSON.parse(stdout), { inserted: all.events.length, pages: 1, caughtUp: true });
     assert.ok(!stdout.includes(feedToken) && !stderr.includes(feedToken));
+
+    await child.test("the Linux scheduler publishes one private file per day and preserves it on failure",
+      { skip: process.platform !== "linux" }, async () => {
+        const script = fileURLToPath(new URL("../../scripts/export-daily-report.sh", import.meta.url));
+        const database = join(directory, "daily events.sqlite");
+        const day = new Date(now).toISOString().slice(0, 10);
+        const destination = database + "." + day + ".json";
+        const run = (...dates: string[]) => promisify(execFile)("/bin/sh", [script, args.endpoint, database, tokenFile, ...dates],
+          { cwd: directory, env: { ...process.env, NODE_EXTRA_CA_CERTS: certificate }, timeout: 10_000 });
+        const noOutput = { stdout: "", stderr: "" };
+        assert.deepEqual(await run(day), noOutput);
+        const first = await stat(destination);
+        assert.equal(first.mode & 0o777, 0o600);
+        assert.deepEqual(JSON.parse(await readFile(destination, "utf8")), {
+          day, sharedReads: 1, sharedWrites: 1, deniedSharedAccess: 1, directorySuspensions: 1,
+        });
+        assert.deepEqual(await run(day), noOutput);
+        assert.equal((await stat(destination)).ino, first.ino);
+
+        assert.deepEqual(await run(), noOutput);
+        const other = (await readdir(directory)).filter(name => name.endsWith(".json") && !name.endsWith(day + ".json"));
+        assert.equal(other.length, 1);
+        assert.equal(JSON.parse(await readFile(join(directory, other[0]!), "utf8")).sharedReads, 0);
+        await chmod(destination, 0o640);
+        await assert.rejects(run(day), { code: 1, stdout: "", stderr: /reconcile/ });
+        await chmod(destination, 0o600);
+        await writeFile(destination, "previous report");
+        await assert.rejects(run(day), { code: 1, stdout: "", stderr: /reconcile/ });
+        await assert.rejects(run("2025-02-29"), { code: 1, stdout: "", stderr: /completed UTC day/ });
+        assert.equal(await readFile(destination, "utf8"), "previous report");
+        assert.deepEqual((await readdir(directory)).filter(name => name.includes(".report.")), []);
+      });
+
+    await child.test("a failed output write must fail the scheduled command", { skip: process.platform !== "linux" }, async () => {
+      const full = await open("/dev/full", "r+");
+      try {
+        const processHandle = spawn(process.execPath, [cli, args.endpoint, cliDatabase, tokenFile, "--report-day", "yesterday"], {
+          env: { ...process.env, NODE_EXTRA_CA_CERTS: certificate }, stdio: ["ignore", full.fd, "pipe"], timeout: 10_000,
+        });
+        let error = "";
+        processHandle.stderr!.on("data", chunk => { error += chunk; });
+        const [code] = await once(processHandle, "close");
+        assert.equal(code, 1);
+        assert.match(error, /write the report/);
+      } finally {
+        await full.close();
+      }
+    });
+
+    await child.test("the scheduled CLI prints only scoped daily totals and rechecks the feed on every run", async () => {
+      const day = new Date(now).toISOString().slice(0, 10);
+      const run = (...args: string[]) => promisify(execFile)(process.execPath,
+        [cli, origin + feed, cliDatabase, tokenFile, ...args],
+        { env: { ...process.env, NODE_EXTRA_CA_CERTS: certificate, TZ: "Pacific/Honolulu" }, timeout: 10_000 });
+      const dayArgs = ["--report-day", day];
+      const first = await run(...dayArgs);
+      assert.deepEqual(JSON.parse(first.stdout), {
+        day, sharedReads: 1, sharedWrites: 1, deniedSharedAccess: 1, directorySuspensions: 1,
+      });
+      assert.equal((await run(...dayArgs)).stdout, first.stdout);
+      const yesterday = () => new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+      const before = yesterday();
+      const empty = JSON.parse((await run("--report-day", "yesterday")).stdout);
+      assert.ok([before, yesterday()].includes(empty.day));
+      assert.deepEqual(empty, {
+        day: empty.day, sharedReads: 0, sharedWrites: 0, deniedSharedAccess: 0, directorySuspensions: 0,
+      });
+      await assert.rejects(run("--report-day"), { code: 1, stdout: "" });
+      await writeFile(tokenFile, foreignToken, { mode: 0o600 });
+      await assert.rejects(run(...dayArgs), { code: 1, stdout: "", stderr: /refused/ });
+    });
   });
 
   now += 8 * 24 * 60 * 60 * 1000;
   const renewed = await login(adminSubject);
   const old = await renewed<{ sharedReads: number; directorySuspensions: number; managedVaults: number }>(reportPath, 200);
   assert.deepEqual([old.sharedReads, old.directorySuspensions, old.managedVaults], [0, 0, 1]);
+});
+
+test("daily reports use UTC boundaries and resume a backlog before returning counts", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "openpass-daily-report-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const endpoint = "https://reports.example.test/v1/events/test";
+  const token = randomBytes(32).toString("base64url");
+  const database = join(folder, "events.sqlite");
+  const reportDay = "2024-02-29";
+  const times = ["2024-02-28T23:59:59.999Z", "2024-02-29T00:00:00.000Z", "2024-02-29T23:59:59.999Z",
+    "2024-03-01T00:00:00.000Z"];
+  const events = Array.from({ length: 21 }, (_, i) => ({
+    id: randomBytes(16).toString("hex"), at: times[i] ?? "2024-02-29T12:00:00.000Z",
+    category: "shared_vault", action: "list_shared_items", outcome: "succeeded",
+  }));
+  let reads = 0;
+  const feed: typeof fetch = async target => {
+    reads++;
+    const after = new URL(String(target)).searchParams.get("after");
+    const start = after ? events.findIndex(event => event.id === after) + 1 : 0;
+    const page = events.slice(start, start + 1);
+    return Response.json({ events: page, nextCursor: page[0]?.id ?? after, hasMore: start + 1 < events.length });
+  };
+  const options = { endpoint, token, database, fetch: feed, reportDay, pageSize: 1 };
+  const today = new Date().toISOString().slice(0, 10);
+  for (const invalid of [today, "9999-12-31", "2025-02-29", "2024-2-09", ""]) {
+    await assert.rejects(collectEvents({ ...options, reportDay: invalid }), /completed UTC day/);
+  }
+  assert.equal(reads, 0);
+  await assert.rejects(collectEvents(options), /more pages/);
+  assert.equal(reads, 20);
+  const counts = { day: reportDay, sharedReads: 19, sharedWrites: 0, deniedSharedAccess: 0, directorySuspensions: 0 };
+  assert.deepEqual(await collectEvents(options), { inserted: 1, pages: 1, caughtUp: true, report: counts });
+  assert.deepEqual(await collectEvents(options), { inserted: 0, pages: 1, caughtUp: true, report: counts });
+  assert.equal(reads, 22);
+  await assert.rejects(collectEvents({ ...options, endpoint: endpoint + "-other" }), /different event feed/);
+  assert.equal(reads, 22);
+
+  await t.test("an empty reply cannot publish after another collector advances the checkpoint", async () => {
+    const updated = { ...counts, sharedReads: counts.sharedReads + 1 };
+    let winner: Awaited<ReturnType<typeof collectEvents>> | undefined;
+    const slow = collectEvents({
+      ...options,
+      fetch: async target => {
+        // Hold the empty final page until a second worker records a late event for this day.
+        const delayed = await feed(target);
+        events.push({ ...events.at(-1)!, id: randomBytes(16).toString("hex") });
+        winner = await collectEvents(options);
+        return delayed;
+      },
+    });
+    await assert.rejects(slow, /Another collector advanced the checkpoint/);
+    assert.deepEqual(winner, { inserted: 1, pages: 1, caughtUp: true, report: updated });
+    assert.deepEqual(await collectEvents(options), { inserted: 0, pages: 1, caughtUp: true, report: updated });
+  });
 });

@@ -3608,6 +3608,148 @@ async function holdOrganizationReply(page, url, trigger) {
   return { route, reply: await route.fetch() };
 }
 
+async function holdBrowserReply(page, url, trigger) {
+  const held = Promise.withResolvers();
+  await page.route(url, route => held.resolve(route), { times: 1 });
+  await trigger();
+  const route = await held.promise;
+  return { route, reply: await route.fetch() };
+}
+
+async function openReports(page, origin) {
+  await page.goto(origin + "/organization/");
+  await activate(page, page.getByRole("link", { name: "Reports", exact: true }));
+  await page.getByRole("heading", { name: "browser-org", exact: true }).waitFor();
+  return origin + "/v1/organization/reports";
+}
+
+async function assertReportCleared(page) {
+  assert.equal(await page.isVisible("#report"), false);
+  assert.deepEqual(await page.locator("#report h2, #report p, #report dd").allTextContents(), Array(7).fill(""));
+}
+
+testWithWalletUnavailable(browserNames.get(offlineBrowser) + " Organization reports retry without including Personal",
+  "https://reporting.example.test", { timeout: 45_000 }, async (t, outage) => {
+    const { policyOrigin, signIn } = await organizationBrowser(t, outage.adapter);
+    const admin = await signIn("test-admin");
+    await unlock(admin, true);
+    await seedPersonalItem(admin, title, outage.website, "report-owner");
+    await outage.verifyLookup(admin);
+    const { id } = await (await admin.request.get(policyOrigin + "/v1/vault")).json();
+    const items = policyOrigin + "/v1/vault/" + id + "/items";
+    const before = await (await admin.request.get(items)).json();
+    assert.deepEqual(before.map(row => row.version), [1]);
+
+    const url = await openReports(admin, policyOrigin);
+    const refresh = admin.getByRole("button", { name: "Refresh report" });
+    await admin.route(url, route => route.fulfill({ status: 503 }), { times: 1 });
+    await activate(admin, refresh);
+    await admin.getByText("Unable to load the report.").waitFor();
+    await assertReportCleared(admin);
+    await assertFocus(refresh);
+    await assertReflow(admin);
+    await scan(admin, "report retry");
+    await activate(admin, refresh);
+    await admin.locator("#report").waitFor();
+    assert.deepEqual(await admin.locator("#report dd").allTextContents(), Array(5).fill("0"));
+    assert.deepEqual(await (await admin.request.get(items)).json(), before);
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization reports discard a delayed refresh when another tenant signs in",
+  { timeout: 30_000 }, async t => {
+    const { policyOrigin, issuer, signIn } = await organizationBrowser(t);
+    const admin = await signIn("test-admin");
+    const url = await openReports(admin, policyOrigin);
+    const other = await admin.context().newPage();
+    const same = admin.waitForResponse(url);
+    await other.goto(policyOrigin);
+    await other.locator("#account-button").waitFor();
+    assert.equal((await same).status(), 200);
+    await admin.locator("#report").waitFor();
+
+    const { route, reply } = await holdBrowserReply(admin, url, () => admin.click("#refresh"));
+    assert.equal(reply.status(), 200);
+    issuer.setClaims({ sub: "foreign-admin" });
+    const switched = admin.waitForResponse(url);
+    await other.goto(policyOrigin + "/auth/login");
+    await other.locator("#account-button").waitFor();
+    assert.equal((await switched).status(), 401);
+    await admin.locator("#sign-in").waitFor();
+    await assertReportCleared(admin);
+    await route.fulfill({ response: reply });
+    await assertReportCleared(admin);
+    // A new tab could legitimately read a report with this same organization ID.
+    assert.equal((await (await other.request.get(url)).json()).organization, "browser-org");
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization reports stop polling after a missed account change",
+  { timeout: 30_000 }, async t => {
+    const { policyOrigin, issuer, signIn } = await organizationBrowser(t);
+    const admin = await signIn("test-admin");
+    await admin.clock.install();
+    const url = await openReports(admin, policyOrigin);
+    issuer.setClaims({ sub: "foreign-admin" });
+    assert.equal((await admin.request.get(policyOrigin + "/auth/login")).status(), 200);
+    const check = admin.waitForResponse(url);
+    await admin.clock.fastForward(30_000);
+    assert.equal((await check).status(), 401);
+    await admin.locator("#sign-in").waitFor();
+    await assertReportCleared(admin);
+    let polls = 0;
+    admin.on("request", request => { if (request.url() === url) polls++; });
+    await admin.clock.fastForward(60_000);
+    assert.equal(polls, 0);
+    await assertReportCleared(admin);
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization reports expire on resume even with a refresh in flight",
+  { timeout: 30_000 }, async t => {
+    const { policyOrigin, signIn } = await organizationBrowser(t);
+    const admin = await signIn("test-admin");
+    const url = await openReports(admin, policyOrigin);
+    const { expires } = await (await admin.request.get(policyOrigin + "/v1/session")).json();
+    const { route, reply } = await holdBrowserReply(admin, url,
+      () => activate(admin, admin.getByRole("button", { name: "Refresh report" })));
+    assert.equal(reply.status(), 200);
+    await admin.clock.setFixedTime(expires);
+    await admin.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await assertReportCleared(admin);
+    await assertFocus(admin.locator("#sign-in a"));
+    await route.fulfill({ response: reply });
+    await assertReportCleared(admin);
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization reports clear even when another tab cannot confirm sign-out",
+  { timeout: 30_000 }, async t => {
+    const { policyOrigin, signIn } = await organizationBrowser(t);
+    const account = await signIn("test-admin");
+    const admin = await account.context().newPage();
+    const url = await openReports(admin, policyOrigin);
+    const { route, reply } = await holdBrowserReply(admin, url, () => admin.click("#refresh"));
+    assert.equal(reply.status(), 200);
+    await account.route(policyOrigin + "/v1/sign-out", failed => failed.fulfill({ status: 503 }));
+    await account.click("#account-button");
+    await account.click("#sign-out");
+    await admin.getByText("Report closed. Check the other tab for the sign-out result.").waitFor();
+    await assertReportCleared(admin);
+    await route.fulfill({ response: reply });
+    await assertReportCleared(admin);
+    assert.equal((await account.request.get(url)).status(), 200);
+  });
+
+test(browserNames.get(offlineBrowser) + " Organization reports close at the session deadline between refreshes",
+  { timeout: 30_000 }, async t => {
+    const { policyOrigin, signIn } = await organizationBrowser(t);
+    const admin = await signIn("test-admin");
+    const { expires } = await (await admin.request.get(policyOrigin + "/v1/session")).json();
+    await admin.clock.install({ time: expires - 15_000 });
+    await openReports(admin, policyOrigin);
+    await admin.clock.fastForward(15_000);
+    await admin.getByText("Your session ended. Sign in again.").waitFor();
+    await assertReportCleared(admin);
+    assert.equal(await admin.isVisible("#refresh"), false);
+  });
+
 async function openOrganization(admin, origin) {
   await admin.goto(origin + "/organization/");
   await admin.fill("#group-id", "qa-readers");

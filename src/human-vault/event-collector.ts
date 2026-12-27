@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { configuredPath } from "../config/protected-file.ts";
 import { isMachineToken } from "./machine-credentials.ts";
+import { activityCountsSql } from "./reporting.ts";
 import { isOrganizationId } from "./organizations.ts";
 
 const applicationId = 0x4f504556; // OPEV
@@ -15,7 +16,7 @@ const pageKeys = ["events", "nextCursor", "hasMore"] as const;
 const eventKeys = ["id", "at", "category", "action", "outcome"] as const;
 type Event = Record<(typeof eventKeys)[number], string>;
 type Page = { events: Event[]; nextCursor: string | null; hasMore: boolean };
-type Options = { endpoint: string; token: string; database: string; pageSize?: number; fetch?: typeof fetch };
+type Options = { endpoint: string; token: string; database: string; reportDay?: string; pageSize?: number; fetch?: typeof fetch };
 
 export class EventCollectorError extends Error {}
 
@@ -112,11 +113,15 @@ function initialize(db: DatabaseSync, endpoint: string) {
   });
 }
 
+function requireCheckpoint(db: DatabaseSync, prior: string | null) {
+  if (checkpoint(db)?.cursor !== prior) {
+    throw new EventCollectorError("Another collector advanced the checkpoint. Retry from the saved checkpoint.");
+  }
+}
+
 function recordPage(db: DatabaseSync, page: Page, prior: string | null) {
   return transaction(db, () => {
-    if (checkpoint(db)?.cursor !== prior) {
-      throw new EventCollectorError("Another collector advanced the checkpoint. Retry from the saved checkpoint.");
-    }
+    requireCheckpoint(db, prior);
     const insert = db.prepare(`
       INSERT INTO collected_events (id, at, category, action, outcome) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING
@@ -125,15 +130,45 @@ function recordPage(db: DatabaseSync, page: Page, prior: string | null) {
     let inserted = 0;
     for (const event of page.events) {
       const fields = eventKeys.map(key => event[key]);
-      if (insert.run(...fields).changes) inserted++;
-      else if (!exact.get(...fields)) throw new EventCollectorError("A stored event ID was returned with different content.");
+      if (insert.run(...fields).changes) {
+        inserted++;
+      } else if (!exact.get(...fields)) {
+        throw new EventCollectorError("A stored event ID was returned with different content.");
+      } else if (event.id === page.nextCursor) {
+        throw new EventCollectorError("A replay ended at a previously collected cursor. Reconcile the feed before retrying.");
+      }
     }
     db.prepare("UPDATE event_checkpoint SET cursor = ? WHERE singleton = 1").run(page.nextCursor);
     return inserted;
   });
 }
 
-export async function collectEvents({ endpoint, token, database, pageSize = 50, fetch: fetchPage = fetch }: Options) {
+const dayMs = 86_400_000;
+
+function reportPeriod(input: string) {
+  const now = Date.now();
+  const day = input === "yesterday" ? new Date(now - dayMs).toISOString().slice(0, 10) : input;
+  const start = Date.parse(day + "T00:00:00.000Z");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(start) ||
+      new Date(start).toISOString().slice(0, 10) !== day || start + dayMs > now) {
+    throw new EventCollectorError("Use yesterday or a completed UTC day in YYYY-MM-DD format.");
+  }
+  return { day, since: new Date(start).toISOString(), until: new Date(start + dayMs).toISOString() };
+}
+
+function dailyReport(db: DatabaseSync, period: ReturnType<typeof reportPeriod>, cursor: string | null) {
+  return transaction(db, () => {
+    requireCheckpoint(db, cursor);
+    db.exec("CREATE INDEX IF NOT EXISTS collected_events_time ON collected_events(at)");
+    const counts = db.prepare(`
+      SELECT ${activityCountsSql} FROM collected_events WHERE at >= ? AND at < ?
+    `).get(period.since, period.until);
+    return { day: period.day, ...counts };
+  });
+}
+
+export async function collectEvents({ endpoint, token, database, reportDay, pageSize = 50, fetch: fetchPage = fetch }: Options) {
+  const period = reportDay === undefined ? undefined : reportPeriod(reportDay);
   const url = eventEndpoint(endpoint);
   if (!isMachineToken(token)) throw new EventCollectorError("The event subscriber token has an invalid format.");
   if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -152,7 +187,10 @@ export async function collectEvents({ endpoint, token, database, pageSize = 50, 
       pages++;
       caughtUp = !page.hasMore;
     }
-    return { inserted, pages, caughtUp };
+    if (period && !caughtUp) {
+      throw new EventCollectorError("The feed has more pages. Retry the same report day from the saved checkpoint.");
+    }
+    return { inserted, pages, caughtUp, ...(period && { report: dailyReport(db, period, cursor) }) };
   } finally {
     db.close();
   }

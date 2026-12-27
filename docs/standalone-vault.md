@@ -527,6 +527,13 @@ This development endpoint supports a scoped connector and prebound identities. S
 
 Sign in as a configured organization administrator and open **Organization → Reports**. The report shows the current number of managed shared vaults and seven days of recorded shared item-list reads, item writes, shared-vault access denials, and directory suspensions. Figures cover the administrator's issuer, tenant, and organization. Personal credential health stays in the unlocked browser.
 
+The page refreshes every 30 seconds using the sign-in that opened it. If a
+refresh fails, the page clears the figures. Choose **Refresh report** to
+retry immediately. Signing out or reaching the session deadline closes the
+report. If another tab signs in, openPass checks the original session again.
+To see a different account's figures, open **Organization → Reports** from
+that account.
+
 To connect a SIEM collector, add a protected `eventSubscribers` entry with an `id`, `tenant`, `organization`, and an absolute `tokenFile` path. Give the subscriber a distinct 32-byte random bearer token encoded as unpadded Base64url. Event credentials provide read-only access to the configured organization.
 
 The collector starts at `GET /v1/events/<id>?limit=50` using `Authorization: Bearer <token>`. It receives `events`, `nextCursor`, and `hasMore`. Each event carries an opaque ID, UTC timestamp, category, action, and outcome. Capture covers selected organization and directory changes and activity on policy-managed shared vaults from the time the reporting schema is installed. A vault open records delivery of the wrapped key, including a browser access recheck. The feed excludes personal-vault activity and event payloads, actor and item identifiers, raw credentials, and ciphertext.
@@ -541,7 +548,48 @@ The collector deduplicates by event ID and writes each page and its checkpoint i
 
 After a failed request or write, retry using the same database. If the feed returns HTTP 409 after a server restore, the collector leaves the checkpoint and existing events intact. Reconcile against the available history and deduplicate by event ID before establishing a new checkpoint.
 
-This development workflow supports authenticated pull delivery. Live SIEM integrations, scheduled reports, and organization-wide password-health aggregation remain open. Reporting works without openWallet, which retains passkey storage.
+### Schedule a daily organization activity report
+
+The collector can export four counts for a completed UTC day using only
+the configured subscriber's feed. The counts cover successful shared
+item-list reads, successful shared item writes, denied shared-vault
+requests and directory suspensions. The report has no account details,
+event IDs or credentials. It excludes the dashboard's current managed
+vault count because events cannot establish that inventory.
+
+Give each feed its own private directory and SQLite database. For a
+scheduler that captures JSON, run the collector directly with Node 24
+and append `--report-day yesterday` or an explicit date.
+
+```sh
+node src/human-vault/event-collector-cli.ts https://vault.example.test/v1/events/siem /srv/reports/events.sqlite /srv/secrets/siem-token --report-day yesterday
+```
+
+On Linux with GNU coreutils, the wrapper saves the previous UTC day's
+report beside the database as `events.sqlite.YYYY-MM-DD.json`. Use a
+directory writable only by the collector account on a filesystem that
+supports hard links. The wrapper writes a private temporary file and
+publishes it with mode `0600` once collection succeeds. An identical
+retry leaves the original file in place. If the permissions differ from
+`0600` or late events change the counts, reconcile the existing report
+before publishing a replacement.
+
+For example, a collector account with Node 24 on its scheduler's PATH
+can use this crontab entry to run daily at 01:15 in the host time zone.
+
+```cron
+15 1 * * * /bin/sh /opt/openpass/scripts/export-daily-report.sh https://vault.example.test/v1/events/siem /srv/reports/events.sqlite /srv/secrets/siem-token
+```
+
+Monitor the exit status. A refused, interrupted or incomplete pull
+produces no report. If the collector reaches its 20-page limit, rerun it
+with the same database and pass the original UTC date as the wrapper's
+fourth argument. Use that date argument to backfill a missed run. Only
+events retained by the feed and collector can contribute to a report.
+
+Live SIEM integrations and organization-wide password-health aggregation
+remain open. Reporting works without openWallet, which retains passkey
+storage.
 
 ## Approve and revoke standalone partner integrations
 
