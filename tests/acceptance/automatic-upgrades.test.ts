@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { bindApprovedUpgradeBatch, revalidateUpgradeTarget, reviewPendingUpgrade,
+const { bindApprovedUpgradeBatch, checkUpgradeSiteScope, revalidateUpgradeTarget, reviewPendingUpgrade,
   reviewUpgradeLogins } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
 const { importVaultKey, sealUpgradePending } = await import(
@@ -37,6 +37,58 @@ test("approval refuses stale revisions, changed accounts, origins, adapters and 
   for (const [entry, vault, currentAdapter, origin] of cases) {
     assert.throws(() => revalidateUpgradeTarget(batch, "item-1", entry, vault, currentAdapter, origin), TypeError);
   }
+});
+
+test("each adapter step stays on the approved account and exact HTTPS origin", () => {
+  const entry = login();
+  const batch = bindApprovedUpgradeBatch("vault-1", [entry], [entry.id], adapters);
+  const step = { kind: "account-check", documentUrl: "https://example.test/settings/password",
+    account: "owner@example.test" };
+  for (const kind of ["account-check", "submit-change", "verify-outcome"]) {
+    assert.equal(checkUpgradeSiteScope(batch, entry.id, entry, "vault-1", adapter,
+      { ...step, kind }), batch.targets[0]);
+  }
+  for (const documentUrl of ["http://example.test/settings/password",
+    "https://other.test/settings/password", "https://example.test.evil.test/settings/password",
+    "https://someone@example.test/settings/password", "invalid-url"]) {
+    assert.throws(() => checkUpgradeSiteScope(batch, entry.id, entry, "vault-1", adapter,
+      { ...step, documentUrl }), TypeError);
+  }
+  for (const changed of [
+    { ...step, account: "other@example.test" },
+    { ...step, kind: "unqualified-step" },
+    { ...step, kind: "mfa-response" },
+  ]) assert.throws(() => checkUpgradeSiteScope(batch, entry.id, entry, "vault-1", adapter, changed), TypeError);
+  assert.throws(() => checkUpgradeSiteScope(batch, entry.id, login("item-1", 2),
+    "vault-1", adapter, step), TypeError);
+  assert.throws(() => checkUpgradeSiteScope(batch, entry.id, entry,
+    "vault-2", adapter, step), TypeError);
+  assert.throws(() => checkUpgradeSiteScope(batch, entry.id, entry,
+    "vault-1", { ...adapter, version: "2" }, step), TypeError);
+});
+
+test("MFA continuation requires an unconsumed, current challenge for the same approved target", () => {
+  const entry = login();
+  const batch = bindApprovedUpgradeBatch("vault-1", [entry], [entry.id], adapters);
+  const step = { kind: "mfa-response", documentUrl: "https://example.test/mfa",
+    account: "owner@example.test", challengeId: "site-challenge-1" };
+  const activeChallenge = { id: step.challengeId, origin: adapter.origin, account: step.account,
+    vaultId: "vault-1", itemId: entry.id, itemVersion: entry.version,
+    adapterId: adapter.id, adapterVersion: adapter.version, documentUrl: step.documentUrl,
+    consumed: false, expiresAt: Date.now() + 60_000 };
+  assert.equal(checkUpgradeSiteScope(batch, entry.id, entry, "vault-1", adapter,
+    { ...step, activeChallenge }), batch.targets[0]);
+  for (const altered of [
+    { id: "other-challenge" }, { origin: "https://other.test" }, { account: "other@example.test" },
+    { vaultId: "vault-2" }, { itemId: "other-item" }, { itemVersion: 2 },
+    { adapterId: "other-adapter" }, { adapterVersion: "2" },
+    { documentUrl: "https://example.test/other-mfa" }, { consumed: true },
+    { expiresAt: Date.now() - 1 },
+  ]) assert.throws(() => checkUpgradeSiteScope(batch, entry.id, entry, "vault-1", adapter,
+    { ...step, activeChallenge: { ...activeChallenge, ...altered } }), TypeError);
+  assert.throws(() => checkUpgradeSiteScope(batch, entry.id, entry, "vault-1", adapter,
+    { ...step, documentUrl: "https://other.test/mfa", activeChallenge }), TypeError);
+  assert.equal(JSON.stringify(batch).includes("site-challenge"), false);
 });
 
 test("only active exact-origin logins with distinct accounts can enter an approved batch", () => {

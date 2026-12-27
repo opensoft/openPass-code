@@ -80,6 +80,37 @@ export function revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, curr
   return approved;
 }
 
+// A site adapter must recheck this boundary before *each* site operation.
+// This is a scope check, not authority to send a password: the caller must
+// still have a persisted pending attempt and verify the site's outcome.
+export function checkUpgradeSiteScope(batch, id, entry, vaultId, adapter, step) {
+  if (!step || !["account-check", "submit-change", "verify-outcome", "mfa-response"].includes(step.kind) ||
+      typeof step.documentUrl !== "string" || typeof step.account !== "string") {
+    throw new TypeError("Invalid upgrade site step");
+  }
+  let document;
+  try { document = new URL(step.documentUrl); }
+  catch { throw new TypeError("Invalid upgrade site document"); }
+  const approved = revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, document.origin);
+  if (!matchesLoginOrigin(step.documentUrl, approved.origin) || step.account !== approved.account) {
+    throw new TypeError("Upgrade site document or account changed");
+  }
+  if (step.kind === "mfa-response") {
+    const challenge = step.activeChallenge;
+    if (!challenge || typeof step.challengeId !== "string" || !step.challengeId ||
+        challenge.id !== step.challengeId || challenge.origin !== approved.origin ||
+        challenge.account !== approved.account || challenge.vaultId !== vaultId ||
+        challenge.itemId !== approved.id ||
+        challenge.itemVersion !== approved.version || challenge.adapterId !== approved.adapterId ||
+        challenge.adapterVersion !== approved.adapterVersion ||
+        challenge.documentUrl !== step.documentUrl || challenge.consumed !== false ||
+        !Number.isSafeInteger(challenge.expiresAt) || challenge.expiresAt <= Date.now()) {
+      throw new TypeError("MFA challenge is not active for this upgrade");
+    }
+  }
+  return approved;
+}
+
 // A breach catalog reports a site advisory, not that this account was exposed.
 // Keep unsupported and ambiguous accounts in the guided group. No password or
 // candidate is read while building the owner-facing selection.
