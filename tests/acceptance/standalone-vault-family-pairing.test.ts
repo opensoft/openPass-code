@@ -1,101 +1,36 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { directoryConnectors } from "../../src/human-vault/directory-config.ts";
-import type { VaultAccount } from "../../src/human-vault/recovery-scope.ts";
-import { createVaultServer } from "../../src/human-vault/server.ts";
-import { createIdentityFixture } from "../fixtures/identity.ts";
-import { reservePort } from "../fixtures/oidc.ts";
-import { closeHttpsServer, createOidcTls, startOidcIssuer, trustedLoopbackFetch } from "../fixtures/oidc-issuer.ts";
+import { familyBenefitFixture } from "../fixtures/family-benefit.ts";
 
 test("self-service family pairing is scoped, expiring, single-use and independent of vault access", async t => {
   let offset = 0;
   const clock = () => Date.now() + offset;
-  const [port, tls, personalKeys, workKeys] = await Promise.all([
-    reservePort(), createOidcTls(), createIdentityFixture(clock), createIdentityFixture(clock),
-  ]);
-  const origin = "https://127.0.0.1:" + port;
-  const primary = await startOidcIssuer(tls, origin + "/auth/callback", personalKeys);
-  const work = await startOidcIssuer(tls, origin + "/auth/callback/work", workKeys);
-  const temp = await mkdtemp(join(tmpdir(), "openpass-family-pairing-"));
-  const dbPath = join(temp, "vault.sqlite");
-  const tokenFile = join(temp, "directory-token");
-  let vault: ReturnType<typeof createVaultServer> | undefined;
-  t.after(async () => {
-    try {
-      if (vault?.listening) await closeHttpsServer(vault);
-      await Promise.all([primary.close(), work.close()]);
-    } finally {
-      await rm(temp, { recursive: true, force: true });
-    }
-  });
-  const token = randomBytes(32).toString("base64url");
-  await writeFile(tokenFile, token, { mode: 0o600 });
-  const https = trustedLoopbackFetch(tls.cert, [origin, primary.issuer, work.issuer]);
-  const employee: VaultAccount = {
-    subject: "employee", tenant: "company", organization: { id: "company", role: "member" },
-    directory: { connector: "work", externalId: "employee-directory" },
-    signIn: { allowPrimary: false, bindings: [{ issuer: work.issuer, subject: "work-subject" }] },
-  };
-  const organizer: VaultAccount = {
+  const organizer = {
     subject: "organizer", tenant: "household", family: { id: "house", bootstrapOrganizer: true },
   };
-  const secondEmployee: VaultAccount = {
-    ...employee, subject: "second-employee", directory: { connector: "work", externalId: "second-directory" },
-    signIn: { allowPrimary: false, bindings: [{ issuer: work.issuer, subject: "second-work-subject" }] },
-  };
-  vault = createVaultServer({
-    origin, tls, dbPath, clock, oidc: primary, jwks: personalKeys.operatorJwks, oidcFetch: https,
-    providers: [{ ...work, id: "work", label: "Work SSO", algorithm: "ES256", jwks: workKeys.operatorJwks }],
-    directories: directoryConnectors([{ id: "work", tenant: "company", organization: "company", groups: [], tokenFile }]),
-    accounts: [employee, secondEmployee, organizer, { subject: "relative", tenant: "household", family: { id: "house" } },
-      { subject: "administrator", tenant: "company", organization: { id: "company", role: "administrator" } }],
-  });
-  vault.listen(port, "127.0.0.1");
-  await once(vault, "listening");
-  const request = (path: string, headers?: Record<string, string>, method = "GET", body?: object) =>
-    https(new URL(path, origin), { redirect: "manual", headers, method, body: body && JSON.stringify(body),
-      signal: AbortSignal.timeout(5000) });
-  async function signIn(sub: string, provider: typeof primary, expected = 303) {
-    provider.setClaims({ sub });
-    const start = await request("/auth/login/" + (provider === work ? "work" : "primary"));
-    assert.equal(start.status, 303);
-    const auth = await request(start.headers.get("Location")!);
-    const response = await request(auth.headers.get("Location")!, { Cookie: start.headers.getSetCookie()[0]!.split(";")[0]! });
-    assert.equal(response.status, expected);
-    const Cookie = response.headers.getSetCookie().find(value => value.startsWith("__Host-openpass-vault="))?.split(";")[0];
-    if (expected !== 303) {
-      assert.equal(Cookie, undefined);
-      return;
-    }
-    assert.ok(Cookie);
-    const { csrf } = await (await request("/v1/session", { Cookie })).json() as { csrf: string };
-    return async <T = unknown>(path: string, status: number, method = "GET", body?: object, csrfToken = csrf): Promise<T> => {
-      const response = await request(path, { Cookie, Origin: origin, "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-        method, body);
-      assert.equal(response.status, status, sub + " " + method + " " + path);
-      return await response.json() as T;
+  const { primary, work, dbPath, signIn, reconcile: updateDirectory } = await familyBenefitFixture(t, issuer => {
+    const employee = {
+      subject: "employee", tenant: "company", organization: { id: "company", role: "member" as const },
+      directory: { connector: "work", externalId: "employee-directory" },
+      signIn: { allowPrimary: false, bindings: [{ issuer, subject: "work-subject" }] },
     };
-  }
-  const reconcile = async (revision: number, active: boolean, externalId = "employee-directory") => {
-    const response = await request("/v1/directory/work/user",
-      { Authorization: "Bearer " + token, "Content-Type": "application/json" }, "PUT",
-      { externalId, revision, active, groups: [] });
-    assert.equal(response.status, 200);
-    await response.json();
-  };
+    return [employee, { ...employee, subject: "second-employee",
+      directory: { connector: "work", externalId: "second-directory" },
+      signIn: { allowPrimary: false, bindings: [{ issuer, subject: "second-work-subject" }] } },
+      organizer, { subject: "relative", tenant: "household", family: { id: "house" } },
+      { subject: "administrator", tenant: "company", organization: { id: "company", role: "administrator" } }];
+  }, clock);
+  const reconcile = (revision: number, active: boolean, externalId = "employee-directory") =>
+    updateDirectory(externalId, revision, active);
 
   const endpoint = "/v1/family-benefit";
   let personal = (await signIn(organizer.subject, primary))!;
   const relative = (await signIn("relative", primary))!;
   const admin = (await signIn("administrator", primary))!;
   await reconcile(1, true);
-  await signIn(employee.subject, primary, 401);
+  await signIn("employee", primary, 401);
   let worker = (await signIn("work-subject", work))!;
   assert.deepEqual(await worker(endpoint, 200), { side: "work", phase: "unpaired" });
   assert.deepEqual(await personal(endpoint, 200), { side: "personal", phase: "unpaired" });
