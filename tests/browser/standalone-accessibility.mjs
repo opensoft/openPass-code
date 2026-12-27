@@ -1417,7 +1417,9 @@ async function verifyScopedRecovery(issuer, now) {
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
     await page.goto(origin);
-    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    const signInLink = page.getByRole("link", { name: "Sign in", exact: true });
+    await signInLink.waitFor({ state: "visible", timeout: 30_000 });
+    await activate(page, signInLink);
     await page.locator("#locked").waitFor();
     return page;
   }

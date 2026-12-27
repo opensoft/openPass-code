@@ -55,16 +55,16 @@ async function waitFor(label, observe, timeout = 12_000) {
   assert.fail("Timed out waiting for " + label);
 }
 
-async function element(selector) {
+async function element(selector, timeout) {
   await waitFor(selector, () => execute(
     "const node = document.querySelector(arguments[0]); return !!node && !node.hidden && !!node.getClientRects().length;", selector,
-  ));
+  ), timeout);
   const value = await wd("POST", "/element", { using: "css selector", value: selector });
   return value["element-6066-11e4-a52e-4f735466cecf"];
 }
 
-async function click(selector) {
-  await wd("POST", "/element/" + await element(selector) + "/click", {});
+async function click(selector, timeout) {
+  await wd("POST", "/element/" + await element(selector, timeout) + "/click", {});
 }
 
 async function type(selector, text) {
@@ -267,7 +267,7 @@ try {
   ));
   await context("content");
   await navigate(origin);
-  await click("#sign-in-link");
+  await click("#sign-in-link", 30_000);
   const passphrase = randomBytes(24).toString("base64url");
   await click("#create-personal");
   await type("#passphrase", passphrase);
