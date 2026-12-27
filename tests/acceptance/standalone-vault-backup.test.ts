@@ -160,6 +160,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const benefit = source.familyBenefits.view(sponsor, eligible);
   assert.ok("id" in benefit && benefit.id);
   source.familyBenefits.change({ pair, side: "personal" }, eligible, benefit.id, "accept", randomUUID());
+  const pairingCode = source.familyBenefits.issuePair(pair.work, randomUUID());
+  source.familyBenefits.redeemPair(pair.personal, pairingCode.code, () => true, () => true, randomUUID());
   const membership = source.family.invite(owner, peer.subject, randomUUID());
   source.family.change(peer, membership.id, "accept", randomUUID());
   source.family.change(owner, membership.id, "promote", randomUUID());
@@ -281,7 +283,9 @@ test("operator backup recovers a live standalone vault without restoring prior a
   };
   assert.equal(restored.hold, "pending");
   assert.deepEqual(restored.retired, {
-    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, partnerApprovals: 1, walletPasskeyLinks: 1, directoryUsers: 1, organizationMemberships: 1, recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
+    offlineEnrollments: 1, sharedMemberships: 1, familyEntries: 2, familyBenefits: 1, familyPairs: 1,
+    partnerApprovals: 1, walletPasskeyLinks: 1, directoryUsers: 1, organizationMemberships: 1,
+    recoveryRequests: 1, emergencyKits: 1, rotationGenerations: 1,
     links: 1, travelHolds: 1,
   });
   await assert.rejects(run("restore", archive, restoredPath, privatePath, digest));
