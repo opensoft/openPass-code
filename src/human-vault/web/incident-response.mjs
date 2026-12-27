@@ -1,0 +1,226 @@
+import { isCalendarDate } from "./item-types.mjs";
+
+const reportStates = new Set(["active", "retracted"]);
+const reportedTypes = new Set(["credentials", "sessions", "factors", "recovery-codes",
+  "payment", "identity", "api", "agent"]);
+const actionStates = new Set(["outstanding", "pending", "owner-reported", "verified", "inapplicable"]);
+const externalActions = new Set(["review-sessions", "replace-factors", "replace-recovery-codes",
+  "review-activity", "contact-payment-provider", "review-identity", "rotate-api-access",
+  "review-agent-grants"]);
+const genericNotice = "openPass has a security notice to review.";
+const hostPattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function label(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 &&
+    !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function validReport(report) {
+  if (!report || !label(report.source) || !label(report.notice) || !label(report.host) ||
+      report.host.length > 253 || !hostPattern.test(report.host) ||
+      !Number.isSafeInteger(report.revision) || report.revision < 1 ||
+      !isCalendarDate(report.reportedOn) || !reportStates.has(report.state) ||
+      !Array.isArray(report.types) || report.types.some(type => !reportedTypes.has(type)) ||
+      new Set(report.types).size !== report.types.length ||
+      (report.coveredHosts !== undefined && (!Array.isArray(report.coveredHosts) ||
+        report.coveredHosts.some(host => typeof host !== "string" || host.length > 253 ||
+          !hostPattern.test(host)) ||
+        new Set(report.coveredHosts).size !== report.coveredHosts.length)) ||
+      (report.state === "active" && report.types.length === 0)) {
+    throw new TypeError("Invalid validated incident report");
+  }
+}
+
+function exactHttpsOrigin(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === value && !url.username && !url.password;
+  } catch { return false; }
+}
+
+function validMatches(report, matches) {
+  if (!Array.isArray(matches)) throw new TypeError("Invalid incident matches");
+  const seen = new Set();
+  if (report.state === "retracted" && matches.length) throw new TypeError("Retracted notice has no matches");
+  if (matches.some(match => match?.relationship === "reused") &&
+      !matches.some(match => match?.relationship === "affected")) {
+    throw new TypeError("A reused login needs an affected account context");
+  }
+  const covered = new Set([report.host, ...(report.coveredHosts ?? [])]);
+  for (const match of matches) {
+    if (!match || !label(match.itemId) || !exactHttpsOrigin(match.origin) ||
+        !Number.isSafeInteger(match.itemVersion) ||
+        match.itemVersion < 1 || !["affected", "reused"].includes(match.relationship) ||
+        (match.relationship === "affected" && !covered.has(new URL(match.origin).hostname)) ||
+        seen.has(match.itemId)) throw new TypeError("Ambiguous incident match");
+    seen.add(match.itemId);
+  }
+}
+
+function action(kind, match, host) {
+  const itemId = match?.itemId ?? null;
+  const itemVersion = match?.itemVersion ?? null;
+  const origin = match?.origin ?? null;
+  return { id: JSON.stringify([kind, itemId]), kind, itemId, itemVersion, origin,
+    binding: JSON.stringify([kind, itemId, itemVersion, origin ?? host]), applicable: true,
+    state: "outstanding", evidence: null, reason: null };
+}
+
+function recommendedActions(report, matches) {
+  if (report.state === "retracted") return [];
+  const types = new Set(report.types);
+  const result = [];
+  for (const match of matches) {
+    if (types.has("credentials")) result.push(action("change-password", match, report.host));
+    if (match.relationship !== "affected") continue;
+    if (types.has("sessions")) result.push(action("review-sessions", match, report.host));
+    if (types.has("factors")) result.push(action("replace-factors", match, report.host));
+    if (types.has("recovery-codes")) result.push(action("replace-recovery-codes", match, report.host));
+    if (types.size) result.push(action("review-activity", match, report.host));
+  }
+  for (const [type, kind] of [
+    ["payment", "contact-payment-provider"], ["identity", "review-identity"],
+    ["api", "rotate-api-access"], ["agent", "review-agent-grants"],
+  ]) if (types.has(type)) result.push(action(kind, null, report.host));
+  return result;
+}
+
+function reportSignature(report) {
+  return JSON.stringify([report.source, report.notice, report.host, report.reportedOn,
+    report.state, [...report.types].sort(), [...(report.coveredHosts ?? [])].sort()]);
+}
+
+function scopeSignature(matches) {
+  return JSON.stringify(matches.map(match =>
+    [match.itemId, match.itemVersion, match.relationship, match.origin])
+    .sort((a, b) => a[0].localeCompare(b[0])));
+}
+
+function affectedSites(matches) {
+  return new Set(matches.filter(match => match.relationship === "affected")
+    .map(match => new URL(match.origin).hostname));
+}
+
+// The caller must validate the source and match only authorized, active items
+// before calling this reducer. It neither contacts a source nor starts a change.
+export function reconcileValidatedIncident(previous, vaultId, report, matches) {
+  if (!label(vaultId)) throw new TypeError("Invalid incident vault");
+  validReport(report);
+  validMatches(report, matches);
+  const identity = JSON.stringify([vaultId, report.source, report.notice]);
+  if (previous && (previous.identity !== identity || previous.vaultId !== vaultId)) {
+    throw new TypeError("Incident belongs to another scope");
+  }
+  const signature = reportSignature(report);
+  const scope = scopeSignature(matches);
+  if (previous && report.revision < previous.revision) return { record: previous, alertKeys: [] };
+  if (previous && report.revision === previous.revision) {
+    if (signature !== previous.signature) throw new TypeError("Incident revision changed in place");
+    if (scope === previous.scope) return { record: previous, alertKeys: [] };
+  }
+  const material = !previous || signature !== previous.signature;
+  const prior = new Map(previous?.actions.map(step => [step.id, step]) ?? []);
+  const history = [...(previous?.history ?? [])];
+  const current = recommendedActions(report, matches).map(step => {
+    const saved = prior.get(step.id);
+    prior.delete(step.id);
+    if (saved?.binding === step.binding) return { ...saved, applicable: true };
+    if (saved) history.push({ ...saved, applicable: false });
+    return step;
+  });
+  history.push(...[...prior.values()].map(step => ({ ...step, applicable: false })));
+  const record = {
+    identity, vaultId, revision: report.revision, signature, scope,
+    report: { source: report.source, notice: report.notice, host: report.host,
+      reportedOn: report.reportedOn, state: report.state, types: [...report.types],
+      coveredHosts: [...(report.coveredHosts ?? [])] },
+    matches: matches.map(match => ({ ...match })), actions: current, history,
+    inbox: previous ? { ...previous.inbox, updated: material || previous.inbox.updated } :
+      { read: false, dismissed: false, reminderOn: null, updated: false },
+  };
+  const currentSites = affectedSites(matches);
+  const previousSites = affectedSites(previous?.matches ?? []);
+  const candidates = material ? new Set([...currentSites, ...previousSites]) :
+    new Set([...currentSites].filter(site => !previousSites.has(site)));
+  const alerted = new Set(previous?.alertedKeys ?? []);
+  const alertKeys = [...candidates].sort().map(site => JSON.stringify([identity, report.revision, site]))
+    .filter(key => !alerted.has(key));
+  for (const key of alertKeys) alerted.add(key);
+  record.alertedKeys = [...alerted];
+  return { record, alertKeys };
+}
+
+export function changeIncidentInbox(record, decision) {
+  if (!record?.inbox || !decision || typeof decision.kind !== "string") {
+    throw new TypeError("Invalid incident decision");
+  }
+  const inbox = { ...record.inbox };
+  switch (decision.kind) {
+    case "read": inbox.read = true; inbox.updated = false; break;
+    case "dismiss": inbox.read = true; inbox.dismissed = true; break;
+    case "reopen": inbox.dismissed = false; break;
+    case "remind":
+      if (!isCalendarDate(decision.on)) throw new TypeError("Invalid reminder date");
+      inbox.reminderOn = decision.on;
+      break;
+    case "clear-reminder": inbox.reminderOn = null; break;
+    default: throw new TypeError("Unknown incident decision");
+  }
+  return { ...record, inbox };
+}
+
+// The caller must verify a site outcome and the saved item revision before
+// recording a verified password action. This reducer does not contact a site.
+export function changeIncidentAction(record, id, update) {
+  const step = record?.actions?.find(candidate => candidate.id === id && candidate.applicable);
+  if (!step || !update || !actionStates.has(update.state)) {
+    throw new TypeError("Invalid incident action");
+  }
+  if (update.state === "owner-reported" && !externalActions.has(step.kind)) {
+    throw new TypeError("A password change needs site and saved-item verification");
+  }
+  if (update.state === "owner-reported" && update.evidence !== "owner-confirmed") {
+    throw new TypeError("External action needs an owner confirmation");
+  }
+  if (update.state === "verified" &&
+      (update.evidence !== "site-and-vault-confirmed" || step.kind !== "change-password" ||
+        update.itemVersion !== step.itemVersion)) {
+    throw new TypeError("Verified password change needs the current item revision");
+  }
+  if (update.state === "inapplicable" &&
+      (typeof update.reason !== "string" || update.reason.trim().length < 8 ||
+        update.reason.length > 300)) throw new TypeError("Explain why the action is inapplicable");
+  const evidence = ["verified", "owner-reported"].includes(update.state) ? update.evidence : null;
+  const reason = update.state === "inapplicable" ? update.reason.trim() : null;
+  if (["owner-reported", "verified", "inapplicable"].includes(step.state)) {
+    if (update.state !== step.state || evidence !== step.evidence || reason !== step.reason) {
+      throw new TypeError("Resolved incident action needs a new scope to reopen");
+    }
+    return record;
+  }
+  const actions = record.actions.map(candidate => candidate.id === id ? {
+    ...candidate, state: update.state, evidence, reason,
+  } : candidate);
+  return { ...record, actions };
+}
+
+export function incidentView(record, vaultId, unlocked) {
+  if (!record || record.vaultId !== vaultId) return null;
+  if (!unlocked) return { locked: true, notice: genericNotice };
+  const current = record.actions.filter(step => step.applicable);
+  const outstanding = current.filter(step => ["outstanding", "pending"].includes(step.state)).length;
+  const resolved = current.length - outstanding;
+  const status = record.inbox.updated ? "updated" : record.inbox.dismissed ? "dismissed" :
+    record.report.state === "retracted" ? "retracted" :
+      !outstanding && current.length ? "completed" : record.inbox.reminderOn ? "deferred" :
+      resolved || current.some(step => step.state === "pending") ? "in-progress" : "new";
+  return { locked: false, status,
+    report: { ...record.report, types: [...record.report.types],
+      coveredHosts: [...record.report.coveredHosts] },
+    actions: current.map(step => ({ ...step })), outstanding, resolved,
+    inbox: { ...record.inbox } };
+}
+
+export function genericIncidentAlert() {
+  return genericNotice;
+}

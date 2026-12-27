@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const { changeIncidentAction, changeIncidentInbox, genericIncidentAlert,
+  incidentView, reconcileValidatedIncident } = await import(
+  new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
+
+const report = { source: "synthetic-source", notice: "notice-1", revision: 1,
+  reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] };
+const affected = { itemId: "login-1", itemVersion: 1, origin: "https://example.test",
+  relationship: "affected" };
+const reused = { itemId: "login-2", itemVersion: 3, origin: "https://other.test",
+  relationship: "reused" };
+const actionId = (kind: string, item: string | null) => JSON.stringify([kind, item]);
+
+test("a validated notice keeps affected and reused logins separate without changing either", () => {
+  const { record, alertKeys } = reconcileValidatedIncident(null, "personal-1", report, [affected, reused]);
+  assert.equal(alertKeys.length, 1);
+  assert.deepEqual(record.actions.map((step: { id: string; origin: string }) =>
+    [step.id, step.origin]), [
+    [actionId("change-password", "login-1"), affected.origin],
+    [actionId("review-activity", "login-1"), affected.origin],
+    [actionId("change-password", "login-2"), reused.origin],
+  ]);
+  const view = incidentView(record, "personal-1", true);
+  assert.equal(view.status, "new");
+  assert.equal(view.outstanding, 3);
+  assert.equal(view.resolved, 0);
+  assert.equal(record.actions.every((step: { state: string }) => step.state === "outstanding"), true);
+  assert.equal(incidentView(record, "other-vault", true), null);
+  assert.deepEqual(incidentView(record, "personal-1", false),
+    { locked: true, notice: "openPass has a security notice to review." });
+  assert.equal(genericIncidentAlert().includes(report.host), false);
+});
+
+test("unchanged or older revisions cannot alert again or rewrite owner progress", () => {
+  const newer = { ...report, revision: 2 };
+  const first = reconcileValidatedIncident(null, "personal-1", newer, [affected]);
+  const read = changeIncidentInbox(first.record, { kind: "read" });
+  const repeat = reconcileValidatedIncident(read, "personal-1", newer, [affected]);
+  assert.equal(repeat.record, read);
+  assert.deepEqual(repeat.alertKeys, []);
+  assert.equal(reconcileValidatedIncident(read, "personal-1", report,
+    [affected]).record, read);
+  assert.throws(() => reconcileValidatedIncident(read, "personal-1",
+    { ...newer, types: ["sessions"] }, [affected]), /revision changed/);
+  assert.throws(() => reconcileValidatedIncident(read, "other-vault", report, [affected]), /scope/);
+});
+
+test("a material correction preserves unaffected work and reopens only newly applicable steps", () => {
+  const initial = reconcileValidatedIncident(null, "personal-1", report, [affected]).record;
+  const password = actionId("change-password", affected.itemId);
+  const activity = actionId("review-activity", affected.itemId);
+  const saved = changeIncidentAction(initial, password,
+    { state: "verified", evidence: "site-and-vault-confirmed", itemVersion: 1 });
+  const done = changeIncidentAction(saved, activity,
+    { state: "owner-reported", evidence: "owner-confirmed" });
+  assert.equal(changeIncidentAction(done, activity,
+    { state: "owner-reported", evidence: "owner-confirmed" }), done);
+  assert.equal(incidentView(done, "personal-1", true).status, "completed");
+  const dismissed = changeIncidentInbox(done, { kind: "dismiss" });
+  const next = reconcileValidatedIncident(dismissed, "personal-1",
+    { ...report, revision: 2, types: ["credentials", "sessions"] }, [affected]);
+  assert.equal(next.alertKeys.length, 1);
+  assert.equal(next.record.actions.find((step: { id: string }) => step.id === password).state, "verified");
+  assert.equal(next.record.actions.find((step: { id: string }) => step.id === activity).state, "owner-reported");
+  assert.equal(next.record.actions.find((step: { id: string }) =>
+    step.id === actionId("review-sessions", affected.itemId)).state, "outstanding");
+  assert.equal(incidentView(next.record, "personal-1", true).status, "updated");
+  assert.equal(incidentView(next.record, "personal-1", true).outstanding, 1);
+  assert.equal(reconcileValidatedIncident(next.record, "personal-1",
+    { ...report, revision: 2, types: ["credentials", "sessions"] }, [affected]).alertKeys.length, 0);
+});
+
+test("a changed item revision reopens only its actions and a retraction retires advice", () => {
+  const initial = reconcileValidatedIncident(null, "personal-1", report, [affected, reused]).record;
+  const affectedPassword = actionId("change-password", affected.itemId);
+  const reusedPassword = actionId("change-password", reused.itemId);
+  const saved = changeIncidentAction(changeIncidentAction(initial, affectedPassword,
+    { state: "verified", evidence: "site-and-vault-confirmed", itemVersion: 1 }),
+  reusedPassword, { state: "verified", evidence: "site-and-vault-confirmed", itemVersion: 3 });
+  const corrected = reconcileValidatedIncident(saved, "personal-1", { ...report, revision: 2 },
+    [{ ...affected, itemVersion: 2 }, reused]).record;
+  assert.equal(corrected.actions.find((step: { id: string }) => step.id === affectedPassword).state,
+    "outstanding");
+  assert.ok(corrected.history.some((step: { id: string; state: string; applicable: boolean }) =>
+    step.id === affectedPassword && step.state === "verified" && !step.applicable));
+  assert.equal(corrected.actions.find((step: { id: string }) => step.id === reusedPassword).state,
+    "verified");
+  const withdrawn = reconcileValidatedIncident(corrected, "personal-1",
+    { ...report, revision: 3, state: "retracted", types: [] }, []).record;
+  assert.equal(incidentView(withdrawn, "personal-1", true).status, "updated");
+  assert.equal(incidentView(withdrawn, "personal-1", true).actions.length, 0);
+  assert.ok(withdrawn.history.some((step: { id: string; state: string; applicable: boolean }) =>
+    step.id === reusedPassword && step.state === "verified" && !step.applicable));
+  assert.equal(incidentView(changeIncidentInbox(withdrawn, { kind: "read" }),
+    "personal-1", true).status, "retracted");
+});
+
+test("owner decisions never imply site acceptance or erase actual completion", () => {
+  const initial = reconcileValidatedIncident(null, "personal-1", report, [affected]).record;
+  const password = actionId("change-password", affected.itemId);
+  const activity = actionId("review-activity", affected.itemId);
+  assert.throws(() => changeIncidentAction(initial, password, { state: "owner-reported" }), /site/);
+  assert.throws(() => changeIncidentAction(initial, activity,
+    { state: "owner-reported" }), /owner confirmation/);
+  assert.throws(() => changeIncidentAction(initial, password,
+    { state: "verified", evidence: "site-and-vault-confirmed", itemVersion: 2 }), /revision/);
+  assert.throws(() => changeIncidentAction(initial, activity,
+    { state: "inapplicable", reason: "no" }), /Explain/);
+  const pending = changeIncidentAction(initial, password, { state: "pending" });
+  assert.equal(incidentView(pending, "personal-1", true).status, "in-progress");
+  assert.equal(incidentView(pending, "personal-1", true).outstanding, 2);
+  const reasoned = changeIncidentAction(pending, activity,
+    { state: "inapplicable", reason: "No service activity was reported." });
+  assert.throws(() => changeIncidentAction(reasoned, activity,
+    { state: "outstanding" }), /new scope/);
+  const reminded = changeIncidentInbox(reasoned, { kind: "remind", on: "2027-01-10" });
+  const dismissed = changeIncidentInbox(reminded, { kind: "dismiss" });
+  assert.equal(incidentView(dismissed, "personal-1", true).status, "dismissed");
+  assert.equal(incidentView(dismissed, "personal-1", true).resolved, 1);
+  assert.equal(changeIncidentInbox(dismissed, { kind: "reopen" }).actions[1].state, "inapplicable");
+  assert.throws(() => changeIncidentAction(reasoned, "unknown", { state: "pending" }), /Invalid/);
+});
+
+test("unmatched, malformed and cross-scope notices cannot create an actionable finding", () => {
+  assert.deepEqual(reconcileValidatedIncident(null, "personal-1", report, []).alertKeys, []);
+  assert.throws(() => reconcileValidatedIncident(null, "personal-1", report, [reused]), /affected/);
+  for (const invalid of [
+    { ...report, host: "example.test.evil.test/path" },
+    { ...report, revision: 0 }, { ...report, types: ["unknown"] },
+    { ...report, types: ["credentials", "credentials"] },
+  ]) assert.throws(() => reconcileValidatedIncident(null, "personal-1", invalid, [affected]));
+  for (const invalid of [
+    { ...affected, origin: "http://example.test" },
+    { ...affected, origin: "https://person@example.test" },
+    { ...affected, origin: "https://other.test" },
+    { ...affected, itemVersion: 0 },
+  ]) assert.throws(() => reconcileValidatedIncident(null, "personal-1", report, [invalid]));
+  assert.throws(() => reconcileValidatedIncident(null, "personal-1", report,
+    [affected, affected]), /Ambiguous/);
+});
+
+test("a changed saved-login scope keeps the source revision and alerts only a newly matched site", () => {
+  const expanded = { ...report, coveredHosts: ["sub.example.test"] };
+  const first = reconcileValidatedIncident(null, "personal-1", expanded, [affected]);
+  const added = reconcileValidatedIncident(first.record, "personal-1", expanded,
+    [affected, { ...affected, itemId: "login-3", itemVersion: 4 }]);
+  assert.deepEqual(added.alertKeys, []);
+  assert.equal(added.record.revision, first.record.revision);
+  assert.equal(added.record.actions.filter((step: { kind: string; applicable: boolean }) =>
+    step.kind === "change-password" && step.applicable).length, 2);
+  const sub = { ...affected, itemId: "login-4", origin: "https://sub.example.test" };
+  const newlyMatched = reconcileValidatedIncident(added.record, "personal-1", expanded,
+    [affected, sub]);
+  assert.equal(newlyMatched.alertKeys.length, 1);
+  assert.equal(newlyMatched.record.revision, first.record.revision);
+  assert.equal(incidentView(newlyMatched.record, "personal-1", true).status, "new");
+  const correction = reconcileValidatedIncident(newlyMatched.record, "personal-1",
+    { ...expanded, revision: 2, types: ["credentials", "sessions"] }, [affected, sub]);
+  assert.equal(correction.alertKeys.length, 2);
+  assert.equal(incidentView(correction.record, "personal-1", true).status, "updated");
+  assert.deepEqual(reconcileValidatedIncident(correction.record, "personal-1",
+    { ...expanded, revision: 2, types: ["credentials", "sessions"] }, [affected, sub]).alertKeys, []);
+});
