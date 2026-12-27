@@ -83,7 +83,11 @@ test("self-service family pairing is scoped, expiring, single-use and independen
   await personal(itemPath, 201, "PUT", { expectedVersion: 0, envelope: { summary: sealed, secret: sealed } });
   const saved = await personal(itemPath, 200);
   await worker(itemPath, 403);
+  organizer.family.bootstrapOrganizer = false;
+  assert.deepEqual(await personal(endpoint, 200), { side: "personal", phase: "ended", pairing: "self-service" });
+  await worker(endpoint + "/offer", 403, "POST", {});
   await personal(endpoint + "/pair/unlink", 200, "POST", {});
+  organizer.family.bootstrapOrganizer = true;
   {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {

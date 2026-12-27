@@ -360,14 +360,17 @@ export function createVaultServer(options: VaultServerOptions) {
     actor => activeAccount(actor)?.family, configuredOrganization);
 
   function familyParticipant(actor: Actor) {
-    const configured = familyBenefit(actor);
-    if (configured) return configured;
     const pair = db.familyBenefits.pairFor(actor);
-    if (!pair || !familyBenefit.eligible(pair.work, pair.personal)) return;
+    if (!pair) return familyBenefit(actor);
     if (pair.work.issuer === actor.issuer && pair.work.tenant === actor.tenant && pair.work.subject === actor.subject) {
       return { pair, side: "work" as const };
     }
     return { pair, side: "personal" as const };
+  }
+
+  function familyPairEligible(participant: NonNullable<ReturnType<typeof familyParticipant>>) {
+    return !db.familyBenefits.pairFor(participant.pair[participant.side]) ||
+      familyBenefit.eligible(participant.pair.work, participant.pair.personal);
   }
 
   try {
@@ -948,7 +951,8 @@ export function createVaultServer(options: VaultServerOptions) {
     const participant = familyParticipant(actor);
     const candidate = familyBenefit.candidate(actor);
     if (!participant && !candidate) throw new Problem(403);
-    const eligibility = () => participant && accountEpoch(participant.pair.work);
+    const eligibility = () => participant && familyPairEligible(participant)
+      ? accountEpoch(participant.pair.work) : undefined;
     switch (request.method + " " + path) {
       case "GET /v1/family-benefit":
         return sendJson(response, 200, participant
@@ -983,7 +987,7 @@ export function createVaultServer(options: VaultServerOptions) {
         await readWrite(request, access, [], 32);
         {
           const current = familyParticipant(actor);
-          if (!current) throw new Problem(403);
+          if (!current || !familyPairEligible(current)) throw new Problem(403);
           db.familyBenefits.offer(current, () => accountEpoch(current.pair.work), audit.requestId);
         }
         return sendJson(response, 201, {});
@@ -993,7 +997,7 @@ export function createVaultServer(options: VaultServerOptions) {
         audit.action = "family_benefit_" + action;
         const { id } = await readWrite(request, access, ["id"], 256);
         const current = familyParticipant(actor);
-        if (!current) throw new Problem(403);
+        if (!current || !familyPairEligible(current)) throw new Problem(403);
         db.familyBenefits.change(current, () => accountEpoch(current.pair.work), uuid(id), action, audit.requestId);
         return sendJson(response, 200, {});
       }
