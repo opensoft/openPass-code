@@ -257,6 +257,14 @@ function itemContent(value: unknown): { sealed: ItemEnvelope | null; attachment?
   return hasAttachment ? { sealed, attachment: envelope(attachment, 19, maxAttachmentCiphertext) } : { sealed };
 }
 
+function upgradeStateVersion(request: IncomingMessage) {
+  const match = typeof request.headers["if-match"] === "string" &&
+    /^"([1-9]\d{0,15})"$/.exec(request.headers["if-match"]);
+  const value = match ? Number(match[1]) : Number.NaN;
+  if (!Number.isSafeInteger(value)) throw new Problem(400);
+  return value;
+}
+
 export function createVaultServer(options: VaultServerOptions) {
   const url = new URL(options.origin);
   if (url.protocol !== "https:" || url.origin !== options.origin) throw new TypeError("Vault requires an HTTPS origin");
@@ -694,37 +702,33 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, result);
   }
 
+  async function serveUpgradeCommit(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit, attemptId: string) {
+    if (request.method !== "PUT") throw new Problem(400);
+    audit.action = "promote_upgrade";
+    requireCurrentAccess(access);
+    const { item, expectedVersion, envelope: ciphertext } = await readWrite(request, access,
+      ["item", "expectedVersion", "envelope"], maxItemWrite);
+    const id = uuid(item);
+    audit.item = id;
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 1 ||
+        expectedVersion >= maxItemVersion) throw new Problem(400);
+    const { sealed, attachment } = itemContent(ciphertext);
+    if (!sealed) throw new Problem(400);
+    return sendJson(response, 201, db.promoteUpgrade(access.session.actor, vault, uuid(attemptId),
+      upgradeStateVersion(request), { item: id, expectedVersion, envelope: sealed, attachment }, audit.requestId));
+  }
+
   async function serveUpgradePending(request: IncomingMessage, response: ServerResponse, vault: string,
     access: AuthorizedSession, audit: RequestAudit, attemptId?: string, action?: string) {
     const { actor } = access.session;
     requireTravelAccess(actor);
-    const stateVersion = () => {
-      const match = typeof request.headers["if-match"] === "string" &&
-        /^"([1-9][0-9]{0,15})"$/.exec(request.headers["if-match"]);
-      const value = match ? Number(match[1]) : NaN;
-      if (!Number.isSafeInteger(value)) throw new Problem(400);
-      return value;
-    };
     if (attemptId !== undefined) {
-      if (action === "commit") {
-        if (request.method !== "PUT") throw new Problem(400);
-        audit.action = "promote_upgrade";
-        requireCurrentAccess(access);
-        const { item, expectedVersion, envelope: ciphertext } = await readWrite(request, access,
-          ["item", "expectedVersion", "envelope"], maxItemWrite);
-        const id = uuid(item);
-        audit.item = id;
-        if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 1 ||
-            expectedVersion >= maxItemVersion) throw new Problem(400);
-        const { sealed, attachment } = itemContent(ciphertext);
-        if (!sealed) throw new Problem(400);
-        return sendJson(response, 201, db.promoteUpgrade(actor, vault, uuid(attemptId), stateVersion(),
-          id, expectedVersion, sealed, attachment, audit.requestId));
-      }
+      if (action === "commit") return serveUpgradeCommit(request, response, vault, access, audit, attemptId);
       if (request.method !== "DELETE") throw new Problem(400);
       audit.action = "retire_upgrade_pending";
       requireCurrentAccess(access);
-      db.retireUpgrade(actor, vault, uuid(attemptId), stateVersion(), audit.requestId);
+      db.retireUpgrade(actor, vault, uuid(attemptId), upgradeStateVersion(request), audit.requestId);
       return sendJson(response, 200, {});
     }
     if (request.method === "GET") {
@@ -746,7 +750,7 @@ export function createVaultServer(options: VaultServerOptions) {
       audit.action = "replace_upgrade_pending";
       const body = await readWrite(request, access, ["attempt", "sealed"], 12_000);
       const attempt = uuid(body.attempt);
-      const result = db.replaceUpgrade(actor, vault, attempt, stateVersion(), envelope(body.sealed, 18, 8192), audit.requestId);
+      const result = db.replaceUpgrade(actor, vault, attempt, upgradeStateVersion(request), envelope(body.sealed, 18, 8192), audit.requestId);
       return sendJson(response, 200, result);
     }
     throw new Problem(400);

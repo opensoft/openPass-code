@@ -469,7 +469,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return atomic(() => {
       const row = db.prepare("SELECT item, state_version FROM upgrade_pending WHERE vault = ? AND attempt = ?")
         .get(vault, attempt) as { item: string; state_version: number } | undefined;
-      if (!row || row.state_version !== expectedStateVersion || row.state_version === Number.MAX_SAFE_INTEGER) {
+      if (row?.state_version !== expectedStateVersion || row.state_version === Number.MAX_SAFE_INTEGER) {
         throw new Problem(409);
       }
       db.prepare("UPDATE upgrade_pending SET sealed = ?, state_version = ? WHERE vault = ? AND attempt = ?")
@@ -484,7 +484,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return atomic(() => {
       const row = db.prepare("SELECT item, state_version FROM upgrade_pending WHERE vault = ? AND attempt = ?")
         .get(vault, attempt) as { item: string; state_version: number } | undefined;
-      if (!row || row.state_version !== expectedStateVersion) throw new Problem(409);
+      if (row?.state_version !== expectedStateVersion) throw new Problem(409);
       db.prepare("DELETE FROM upgrade_pending WHERE vault = ? AND attempt = ?").run(vault, attempt);
       audit(actor, request, "retire_upgrade_pending", 200, row.item);
     });
@@ -494,7 +494,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
   // Storage cannot inspect the site or the encrypted pending state; it can
   // atomically reject a stale attempt and keep the old revision on failure.
   function promoteUpgrade(actor: Actor, vault: string, attempt: string, expectedStateVersion: number,
-    item: string, expectedVersion: number, envelope: ItemEnvelope, attachment: Envelope | undefined, request: string) {
+    promotion: { item: string; expectedVersion: number; envelope: ItemEnvelope; attachment?: Envelope }, request: string) {
+    const { item, expectedVersion, envelope, attachment } = promotion;
     prepareItems(actor, vault);
     return atomic(() => {
       const pending = db.prepare("SELECT item, expected_version, state_version FROM upgrade_pending WHERE vault = ? AND attempt = ?")
@@ -504,8 +505,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         .get(vault, item);
       const priorAttachment = db.prepare("SELECT 1 FROM attachments WHERE vault = ? AND item = ? AND version = ?")
         .get(vault, item, expectedVersion);
-      if (!pending || pending.item !== item || pending.expected_version !== expectedVersion ||
-          pending.state_version !== expectedStateVersion || !current || current.envelope === null ||
+      if (pending?.item !== item || pending.expected_version !== expectedVersion ||
+          pending.state_version !== expectedStateVersion || current?.envelope == null ||
           current.version !== expectedVersion || current.version >= normalRevisionLimit || unavailable ||
           Boolean(priorAttachment) !== Boolean(attachment)) throw new Problem(409);
       const version = expectedVersion + 1;
