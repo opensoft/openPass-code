@@ -944,21 +944,10 @@ export function createVaultServer(options: VaultServerOptions) {
     }
   }
 
-  async function serveFamilyBenefit(request: IncomingMessage, response: ServerResponse, path: string,
-    access: AuthorizedSession, audit: RequestAudit) {
-    audit.action = "family_benefit_request";
+  async function serveFamilyPair(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit, candidate: "work" | "personal" | undefined) {
     const { actor } = access.session;
-    const participant = familyParticipant(actor);
-    const candidate = familyBenefit.candidate(actor);
-    if (!participant && !candidate) throw new Problem(403);
-    const eligibility = () => participant && familyPairEligible(participant)
-      ? accountEpoch(participant.pair.work) : undefined;
     switch (request.method + " " + path) {
-      case "GET /v1/family-benefit":
-        return sendJson(response, 200, participant
-          ? { ...db.familyBenefits.view(participant, eligibility),
-            ...(db.familyBenefits.pairFor(actor) && { pairing: "self-service" }) }
-          : { side: candidate, phase: "unpaired" });
       case "POST /v1/family-benefit/pair": {
         audit.action = "family_pair_issue";
         await readWrite(request, access, [], 32);
@@ -982,6 +971,29 @@ export function createVaultServer(options: VaultServerOptions) {
         db.familyBenefits.unpair(current, audit.requestId);
         return sendJson(response, 200, {});
       }
+      default:
+        throw new Problem(400);
+    }
+  }
+
+  async function serveFamilyBenefit(request: IncomingMessage, response: ServerResponse, path: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    audit.action = "family_benefit_request";
+    const { actor } = access.session;
+    const participant = familyParticipant(actor);
+    const candidate = familyBenefit.candidate(actor);
+    if (!participant && !candidate) throw new Problem(403);
+    if (path.startsWith("/v1/family-benefit/pair")) {
+      return serveFamilyPair(request, response, path, access, audit, candidate);
+    }
+    const eligibility = () => participant && familyPairEligible(participant)
+      ? accountEpoch(participant.pair.work) : undefined;
+    switch (request.method + " " + path) {
+      case "GET /v1/family-benefit":
+        return sendJson(response, 200, participant
+          ? { ...db.familyBenefits.view(participant, eligibility),
+            ...(db.familyBenefits.pairFor(actor) && { pairing: "self-service" }) }
+          : { side: candidate, phase: "unpaired" });
       case "POST /v1/family-benefit/offer":
         audit.action = "family_benefit_offer";
         await readWrite(request, access, [], 32);

@@ -199,7 +199,8 @@ export function familyBenefits(db: DatabaseSync, clock: () => number, atomic: <T
   function unpair({ pair, side }: Participant, request: string) {
     return atomic(() => {
       const current = pairFor(pair[side]);
-      if (!current || current.work.issuer !== pair.work.issuer || current.work.tenant !== pair.work.tenant ||
+      if (!current) throw new Problem(403);
+      if (current.work.issuer !== pair.work.issuer || current.work.tenant !== pair.work.tenant ||
           current.work.subject !== pair.work.subject || current.personal.tenant !== pair.personal.tenant ||
           current.personal.subject !== pair.personal.subject) throw new Problem(403);
       const benefit = db.prepare(`UPDATE vault_family_benefits SET phase = 'ended'
