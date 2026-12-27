@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { bindApprovedUpgradeBatch, revalidateUpgradeTarget, reviewPendingUpgrade } = await import(
+const { bindApprovedUpgradeBatch, revalidateUpgradeTarget, reviewPendingUpgrade,
+  reviewUpgradeLogins } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
 const { importVaultKey, sealUpgradePending } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
@@ -54,6 +55,30 @@ test("only active exact-origin logins with distinct accounts can enter an approv
     ["item-1", "item-2"], adapters), TypeError);
   assert.throws(() => bindApprovedUpgradeBatch("vault-1", [login()], ["item-1"],
     new Map([[adapter.origin, { ...adapter, origin: "https://other.test" }]])), TypeError);
+});
+
+test("upgrade review prioritizes evidence and keeps unqualified or ambiguous accounts guided", () => {
+  const exposed = login("exposed", 1, "exposed@example.test");
+  const weak = login("weak", 1, "weak@example.test");
+  const advisory = login("advisory", 1, "advisory@example.test");
+  const ordinary = login("ordinary", 1, "ordinary@example.test");
+  const duplicate = login("duplicate", 1, "ordinary@example.test");
+  const invalid = login("invalid", 1, "invalid@example.test", "http://example.test");
+  const rows: Array<{ id: string; eligible: boolean; reason: string }> = reviewUpgradeLogins([
+    ordinary, advisory, weak, exposed, duplicate, invalid,
+    { ...login("archived"), archived: true },
+    { ...login("note"), summary: { ...login().summary, type: "secure-note" } }], [
+    { id: exposed.id, flags: ["exposed"] }, { id: weak.id, flags: ["weak"] },
+    { id: advisory.id, flags: ["breach"] },
+  ], adapters);
+  assert.deepEqual(rows.map(row => row.id), ["exposed", "weak", "advisory", "duplicate", "invalid", "ordinary"]);
+  assert.deepEqual(rows.filter(row => row.eligible).map(row => row.id), ["exposed", "weak", "advisory"]);
+  assert.match(rows.find(row => row.id === "ordinary")?.reason ?? "", /Multiple saved logins/);
+  assert.match(rows.find(row => row.id === "invalid")?.reason ?? "", /exact HTTPS/);
+  assert.equal(JSON.stringify(rows).includes("not-in-approval"), false);
+  const guided: Array<{ eligible: boolean }> = reviewUpgradeLogins([weak], [], new Map());
+  assert.deepEqual(guided.map(row => row.eligible), [false]);
+  assert.throws(() => reviewUpgradeLogins([weak], [], {}), TypeError);
 });
 
 test("unlocked pending review reports scope and uncertainty without exposing passwords", async () => {

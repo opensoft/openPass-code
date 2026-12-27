@@ -3,19 +3,23 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { origin, renewableVault } from "../fixtures/renewable-vault.mjs";
 
-test("Personal unlock restores a pending upgrade notice without changing the saved login", { timeout: 60_000 }, async t => {
-  const { provider, newPage, errors } = await renewableVault(t);
-  provider.state.allowed = true;
-  const page = await newPage();
+async function createPersonal(page, passphrase) {
   await page.goto(origin);
   await page.locator("#sign-in-link").click();
   await page.getByRole("link", { name: "Test operator" }).click();
   await page.locator("#create-personal").click();
-  const passphrase = randomBytes(24).toString("base64url");
   await page.locator("#passphrase").fill(passphrase);
   await page.locator("#confirmation").fill(passphrase);
   await page.locator("#unlock").click();
   await page.locator("#unlocked").waitFor();
+}
+
+test("Personal unlock restores a pending upgrade notice without changing the saved login", { timeout: 60_000 }, async t => {
+  const { provider, newPage, errors } = await renewableVault(t);
+  provider.state.allowed = true;
+  const page = await newPage();
+  const passphrase = randomBytes(24).toString("base64url");
+  await createPersonal(page, passphrase);
 
   const previousPassword = randomBytes(24).toString("base64url");
   await page.getByRole("button", { name: "New item", exact: true }).click();
@@ -70,5 +74,40 @@ test("Personal unlock restores a pending upgrade notice without changing the sav
   await page.locator("#upgrade-review").waitFor({ state: "visible" });
   assert.match(await page.locator("#upgrade-review-message").innerText(), /could not check/i);
   assert.equal(writes, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("unqualified Personal logins stay guided with no batch approval or site write", { timeout: 60_000 }, async t => {
+  const { provider, newPage, errors } = await renewableVault(t);
+  provider.state.allowed = true;
+  const page = await newPage();
+  const passphrase = randomBytes(24).toString("base64url");
+  await createPersonal(page, passphrase);
+  const password = randomBytes(24).toString("base64url");
+  await page.getByRole("button", { name: "New item", exact: true }).click();
+  await page.locator("#title").fill("Guided fixture");
+  await page.getByRole("textbox", { name: "Username", exact: true }).fill("guided@example.test");
+  await page.getByRole("textbox", { name: "Website", exact: true }).fill("https://example.test/account");
+  await page.locator("#item-field-password").fill(password);
+  await page.getByRole("button", { name: "Save item", exact: true }).click();
+  await page.getByRole("heading", { name: "Guided fixture", exact: true }).waitFor();
+
+  let writes = 0;
+  page.on("request", request => {
+    if (!["GET", "HEAD"].includes(request.method())) writes++;
+  });
+  await page.locator("#upgrade-planner > summary").click();
+  await page.getByRole("button", { name: "Review saved logins" }).click();
+  await page.getByText("No qualified automatic site flow is available for these logins.", { exact: false }).waitFor();
+  assert.equal(await page.locator("#upgrade-approval").isVisible(), false);
+  assert.equal(await page.locator("#upgrade-guided > li").count(), 1);
+  assert.match(await page.locator("#upgrade-guided").innerText(), /Guided fixture — guided@example.test/);
+  assert.match(await page.locator("#upgrade-guided").innerText(), /No qualified automatic site flow/);
+  assert.equal((await page.locator("#upgrade-planner").innerText()).includes(password), false);
+  await page.locator("#upgrade-guided button").click();
+  assert.equal(await page.locator("#item-title").innerText(), "Guided fixture");
+  assert.equal(writes, 0);
+  await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+  assert.equal(await page.locator("#upgrade-guided > li").count(), 0);
   assert.deepEqual(errors, []);
 });

@@ -358,6 +358,22 @@
         <ul id="health-findings" aria-label="Credential findings"></ul>
       </details>
 
+      <details id="upgrade-planner">
+        <summary>Upgrade passwords</summary>
+        <p>Review active Personal logins before changing passwords. Automatic changes require a qualified site flow and your approval. Other accounts need guided changes.</p>
+        <button id="upgrade-review-start" type="button">Review saved logins</button>
+        <p id="upgrade-review-summary" role="status"></p>
+        <form id="upgrade-approval" hidden>
+          <fieldset>
+            <legend>Accounts eligible for automatic change</legend>
+            <div id="upgrade-eligible"></div>
+          </fieldset>
+          <button type="submit">Approve selected upgrades</button>
+        </form>
+        <h3>Accounts needing guided changes</h3>
+        <ul id="upgrade-guided" aria-label="Guided password changes"></ul>
+      </details>
+
       <details id="vault-key-settings" hidden>
         <summary>Change vault passphrase</summary>
         <p id="rotation-help">Choose a new passphrase of at least 16 characters, distinct from your sign-in password. Save it somewhere safe.</p>

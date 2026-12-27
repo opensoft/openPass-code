@@ -80,6 +80,57 @@ export function revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, curr
   return approved;
 }
 
+// A breach catalog reports a site advisory, not that this account was exposed.
+// Keep unsupported and ambiguous accounts in the guided group. No password or
+// candidate is read while building the owner-facing selection.
+export function reviewUpgradeLogins(entries, findings, adapters) {
+  if (!Array.isArray(entries) || !Array.isArray(findings) || !(adapters instanceof Map)) {
+    throw new TypeError("Invalid upgrade review inputs");
+  }
+  const flags = new Map(findings.map(finding => [finding.id, finding.flags]));
+  const active = entries.filter(entry => !entry?.archived && entry?.envelope && entry?.summary?.type === "login");
+  const accounts = new Map();
+  for (const entry of active) {
+    const account = entry.summary.username;
+    let origin;
+    try {
+      origin = new URL(entry.summary.website).origin;
+      if (!matchesLoginOrigin(entry.summary.website, origin) ||
+          typeof account !== "string" || !account.trim()) continue;
+    } catch { continue; }
+    const identity = JSON.stringify([origin, account]);
+    accounts.set(identity, (accounts.get(identity) ?? 0) + 1);
+  }
+  const rows = active.map(entry => {
+    const summary = entry.summary;
+    const siteFlags = flags.get(entry.id) ?? [];
+    const priority = siteFlags.includes("exposed") ? 0 :
+      siteFlags.some(flag => flag === "weak" || flag === "reused") ? 1 :
+        siteFlags.includes("breach") ? 2 : 3;
+    let origin = "";
+    let reason = "No qualified automatic site flow.";
+    try {
+      origin = new URL(summary.website).origin;
+      if (!matchesLoginOrigin(summary.website, origin) ||
+          typeof summary.username !== "string" || !summary.username.trim()) {
+        throw new TypeError("Invalid saved login site or account");
+      }
+      if (accounts.get(JSON.stringify([origin, summary.username])) > 1) {
+        reason = "Multiple saved logins for this account need review.";
+      } else if (adapters.has(origin)) {
+        target(entry, adapters.get(origin));
+        reason = "";
+      }
+    } catch {
+      reason = "The saved site needs an exact HTTPS address.";
+    }
+    return Object.freeze({ id: entry.id, title: summary.title, account: summary.username,
+      origin, priority, flags: Object.freeze([...siteFlags]), eligible: !reason, reason });
+  });
+  rows.sort((a, b) => a.priority - b.priority || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+  return Object.freeze(rows);
+}
+
 // The unlocked client may show a pending change without exposing either
 // password or treating a stored stage label as proof that the site accepted it.
 export async function reviewPendingUpgrade(key, vaultId, record, entries) {

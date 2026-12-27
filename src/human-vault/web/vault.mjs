@@ -13,7 +13,7 @@ import { createTotp, TotpSetupError } from "./totp.mjs";
 import { vaultOrigin as extensionDemoOrigin } from "./extension-binding.mjs";
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
-import { reviewPendingUpgrade } from "./automatic-upgrades.mjs";
+import { bindApprovedUpgradeBatch, reviewPendingUpgrade, reviewUpgradeLogins } from "./automatic-upgrades.mjs";
 
 
 import { purgeTravelCopy, suspendOfflineUnlock, travelPolicyFromDenial } from "./offline-cache.mjs";
@@ -38,6 +38,9 @@ let vault;
 let key;
 let entries = [];
 let pendingUpgradeItem;
+const qualifiedUpgradeAdapters = new Map();
+let approvedUpgradeBatch;
+let lastHealthFindings = [];
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -350,6 +353,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   extensionUnlock = undefined;
   entries = [];
   clearPendingUpgradeReview();
+  clearUpgradePlanner({ close: true });
   selected = undefined;
   byId("items").replaceChildren();
   clearHealthReport();
@@ -734,6 +738,7 @@ async function readEntries(active) {
 }
 
 async function reload(active) {
+  clearUpgradePlanner();
   const snapshots = await readEntries(active);
   if (!active()) return;
   entries = snapshots;
@@ -800,12 +805,83 @@ byId("upgrade-review-item").onclick = () => {
 };
 
 function clearHealthReport() {
+  lastHealthFindings = [];
   const coverage = byId("health-coverage");
   coverage.textContent = "";
   coverage.hidden = true;
   byId("health-summary").textContent = "";
   byId("health-findings").replaceChildren();
 }
+
+function clearUpgradePlanner({ close = false } = {}) {
+  approvedUpgradeBatch = undefined;
+  byId("upgrade-approval").hidden = true;
+  byId("upgrade-eligible").replaceChildren();
+  byId("upgrade-guided").replaceChildren();
+  byId("upgrade-review-summary").textContent = "";
+  if (close) byId("upgrade-planner").open = false;
+}
+
+function renderUpgradePlanner(rows) {
+  const automatic = [];
+  const guided = [];
+  for (const row of rows) {
+    if (row.eligible) {
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = row.id;
+      label.append(check, " " + row.title + " — " + row.account + " at " + row.origin);
+      automatic.push(label);
+    } else {
+      const li = document.createElement("li");
+      const item = document.createElement("button");
+      item.type = "button";
+      item.textContent = row.title + " — " + row.account;
+      item.onclick = () => {
+        if (!key || busy || !autoLock.check()) return;
+        const entry = entries.find(value => value.id === row.id);
+        if (entry) select(entry, { focus: true });
+      };
+      const detail = document.createElement("span");
+      detail.textContent = (row.origin ? row.origin + ". " : "") + row.reason;
+      li.append(item, detail);
+      guided.push(li);
+    }
+  }
+  byId("upgrade-eligible").replaceChildren(...automatic);
+  byId("upgrade-guided").replaceChildren(...guided);
+  byId("upgrade-approval").hidden = !automatic.length;
+  byId("upgrade-review-summary").textContent = automatic.length
+    ? automatic.length + " account(s) support automatic change; " + guided.length + " need guided changes. Select accounts to approve."
+    : rows.length ? "No qualified automatic site flow is available for these logins. Review guided accounts individually."
+      : "No active saved logins to review.";
+}
+
+byId("upgrade-review-start").onclick = run(async active => {
+  if (!key) return;
+  const priorFindings = lastHealthFindings;
+  await reload(active);
+  if (!active()) return;
+  const current = new Map(entries.map(entry => [entry.id, entry.version]));
+  const findings = priorFindings.filter(finding => current.get(finding.id) === finding.version);
+  renderUpgradePlanner(reviewUpgradeLogins(entries, findings, qualifiedUpgradeAdapters));
+}, "Could not review the saved logins.");
+
+byId("upgrade-approval").onsubmit = run(async active => {
+  if (!key) return;
+  const selected = [...byId("upgrade-eligible").querySelectorAll("input:checked")].map(input => input.value);
+  if (!selected.length) return status("Select at least one eligible account before approving.");
+  await reload(active);
+  if (!active()) return;
+  if (!byId("upgrade-review").hidden) return status("Resolve the pending password change before approving another batch.");
+  try {
+    approvedUpgradeBatch = bindApprovedUpgradeBatch(vault.id, entries, selected, qualifiedUpgradeAdapters);
+  } catch {
+    return status("A selected login or site changed. Review the accounts again before approving.");
+  }
+  status("Approved " + approvedUpgradeBatch.targets.length + " account(s) for this unlocked session. No site change has started.");
+}, "Could not approve the selected accounts.");
 
 function healthResult({ id, title, flags }) {
   const row = document.createElement("li");
@@ -845,6 +921,8 @@ byId("health-form").onsubmit = run(async active => {
   const findings = await inspectCredentialHealth(entries, catalog,
     entry => openItemSecret(key, vault.id, entry.id, entry, "login"), active);
   if (!active()) return;
+  const versions = new Map(entries.map(entry => [entry.id, entry.version]));
+  lastHealthFindings = findings.map(finding => ({ ...finding, version: versions.get(finding.id) }));
   const coverage = byId("health-coverage");
   coverage.textContent = catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
     : "Site checks require a catalog.";

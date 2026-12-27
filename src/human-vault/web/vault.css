@@ -94,6 +94,10 @@ input, select, textarea { min-width: 0; width: 100%; padding: .6rem; border: 1px
 #upgrade-review { max-width: 44rem; margin: 0 0 1rem; padding: 1rem; border: 2px solid #9c5c13; border-radius: .7rem; background: #fff4df; }
 #upgrade-review h2 { font-size: 1.1rem; }
 #upgrade-review p { margin: .3rem 0 .8rem; }
+#upgrade-planner { margin-block: 1rem; }
+#upgrade-eligible { display: grid; gap: .5rem; }
+#upgrade-eligible label { display: block; overflow-wrap: anywhere; }
+#upgrade-guided li { display: grid; gap: .25rem; overflow-wrap: anywhere; }
 .workspace { display: grid; grid-template-columns: minmax(13rem, .72fr) minmax(0, 1.65fr); gap: 1rem; }
 aside, #content { padding: 1rem; border-radius: .7rem; border: 1px solid #cddbd6; background: #fff; }
 ul { padding: 0; list-style: none; display: grid; gap: .5rem; }
