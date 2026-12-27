@@ -34,6 +34,8 @@ Save a JSON file outside the repository with these fields. Replace example value
 
 Set `OPENPASS_VAULT_CONFIG_FILE` to the absolute configuration path and run `npm run vault`. Visit the configured HTTPS origin in a recent browser with Web Crypto support. Use a separate database file and browser origin from the existing workload broker. Use disposable credentials until the foundation design and release acceptance are complete.
 
+For an opt-in standalone Personal registration service, set `"personalRegistration": true` in the protected configuration. The initial `accounts` array may then be empty. A visitor must choose **Create a Personal account**, confirm on the next page, and complete primary OIDC sign-in before openPass records a new, isolated account. Ordinary sign-in does not register an account. The new account has no organization, directory, or shared-vault authority; the visitor creates its vault and passphrase separately. The registration binding uses the provider's exact issuer and subject, not an email address or domain. Back up the database before replacing the service, because it holds these bindings. To stop new registrations, set `personalRegistration` to `false`; existing registered accounts can still sign in. Keep this setting off for a deployment limited to preconfigured accounts.
+
 
 
 ## Upgrade from v0.2.0-alpha

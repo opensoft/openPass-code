@@ -23,7 +23,7 @@ try {
     : JSON.parse(readBounded(configuredPath(qaFile)).toString("utf8"));
   const listener = vaultListener(config, profile, process.env.OPENPASS_QA_SESSION_RENEWAL);
   exact(config, [...(listener.qa ? ["listenAddress", "listenPort", "extensionId"] : []), "origin", "certificatePath", "privateKeyPath", "dbPath", "oidc", "accounts",
-    ...["companyVaults", "providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill", "browserOfflineAccess", "trustedAndroidCertificate"]
+    ...["companyVaults", "providers", "directories", "eventSubscribers", "browserHandoffs", "partnerIntegrations", "iphoneAutoFill", "androidAutoFill", "browserOfflineAccess", "personalRegistration", "trustedAndroidCertificate"]
       .filter(key => Object.hasOwn(config, key))]);
   if (config.iphoneAutoFill !== undefined && typeof config.iphoneAutoFill !== "boolean") {
     throw new TypeError("Invalid iPhone AutoFill setting");
@@ -34,13 +34,16 @@ try {
   if (config.browserOfflineAccess !== undefined && typeof config.browserOfflineAccess !== "boolean") {
     throw new TypeError("Invalid browser offline access setting");
   }
+  if (config.personalRegistration !== undefined && typeof config.personalRegistration !== "boolean") {
+    throw new TypeError("Invalid Personal registration setting");
+  }
   const { jwks, ...oidc } = primaryOidc(config.oidc);
   const providers = additionalProviders(config.providers);
   const directories = directoryConnectors(config.directories);
   const eventSubscribers = configuredEventSubscribers(config.eventSubscribers);
   const browserHandoffGrants = configuredBrowserHandoffs(config.browserHandoffs);
   const partnerIntegrations = configuredPartnerIntegrations(config.partnerIntegrations);
-  if (!Array.isArray(config.accounts) || !config.accounts.length || config.accounts.length > 128) {
+  if (!Array.isArray(config.accounts) || config.accounts.length > 128) {
     throw new TypeError("Expected explicit human vault account mappings");
   }
   const accounts = config.accounts.map(raw => {
@@ -63,6 +66,7 @@ try {
     oidc, jwks, providers, directories, eventSubscribers, browserHandoffGrants, partnerIntegrations, accounts,
     iphoneAutoFill: config.iphoneAutoFill === true, androidAutoFill: config.androidAutoFill === true,
     browserOfflineAccess: config.browserOfflineAccess,
+    personalRegistration: config.personalRegistration,
     trustedAndroidCertificate: config.trustedAndroidCertificate === undefined ? undefined : string(config.trustedAndroidCertificate),
   });
   server.on("error", () => {

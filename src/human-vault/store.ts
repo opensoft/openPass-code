@@ -20,6 +20,7 @@ import { initializeWalletPasskeys, walletPasskeys } from "./wallet-passkeys.ts";
 import { initializePartnerAccess, partnerAccess } from "./partner-integrations.ts";
 import { browserHandoffAudit, initializeBrowserHandoffAudit } from "./browser-handoff.ts";
 import { familyBenefits, initializeFamilyBenefits } from "./family-benefits.ts";
+import { initializePersonalRegistration, personalRegistrations } from "./personal-registration.ts";
 import { householdVaults } from "./household-vaults.ts";
 import { employeeVaults } from "./employee.ts";
 import { initializeEmployees } from "./employee-schema.ts";
@@ -152,6 +153,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     shared = sharedVaults(db, clock, sharedGuest, organization, atomic);
     initializeFamilies(db);
     initializeFamilyBenefits(db);
+    initializePersonalRegistration(db);
     initializeBrowserHandoffAudit(db);
     initializePartnerAccess(db);
     initializeWalletPasskeys(db);
@@ -635,6 +637,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     setPersonalTravel, setManagedTravel,
     shared, links, walletPasskeys: walletLinks, directory: directoryUsers(db, clock, atomic), reporting: organizationReporting(db, clock), organization,
     browserHandoffAudit: browserHandoffAudit(db), partners: partnerAccess(db, clock, atomic),
-    familyBenefits: familyBenefits(db, clock, atomic), readMigration, importMigration, audit, close: () => db.close(),
+    familyBenefits: familyBenefits(db, clock, atomic), personalRegistrations: personalRegistrations(db, clock, atomic),
+    readMigration, importMigration, audit, close: () => db.close(),
   };
 }

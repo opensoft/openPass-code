@@ -52,6 +52,7 @@ export interface VaultServerOptions {
   androidAutoFill?: boolean;
   trustedAndroidCertificate?: string;
   browserOfflineAccess?: boolean;
+  personalRegistration?: boolean;
   partnerIntegrations?: readonly PartnerIntegration[];
   jwks: JSONWebKeySet;
   accounts: VaultAccount[];
@@ -266,54 +267,32 @@ export function createVaultServer(options: VaultServerOptions) {
   if (!/^[a-p]{32}$/.test(extensionId)) throw new TypeError("Invalid extension identity");
   const binding = "export const extensionId = " + JSON.stringify(extensionId) + ";\n"
     + "export const vaultOrigin = " + JSON.stringify(extensionOrigin) + ";\n";
+  const registrationHome = options.personalRegistration
+    ? Buffer.from(assets.get("/")!.body.toString("utf8").replace('id="register-link" href="/auth/register" hidden',
+      'id="register-link" href="/auth/register"'))
+    : undefined;
   const companies = companyVaults(options.companyVaults);
   const sessions = new Map<string, Session>();
   const certificate = options.trustedAndroidCertificate;
   if (certificate !== undefined && !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(certificate)) {
     throw new TypeError("Expected the Android signing certificate SHA-256 fingerprint");
   }
-  const bySubject = new Map(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
+  const bySubject = new Map<string, VaultAccount>(options.accounts.map(({ subject, tenant, recoveryScope: scope, managedTravel, sharedGuest, family, organization }) =>
     [subject, { subject, tenant, recoveryScope: recoveryScope(scope), managedTravel: managedTravelMembership(managedTravel),
       sharedGuest, family: familyScope(family), organization: organizationScope(organization) }]));
   if (options.accounts.some(account => (account.sharedGuest !== undefined && typeof account.sharedGuest !== "boolean") ||
       (account.sharedGuest && (account.recoveryScope || account.managedTravel?.role === "administrator" || account.family || account.organization)))) {
     throw new TypeError("Invalid shared guest account");
   }
-  if (bySubject.size === 0 || bySubject.size !== options.accounts.length) throw new TypeError("Invalid vault account mapping");
+  if (bySubject.size !== options.accounts.length ||
+      (options.personalRegistration !== undefined && typeof options.personalRegistration !== "boolean")) {
+    throw new TypeError("Invalid vault account mapping");
+  }
   const directories = options.directories ?? [];
   const directory = directoryPolicy(directories, options.accounts, options.oidc.issuer);
-  const familyBenefit = familyBenefitPolicy(options.accounts, options.oidc.issuer);
   const authenticateSubscriber = eventSubscribers(options.eventSubscribers ?? [], options.oidc.issuer, directories.map(({ token }) => token));
   const partners = partnerPolicy(options.partnerIntegrations ?? [], options.accounts, options.oidc.issuer,
     [...directories, ...(options.eventSubscribers ?? []), ...(options.browserHandoffGrants ?? [])].map(({ token }) => token));
-  const signIn = createVaultSignIn({
-    origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
-    accounts: options.accounts, clock, fetch: options.oidcFetch,
-    renewPrimarySession: options.qa?.renew,
-    android: Boolean(certificate),
-    beginAdmission() {
-      const active = directories.length ? db.directory.activeEpochs() : undefined;
-      return actor => {
-        const epoch = accountEpoch(actor);
-        if (epoch === undefined || (epoch !== null && !active?.has(epoch))) throw new Problem(401);
-        return epoch;
-      };
-    },
-    openSession({ actor, epoch, tokenExpires, binding, providerId, assuranceUntil, renewal, username }, now) {
-      const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
-      // Android can redeem a previously approved return after the directory changes.
-      if (tokenExpires <= now || expires <= now || epoch !== accountEpoch(actor)) throw new Problem(401);
-      for (const [key, session] of sessions) {
-        if (session.expires <= now) sessions.delete(key);
-      }
-      if (sessions.size >= 128) throw new Problem(503);
-      const id = randomBytes(32).toString("base64url");
-      sessions.set(id, { actor, expires, epoch, binding, providerId, assuranceUntil, renewal, username,
-        csrf: randomBytes(32).toString("base64url") });
-      return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
-    },
-  });
-
   function accountEpoch(actor: Actor): string | null | undefined {
     const account = bySubject.get(actor.subject);
     if (actor.issuer !== options.oidc.issuer || account?.tenant !== actor.tenant) return;
@@ -358,6 +337,60 @@ export function createVaultServer(options: VaultServerOptions) {
   const db = openHumanVault(options.dbPath, clock, actor => activeAccount(actor)?.recoveryScope,
     actor => activeAccount(actor)?.managedTravel, sharedGuest, regularAccount,
     actor => activeAccount(actor)?.family, configuredOrganization);
+  const { familyBenefit, signIn } = (() => {
+    try {
+      const registered = db.personalRegistrations.list(options.oidc.issuer);
+      for (const account of registered) {
+        if (bySubject.has(account.subject)) throw new TypeError("Conflicting personal account binding");
+        bySubject.set(account.subject, account);
+      }
+      if (bySubject.size === 0 && !options.personalRegistration) throw new TypeError("Invalid vault account mapping");
+      const familyBenefit = familyBenefitPolicy([...options.accounts, ...registered], options.oidc.issuer);
+      const configuredSubjects = new Set(options.accounts.map(account => account.subject));
+      function resolvePrimary(subject: string, register: boolean): Actor | undefined {
+        if (!subject || subject.length > 512 || (register && configuredSubjects.has(subject))) throw new Problem(401);
+        const found = db.personalRegistrations.find(options.oidc.issuer, subject);
+        if (!found && !register) return;
+        const account = found ?? db.personalRegistrations.create(options.oidc.issuer, subject);
+        const previous = bySubject.get(subject);
+        if (previous && previous.tenant !== account.tenant) throw new Problem(401);
+        bySubject.set(subject, account);
+        familyBenefit.register(account);
+        return { issuer: options.oidc.issuer, tenant: account.tenant, subject };
+      }
+      const signIn = createVaultSignIn({
+        origin: options.origin, primary: options.oidc, jwks: options.jwks, providers: options.providers,
+        accounts: [...options.accounts, ...registered], clock, fetch: options.oidcFetch,
+        resolvePrimary, registrationEnabled: options.personalRegistration === true,
+        renewPrimarySession: options.qa?.renew, android: Boolean(certificate),
+        beginAdmission() {
+          const active = directories.length ? db.directory.activeEpochs() : undefined;
+          return actor => {
+            const epoch = accountEpoch(actor);
+            if (epoch === undefined || (epoch !== null && !active?.has(epoch))) throw new Problem(401);
+            return epoch;
+          };
+        },
+        openSession({ actor, epoch, tokenExpires, binding, providerId, assuranceUntil, renewal, username }, now) {
+          const expires = renewal ? now + 86_400_000 : Math.min(tokenExpires, now + 900_000);
+          // Android can redeem a previously approved return after the directory changes.
+          if (tokenExpires <= now || expires <= now || epoch !== accountEpoch(actor)) throw new Problem(401);
+          for (const [key, session] of sessions) {
+            if (session.expires <= now) sessions.delete(key);
+          }
+          if (sessions.size >= 128) throw new Problem(503);
+          const id = randomBytes(32).toString("base64url");
+          sessions.set(id, { actor, expires, epoch, binding, providerId, assuranceUntil, renewal, username,
+            csrf: randomBytes(32).toString("base64url") });
+          return { setCookie: `${cookieName}=${id}; ${cookieAttributes}; Max-Age=${Math.floor((expires - now) / 1000)}` };
+        },
+      });
+      return { familyBenefit, signIn };
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  })();
 
   function familyParticipant(actor: Actor) {
     const pair = db.familyBenefits.pairFor(actor);
@@ -440,7 +473,7 @@ export function createVaultServer(options: VaultServerOptions) {
         baseHeaders(response, path === "/");
         const contentType = asset.type.startsWith("image/") ? asset.type : asset.type + "; charset=utf-8";
         response.writeHead(200, { "Content-Type": contentType });
-        response.end(asset.body);
+        response.end(path === "/" && registrationHome ? registrationHome : asset.body);
         return true;
       }
     }
@@ -1385,6 +1418,10 @@ export function createVaultServer(options: VaultServerOptions) {
           target.startsWith("/\\")) throw new Problem(400);
       const path = target.split("?", 1)[0]!;
       if (request.method === "GET" && await servePublic(request, response, path, target)) return;
+      if (request.method === "POST" && path === "/auth/register/start") {
+        if (request.headers.origin !== options.origin || target !== path) throw new Problem(403);
+        if (await signIn.serve(request, response, path, target)) return;
+      }
       if (path === "/auth/android/redeem" && certificate && request.method === "POST") {
         if (request.headers.origin !== options.origin || target !== path) throw new Problem(403);
         const { code, verifier } = await readObject(request, ["code", "verifier"], 512);
