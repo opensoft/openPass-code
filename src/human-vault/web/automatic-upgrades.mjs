@@ -1,4 +1,5 @@
 import { matchesLoginOrigin } from "./checkout-client.mjs";
+import { openUpgradePending } from "./crypto.mjs";
 
 function exactOrigin(value) {
   try {
@@ -77,4 +78,30 @@ export function revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, curr
     throw new TypeError("Upgrade target changed since approval");
   }
   return approved;
+}
+
+// The unlocked client may show a pending change without exposing either
+// password or treating a stored stage label as proof that the site accepted it.
+export async function reviewPendingUpgrade(key, vaultId, record, entries) {
+  if (record === null) return null;
+  if (!record || typeof record.item !== "string" || !record.item ||
+      !Number.isSafeInteger(record.expectedVersion) || record.expectedVersion < 1 ||
+      !Number.isSafeInteger(record.stateVersion) || record.stateVersion < 1 ||
+      typeof record.requiresVerification !== "boolean" || !Array.isArray(entries)) {
+    throw new TypeError("Invalid pending upgrade record");
+  }
+  const pending = await openUpgradePending(key, vaultId, record.item, record.sealed);
+  if (pending.target.version !== record.expectedVersion) throw new TypeError("Pending upgrade revision differs");
+  const entry = entries.find(value => value.id === record.item);
+  const itemChanged = !entry?.envelope || Boolean(entry.archived) ||
+    entry.version !== pending.target.version || entry.summary?.type !== "login" ||
+    entry.summary.username !== pending.target.account ||
+    !matchesLoginOrigin(entry.summary.website, pending.target.origin);
+  return Object.freeze({
+    itemId: record.item,
+    title: entry?.summary?.title ?? "Saved login",
+    itemChanged,
+    needsSiteCheck: record.requiresVerification || pending.stage !== "prepared",
+    stage: pending.stage,
+  });
 }

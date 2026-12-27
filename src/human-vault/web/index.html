@@ -283,6 +283,15 @@
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
+      <section id="upgrade-review" aria-labelledby="upgrade-review-heading" hidden>
+        <h2 id="upgrade-review-heading">Pending password change</h2>
+        <p id="upgrade-review-message" role="status"></p>
+        <div class="actions">
+          <button id="upgrade-review-item" type="button" hidden>Review saved login</button>
+          <button id="upgrade-review-refresh" type="button">Check status</button>
+        </div>
+      </section>
+
 
       <details id="device-settings" hidden>
         <summary>Trusted devices</summary>

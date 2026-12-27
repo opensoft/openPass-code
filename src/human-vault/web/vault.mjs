@@ -13,6 +13,7 @@ import { createTotp, TotpSetupError } from "./totp.mjs";
 import { vaultOrigin as extensionDemoOrigin } from "./extension-binding.mjs";
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
+import { reviewPendingUpgrade } from "./automatic-upgrades.mjs";
 
 
 import { purgeTravelCopy, suspendOfflineUnlock, travelPolicyFromDenial } from "./offline-cache.mjs";
@@ -36,6 +37,7 @@ const devices = deviceControls({ api, run, status, currentVault: () => vault, cu
 let vault;
 let key;
 let entries = [];
+let pendingUpgradeItem;
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -347,6 +349,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
   entries = [];
+  clearPendingUpgradeReview();
   selected = undefined;
   byId("items").replaceChildren();
   clearHealthReport();
@@ -737,7 +740,64 @@ async function reload(active) {
   clearHealthReport();
   renderTags();
   renderList();
+  await refreshPendingUpgradeReview(active);
 }
+
+function clearPendingUpgradeReview() {
+  pendingUpgradeItem = undefined;
+  byId("upgrade-review").hidden = true;
+  byId("upgrade-review-message").textContent = "";
+  byId("upgrade-review-item").hidden = true;
+}
+
+function showPendingUpgradeWarning(message) {
+  pendingUpgradeItem = undefined;
+  byId("upgrade-review").hidden = false;
+  byId("upgrade-review-message").textContent = message;
+  byId("upgrade-review-item").hidden = true;
+}
+
+async function refreshPendingUpgradeReview(active) {
+  if (!key || !vault || !active()) return;
+  let record;
+  try {
+    record = await api("/v1/vault/" + vault.id + "/upgrade-pending");
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && error.statusCode === 403) {
+      lockWithMessage("Vault access changed. Sign in again before continuing.");
+      return;
+    }
+    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
+    showPendingUpgradeWarning("Could not check for a pending password change. Try Check status before changing a saved login.");
+    return;
+  }
+  if (!active()) return;
+  try {
+    const review = await reviewPendingUpgrade(key, vault.id, record, entries);
+    if (!active()) return;
+    if (!review) return clearPendingUpgradeReview();
+    pendingUpgradeItem = review.itemId;
+    byId("upgrade-review").hidden = false;
+    byId("upgrade-review-item").hidden = !entries.some(entry => entry.id === review.itemId && entry.summary);
+    byId("upgrade-review-message").textContent = review.itemChanged
+      ? "The saved login changed since this password change began. Check the site's current password before trying again."
+      : review.needsSiteCheck
+        ? "The site's result is not confirmed for " + review.title + ". Check which password works before retrying or updating the vault."
+        : "A password change is pending for " + review.title + ". Check the site's current password before continuing.";
+  } catch {
+    if (active()) showPendingUpgradeWarning("An encrypted pending password change could not be read. Keep the current saved login and seek help before retrying.");
+  }
+}
+
+byId("upgrade-review-refresh").onclick = run(async active => {
+  if (key) await reload(active);
+}, "Could not check the pending password change.");
+byId("upgrade-review-item").onclick = () => {
+  if (!key || busy || !autoLock.check()) return;
+  const entry = entries.find(value => value.id === pendingUpgradeItem && value.summary);
+  if (entry) select(entry, { focus: true });
+};
 
 function clearHealthReport() {
   const coverage = byId("health-coverage");
@@ -1267,6 +1327,8 @@ async function showUnlocked(active, unlocked, device) {
   autoLock.start();
   extensionUnlock = crypto.randomUUID();
   announceExtensionState();
+  await refreshPendingUpgradeReview(active);
+  if (!active()) return;
   // In Android WebView an editable focus reopens the keyboard and hides the lock control.
   if (!checkout && globalThis.openPassDevice) {
     byId("choose-vault").focus();
