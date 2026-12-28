@@ -1,6 +1,8 @@
 const tokenPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const receiptPattern = /^[A-Za-z0-9_-]{8,128}$/;
 const pendingAndroid = new WeakMap();
+const targetDatabaseName = "openpass-incident-target-v1";
+const targetStoreName = "installation";
 
 export const incidentNoticeTitle = "openPass";
 export const incidentNoticeBody = "openPass has a security notice to review.";
@@ -10,6 +12,50 @@ export function incidentNoticeTag(token) {
     throw new TypeError("Invalid incident notification token");
   }
   return "openpass-security-" + token.toLowerCase();
+}
+
+// A readwrite IndexedDB transaction serializes competing tabs. The value is
+// local to this browser profile and origin; it is not a vault or account ID.
+export async function browserIncidentTargetId({ database = globalThis.indexedDB,
+  newId = () => crypto.randomUUID() } = {}) {
+  if (typeof database?.open !== "function") return null;
+  const db = await new Promise((resolve, reject) => {
+    const request = database.open(targetDatabaseName, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(targetStoreName);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Notification storage unavailable"));
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      let target;
+      let failure;
+      const transaction = db.transaction(targetStoreName, "readwrite");
+      const store = transaction.objectStore(targetStoreName);
+      const request = store.get("browser");
+      request.onsuccess = () => {
+        if (typeof request.result === "string" && tokenPattern.test(request.result)) {
+          target = request.result;
+          return;
+        }
+        try {
+          target = newId();
+          if (typeof target !== "string" || !tokenPattern.test(target)) {
+            throw new TypeError("Invalid browser notification target");
+          }
+          store.put(target, "browser");
+        } catch (error) {
+          failure = error;
+          transaction.abort();
+          reject(error);
+        }
+      };
+      transaction.oncomplete = () => resolve(target);
+      transaction.onabort = () => reject(failure ?? transaction.error ??
+        new Error("Notification storage unavailable"));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export async function requestBrowserIncidentPermission(notification = globalThis.Notification) {
@@ -97,6 +143,14 @@ export async function requestAndroidIncidentPermission({ bridge = globalThis.ope
   const result = await androidRequest(bridge, "permission", null, active, 90_000);
   return result?.permission === "granted" ? "granted" :
     result?.permission === "denied" ? "denied" : result?.state ?? "unavailable";
+}
+
+export async function androidIncidentTargetId({ bridge = globalThis.openPassNotice,
+  active = () => true } = {}) {
+  const result = await androidRequest(bridge, "target", null, active, 10_000);
+  if (result?.state) return null;
+  return typeof result?.target === "string" && tokenPattern.test(result.target) ?
+    result.target : null;
 }
 
 export async function showAndroidIncidentNotice(token, { bridge = globalThis.openPassNotice,

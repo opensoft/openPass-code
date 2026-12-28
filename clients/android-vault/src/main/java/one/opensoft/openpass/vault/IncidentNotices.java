@@ -6,12 +6,27 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import java.util.UUID;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 final class IncidentNotices {
+    private static final String TARGET_PREFERENCES = "openpass-incident-target-v1";
     private IncidentNotices() {}
+
+    // Private app data survives sign-out and app updates, but not uninstall.
+    // Android backup is disabled for this application.
+    static synchronized String targetId(Context context) {
+        SharedPreferences store = context.getSharedPreferences(TARGET_PREFERENCES, Context.MODE_PRIVATE);
+        String current = store.getString("android", null);
+        if (IncidentNoticeContract.validToken(current)) return current;
+        String created = UUID.randomUUID().toString();
+        if (!store.edit().putString("android", created).commit()) {
+            throw new IllegalStateException("Notification target storage unavailable");
+        }
+        return created;
+    }
 
     static boolean enabled(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);

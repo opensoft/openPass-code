@@ -12,8 +12,12 @@ final class IncidentNoticeContract {
 
     private IncidentNoticeContract() {}
 
+    static boolean validToken(String token) {
+        return token != null && TOKEN.matcher(token).matches();
+    }
+
     static String tag(String token) {
-        if (token == null || !TOKEN.matcher(token).matches()) {
+        if (!validToken(token)) {
             throw new IllegalArgumentException("Invalid notification token");
         }
         return "openpass-security-" + token.toLowerCase(Locale.ROOT);

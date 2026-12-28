@@ -197,6 +197,9 @@ jobs:
       - name: Install Chromium and Firefox for browser tests
         run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium firefox
 
+      - name: Verify browser notification target storage in Chromium and Firefox
+        run: node --test tests/browser/incident-notification-targets.mjs
+
       - name: Test operator credential and grant changes in Chromium and Firefox
         run: |
           OPENPASS_TEST_OPERATOR_BROWSER=chromium node --test tests/browser/operator-lifecycle.mjs

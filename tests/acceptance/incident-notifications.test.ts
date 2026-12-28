@@ -6,6 +6,69 @@ import { runInNewContext } from "node:vm";
 
 const notices = await import(new URL("../../src/human-vault/web/incident-notifications.mjs", import.meta.url).href);
 const token = "11111111-1111-4111-8111-111111111111";
+const target = "22222222-2222-4222-8222-222222222222";
+
+test("browser target stays stable in origin-local transactional storage", async () => {
+  let stored: string | undefined;
+  let writes = 0;
+  const connection = {
+    createObjectStore(name: string) { assert.equal(name, "installation"); },
+    close() {},
+    transaction(name: string, mode: string) {
+      assert.equal(name, "installation");
+      assert.equal(mode, "readwrite");
+      const transaction: {
+        oncomplete?: () => void; onabort?: () => void; error?: Error;
+        abort: () => void; objectStore: (name: string) => unknown;
+      } = {
+        abort() { transaction.onabort?.(); },
+        objectStore(storeName: string) {
+          assert.equal(storeName, "installation");
+          return {
+            get(key: string) {
+              assert.equal(key, "browser");
+              const request: { result: string | undefined; onsuccess?: () => void } = { result: stored };
+              queueMicrotask(() => {
+                request.onsuccess?.();
+                queueMicrotask(() => transaction.oncomplete?.());
+              });
+              return request;
+            },
+            put(value: string, key: string) {
+              assert.equal(key, "browser");
+              stored = value;
+              writes++;
+            },
+          };
+        },
+      };
+      return transaction;
+    },
+  };
+  const database = { open(name: string, version: number) {
+    assert.equal(name, "openpass-incident-target-v1");
+    assert.equal(version, 1);
+    const request: { result: typeof connection; onupgradeneeded?: () => void;
+      onsuccess?: () => void } = { result: connection };
+    queueMicrotask(() => {
+      request.onupgradeneeded?.();
+      request.onsuccess?.();
+    });
+    return request;
+  } };
+  assert.equal(await notices.browserIncidentTargetId({ database, newId: () => target }), target);
+  assert.equal(await notices.browserIncidentTargetId({ database, newId: () => {
+    throw new Error("Stable target was regenerated");
+  } }), target);
+  assert.equal(writes, 1);
+  stored = "corrupt";
+  assert.equal(await notices.browserIncidentTargetId({ database, newId: () => target }), target);
+  assert.equal(writes, 2);
+  stored = undefined;
+  await assert.rejects(notices.browserIncidentTargetId({ database, newId: () => "bad" }),
+    /Invalid browser notification target/);
+  assert.equal(await notices.browserIncidentTargetId({ database: null }), null);
+});
 
 test("browser notices require permission and contain only generic text and an opaque tag", async () => {
   let permission = "default";
@@ -73,21 +136,27 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
       sent.push(request);
       queueMicrotask(() => bridge.onmessage?.({ data: JSON.stringify({ request: request.request,
         value: request.action === "permission" ? { permission: "granted" } :
+          request.action === "target" ? { target } :
           { receipt: "receipt_123" } }) }));
     },
   };
+  assert.equal(await notices.androidIncidentTargetId({ bridge }), target);
   assert.equal(await notices.requestAndroidIncidentPermission({ bridge }), "granted");
   assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge }),
     { state: "accepted", receipt: "receipt_123" });
-  const permissionMessage = sent.at(0);
-  const noticeMessage = sent.at(1);
+  const targetMessage = sent.at(0);
+  const permissionMessage = sent.at(1);
+  const noticeMessage = sent.at(2);
+  assert.ok(targetMessage);
   assert.ok(permissionMessage && noticeMessage);
+  assert.deepEqual(Object.keys(targetMessage).sort(), ["action", "request"]);
+  assert.equal(targetMessage.action, "target");
   assert.deepEqual(Object.keys(permissionMessage).sort(), ["action", "request"]);
   assert.deepEqual(Object.keys(noticeMessage).sort(), ["action", "request", "token"]);
   assert.equal(noticeMessage.token, token);
   assert.equal(JSON.stringify(sent).includes("example.test"), false);
   await assert.rejects(notices.showAndroidIncidentNotice("example.test", { bridge }), /token/);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
   const denied = { postMessage(data: string) {
     const request = JSON.parse(data);
     queueMicrotask(() => denied.onmessage?.({ data: JSON.stringify({ request: request.request,
@@ -98,7 +167,7 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
     { state: "inactive" });
   assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge: null }),
     { state: "unsupported" });
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
 });
 
 test("a notification click opens only the sign-in entry point", async () => {

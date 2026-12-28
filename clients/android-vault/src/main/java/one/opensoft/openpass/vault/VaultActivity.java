@@ -166,6 +166,10 @@ public final class VaultActivity extends ComponentActivity {
             reply = new Reply(request.getString("request"), target);
             String action = request.getString("action");
             if (noticePermissionReply != null) throw new SecurityException();
+            if ("target".equals(action) && request.length() == 2) {
+                reply.send(new JSONObject().put("target", IncidentNotices.targetId(this)));
+                return;
+            }
             if ("permission".equals(action) && request.length() == 2) {
                 if (Build.VERSION.SDK_INT >= 33 &&
                         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

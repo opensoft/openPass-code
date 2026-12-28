@@ -6,6 +6,10 @@ public final class IncidentNoticeContractTest {
 
     public static void main(String[] args) {
         String token = "11111111-1111-4111-8111-111111111111";
+        if (!IncidentNoticeContract.validToken(token) ||
+                IncidentNoticeContract.validToken("https://example.test")) {
+            throw new AssertionError("Notification target must be opaque");
+        }
         String tag = IncidentNoticeContract.tag(token);
         if (!tag.equals("openpass-security-" + token) ||
                 !tag.equals(IncidentNoticeContract.tag(token.toUpperCase(java.util.Locale.ROOT)))) {
