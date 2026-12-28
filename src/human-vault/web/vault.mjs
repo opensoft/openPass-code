@@ -27,6 +27,8 @@ import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
+import { recordBreachAudit } from "./breach-monitoring.mjs";
+import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -915,6 +917,11 @@ byId("incident-audit").onclick = run(async active => {
     const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active,
       signal: controller.signal });
     if (!active() || !result) return;
+    const monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
+    if (!active() || !monitoring) return;
+    const policy = recordBreachAudit(monitoring.policy, result);
+    const savedMonitoring = await saveOwnerBreachMonitoring(api, key, vault.id, monitoring, policy, active);
+    if (!active() || !savedMonitoring) return;
     const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
     if (!active() || !rows) return;
     incidentRows = rows;

@@ -3120,11 +3120,36 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
         .waitFor();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      const savedAudit = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version, ciphertext: JSON.stringify(row),
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(savedAudit.version, 1);
+      assert.equal(savedAudit.policy.enabled, false, "manual audit must not enable monitoring");
+      assert.equal(savedAudit.policy.lastAudit.complete, true);
+      assert.equal(savedAudit.policy.lastAudit.covered, 1);
+      assert.equal(savedAudit.policy.lastCompleteAt, savedAudit.policy.lastAudit.at);
+      assert.equal(savedAudit.ciphertext.includes("example.test"), false);
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
         .waitFor();
       assert.equal(sourceRequests.length, 1, "fresh public snapshot should be reused");
+      const secondAudit = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version,
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(secondAudit.version, 2);
+      assert.equal(secondAudit.policy.enabled, false);
+      assert.equal(secondAudit.policy.lastAudit.complete, true);
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-audit-status").innerText(), "");
       assert.equal(await page.getByText("example.test — new").count(), 0);
