@@ -26,8 +26,8 @@ const inboxFields = new Set(["read", "dismissed", "reminderOn", "updated"]);
 const sourceHoldFields = new Set(["reason", "observedAt", "revision"]);
 const sourceHoldReasons = new Set(["unmatched-domain", "unverified", "fabricated", "sensitive",
   "retired", "spam-list", "malware", "stealer-log", "missing-from-full-catalog"]);
-const deliveryFields = new Set(["key", "token", "state", "deliveredAt", "receipt"]);
-const deliveryStates = new Set(["pending", "delivered", "superseded"]);
+const deliveryFields = new Set(["key", "token", "state", "target", "deliveredAt", "receipt"]);
+const deliveryStates = new Set(["pending", "claimed", "delivered", "superseded"]);
 const opaqueToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const opaqueReceipt = /^[A-Za-z0-9_-]{8,128}$/;
 const actionKinds = new Set(["review-activity", ...perAccountActions.map(([, kind]) => kind),
@@ -180,7 +180,7 @@ function plannedAlertKeys(record) {
 }
 
 function supersedePending(deliveries, eligible) {
-  return (deliveries ?? []).map(entry => entry.state === "pending" && !eligible.has(entry.key) ?
+  return (deliveries ?? []).map(entry => ["pending", "claimed"].includes(entry.state) && !eligible.has(entry.key) ?
     { ...entry, state: "superseded" } : { ...entry });
 }
 
@@ -253,15 +253,20 @@ export function checkIncidentRecord(record, vaultId) {
         deliveries.some(entry => {
           const parts = alertKeyParts(entry?.key, record.identity, record.revision);
           return !onlyFields(entry, deliveryFields) ||
-            Object.keys(entry).length !== deliveryFields.size || !parts ||
+            ![deliveryFields.size, deliveryFields.size - 1].includes(Object.keys(entry).length) || !parts ||
             !planned.includes(entry.key) || typeof entry.token !== "string" ||
             !opaqueToken.test(entry.token) ||
             !deliveryStates.has(entry.state) ||
+            (entry.target !== undefined && (typeof entry.target !== "string" ||
+              !opaqueToken.test(entry.target))) ||
+            (entry.state === "pending" && entry.target !== undefined) ||
+            (entry.state === "claimed" && !entry.target) ||
             (entry.state === "delivered" ?
               !timestamp(entry.deliveredAt) || typeof entry.receipt !== "string" ||
               !opaqueReceipt.test(entry.receipt) :
               entry.deliveredAt !== null || entry.receipt !== null) ||
-            (entry.state === "pending" && (record.sourceHold || record.report.state !== "active" ||
+            (["pending", "claimed"].includes(entry.state) &&
+              (record.sourceHold || record.report.state !== "active" ||
               parts[1] !== record.revision || !currentSites.has(parts[2])));
         })) throw new TypeError("Invalid incident alert delivery");
   }
@@ -354,17 +359,39 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches,
   return { record: queued, alertKeys };
 }
 
-// This reducer records a provider's opaque, idempotent receipt only after a
-// successful send. A planned key or pending intent is never proof of delivery.
-// The sender must recheck owner consent, current access and unlock before use.
-export function recordExternalAlertDelivery(record, key, token, receipt, at) {
+// A sender must durably claim one opaque target before calling an OS adapter.
+// A second device cannot take over an uncertain send: the first device retries
+// with the same token and replacement tag. This claim is encrypted and saved
+// with a version check before a notification is attempted.
+export function claimExternalAlertDelivery(record, key, token, target) {
   checkIncidentRecord(record, record?.vaultId);
-  if (typeof receipt !== "string" || !opaqueReceipt.test(receipt) || !timestamp(at)) {
+  if (typeof target !== "string" || !opaqueToken.test(target)) {
+    throw new TypeError("Invalid external alert target");
+  }
+  const entry = record.externalDelivery?.find(candidate => candidate.key === key);
+  if (!entry || entry.token !== token || entry.state === "superseded" ||
+      entry.state === "delivered") throw new TypeError("External alert is not claimable");
+  if (entry.state === "claimed") {
+    if (entry.target !== target) throw new TypeError("External alert belongs to another target");
+    return record;
+  }
+  const next = { ...record, externalDelivery: record.externalDelivery.map(candidate =>
+    candidate.key === key ? { ...candidate, state: "claimed", target } : { ...candidate }) };
+  return checkIncidentRecord(next, record.vaultId);
+}
+
+// A planned key, pending intent or target claim is never proof of delivery.
+// The sender must recheck owner consent, current access and unlock before use.
+export function recordExternalAlertDelivery(record, key, token, target, receipt, at) {
+  checkIncidentRecord(record, record?.vaultId);
+  if (typeof target !== "string" || !opaqueToken.test(target) ||
+      typeof receipt !== "string" || !opaqueReceipt.test(receipt) || !timestamp(at)) {
     throw new TypeError("Invalid external alert receipt");
   }
   const entry = record.externalDelivery?.find(candidate => candidate.key === key);
-  if (!entry || entry.token !== token || entry.state === "superseded") {
-    throw new TypeError("External alert is not pending");
+  if (!entry || entry.token !== token || entry.target !== target ||
+      !["claimed", "delivered"].includes(entry.state)) {
+    throw new TypeError("External alert is not claimed by this target");
   }
   if (entry.state === "delivered") {
     if (entry.receipt !== receipt) throw new TypeError("Conflicting external alert receipt");
@@ -379,6 +406,16 @@ export function recordExternalAlertDelivery(record, key, token, receipt, at) {
 export function pendingExternalAlerts(record, vaultId) {
   checkIncidentRecord(record, vaultId);
   return (record.externalDelivery ?? []).filter(entry => entry.state === "pending")
+    .map(entry => ({ key: entry.key, token: entry.token }));
+}
+
+export function retryableExternalAlerts(record, vaultId, target) {
+  checkIncidentRecord(record, vaultId);
+  if (typeof target !== "string" || !opaqueToken.test(target)) {
+    throw new TypeError("Invalid external alert target");
+  }
+  return (record.externalDelivery ?? [])
+    .filter(entry => entry.state === "claimed" && entry.target === target)
     .map(entry => ({ key: entry.key, token: entry.token }));
 }
 
