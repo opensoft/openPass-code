@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
 const { changeIncidentAction, changeIncidentInbox, genericIncidentAlert,
-  incidentView, reconcileValidatedIncident } = await import(
+  incidentView, matchActiveIncidentLogins, reconcileValidatedIncident } = await import(
   new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
 
 const report = { source: "synthetic-source", notice: "notice-1", revision: 1,
@@ -13,6 +13,27 @@ const affected = { itemId: "login-1", itemVersion: 1, origin: "https://example.t
 const reused = { itemId: "login-2", itemVersion: 3, origin: "https://other.test",
   relationship: "reused" };
 const actionId = (kind: string, item: string | null) => JSON.stringify([kind, item]);
+
+test("a validated notice matches only exact active HTTPS login hosts", () => {
+  const entries = [
+    { id: "exact", version: 1, summary: { type: "login", website: "https://example.test/login" } },
+    { id: "covered", version: 2, summary: { type: "login", website: "https://sub.example.test/" } },
+    { id: "suffix", version: 1, summary: { type: "login", website: "https://example.test.evil.test/" } },
+    { id: "similar", version: 1, summary: { type: "login", website: "https://examp1e.test/" } },
+    { id: "http", version: 1, summary: { type: "login", website: "http://example.test/" } },
+    { id: "embedded", version: 1, summary: { type: "login", website: "https://user@example.test/" } },
+    { id: "archived", version: 1, archived: true,
+      summary: { type: "login", website: "https://example.test/" } },
+    { id: "deleted", version: 1, summary: null },
+  ];
+  const direct = matchActiveIncidentLogins(entries, report);
+  assert.deepEqual(direct.matches.map((match: { itemId: string }) => match.itemId), ["exact"]);
+  assert.equal(direct.skipped.length, 2);
+  const covered = matchActiveIncidentLogins(entries, { ...report, coveredHosts: ["sub.example.test"] });
+  assert.deepEqual(covered.matches.map((match: { itemId: string }) => match.itemId), ["exact", "covered"]);
+  assert.equal(covered.skipped.length, 2);
+  assert.equal(matchActiveIncidentLogins(entries, { ...report, state: "retracted", types: [] }).matches.length, 0);
+});
 
 test("a validated notice keeps affected and reused logins separate without changing either", () => {
   const { record, alertKeys } = reconcileValidatedIncident(null, "personal-1", report, [affected, reused]);

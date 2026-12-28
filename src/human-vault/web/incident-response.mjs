@@ -58,6 +58,33 @@ function exactHttpsOrigin(value) {
   } catch { return false; }
 }
 
+// Use only active login summaries from the currently authorized, unlocked
+// vault. A suffix or another subdomain is not evidence that a site was affected.
+export function matchActiveIncidentLogins(entries, report) {
+  validReport(report);
+  if (!Array.isArray(entries)) throw new TypeError("Invalid saved-login scope");
+  if (report.state === "retracted") return { matches: [], skipped: [] };
+  const covered = new Set([report.host, ...(report.coveredHosts ?? [])]);
+  const matches = [];
+  const skipped = [];
+  for (const entry of entries) {
+    if (entry?.archived || entry?.summary?.type !== "login") continue;
+    let site;
+    try {
+      site = new URL(entry.summary.website);
+    } catch { /* A free-form saved website is not a verifiable site match. */ }
+    if (!site || site.protocol !== "https:" || site.username || site.password ||
+        !label(entry.id) || !Number.isSafeInteger(entry.version) || entry.version < 1) {
+      skipped.push({ itemId: entry.id, reason: "No eligible HTTPS site" });
+    } else if (covered.has(site.hostname)) {
+      matches.push({ itemId: entry.id, itemVersion: entry.version, origin: site.origin,
+        relationship: "affected" });
+    }
+  }
+  validMatches(report, matches);
+  return { matches, skipped };
+}
+
 function validMatches(report, matches) {
   if (!Array.isArray(matches)) throw new TypeError("Invalid incident matches");
   const seen = new Set();
