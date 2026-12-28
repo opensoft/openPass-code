@@ -30,7 +30,7 @@ function coveredScope(entries) {
 // or lost reply is retried by rereading the encrypted history and replanning.
 export async function runManualHibpAudit({ api, key, vaultId, entries, active,
   fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(), signal,
-  newId = () => crypto.randomUUID() }) {
+  newId = () => crypto.randomUUID(), queueExternal = false }) {
   if (!active()) return;
   if (!Array.isArray(entries) || !vaultId || !key) throw new TypeError("Invalid audit scope");
   let snapshot = await readHibpSnapshot(storage, origin);
@@ -43,7 +43,8 @@ export async function runManualHibpAudit({ api, key, vaultId, entries, active,
   }
   const history = await readOwnerIncidentHistory(api, key, vaultId, active);
   if (!active() || !history) return;
-  const plan = planHibpAudit(snapshot, entries, history.map(row => row.record), vaultId, now);
+  const plan = planHibpAudit(snapshot, entries, history.map(row => row.record), vaultId, now,
+    { queueExternal });
   const previous = new Map(history.map(row => [row.record.identity, row]));
   let changed = 0;
   for (const { record } of plan.changes) {

@@ -27,7 +27,7 @@ export async function runOptedInBreachCycle({ api, key, vaultId, entries, curren
     if (!active()) return;
   }
   const result = await runManualHibpAudit({ api, key, vaultId, entries, active,
-    fetcher, storage, origin, now, signal, newId });
+    fetcher, storage, origin, now, signal, newId, queueExternal: policy.externalAlerts });
   if (!active() || !result) return;
   if (!auditDue) return { state: result.skipped || result.held ? "incomplete" : "matched",
     result, refreshDue, auditDue };

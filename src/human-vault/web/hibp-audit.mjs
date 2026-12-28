@@ -6,7 +6,8 @@ import { checkIncidentRecord, holdIncidentSource, matchActiveIncidentLogins,
 // Plan against authorized, unlocked login summaries and an already validated
 // local snapshot. The caller persists each encrypted change before sending its
 // generic alert; this function never contacts HIBP or reads a password.
-export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.now()) {
+export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.now(),
+  { queueExternal = false, newToken = () => crypto.randomUUID() } = {}) {
   if (!currentHibpSnapshot(snapshot, now)) throw new TypeError("HIBP catalog needs a fresh full refresh");
   if (!Array.isArray(entries) || !Array.isArray(history) ||
       typeof vaultId !== "string" || !vaultId) throw new TypeError("Invalid HIBP audit scope");
@@ -41,7 +42,8 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
     const report = hibpIncidentReport(notice);
     const { matches } = matchActiveIncidentLogins(entries, report);
     if (!matches.length && !previous) continue;
-    const result = reconcileValidatedIncident(previous, vaultId, report, matches);
+    const result = reconcileValidatedIncident(previous, vaultId, report, matches,
+      { queueExternal, newToken });
     if (result.record !== previous) changes.push(result);
   }
   for (const [identity, previous] of prior) {

@@ -93,10 +93,24 @@ test("browser notices require permission and contain only generic text and an op
   assert.equal(prompts, 1);
   assert.equal(await notices.browserIncidentRegistration({
     async getRegistration(scope: string) {
-      assert.equal(scope, "/offline/");
-      return { ...registration, active: {} };
+      assert.equal(scope, "/");
+      return { ...registration, scope: "https://vault.example.test/",
+        active: { scriptURL: "https://vault.example.test/incident-worker.js" } };
     },
-  }).then((value: unknown) => Boolean(value)), true);
+  }, "https://vault.example.test").then((value: unknown) => Boolean(value)), true);
+  const installed = await notices.installBrowserIncidentWorker({
+    async register(script: string, options: unknown) {
+      assert.equal(script, "/incident-worker.js");
+      assert.deepEqual(options, { scope: "/", updateViaCache: "none" });
+      return { ...registration, scope: "https://vault.example.test/",
+        active: { scriptURL: "https://vault.example.test/incident-worker.js" } };
+    },
+  }, "https://vault.example.test");
+  assert.ok(installed);
+  assert.equal(await notices.browserIncidentRegistration({
+    async getRegistration() { return { ...installed,
+      active: { scriptURL: "https://vault.example.test/other-worker.js" } }; },
+  }, "https://vault.example.test"), null);
   const result = await notices.showBrowserIncidentNotice(token, { registration, notification,
     allowed: () => true, newReceipt: () => "receipt_123" });
   assert.deepEqual(result, { state: "accepted", receipt: "receipt_123" });
@@ -184,7 +198,7 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
 });
 
 test("a notification click opens only the sign-in entry point", async () => {
-  const source = await readFile(new URL("../../src/human-vault/web/offline-worker.js", import.meta.url), "utf8");
+  const source = await readFile(new URL("../../src/human-vault/web/incident-worker.js", import.meta.url), "utf8");
   const handlers = new Map<string, (event: unknown) => void>();
   let opened = "";
   let focused = 0;
@@ -194,6 +208,7 @@ test("a notification click opens only the sign-in entry point", async () => {
     clients: { async matchAll() { return [home]; }, async openWindow(path: string) { opened = path; } },
   };
   runInNewContext(source, { self, URL });
+  assert.equal(handlers.has("fetch"), false);
   let waited: Promise<unknown> | undefined;
   let closed = 0;
   const click = { notification: { close() { closed++; } },

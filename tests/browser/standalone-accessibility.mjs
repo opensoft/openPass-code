@@ -1012,6 +1012,62 @@ test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items an
   }
 });
 
+test(chromiumClient + " keeps browser breach notices off until this installation is chosen",
+  { timeout: 90_000 }, async () => {
+    await withAccessibilityVault(async ({ issuer, now }) => {
+      const browser = await chromium.launch({ ...browserSource, headless: true,
+        args: ["--ignore-certificate-errors"] });
+      try {
+        issuer.setClaims({ sub: "notice-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+        const context = await browser.newContext({ ignoreHTTPSErrors: true });
+        await context.grantPermissions(["notifications"], { origin });
+        const page = await context.newPage();
+        await page.goto(origin);
+        await page.getByRole("link", { name: "Sign in", exact: true }).click();
+        await unlock(page, true);
+        await page.getByText("Security incident history", { exact: true }).click();
+        await page.getByText("Turn on automatic local checks before choosing device notices.")
+          .waitFor();
+        assert.equal(await page.getByRole("button", { name: "Turn on notices on this device" })
+          .isDisabled(), true);
+        await page.getByLabel("Enable automatic local checks").check();
+        await page.getByRole("button", { name: "Save monitoring settings" }).click();
+        await page.getByText("Device notices are off. Choosing them will request notification permission.")
+          .waitFor();
+        await page.getByRole("button", { name: "Turn on notices on this device" }).click();
+        await page.getByText("Generic notices are enabled for this device.")
+          .waitFor();
+        const chosen = await page.evaluate(async secret => {
+          const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+          const key = await unlockKey(vault.id, vault.key, secret);
+          const registration = await navigator.serviceWorker.getRegistration("/");
+          return { policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed),
+            ciphertext: JSON.stringify(row), worker: registration?.active?.scriptURL };
+        }, passphrase);
+        assert.equal(chosen.policy.alertTargets.length, 1);
+        assert.equal(chosen.policy.alertTargets[0].channel, "browser");
+        assert.equal(chosen.ciphertext.includes(chosen.policy.alertTargets[0].id), false);
+        assert.equal(new URL(chosen.worker).pathname, "/incident-worker.js");
+        await page.getByRole("button", { name: "Turn off notices on this device" }).click();
+        await page.getByText("Device notices are off. Choosing them will request notification permission.")
+          .waitFor();
+        const off = await page.evaluate(async secret => {
+          const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+          return openBreachMonitoring(await unlockKey(vault.id, vault.key, secret), vault.id,
+            row.version, row.sealed);
+        }, passphrase);
+        assert.deepEqual(off.alertTargets, []);
+        assert.equal(off.externalAlerts, false);
+      } finally {
+        await browser.close();
+      }
+    });
+  });
+
 
 
 async function expectOldPassphraseRefused(page) {
@@ -3221,7 +3277,7 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
       await page.getByLabel("Enable automatic local checks").check();
       await page.getByLabel("Full audit frequency").selectOption("weekly");
       await page.getByRole("button", { name: "Save monitoring settings" }).click();
-      await page.getByText("Scheduled full Personal audit completed locally. No external alert was sent.")
+      await page.getByText("Scheduled full Personal audit completed locally.")
         .waitFor();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);

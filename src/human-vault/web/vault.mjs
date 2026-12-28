@@ -28,10 +28,14 @@ import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
-  recordBreachAudit, setBreachMonitoringChoice } from "./breach-monitoring.mjs";
+  breachAlertAllowed, recordBreachAudit, setBreachAlertTarget,
+  setBreachMonitoringChoice } from "./breach-monitoring.mjs";
 import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
+import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 import { readHibpSnapshot } from "./hibp-catalog.mjs";
+import { androidIncidentTargetId, browserIncidentTargetId, installBrowserIncidentWorker,
+  requestAndroidIncidentPermission, requestBrowserIncidentPermission } from "./incident-notifications.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -49,6 +53,8 @@ let incidentMonitoringController;
 let incidentMonitoringTask;
 let incidentMonitoringTimer;
 let incidentMonitoringStart;
+let incidentNoticePolicy;
+let incidentNoticeRender = 0;
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -375,6 +381,10 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("incident-coverage-status").textContent = "";
   byId("incident-monitoring-status").textContent = "";
   byId("incident-monitoring-form").reset();
+  incidentNoticePolicy = undefined;
+  incidentNoticeRender++;
+  byId("incident-notice-choice").hidden = true;
+  byId("incident-notice-status").textContent = "";
   byId("incident-history-list").replaceChildren();
   selected = undefined;
   byId("items").replaceChildren();
@@ -937,6 +947,63 @@ function showIncidentMonitoringSettings(policy) {
   checkBreachMonitoring(policy);
   byId("incident-monitoring-enabled").checked = policy.enabled;
   byId("incident-monitoring-schedule").value = policy.auditSchedule;
+  void showIncidentNoticeChoice(policy);
+}
+
+async function incidentNoticeTarget(active) {
+  const android = Boolean(globalThis.openPassNotice);
+  const id = android ? await androidIncidentTargetId({ active }) :
+    await browserIncidentTargetId();
+  return active() && id ? { id, channel: android ? "android" : "browser" } : null;
+}
+
+async function deliverIncidentNotice(active, currentKey, vaultId) {
+  const target = await incidentNoticeTarget(active);
+  if (!active() || !target) return;
+  return deliverOwnerIncidentNotice({ api, key: currentKey, vaultId, target, active,
+    readScope: readEntries });
+}
+
+async function showIncidentNoticeChoice(policy) {
+  incidentNoticePolicy = policy;
+  const render = ++incidentNoticeRender;
+  const started = epoch;
+  const currentKey = key;
+  const vaultId = vault?.id;
+  const active = () => render === incidentNoticeRender && epoch === started &&
+    key === currentKey && vault?.id === vaultId &&
+    !byId("unlocked").hidden && Boolean(csrf);
+  if (!active()) return;
+  const panel = byId("incident-notice-choice");
+  panel.hidden = false;
+  const enable = byId("incident-notice-on");
+  const disable = byId("incident-notice-off");
+  enable.disabled = !policy.enabled;
+  enable.hidden = false;
+  disable.hidden = true;
+  const output = byId("incident-notice-status");
+  output.textContent = policy.enabled ? "Checking this device's notice choice…" :
+    "Turn on automatic local checks before choosing device notices.";
+  if (!policy.enabled) return;
+  try {
+    const target = await incidentNoticeTarget(active);
+    if (!active()) return;
+    if (!target) {
+      enable.disabled = true;
+      output.textContent = "Device notices are unavailable here. Private history is still available.";
+      return;
+    }
+    const allowed = breachAlertAllowed(policy, target);
+    enable.hidden = allowed;
+    disable.hidden = !allowed;
+    output.textContent = allowed ? "Generic notices are enabled for this device." :
+      "Device notices are off. Choosing them will request notification permission.";
+  } catch {
+    if (active()) {
+      enable.disabled = true;
+      output.textContent = "Could not read this device's notice setting. Refresh history to retry.";
+    }
+  }
 }
 
 function stopIncidentMonitoring() {
@@ -1022,7 +1089,10 @@ async function runIncidentMonitoringCycle() {
     if (!active()) return;
     const now = Date.now();
     if (!breachCatalogRefreshDue(current.policy, snapshot?.fetchedAt ?? null, now) &&
-        !fullBreachAuditDue(current.policy, now)) return;
+        !fullBreachAuditDue(current.policy, now)) {
+      if (current.policy.externalAlerts) await deliverIncidentNotice(active, currentKey, vaultId);
+      return;
+    }
     const scope = await readEntries(active);
     if (!active() || !scope) return;
     const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,
@@ -1039,9 +1109,10 @@ async function runIncidentMonitoringCycle() {
       "Automatic local check incomplete. No all-clear was recorded; retry while unlocked.";
     else if (outcome.state === "complete" || outcome.state === "matched") {
       byId("incident-monitoring-status").textContent = outcome.state === "complete"
-        ? "Scheduled full Personal audit completed locally. No external alert was sent."
-        : "Public catalog refreshed and saved sites checked locally. No external alert was sent.";
+        ? "Scheduled full Personal audit completed locally."
+        : "Public catalog refreshed and saved sites checked locally.";
     }
+    if (current.policy.externalAlerts) await deliverIncidentNotice(active, currentKey, vaultId);
   } catch (error) {
     if (!active()) return;
     if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
@@ -1071,8 +1142,8 @@ const saveIncidentMonitoringSettings = run(async active => {
   showIncidentMonitoringSettings(saved.policy);
   renderIncidentCoverage(saved.policy);
   byId("incident-monitoring-status").textContent = saved.policy.enabled
-    ? "Automatic local checks enabled while Personal is unlocked. External alerts are unavailable."
-    : "Automatic local checks turned off. External alerts are unavailable.";
+    ? "Automatic local checks enabled while Personal is unlocked. Choose device notices separately."
+    : "Automatic local checks turned off and device notice choices cleared.";
   scheduleIncidentMonitoring();
 }, "Could not save monitoring settings. Refresh them before trying again.");
 byId("incident-monitoring-form").onsubmit = async event => {
@@ -1084,6 +1155,73 @@ byId("incident-monitoring-form").onsubmit = async event => {
     await incidentMonitoringTask;
   }
   await saveIncidentMonitoringSettings(event);
+};
+
+const enableIncidentNotices = run(async active => {
+  if (!key || byId("unlocked").hidden || !incidentNoticePolicy?.enabled) return;
+  const currentKey = key;
+  const vaultId = vault.id;
+  // Browser permission must be requested in the click's user activation,
+  // before awaiting target storage or a service-worker installation.
+  const android = Boolean(globalThis.openPassNotice);
+  const permission = android ? requestAndroidIncidentPermission({ active }) :
+    requestBrowserIncidentPermission();
+  const granted = await permission;
+  if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+  const output = byId("incident-notice-status");
+  if (granted !== "granted") {
+    output.textContent = "Notification permission was not granted. Device notices remain off.";
+    return;
+  }
+  const target = await incidentNoticeTarget(active);
+  if (!active() || !target) {
+    output.textContent = "Could not identify this device. Device notices remain off.";
+    return;
+  }
+  if (!android) {
+    try {
+      if (!(await installBrowserIncidentWorker())) {
+        output.textContent = "Could not prepare browser notifications. Device notices remain off.";
+        return;
+      }
+    } catch {
+      if (active()) output.textContent = "Could not prepare browser notifications. Device notices remain off.";
+      return;
+    }
+  }
+  if (!active()) return;
+  const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+  if (!active() || !current) return;
+  if (!current.policy.enabled) {
+    showIncidentMonitoringSettings(current.policy);
+    output.textContent = "Monitoring was turned off on another device. Enable it before choosing notices.";
+    return;
+  }
+  const policy = setBreachAlertTarget(current.policy, target, true);
+  const saved = await saveOwnerBreachMonitoring(api, currentKey, vaultId, current, policy, active);
+  if (!active() || !saved) return;
+  showIncidentMonitoringSettings(saved.policy);
+  scheduleIncidentMonitoring();
+}, "Could not save this device's notice choice. Check the connection and try again.");
+byId("incident-notice-on").onclick = enableIncidentNotices;
+
+const disableIncidentNotices = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const target = await incidentNoticeTarget(active);
+  if (!active() || !target) return;
+  const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+  if (!active() || !current) return;
+  const policy = setBreachAlertTarget(current.policy, target, false);
+  const saved = await saveOwnerBreachMonitoring(api, currentKey, vaultId, current, policy, active);
+  if (!active() || !saved) return;
+  showIncidentMonitoringSettings(saved.policy);
+}, "Could not turn off this device's notices. Refresh history and try again.");
+byId("incident-notice-off").onclick = async event => {
+  incidentMonitoringController?.abort();
+  if (incidentMonitoringTask) await incidentMonitoringTask;
+  await disableIncidentNotices(event);
 };
 
 function renderIncidentCoverage(policy) {
@@ -1124,8 +1262,10 @@ byId("incident-audit").onclick = run(async active => {
   try {
     await reload(active);
     if (!active()) return;
+    const before = await readOwnerBreachMonitoring(api, key, vault.id, active);
+    if (!active() || !before) return;
     const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active,
-      signal: controller.signal });
+      signal: controller.signal, queueExternal: before.policy.enabled && before.policy.externalAlerts });
     if (!active() || !result) return;
     const monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
     if (!active() || !monitoring) return;
@@ -1137,6 +1277,9 @@ byId("incident-audit").onclick = run(async active => {
     incidentRows = rows;
     renderIncidentHistory();
     renderIncidentCoverage(savedMonitoring.policy);
+    if (savedMonitoring.policy.enabled && savedMonitoring.policy.externalAlerts) {
+      await deliverIncidentNotice(active, key, vault.id);
+    }
     output.textContent = (result.skipped || result.held ? "Personal audit incomplete. " :
       "Full Personal audit complete. ") + result.covered +
       " eligible logins checked, " + result.skipped + " skipped, " + result.changed +

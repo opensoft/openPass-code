@@ -354,7 +354,7 @@
         <p>Review reported incidents for this unlocked vault. A report about a site does not confirm that your account was exposed.</p>
         <p>A manual audit downloads the public <a href="https://haveibeenpwned.com/PwnedWebsites" rel="noopener noreferrer">Have I Been Pwned breach catalog</a>. Saved sites, accounts and passwords stay in this vault. Running it does not enable monitoring.</p>
         <form id="incident-monitoring-form">
-          <p>Automatic local checks run only while Personal is unlocked in this browser. The public catalog refreshes daily when enabled. No external alerts are sent yet.</p>
+          <p>Automatic local checks run only while Personal is unlocked in this browser. The public catalog refreshes daily when enabled.</p>
           <label><input id="incident-monitoring-enabled" type="checkbox"> Enable automatic local checks</label>
           <label>Full audit frequency
             <select id="incident-monitoring-schedule">
@@ -366,6 +366,12 @@
           <button type="submit">Save monitoring settings</button>
         </form>
         <p id="incident-monitoring-status" role="status"></p>
+        <div id="incident-notice-choice" hidden>
+          <p>Security notices contain only a generic prompt to review openPass. Choose this device separately after enabling local checks. Its notification permission is requested only when you choose.</p>
+          <button type="button" id="incident-notice-on">Turn on notices on this device</button>
+          <button type="button" id="incident-notice-off" hidden>Turn off notices on this device</button>
+          <p id="incident-notice-status" role="status"></p>
+        </div>
         <button type="button" id="incident-audit">Run full Personal audit</button>
         <p id="incident-audit-status" role="status"></p>
         <p id="incident-coverage-status" role="status"></p>

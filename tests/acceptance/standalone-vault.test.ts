@@ -177,6 +177,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.match(page.headers.get("Content-Security-Policy")!, /connect-src 'self' https:\/\/haveibeenpwned\.com/);
   assert.match(await (await send("/offline-worker.js")).text(), /"\/assets\/incident-response\.mjs"/);
   assert.match(await (await send("/offline-worker.js")).text(), /"\/assets\/breach-monitoring\.mjs"/);
+  assert.equal((await send("/incident-worker.js")).status, 200);
   assert.equal((await send("/assets/item-types.mjs")).status, 200);
   assert.equal((await send("/assets/totp.mjs")).status, 200);
 

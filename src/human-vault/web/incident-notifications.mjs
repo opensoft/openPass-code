@@ -67,11 +67,56 @@ export async function requestBrowserIncidentPermission(notification = globalThis
   return choice === "granted" ? "granted" : "denied";
 }
 
-export async function browserIncidentRegistration(serviceWorker = globalThis.navigator?.serviceWorker) {
+function expectedBrowserWorker(registration, origin) {
+  if (!registration?.active || typeof registration.showNotification !== "function" ||
+      typeof origin !== "string") return false;
+  try {
+    const script = new URL(registration.active.scriptURL);
+    return registration.scope === origin + "/" && script.origin === origin &&
+      script.pathname === "/incident-worker.js" && !script.search;
+  } catch { return false; }
+}
+
+export async function browserIncidentRegistration(serviceWorker = globalThis.navigator?.serviceWorker,
+  origin = globalThis.location?.origin) {
   if (typeof serviceWorker?.getRegistration !== "function") return null;
-  const registration = await serviceWorker.getRegistration("/offline/");
-  return registration?.active && typeof registration.showNotification === "function" ?
-    registration : null;
+  const registration = await serviceWorker.getRegistration("/");
+  return expectedBrowserWorker(registration, origin) ? registration : null;
+}
+
+// Install only after the owner explicitly chooses browser alerts. This worker
+// has no fetch or cache behavior and does not request notification permission.
+export async function installBrowserIncidentWorker(serviceWorker = globalThis.navigator?.serviceWorker,
+  origin = globalThis.location?.origin) {
+  if (typeof serviceWorker?.register !== "function") return null;
+  const registration = await serviceWorker.register("/incident-worker.js",
+    { scope: "/", updateViaCache: "none" });
+  if (!registration.active) {
+    const worker = registration.installing ?? registration.waiting;
+    if (!worker) return null;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        worker.removeEventListener("statechange", changed);
+        reject(new Error("Notification worker activation timed out"));
+      }, 15_000);
+      const finish = (result, error) => {
+        clearTimeout(timer);
+        worker.removeEventListener("statechange", changed);
+        if (error) reject(error);
+        else resolve(result);
+      };
+      const changed = () => {
+        if (worker.state === "activated") {
+          finish();
+        } else if (worker.state === "redundant") {
+          finish(null, new Error("Notification worker unavailable"));
+        }
+      };
+      worker.addEventListener("statechange", changed);
+      changed();
+    });
+  }
+  return expectedBrowserWorker(registration, origin) ? registration : null;
 }
 
 // Call only after a fresh owner setting, source, scope and unlock check. The

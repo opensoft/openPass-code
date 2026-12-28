@@ -75,3 +75,18 @@ test("HIBP audit holds withdrawn or missing source records and refuses stale sna
     now + 48 * 60 * 60 * 1000));
   assert.throws(() => planHibpAudit(catalog([breach()]), entries, [first], "another-vault", now));
 });
+
+test("an opted-in audit queues one private delivery, while a manual-only audit stays local", () => {
+  const token = "11111111-1111-4111-8111-111111111111";
+  const manual = planHibpAudit(catalog([breach()]), entries, [], vault, now)
+    .changes[0].record;
+  assert.deepEqual(manual.externalDelivery ?? [], []);
+  const optedIn = planHibpAudit(catalog([breach()]), entries, [manual], vault, now,
+    { queueExternal: true, newToken: () => token });
+  assert.equal(optedIn.changes.length, 1);
+  assert.deepEqual(optedIn.changes[0].record.externalDelivery.map((row: { state: string; token: string }) =>
+    [row.state, row.token]), [["pending", token]]);
+  assert.equal(planHibpAudit(catalog([breach()]), entries,
+    [optedIn.changes[0].record], vault, now,
+    { queueExternal: true, newToken: () => { throw new Error("duplicate alert"); } }).changes.length, 0);
+});
