@@ -26,6 +26,7 @@ import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
+import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -352,6 +353,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   incidentRows = [];
   byId("incident-history-panel").open = false;
   byId("incident-history-status").textContent = "";
+  byId("incident-audit-status").textContent = "";
   byId("incident-history-list").replaceChildren();
   selected = undefined;
   byId("items").replaceChildren();
@@ -898,6 +900,28 @@ function saveIncidentDecision(id, decision) {
 }
 
 byId("incident-refresh").onclick = loadIncidentHistory;
+byId("incident-audit").onclick = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const output = byId("incident-audit-status");
+  output.textContent = "Checking the current catalog and saved login sites…";
+  try {
+    await reload(active);
+    if (!active()) return;
+    const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active });
+    if (!active() || !result) return;
+    const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
+    if (!active() || !rows) return;
+    incidentRows = rows;
+    renderIncidentHistory();
+    output.textContent = "Full Personal audit complete. " + result.covered +
+      " eligible logins checked, " + result.skipped + " skipped, " + result.changed +
+      " case updates. " + result.held + " source notices held for review. Catalog fetched " +
+      result.fetchedAt + ". A site report does not confirm account exposure.";
+  } catch (error) {
+    if (active()) output.textContent = "Audit incomplete. No all-clear was recorded. Retry when connected.";
+    throw error;
+  }
+}, "Could not complete the audit. No all-clear was recorded. Check the connection and retry.");
 byId("incident-history-panel").addEventListener("toggle", () => {
   if (byId("incident-history-panel").open) void loadIncidentHistory();
 });

@@ -157,6 +157,9 @@ const assetTypes = {
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
   "/assets/incident-response.mjs": ["incident-response.mjs", "text/javascript"],
   "/assets/incident-history-client.mjs": ["incident-history-client.mjs", "text/javascript"],
+  "/assets/hibp-catalog.mjs": ["hibp-catalog.mjs", "text/javascript"],
+  "/assets/hibp-audit.mjs": ["hibp-audit.mjs", "text/javascript"],
+  "/assets/hibp-audit-client.mjs": ["hibp-audit-client.mjs", "text/javascript"],
   "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
@@ -472,7 +475,7 @@ export function createVaultServer(options: VaultServerOptions) {
       default: {
         const asset = assets.get(path);
         if (!asset) return false;
-        baseHeaders(response, path === "/");
+        baseHeaders(response, path === "/", path === "/");
         const contentType = asset.type.startsWith("image/") ? asset.type : asset.type + "; charset=utf-8";
         response.writeHead(200, { "Content-Type": contentType });
         response.end(path === "/" && registrationHome ? registrationHome : asset.body);

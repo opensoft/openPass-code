@@ -3090,6 +3090,49 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
   });
 });
 
+test(chromiumClient + " runs an explicit private HIBP audit without enabling monitoring", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",
+        BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+        ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+        IsVerified: true, IsFabricated: false, IsSensitive: false,
+        IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
+      const sourceRequests = [];
+      await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+        sourceRequests.push(route.request().url());
+        return route.fulfill({ status: 200, contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" },
+          body: JSON.stringify(catalog) });
+      });
+      await page.goto(origin);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
+        .waitFor();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
+        .waitFor();
+      assert.equal(sourceRequests.length, 1, "fresh public snapshot should be reused");
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-audit-status").innerText(), "");
+      assert.equal(await page.getByText("example.test — new").count(), 0);
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
 for (const disconnected of [false, true]) {
   test("standalone " + browserNames.get(offlineBrowser) + " keeps retired item links revoked after restore with openWallet " +
     (disconnected ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
