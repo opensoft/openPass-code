@@ -3520,7 +3520,7 @@ async function organizationBrowser(t, walletLookup) {
       return route.abort();
     });
     const page = await context.newPage();
-    await page.goto(policyOrigin);
+    await page.goto(policyOrigin, { waitUntil: "domcontentloaded", timeout: 15_000 });
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await page.locator("#account-button").waitFor();
     return page;
