@@ -160,6 +160,7 @@ const assetTypes = {
   "/assets/breach-monitoring-client.mjs": ["breach-monitoring-client.mjs", "text/javascript"],
   "/assets/breach-monitoring-cycle.mjs": ["breach-monitoring-cycle.mjs", "text/javascript"],
   "/assets/incident-history-client.mjs": ["incident-history-client.mjs", "text/javascript"],
+  "/assets/incident-notifications.mjs": ["incident-notifications.mjs", "text/javascript"],
   "/assets/hibp-catalog.mjs": ["hibp-catalog.mjs", "text/javascript"],
   "/assets/hibp-audit.mjs": ["hibp-audit.mjs", "text/javascript"],
   "/assets/hibp-audit-client.mjs": ["hibp-audit-client.mjs", "text/javascript"],

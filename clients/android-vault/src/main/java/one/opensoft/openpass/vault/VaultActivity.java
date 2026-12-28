@@ -1,5 +1,6 @@
 package one.opensoft.openpass.vault;
 
+import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -21,6 +22,7 @@ import android.webkit.WebViewClient;
 import android.widget.TextView;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.browser.auth.AuthTabIntent;
 import androidx.browser.customtabs.CustomTabsClient;
 import androidx.core.view.WindowCompat;
@@ -40,6 +42,15 @@ public final class VaultActivity extends ComponentActivity {
     private static final String HOME = ORIGIN + "/";
     private final ActivityResultLauncher<Intent> authTab =
         AuthTabIntent.registerActivityResultLauncher(this, this::onAuthResult);
+    private final ActivityResultLauncher<String> noticePermission = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), granted -> {
+            Reply reply = noticePermissionReply;
+            noticePermissionReply = null;
+            if (reply == null || !foreground || view == null || !HOME.equals(view.getUrl())) return;
+            try { reply.send(new JSONObject().put("permission",
+                granted && IncidentNotices.enabled(this) ? "granted" : "denied")); }
+            catch (Exception ignored) { reply.send(null); }
+        });
     private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG |
         BiometricManager.Authenticators.DEVICE_CREDENTIAL;
     // Android 12 can run on a device upgraded from a pre-KeyMint release.
@@ -48,6 +59,7 @@ public final class VaultActivity extends ComponentActivity {
     private CancellationSignal pending;
     private CompatibilityFlow compatibility;
     private Login login;
+    private Reply noticePermissionReply;
     private final Runnable expireLogin = () -> failLogin("expired");
     private boolean foreground;
     private boolean reloadWhenVisible;
@@ -107,6 +119,7 @@ public final class VaultActivity extends ComponentActivity {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             installBridge("openPassDevice", false);
             installBridge("openPassAccount", true);
+            installNoticeBridge();
         }
         setContentView(view);
         // Resize the WebView itself so focused controls can scroll above the keyboard.
@@ -134,6 +147,44 @@ public final class VaultActivity extends ComponentActivity {
                 if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
                 handle(message.getData(), target, account);
             });
+    }
+
+    private void installNoticeBridge() {
+        WebViewCompat.addWebMessageListener(view, "openPassNotice", Set.of(ORIGIN),
+            (browser, message, source, main, target) -> {
+                if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
+                if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
+                handleNotice(message.getData(), target);
+            });
+    }
+
+    private void handleNotice(String input, JavaScriptReplyProxy target) {
+        Reply reply = null;
+        try {
+            if (input == null || input.length() > 256) return;
+            JSONObject request = new JSONObject(input);
+            reply = new Reply(request.getString("request"), target);
+            String action = request.getString("action");
+            if (noticePermissionReply != null) throw new SecurityException();
+            if ("permission".equals(action) && request.length() == 2) {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    noticePermissionReply = reply;
+                    noticePermission.launch(Manifest.permission.POST_NOTIFICATIONS);
+                } else reply.send(new JSONObject().put("permission",
+                    IncidentNotices.enabled(this) ? "granted" : "denied"));
+                return;
+            }
+            if ("show".equals(action) && request.length() == 3 &&
+                    (Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)) {
+                reply.send(IncidentNotices.show(this, request.getString("token")));
+                return;
+            }
+            throw new SecurityException();
+        } catch (Exception unavailable) {
+            if (reply != null) reply.send(null);
+        }
     }
 
     // Only the account registration dialog requests this display suggestion.
@@ -368,6 +419,9 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onStop() {
         foreground = false;
+        Reply interruptedNotice = noticePermissionReply;
+        noticePermissionReply = null;
+        if (interruptedNotice != null) interruptedNotice.send(null);
         if (compatibility != null) compatibility.cancel();
         if (pending != null) pending.cancel();
         pending = null;
