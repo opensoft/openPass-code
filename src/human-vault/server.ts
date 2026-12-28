@@ -156,6 +156,7 @@ const assetTypes = {
   "/assets/vault-sign-out.mjs": ["vault-sign-out.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
   "/assets/incident-response.mjs": ["incident-response.mjs", "text/javascript"],
+  "/assets/incident-history-client.mjs": ["incident-history-client.mjs", "text/javascript"],
   "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],

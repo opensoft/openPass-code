@@ -349,6 +349,14 @@
         <ul id="health-findings" aria-label="Credential findings"></ul>
       </details>
 
+      <details id="incident-history-panel">
+        <summary>Security incident history</summary>
+        <p>Review reported incidents for this unlocked vault. A report about a site does not confirm that your account was exposed.</p>
+        <button type="button" id="incident-refresh">Refresh history</button>
+        <p id="incident-history-status" role="status"></p>
+        <ul id="incident-history-list" aria-label="Security incidents"></ul>
+      </details>
+
       <details id="vault-key-settings" hidden>
         <summary>Change vault passphrase</summary>
         <p id="rotation-help">Choose a new passphrase of at least 16 characters, distinct from your sign-in password. Save it somewhere safe.</p>

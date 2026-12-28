@@ -25,6 +25,7 @@ import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
+import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -36,6 +37,7 @@ const devices = deviceControls({ api, run, status, currentVault: () => vault, cu
 let vault;
 let key;
 let entries = [];
+let incidentRows = [];
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -347,6 +349,10 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
   entries = [];
+  incidentRows = [];
+  byId("incident-history-panel").open = false;
+  byId("incident-history-status").textContent = "";
+  byId("incident-history-list").replaceChildren();
   selected = undefined;
   byId("items").replaceChildren();
   clearHealthReport();
@@ -793,6 +799,77 @@ byId("health-form").onsubmit = run(async active => {
   byId("health-summary").textContent = findings.length ? "Logins with findings: " + findings.length + "."
     : "No findings in the checks run.";
 }, "Could not scan these logins.");
+
+function incidentButton(label, click) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = click;
+  return button;
+}
+
+function renderIncidentHistory() {
+  if (!key || byId("unlocked").hidden) return;
+  const list = incidentRows.map(row => {
+    const li = document.createElement("li");
+    const heading = document.createElement("h3");
+    heading.textContent = row.view.report.host + " — " + row.view.status;
+    const evidence = document.createElement("p");
+    evidence.textContent = "Reported " + row.view.report.reportedOn + " by " +
+      row.view.report.source + ". Potentially affected accounts need review. " +
+      row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
+    li.append(heading, evidence);
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    if (!row.view.inbox.read || row.view.inbox.updated) {
+      actions.append(incidentButton("Mark read", saveIncidentDecision(row.id, { kind: "read" })));
+    }
+    actions.append(incidentButton(row.view.inbox.dismissed ? "Reopen notice" : "Dismiss notice",
+      saveIncidentDecision(row.id, { kind: row.view.inbox.dismissed ? "reopen" : "dismiss" })));
+    const reminder = document.createElement("input");
+    reminder.type = "date";
+    reminder.value = row.view.inbox.reminderOn ?? "";
+    reminder.setAttribute("aria-label", "Reminder date for " + row.view.report.host);
+    actions.append(reminder, incidentButton("Set reminder", event => {
+      if (!reminder.value) return;
+      void saveIncidentDecision(row.id, { kind: "remind", on: reminder.value })(event);
+    }));
+    if (row.view.inbox.reminderOn) {
+      actions.append(incidentButton("Clear reminder", saveIncidentDecision(row.id, { kind: "clear-reminder" })));
+    }
+    li.append(actions);
+    return li;
+  });
+  byId("incident-history-list").replaceChildren(...list);
+  byId("incident-history-status").textContent = incidentRows.length
+    ? incidentRows.length + " reported incident" + (incidentRows.length === 1 ? "" : "s") + " in Personal."
+    : "No reported incidents are stored for Personal. This is not an audit result.";
+}
+
+const loadIncidentHistory = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
+  if (!active() || !rows) return;
+  incidentRows = rows;
+  renderIncidentHistory();
+}, "Could not load incident history. Check your connection and try again.");
+
+function saveIncidentDecision(id, decision) {
+  return run(async active => {
+    if (!key || byId("unlocked").hidden) return;
+    const index = incidentRows.findIndex(row => row.id === id);
+    if (index < 0) return;
+    const updated = await decideOwnerIncidentInbox(api, key, vault.id, incidentRows[index], decision, active);
+    if (!active() || !updated) return;
+    incidentRows[index] = updated;
+    renderIncidentHistory();
+  }, "Could not update the notice. Refresh history and try again.");
+}
+
+byId("incident-refresh").onclick = loadIncidentHistory;
+byId("incident-history-panel").addEventListener("toggle", () => {
+  if (byId("incident-history-panel").open) void loadIncidentHistory();
+});
 
 function describe(fields) {
   return fields.flatMap(([label, value]) => {

@@ -157,6 +157,8 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.match(await page.text(), /src="\/assets\/vault.mjs"/);
   assert.equal((await send("/assets/crypto.mjs")).status, 200);
   assert.equal((await send("/assets/incident-response.mjs")).status, 200);
+  assert.equal((await send("/assets/incident-history-client.mjs")).status, 200);
+  assert.match(await (await send("/offline-worker.js")).text(), /"\/assets\/incident-response\.mjs"/);
   assert.equal((await send("/assets/item-types.mjs")).status, 200);
   assert.equal((await send("/assets/totp.mjs")).status, 200);
 

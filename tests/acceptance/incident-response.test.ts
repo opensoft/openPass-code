@@ -197,3 +197,33 @@ test("incident history is encrypted and bound to its vault, opaque ID and versio
   assert.deepEqual(await openIncidentRecord(replacement, vault, id, 1, rekeyed), record);
   await assert.rejects(openIncidentRecord(key, vault, id, 1, rekeyed));
 });
+
+test("owner history loads only after unlock and saves inbox decisions with CAS", async () => {
+  const { importVaultKey, sealIncidentRecord, openIncidentRecord } =
+    await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+  const { readOwnerIncidentHistory, decideOwnerIncidentInbox } =
+    await import(new URL("../../src/human-vault/web/incident-history-client.mjs", import.meta.url).href);
+  const vault = randomUUID();
+  const id = randomUUID();
+  const key = await importVaultKey(randomBytes(32));
+  const record = reconcileValidatedIncident(null, vault, report, [affected]).record;
+  const sealed = await sealIncidentRecord(key, vault, id, 1, record);
+  let saved: { expectedVersion: number; sealed: unknown } | undefined;
+  const api = async (_path: string, options?: { payload: { expectedVersion: number; sealed: unknown } }) => {
+    if (!options) return [{ id, version: 1, sealed }];
+    saved = options.payload;
+    return { version: 2 };
+  };
+  const history = await readOwnerIncidentHistory(api, key, vault, () => true);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].view.status, "new");
+  const updated = await decideOwnerIncidentInbox(api, key, vault, history[0],
+    { kind: "dismiss" }, () => true);
+  assert.equal(saved?.expectedVersion, 1);
+  assert.equal(updated.view.status, "dismissed");
+  assert.deepEqual(await openIncidentRecord(key, vault, id, 2, saved?.sealed), updated.record);
+  assert.equal(await readOwnerIncidentHistory(api, key, vault, () => false), undefined);
+  assert.equal(await decideOwnerIncidentInbox(api, key, vault, history[0],
+    { kind: "read" }, () => false), undefined);
+  await assert.rejects(readOwnerIncidentHistory(api, key, randomUUID(), () => true));
+});

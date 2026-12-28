@@ -1,0 +1,37 @@
+import { openIncidentRecord, sealIncidentRecord } from "./crypto.mjs";
+import { changeIncidentInbox, incidentView } from "./incident-response.mjs";
+
+const path = vaultId => "/v1/vault/" + vaultId + "/incidents";
+
+// The service stores ciphertext only. Decrypt after checking that the selected
+// vault and unlock epoch are still current, and never return partial history.
+export async function readOwnerIncidentHistory(api, key, vaultId, active) {
+  if (!active()) return;
+  const rows = await api(path(vaultId));
+  if (!active()) return;
+  if (!Array.isArray(rows) || rows.length > 128) throw new TypeError("Invalid incident history list");
+  const history = [];
+  for (const row of rows) {
+    if (!active()) return;
+    const record = await openIncidentRecord(key, vaultId, row.id, row.version, row.sealed);
+    if (!active()) return;
+    const view = incidentView(record, vaultId, true);
+    if (!view || view.locked) throw new TypeError("Invalid incident history scope");
+    history.push({ id: row.id, version: row.version, record, view });
+  }
+  return history.sort((a, b) => b.record.report.reportedOn.localeCompare(a.record.report.reportedOn));
+}
+
+export async function decideOwnerIncidentInbox(api, key, vaultId, current, decision, active) {
+  if (!active() || !current || current.record.vaultId !== vaultId) return;
+  const record = changeIncidentInbox(current.record, decision);
+  const version = current.version + 1;
+  const sealed = await sealIncidentRecord(key, vaultId, current.id, version, record);
+  if (!active()) return;
+  const result = await api(path(vaultId) + "/" + current.id, {
+    method: "PUT", payload: { expectedVersion: current.version, sealed },
+  });
+  if (!active()) return;
+  if (result.version !== version) throw new TypeError("Incident history version changed");
+  return { ...current, version, record, view: incidentView(record, vaultId, true) };
+}

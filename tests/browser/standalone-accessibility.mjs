@@ -3025,6 +3025,56 @@ test(chromiumClient + " standalone vault supports accessible recovery, travel, h
   });
 });
 
+test(chromiumClient + " keeps incident history scoped to the unlocked Personal vault", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      await page.goto(origin);
+      assert.equal(await page.getByText("Security incident history", { exact: true }).isVisible(), false);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.evaluate(async secret => {
+        const { unlockKey, sealIncidentRecord } = await import("/assets/crypto.mjs");
+        const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
+        const session = await (await fetch("/v1/session")).json();
+        const vault = await (await fetch("/v1/vault")).json();
+        const item = (await (await fetch("/v1/vault/" + vault.id + "/items")).json())[0];
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const report = { source: "synthetic-source", notice: "notice-1", revision: 1,
+          reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] };
+        const match = { itemId: item.id, itemVersion: item.version,
+          origin: "https://example.test", relationship: "affected" };
+        const record = reconcileValidatedIncident(null, vault.id, report, [match]).record;
+        const id = crypto.randomUUID();
+        const sealed = await sealIncidentRecord(key, vault.id, id, 1, record);
+        const response = await fetch("/v1/vault/" + vault.id + "/incidents/" + id, {
+          method: "PUT", headers: { "x-csrf-token": session.csrf, "content-type": "application/json" },
+          body: JSON.stringify({ expectedVersion: 0, sealed }),
+        });
+        if (!response.ok) throw new Error("Could not seed synthetic incident");
+      }, passphrase);
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      await page.getByText("Potentially affected accounts need review.", { exact: false }).waitFor();
+      await page.getByRole("button", { name: "Dismiss notice" }).click();
+      await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-history-list").innerText(), "");
+      assert.equal(await page.locator("#incident-history-status").innerText(), "");
+      assert.equal(await page.getByText("example.test — dismissed").count(), 0);
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
 for (const disconnected of [false, true]) {
   test("standalone " + browserNames.get(offlineBrowser) + " keeps retired item links revoked after restore with openWallet " +
     (disconnected ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
