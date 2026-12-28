@@ -331,10 +331,11 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   const rotationPath = path + "/rotation";
   await expectStatus(remaining.put(rotationPath, { expectedKeyGeneration: generation,
     expectedRotationEpoch: epoch, ...key(8), items: [{ id: item, version: 2, envelope: envelope(9) }] }), 409);
-  await expectStatus(remaining.post(rotationPath + "/start", {
+  const stage = await expectStatus(remaining.post(rotationPath + "/start", {
     expectedKeyGeneration: generation, expectedRotationEpoch: epoch, ...key(8),
-  }), 200);
-  const scoped = { expectedKeyGeneration: generation, expectedRotationEpoch: epoch };
+  }), 200) as { stageKeyDigest: string };
+  const scoped = { expectedKeyGeneration: generation, expectedRotationEpoch: epoch,
+    stageKeyDigest: stage.stageKeyDigest };
   await expectStatus(remaining.put(rotationPath + "/page", { ...scoped, rows: [
     { kind: "item", id: item, version: 2, sealed: envelope(9) },
     { kind: "case", id: incident, version: 2, sealed: sealed(13) },

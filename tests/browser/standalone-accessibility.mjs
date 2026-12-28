@@ -1,6 +1,6 @@
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -12,7 +12,8 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { chromium, devices, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
-import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
+import { createKey, openIncidentRecord, openItemSecret, openItemSummary, sealIncidentRecord, unlockKey } from "../../src/human-vault/web/crypto.mjs";
+import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, scan, tabTo } from "../fixtures/browser-accessibility.mjs";
 import { desktopSession, exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
 import { createDesktopVaultFixture, desktopFixturePin, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
@@ -2062,6 +2063,27 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal((await request(editor, itemPath, "PUT", write)).status, 409);
     assert.equal((await request(editor, sharedPath + "/members", "PUT", { subject: "shared-viewer", role: "editor" })).status, 403);
 
+    const incidentId = randomUUID();
+    const { value: incidentVault } = await request(owner, sharedPath);
+    const incidentKey = await unlockKey(shared.id, incidentVault.key, shared.code);
+    const incidentRecord = reconcileValidatedIncident(null, shared.id,
+      { source: "synthetic-source", notice: "shared-notice", revision: 1,
+        reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+      [{ itemId: item.id, itemVersion: 2, origin: "https://example.test", relationship: "affected" }]).record;
+    const incidentPath = sharedPath + "/incidents/" + incidentId;
+    const incidentWrite = { item: item.id, expectedItemVersion: 2,
+      keyGeneration: incidentVault.keyGeneration };
+    assert.equal((await request(owner, incidentPath, "PUT", { ...incidentWrite, expectedVersion: 0,
+      sealed: await sealIncidentRecord(incidentKey, shared.id, incidentId, 1, incidentRecord) })).status, 200);
+    const updatedIncident = changeIncidentInbox(incidentRecord, { kind: "read" });
+    assert.equal((await request(owner, incidentPath, "PUT", { ...incidentWrite, expectedVersion: 1,
+      sealed: await sealIncidentRecord(incidentKey, shared.id, incidentId, 2, updatedIncident) })).status, 200);
+    await activate(owner, owner.locator("#incidents summary"));
+    await activate(owner, owner.getByRole("button", { name: "Load incident history" }));
+    await owner.locator("#incident-history").getByText("example.test").waitFor();
+    await activate(owner, owner.getByRole("button", { name: "Load source updates" }));
+    await owner.getByText("Complete source update history for this incident.").waitFor();
+
     const viewer = await signIn("shared-viewer");
     await openSharedVault(viewer, shared);
     await activate(viewer, viewer.getByRole("button", { name: editedTitle, exact: true }));
@@ -2088,6 +2110,9 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await guest.locator("#secret").waitFor();
     assert.equal(await guest.locator("#revealed").textContent(), sharedPassword);
     assert.equal((await request(guest, itemPath, "PUT", { ...write, expectedVersion: 2 })).status, 403);
+    await activate(guest, guest.locator("#incidents summary"));
+    await activate(guest, guest.getByRole("button", { name: "Load incident history" }));
+    await guest.locator("#incident-history").getByText("example.test").waitFor();
     await scan(guest, "shared guest login");
 
     const foreign = await signIn("shared-foreign");
@@ -2101,9 +2126,11 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await owner.getByText("Member access removed.").waitFor();
     await guest.getByText("Shared vault locked because access could not be confirmed.").waitFor({ timeout: 22000 });
     assert.equal(await guest.locator("#revealed").textContent(), "");
+    assert.equal(await guest.locator("#incident-history").innerText(), "");
     assert.deepEqual((await request(guest, route)).value, []);
     assert.equal((await request(guest, sharedPath)).status, 403);
     assert.equal((await request(guest, sharedPath + "/items")).status, 403);
+    assert.equal((await request(guest, incidentPath + "/revisions/0")).status, 403);
 
     const snapshotPath = join(dirname(dbPath), "shared-storage-snapshot.sqlite");
     const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -2179,11 +2206,17 @@ async function verifySharedVaults(issuer, now, dbPath) {
     const { value: held } = await request(owner, sharedPath);
     const rotationPin = { expectedKeyGeneration: held.keyGeneration,
       expectedRotationEpoch: held.rotationEpoch };
-    assert.equal((await request(editor, sharedPath + "/rotation/reset", "POST", rotationPin)).status, 403);
+    const prepared = await createKey(shared.id, randomBytes(32).toString("base64url"));
+    const { value: { stageKeyDigest } } = await request(owner, sharedPath + "/rotation/start", "POST", {
+      ...rotationPin, salt: prepared.salt, wrapped: prepared.wrapped,
+    });
+    assert.equal((await request(editor, sharedPath + "/rotation/reset", "POST",
+      { ...rotationPin, stageKeyDigest })).status, 403);
     assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST", {
-      ...rotationPin, expectedRotationEpoch: held.rotationEpoch - 1,
+      ...rotationPin, expectedRotationEpoch: held.rotationEpoch - 1, stageKeyDigest,
     })).status, 409);
-    assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST", rotationPin)).status, 200);
+    assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST",
+      { ...rotationPin, stageKeyDigest })).status, 200);
     await activate(owner, owner.locator("#rotation summary"));
     await activate(owner, owner.getByRole("button", { name: "Generate replacement code" }));
     const replacement = await owner.locator("#replacement-code").inputValue();
@@ -2205,6 +2238,17 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await assert.rejects(openItemSecret(oldKey, shared.id, item.id, rotated, "login"));
     assert.equal((await openItemSummary(newKey, shared.id, item.id, rotated)).title, editedTitle);
     assert.ok((await openItemSecret(newKey, shared.id, item.id, rotated, "login")).password === sharedPassword);
+    const { value: [rotatedCase] } = await request(owner, sharedPath + "/incidents");
+    assert.equal(rotatedCase.id, incidentId);
+    assert.equal(rotatedCase.version, 2);
+    assert.deepEqual(await openIncidentRecord(newKey, shared.id, incidentId, 2, rotatedCase.sealed), updatedIncident);
+    await assert.rejects(openIncidentRecord(oldKey, shared.id, incidentId, 2, rotatedCase.sealed));
+    const { value: archivedCase } = await request(owner, incidentPath + "/revisions/0");
+    assert.equal(archivedCase.revisions.length, 1);
+    assert.deepEqual(await openIncidentRecord(newKey, shared.id, incidentId, 1,
+      archivedCase.revisions[0].sealed), incidentRecord);
+    await assert.rejects(openIncidentRecord(oldKey, shared.id, incidentId, 1,
+      archivedCase.revisions[0].sealed));
     assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
     assert.equal((await request(guest, sharedPath)).status, 403);
     assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), true);

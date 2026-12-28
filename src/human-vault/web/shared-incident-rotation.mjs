@@ -19,15 +19,17 @@ export async function rotateSharedIncidentVault(api, current, path, code, genera
 
   let replacement;
   let wrap;
+  let stageKeyDigest;
   if (status.stage) {
     wrap = status.stage.key;
+    stageKeyDigest = status.stage.stageKeyDigest;
     try {
       replacement = await unlockKey(current.id, wrap, code);
     } catch {
       throw new TypeError("Use the saved replacement code from the interrupted rotation");
     }
     if (!active()) return;
-    await api(path + "/rotation/reset", "POST", pin);
+    await api(path + "/rotation/reset", "POST", { ...pin, stageKeyDigest });
     if (!active()) return;
   } else {
     if (code !== generatedCode) throw new TypeError("Generate and save a new replacement code");
@@ -36,14 +38,19 @@ export async function rotateSharedIncidentVault(api, current, path, code, genera
     wrap = { salt: created.salt, wrapped: created.wrapped };
   }
   if (!active()) return;
-  await api(path + "/rotation/start", "POST", { ...pin, ...wrap });
+  const started = await api(path + "/rotation/start", "POST", { ...pin, ...wrap });
   if (!active()) return;
+  if (typeof started?.stageKeyDigest !== "string" ||
+      status.stage && started.stageKeyDigest !== stageKeyDigest) {
+    throw new TypeError("Shared vault rotation stage changed");
+  }
+  stageKeyDigest = started.stageKeyDigest;
 
   let pending = [];
   async function flush() {
     if (!pending.length || !active()) return;
     const rows = pending;
-    await api(path + "/rotation/page", "PUT", { ...pin, rows });
+    await api(path + "/rotation/page", "PUT", { ...pin, stageKeyDigest, rows });
     if (active()) pending = [];
   }
   async function stage(row) {
@@ -100,7 +107,7 @@ export async function rotateSharedIncidentVault(api, current, path, code, genera
   }
   await flush();
   if (!active()) return;
-  const result = await api(path + "/rotation/finish", "POST", pin);
+  const result = await api(path + "/rotation/finish", "POST", { ...pin, stageKeyDigest });
   if (!active()) return;
   if (result?.keyGeneration !== expectedKeyGeneration + 1) {
     throw new TypeError("Shared vault rotation did not confirm the next key generation");

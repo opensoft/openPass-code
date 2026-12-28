@@ -260,13 +260,16 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await owner.request(rotationPath + "/start", 409, "POST", { ...start, expectedKeyGeneration: stagedGeneration - 1 });
   await owner.request(rotationPath + "/start", 200, "POST", start);
   await viewer.request(rotationPath, 403);
-  const stagedStatus = await owner.request<{ stage: { key: object }; rotationRequired: boolean }>(rotationPath, 200);
+  const stagedStatus = await owner.request<{
+    stage: { key: object; stageKeyDigest: string }; rotationRequired: boolean
+  }>(rotationPath, 200);
   assert.equal(stagedStatus.rotationRequired, true);
   assert.deepEqual(stagedStatus.stage.key, { salt: start.salt, wrapped: start.wrapped });
+  const stageKeyDigest = stagedStatus.stage.stageKeyDigest;
   const page = (rows: object[], expectedRotationEpoch = stagedEpoch) =>
-    ({ expectedKeyGeneration: stagedGeneration, expectedRotationEpoch, rows });
+    ({ expectedKeyGeneration: stagedGeneration, expectedRotationEpoch, stageKeyDigest, rows });
   const finish = (expectedRotationEpoch = stagedEpoch) =>
-    ({ expectedKeyGeneration: stagedGeneration, expectedRotationEpoch });
+    ({ expectedKeyGeneration: stagedGeneration, expectedRotationEpoch, stageKeyDigest });
   const itemRows = originalItems.map(row => ({ kind: "item", id: row.id, version: row.version,
     sealed: { summary: { iv: encoded(12, 21), data: encoded(32, 21) },
       secret: { iv: encoded(12, 21), data: encoded(32, 21) } } }));
@@ -290,7 +293,7 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await owner.request(rotationPath + "/start", 409, "POST", start);
   await owner.request(rotationPath + "/start", 200, "POST", { ...start, expectedRotationEpoch: newerEpoch });
   assert.deepEqual((await owner.request<{ stage: object }>(rotationPath, 200)).stage,
-    { key: { salt: start.salt, wrapped: start.wrapped } });
+    { key: { salt: start.salt, wrapped: start.wrapped }, stageKeyDigest });
   await owner.request(rotationPath + "/page", 200, "PUT", page(itemRows, newerEpoch));
   await owner.request(rotationPath + "/finish", 409, "POST", finish(newerEpoch));
   await owner.request(rotationPath + "/page", 200, "PUT", page([caseRow, archiveRow], newerEpoch));

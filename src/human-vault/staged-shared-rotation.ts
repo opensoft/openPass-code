@@ -110,7 +110,7 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
       return { keyGeneration: current.keyGeneration, rotationEpoch: current.rotationEpoch,
         rotationRequired: current.rotationRequired,
         stage: stage?.epoch === current.rotationEpoch && stage.generation === current.keyGeneration
-          ? { key: JSON.parse(stage.key) as VaultKeyWrap } : null };
+          ? { key: JSON.parse(stage.key) as VaultKeyWrap, stageKeyDigest: hash(stage.key) } : null };
     });
   }
 
@@ -130,16 +130,16 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
         db.prepare(`INSERT INTO shared_rotation_stage VALUES (?, ?, ?, ?, ?)`).run(destination, vault, epoch, generation, encoded);
       }
       audit(actor, event, 200);
-      return { key };
+      return { key, stageKeyDigest: hash(encoded) };
     });
   }
 
   function stageRotation(actor: Actor, vault: string, generation: number, epoch: number,
-    rows: readonly RotationRow[], event: SharedAudit) {
+    stageKeyDigest: string, rows: readonly RotationRow[], event: SharedAudit) {
     return atomic(() => {
       requireRotation(actor, vault, generation, epoch);
       const stage = readStage(vault);
-      if (stage?.epoch !== epoch || stage?.generation !== generation ||
+      if (stage?.epoch !== epoch || stage?.generation !== generation || hash(stage.key) !== stageKeyDigest ||
           !rows.length || rows.length > rotationPageLimit) throw new Problem(409);
       const seen = new Set<string>();
       for (const row of rows) {
@@ -172,9 +172,12 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
   // again with the saved replacement code; active ciphertext and the write
   // hold remain untouched.
   function resetRotation(actor: Actor, vault: string, generation: number, epoch: number,
-    event: SharedAudit) {
+    stageKeyDigest: string, event: SharedAudit) {
     return atomic(() => {
       requireRotation(actor, vault, generation, epoch);
+      const stage = readStage(vault);
+      if (stage?.epoch !== epoch || stage?.generation !== generation ||
+          hash(stage.key) !== stageKeyDigest) throw new Problem(409);
       discardStage(vault);
       audit(actor, event, 200);
       return {};
@@ -192,11 +195,13 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     if (changed !== 1) throw new Problem(409);
   }
 
-  function finishRotation(actor: Actor, vault: string, generation: number, epoch: number, event: SharedAudit) {
+  function finishRotation(actor: Actor, vault: string, generation: number, epoch: number,
+    stageKeyDigest: string, event: SharedAudit) {
     return atomic(() => {
       requireRotation(actor, vault, generation, epoch);
       const stage = readStage(vault);
-      if (stage?.epoch !== epoch || stage?.generation !== generation) throw new Problem(409);
+      if (stage?.epoch !== epoch || stage?.generation !== generation ||
+          hash(stage.key) !== stageKeyDigest) throw new Problem(409);
       const stagedCount = db.prepare(`
         SELECT COUNT(*) AS total FROM shared_rotation_rows WHERE destination = ? AND vault = ? AND epoch = ?
       `).get(destination, vault, epoch) as { total: number };

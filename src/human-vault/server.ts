@@ -1454,15 +1454,17 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       case "POST rotation-reset": {
         audit.action = "reset_shared_rotation";
-        const { expectedKeyGeneration, expectedRotationEpoch } = await readWrite(request, access,
-          ["expectedKeyGeneration", "expectedRotationEpoch"], 256);
+        const { expectedKeyGeneration, expectedRotationEpoch, stageKeyDigest } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "stageKeyDigest"], 256);
         return sendJson(response, 200, service.resetRotation(actor, vault,
-          keyGeneration(expectedKeyGeneration), rotationEpoch(expectedRotationEpoch), sharedEvent(audit)));
+          keyGeneration(expectedKeyGeneration), rotationEpoch(expectedRotationEpoch),
+          encoded(stageKeyDigest, 32), sharedEvent(audit)));
       }
       case "PUT rotation-page": {
         audit.action = "stage_shared_rotation";
-        const { expectedKeyGeneration, expectedRotationEpoch, rows } = await readWrite(request, access,
-          ["expectedKeyGeneration", "expectedRotationEpoch", "rows"], rotationPageLimit * 49_152 + 1024);
+        const { expectedKeyGeneration, expectedRotationEpoch, stageKeyDigest, rows } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "stageKeyDigest", "rows"],
+          rotationPageLimit * 49_152 + 1024);
         if (!Array.isArray(rows) || rows.length < 1 || rows.length > rotationPageLimit) throw new Problem(400);
         const replacements = rows.map(value => {
           if (!value || typeof value !== "object" || Object.keys(value).length !== 4) throw new Problem(400);
@@ -1480,14 +1482,14 @@ export function createVaultServer(options: VaultServerOptions) {
             sealed: envelope(sealed, 18, 32_768) };
         });
         return sendJson(response, 200, service.stageRotation(actor, vault, keyGeneration(expectedKeyGeneration),
-          rotationEpoch(expectedRotationEpoch), replacements, sharedEvent(audit)));
+          rotationEpoch(expectedRotationEpoch), encoded(stageKeyDigest, 32), replacements, sharedEvent(audit)));
       }
       case "POST rotation-finish": {
         audit.action = "finish_shared_rotation";
-        const { expectedKeyGeneration, expectedRotationEpoch } = await readWrite(request, access,
-          ["expectedKeyGeneration", "expectedRotationEpoch"], 256);
+        const { expectedKeyGeneration, expectedRotationEpoch, stageKeyDigest } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "stageKeyDigest"], 256);
         const generation = service.finishRotation(actor, vault, keyGeneration(expectedKeyGeneration),
-          rotationEpoch(expectedRotationEpoch), sharedEvent(audit));
+          rotationEpoch(expectedRotationEpoch), encoded(stageKeyDigest, 32), sharedEvent(audit));
         return sendJson(response, 200, { keyGeneration: generation });
       }
       case "PUT rotation": {

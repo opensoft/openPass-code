@@ -5,6 +5,8 @@ import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { assertFocus, scan } from "../fixtures/browser-accessibility.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
+import { employeeIncidentVault, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
+import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 
 const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
 assert.ok(["chromium", "firefox"].includes(engine));
@@ -79,6 +81,27 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await alice.click("#read");
   await alice.locator("#editor").waitFor();
   assert.ok(await alice.inputValue("#password") === secret);
+  const incidentActor = await fixture.signIn("alice", "studio");
+  const descriptor = await incidentActor.act("unlock");
+  const [workItem] = (await incidentActor.act("list")).items;
+  const incidentId = randomUUID();
+  const initial = reconcileValidatedIncident(null, employeeIncidentVault(descriptor.scope, workItem.id),
+    { source: "synthetic-source", notice: "employee-notice", revision: 1,
+      reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+    [{ itemId: workItem.id, itemVersion: workItem.revision,
+      origin: "https://example.test", relationship: "affected" }]).record;
+  const caseWrite = { item: workItem.id, generation: workItem.generation, case: incidentId,
+    expectedItemRevision: workItem.revision, audience: workItem.audience };
+  await incidentActor.act("incidentwrite", { ...caseWrite, expectedVersion: 0,
+    sealed: await sealWorkIncident(descriptor, workItem.id, incidentId, 1, initial) });
+  await incidentActor.act("incidentwrite", { ...caseWrite, expectedVersion: 1,
+    sealed: await sealWorkIncident(descriptor, workItem.id, incidentId, 2,
+      changeIncidentInbox(initial, { kind: "read" })) });
+  await alice.click("#incidents summary");
+  await alice.click("#load-incidents");
+  await alice.locator("#incident-history").getByText("example.test").waitFor();
+  await alice.getByRole("button", { name: "Load source updates" }).click();
+  await alice.getByText("Complete source update history for this incident.").waitFor();
   await alice.click("#new");
   await alice.fill("#title", "Second work record");
   await alice.fill("#password", randomUUID());

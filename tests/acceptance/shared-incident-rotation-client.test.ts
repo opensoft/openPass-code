@@ -27,17 +27,19 @@ test("shared rotation stages current items, current cases and every archived rev
   }
   const current = { id: incident, item, version: 56,
     sealed: await sealIncidentRecord(oldKey, vault, incident, 56, record) };
-  const state = { generation: 1, held: true, epoch: 2, stage: null as null | { key: object },
+  const state = { generation: 1, held: true, epoch: 2,
+    stage: null as null | { key: object; stageKeyDigest: string },
     rows: [] as Array<{ kind: string; id: string; version: number; sealed: unknown }>,
     pages: [] as number[], reset: 0, failPage: false };
   const path = "/v1/shared-vaults/" + vault;
+  const stageKeyDigest = "a".repeat(43);
   const api = async (url: string, method = "GET", payload?: Record<string, any>) => {
     if (url === path + "/rotation" && method === "GET") return {
       keyGeneration: state.generation, rotationEpoch: state.epoch,
       rotationRequired: state.held, stage: state.stage,
     };
     if (url === path + "/rotation/reset" && method === "POST") {
-      assert.deepEqual(payload, { expectedKeyGeneration: 1, expectedRotationEpoch: 2 });
+      assert.deepEqual(payload, { expectedKeyGeneration: 1, expectedRotationEpoch: 2, stageKeyDigest });
       state.rows = [];
       state.stage = null;
       state.reset++;
@@ -45,11 +47,12 @@ test("shared rotation stages current items, current cases and every archived rev
     }
     if (url === path + "/rotation/start" && method === "POST") {
       assert.equal(payload?.expectedKeyGeneration, 1);
-      state.stage = { key: { salt: payload?.salt, wrapped: payload?.wrapped } };
-      return { key: state.stage.key };
+      state.stage = { key: { salt: payload?.salt, wrapped: payload?.wrapped }, stageKeyDigest };
+      return { key: state.stage.key, stageKeyDigest };
     }
     if (url === path + "/rotation/page" && method === "PUT") {
       if (!payload?.rows) throw new Error("Missing staged rotation rows");
+      assert.equal(payload.stageKeyDigest, stageKeyDigest);
       assert.ok(payload.rows.length > 0 && payload.rows.length <= 32);
       state.rows.push(...payload.rows);
       state.pages.push(payload.rows.length);
@@ -60,6 +63,7 @@ test("shared rotation stages current items, current cases and every archived rev
       return { accepted: payload.rows.length };
     }
     if (url === path + "/rotation/finish" && method === "POST") {
+      assert.equal(payload?.stageKeyDigest, stageKeyDigest);
       assert.equal(state.rows.length, 57);
       assert.equal(new Set(state.rows.map(row => JSON.stringify([row.kind, row.id, row.version]))).size, 57);
       state.generation = 2;

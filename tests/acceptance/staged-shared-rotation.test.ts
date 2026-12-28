@@ -67,30 +67,35 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
     .run(vault, JSON.stringify(oldCase));
   connection.db.prepare("INSERT INTO shared_incident_revisions VALUES ('shared', ?, 'case', 1, ?)")
     .run(vault, JSON.stringify(oldRevision));
-  connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
-  connection.rotation.stageRotation(actor, vault, 1, 2,
+  const { stageKeyDigest } = connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
+  connection.rotation.stageRotation(actor, vault, 1, 2, stageKeyDigest,
     [{ kind: "item", id: "item", version: 1, sealed: newItem }], event);
-  assert.throws(() => connection.rotation.resetRotation(actor, vault, 1, 1, event), Problem);
-  assert.deepEqual(connection.rotation.resetRotation(actor, vault, 1, 2, event), {});
+  assert.throws(() => connection.rotation.resetRotation(actor, vault, 1, 1, stageKeyDigest, event), Problem);
+  assert.throws(() => connection.rotation.resetRotation(actor, vault, 1, 2, "wrong", event), Problem);
+  assert.deepEqual(connection.rotation.resetRotation(actor, vault, 1, 2, stageKeyDigest, event), {});
   assert.equal(connection.rotation.rotationStatus(actor, vault, event).stage, null);
   assert.equal(connection.db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows")
     .get()?.total, 0);
   assert.equal(connection.db.prepare("SELECT envelope FROM shared_vault_items WHERE vault = ?")
     .get(vault)?.envelope, JSON.stringify(oldItem));
-  connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
-  connection.rotation.stageRotation(actor, vault, 1, 2,
+  assert.equal(connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event).stageKeyDigest,
+    stageKeyDigest);
+  connection.rotation.stageRotation(actor, vault, 1, 2, stageKeyDigest,
     [{ kind: "item", id: "item", version: 1, sealed: newItem }], event);
   connection.db.close();
 
   connection = open();
-  assert.deepEqual(connection.rotation.rotationStatus(actor, vault, event).stage, { key: nextKey });
-  connection.rotation.stageRotation(actor, vault, 1, 2,
+  assert.deepEqual(connection.rotation.rotationStatus(actor, vault, event).stage,
+    { key: nextKey, stageKeyDigest });
+  assert.throws(() => connection.rotation.stageRotation(actor, vault, 1, 2, "wrong",
+    [{ kind: "case", id: "case", version: 2, sealed: newCase }], event), Problem);
+  connection.rotation.stageRotation(actor, vault, 1, 2, stageKeyDigest,
     [{ kind: "case", id: "case", version: 2, sealed: newCase },
       { kind: "revision", id: "case", version: 1, sealed: newRevision }], event);
   connection.db.close();
 
   connection = open(true);
-  assert.throws(() => connection.rotation.finishRotation(actor, vault, 1, 2, event),
+  assert.throws(() => connection.rotation.finishRotation(actor, vault, 1, 2, stageKeyDigest, event),
     /interrupted before commit/);
   assert.deepEqual({ ...connection.db.prepare("SELECT generation, held FROM test_key_state WHERE vault = ?")
     .get(vault) }, { generation: 1, held: 1 });
@@ -103,7 +108,8 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
   connection.db.close();
 
   connection = open();
-  assert.equal(connection.rotation.finishRotation(actor, vault, 1, 2, event), 2);
+  assert.throws(() => connection.rotation.finishRotation(actor, vault, 1, 2, "wrong", event), Problem);
+  assert.equal(connection.rotation.finishRotation(actor, vault, 1, 2, stageKeyDigest, event), 2);
   assert.deepEqual({ ...connection.db.prepare("SELECT generation, held FROM test_key_state WHERE vault = ?")
     .get(vault) }, { generation: 2, held: 0 });
   assert.equal(connection.db.prepare("SELECT envelope FROM shared_vault_items WHERE vault = ?")
