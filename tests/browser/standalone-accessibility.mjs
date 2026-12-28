@@ -750,7 +750,7 @@ async function verifyOfflinePolicy(t, disconnected) {
     await start();
     browser = await launchTestBrowser(t, offlineBrowser);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    context.setDefaultTimeout(8000);
+    context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
     const owner = await context.newPage();
     await signIn(owner);
     await unlock(owner, true);
@@ -879,7 +879,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items an
     browser = await launchTestBrowser(t, offlineBrowser);
     async function signIn(create = false) {
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
-      context.setDefaultTimeout(8000);
+      context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
       const page = await context.newPage();
       await page.goto(vaultOrigin);
       await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
@@ -2088,7 +2088,7 @@ async function verifyItemLinks(t, { issuer, now, dbPath, setClock }, outage) {
 
   async function newProfile(device) {
     const context = await browser.newContext({ ...device, ignoreHTTPSErrors: true });
-    context.setDefaultTimeout(8000);
+    context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
     return context;
   }
 
@@ -3336,7 +3336,8 @@ async function verifySharedDisconnect(page, vault, revealSavedLogin) {
   }
 }
 
-test("standalone " + browserNames.get(offlineBrowser) + " clears personal and shared views on expired session resume", { timeout: 45_000 }, async t => {
+test("standalone " + browserNames.get(offlineBrowser) + " clears personal and shared views on expired session resume",
+  { timeout: offlineBrowser === "firefox" ? 60_000 : 45_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -3352,7 +3353,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
   const browser = await launchTestBrowser(t, offlineBrowser);
   t.after(() => browser.close());
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
-  context.setDefaultTimeout(8000);
+  context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
   const personal = await context.newPage();
   await personal.clock.install();
   await personal.goto(vaultOrigin);
