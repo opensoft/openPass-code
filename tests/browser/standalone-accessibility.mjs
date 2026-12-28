@@ -3063,14 +3063,25 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
       await page.getByText("Potentially affected accounts need review.", { exact: false }).waitFor();
       await page.getByRole("list", { name: "Current response steps for example.test" })
         .getByText("Change the password for Incident fixture — outstanding").waitFor();
+      await page.getByRole("button", { name: "Mark read" }).click();
+      await page.getByRole("button", { name: "Mark read" }).waitFor({ state: "detached" });
+      await page.getByLabel("Reminder date for example.test").fill("2027-01-01");
+      await page.getByRole("button", { name: "Set reminder" }).click();
+      await page.getByRole("heading", { name: "example.test — deferred" }).waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByRole("heading", { name: "example.test — deferred" }).waitFor();
+      await page.getByRole("button", { name: "Clear reminder" }).click();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       await page.getByRole("button", { name: "Dismiss notice" }).click();
       await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
       await page.getByRole("button", { name: "Refresh history" }).click();
       await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
+      await page.getByRole("button", { name: "Reopen notice" }).click();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-history-list").innerText(), "");
       assert.equal(await page.locator("#incident-history-status").innerText(), "");
-      assert.equal(await page.getByText("example.test — dismissed").count(), 0);
+      assert.equal(await page.getByText("example.test — new").count(), 0);
     } finally {
       await browser.close();
     }
