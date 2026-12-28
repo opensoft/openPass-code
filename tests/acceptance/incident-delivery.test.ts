@@ -101,6 +101,34 @@ test("Android delivery uses the same owner scope and cannot cross into browser",
   assert.equal(state.sends, 1);
 });
 
+test("an interrupted receipt write retries only the claimed target with the same token", async () => {
+  const state = fixture();
+  const tokens: string[] = [];
+  const send = state.options.browser;
+  state.options.browser = async (token, options) => {
+    tokens.push(token);
+    return send(token, options);
+  };
+  const save = state.options.save;
+  let interrupted = true;
+  state.options.save = async (...args) => {
+    if (interrupted) {
+      interrupted = false;
+      throw new Error("Receipt reply lost");
+    }
+    return save(...args);
+  };
+  await assert.rejects(deliverOwnerIncidentNotice(state.options), /Receipt reply lost/);
+  assert.equal(state.record.externalDelivery[0].state, "claimed");
+  assert.equal(state.record.externalDelivery[0].target, state.destination.id);
+  assert.equal(state.receipts, 0);
+  assert.deepEqual(await deliverOwnerIncidentNotice(state.options), { state: "delivered" });
+  assert.deepEqual(tokens, [state.record.externalDelivery[0].token,
+    state.record.externalDelivery[0].token]);
+  assert.equal(state.sends, 2);
+  assert.equal(state.receipts, 1);
+});
+
 test("consent withdrawal, stale source and changed login scope stop a platform send", async () => {
   const denied = fixture();
   denied.policy = setBreachAlertTarget(denied.policy, denied.destination, false);
