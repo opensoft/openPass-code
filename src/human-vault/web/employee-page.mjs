@@ -3,6 +3,7 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { openWork, sealWork } from "./employee-crypto.mjs";
+import { paintScopedIncidentHistory, readEmployeeIncidentHistory } from "./scoped-incident-history.mjs";
 
 const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
@@ -158,6 +159,8 @@ function lock(message) {
   autoLock.stop();
   clearSelection();
   el("records").replaceChildren();
+  el("incident-history").replaceChildren();
+  el("incidents").open = false;
   el("work").hidden = el("lock").hidden = true;
   el("locked").hidden = !session;
   el("admin").hidden = true;
@@ -247,6 +250,7 @@ function select(row, button) {
 
 function show(items) {
   clearSelection();
+  el("incident-history").replaceChildren();
   listing = JSON.stringify(items);
   el("list-heading").textContent = recovery ? "Company inventory" : "My access";
   el("records").replaceChildren();
@@ -268,6 +272,15 @@ async function refresh(active, message) {
   extension.reset(!recovery && !access.unavailable);
   status(message);
 }
+
+el("load-incidents").onclick = () => run(async active => {
+  const current = access;
+  if (!current || !current.scope) return;
+  el("incident-history").replaceChildren();
+  const history = await readEmployeeIncidentHistory(call, current.scope,
+    () => active() && access === current);
+  if (active() && access === current && history) paintScopedIncidentHistory(el("incident-history"), history);
+});
 
 async function monitor() {
   if (!access || busy || !autoLock.check()) return;

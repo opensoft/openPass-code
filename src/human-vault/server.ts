@@ -162,6 +162,7 @@ const assetTypes = {
   "/assets/breach-monitoring-client.mjs": ["breach-monitoring-client.mjs", "text/javascript"],
   "/assets/breach-monitoring-cycle.mjs": ["breach-monitoring-cycle.mjs", "text/javascript"],
   "/assets/incident-history-client.mjs": ["incident-history-client.mjs", "text/javascript"],
+  "/assets/scoped-incident-history.mjs": ["scoped-incident-history.mjs", "text/javascript"],
   "/assets/incident-notifications.mjs": ["incident-notifications.mjs", "text/javascript"],
   "/assets/incident-review-route.mjs": ["incident-review-route.mjs", "text/javascript"],
   "/assets/incident-delivery.mjs": ["incident-delivery.mjs", "text/javascript"],

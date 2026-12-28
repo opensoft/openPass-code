@@ -2,6 +2,7 @@ import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from 
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
+import { paintScopedIncidentHistory, readSharedIncidentHistory } from "./scoped-incident-history.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -89,6 +90,8 @@ function lock() {
   closeEditor();
   redact();
   byId("items").replaceChildren();
+  byId("incident-history").replaceChildren();
+  byId("incidents").open = false;
   byId("members").replaceChildren();
   byId("member-form").reset();
   byId("membership").open = false;
@@ -359,6 +362,7 @@ function selectItem(item) {
 }
 
 function paintItems(items) {
+  byId("incident-history").replaceChildren();
   selected = undefined;
   closeEditor();
   redact();
@@ -512,6 +516,15 @@ byId("refresh-items").onclick = run(async active => {
   const items = await loadItems(current, active);
   if (active()) paintItems(items);
 }, "Could not refresh shared logins.");
+
+byId("load-incidents").onclick = run(async active => {
+  const current = view;
+  if (!current || !await recheck(current) || !active()) return;
+  byId("incident-history").replaceChildren();
+  const history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
+    () => active() && view === current);
+  if (active() && view === current && history) paintScopedIncidentHistory(byId("incident-history"), history);
+}, "Could not load incident history. Check your access and try again.");
 
 byId("reveal").onclick = run(async active => {
   if (!byId("secret").hidden) return redact();
