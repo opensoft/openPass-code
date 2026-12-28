@@ -8,6 +8,7 @@ import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
+import android.os.BadParcelableException;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -55,6 +56,12 @@ public final class VaultActivity extends ComponentActivity {
     private boolean foreground;
     private boolean reloadWhenVisible;
     private boolean reviewNoticePending;
+    private static boolean reviewRequested(Intent intent) {
+        if (intent == null) return false;
+        try { return intent.getBooleanExtra(IncidentNoticeContract.REVIEW_EXTRA, false); }
+        catch (BadParcelableException | ClassCastException malformed) { return false; }
+    }
+
     private static boolean vaultEntry(String url) {
         return IncidentNoticeContract.isVaultEntry(HOME, url);
     }
@@ -89,8 +96,7 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        reviewNoticePending = getIntent() != null &&
-            getIntent().getBooleanExtra(IncidentNoticeContract.REVIEW_EXTRA, false);
+        reviewNoticePending = reviewRequested(getIntent());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             TextView unavailable = new TextView(this);
@@ -392,7 +398,7 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (intent.getBooleanExtra(IncidentNoticeContract.REVIEW_EXTRA, false)) {
+        if (reviewRequested(intent)) {
             if (login != null) failLogin("cancelled");
             reviewNoticePending = true;
             if (view != null && foreground) view.loadUrl(nextEntryUrl());
