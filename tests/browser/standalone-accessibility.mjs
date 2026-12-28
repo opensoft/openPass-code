@@ -3115,6 +3115,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await unlock(page, true);
       await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
       await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText("No reported incidents are stored for Personal.", { exact: false }).waitFor();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
         .waitFor();
