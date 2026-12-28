@@ -16,12 +16,15 @@ const providerActions = [["payment", "contact-payment-provider"], ["identity", "
   ["api", "rotate-api-access"], ["agent", "review-agent-grants"]];
 const matchFields = new Set(["itemId", "itemVersion", "origin", "relationship"]);
 const recordFields = new Set(["identity", "vaultId", "revision", "signature", "scope", "report",
-  "matches", "actions", "history", "inbox", "alertedKeys"]);
+  "matches", "actions", "history", "inbox", "alertedKeys", "sourceHold"]);
 const reportFields = new Set(["source", "notice", "revision", "reportedOn", "host", "state",
   "types", "coveredHosts"]);
 const actionFields = new Set(["id", "kind", "itemId", "itemVersion", "origin", "binding",
   "applicable", "state", "evidence", "reason"]);
 const inboxFields = new Set(["read", "dismissed", "reminderOn", "updated"]);
+const sourceHoldFields = new Set(["reason", "observedAt", "revision"]);
+const sourceHoldReasons = new Set(["unmatched-domain", "unverified", "fabricated", "sensitive",
+  "retired", "spam-list", "malware", "stealer-log", "missing-from-full-catalog"]);
 const actionKinds = new Set(["review-activity", ...perAccountActions.map(([, kind]) => kind),
   ...providerActions.map(([, kind]) => kind)]);
 
@@ -33,6 +36,14 @@ function onlyFields(value, fields) {
 function label(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 128 &&
     !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function timestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
+    return false;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
 }
 
 function validReport(report) {
@@ -182,7 +193,33 @@ export function checkIncidentRecord(record, vaultId) {
       record.alertedKeys.some(key => typeof key !== "string" || key.length > 512)) {
     throw new TypeError("Invalid incident history record");
   }
+  if (record.sourceHold !== undefined && record.sourceHold !== null &&
+      (!onlyFields(record.sourceHold, sourceHoldFields) ||
+        Object.keys(record.sourceHold).length !== sourceHoldFields.size ||
+        !sourceHoldReasons.has(record.sourceHold.reason) ||
+        !timestamp(record.sourceHold.observedAt) ||
+        (record.sourceHold.revision !== null &&
+          (!Number.isSafeInteger(record.sourceHold.revision) || record.sourceHold.revision < 1)))) {
+    throw new TypeError("Invalid incident source hold");
+  }
   return record;
+}
+
+// A previously matched notice can lose source eligibility without proving that
+// the original breach was false. Preserve the encrypted case and owner actions,
+// but mark its source for review and stop treating it as a current finding.
+export function holdIncidentSource(previous, reason, observedAt, revision = null) {
+  checkIncidentRecord(previous, previous?.vaultId);
+  if (!sourceHoldReasons.has(reason) || !timestamp(observedAt) ||
+      (revision !== null && (!Number.isSafeInteger(revision) || revision < 1))) {
+    throw new TypeError("Invalid incident source hold");
+  }
+  const prior = previous.sourceHold;
+  if (Number.isSafeInteger(prior?.revision) && revision !== null &&
+      revision < prior.revision) return previous;
+  if (prior?.reason === reason && prior?.revision === revision) return previous;
+  return { ...previous, sourceHold: { reason, observedAt, revision },
+    inbox: { ...previous.inbox, updated: true } };
 }
 
 // The caller must validate the source and match only authorized, active items
@@ -195,12 +232,17 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
   if (previous && (previous.identity !== identity || previous.vaultId !== vaultId)) {
     throw new TypeError("Incident belongs to another scope");
   }
+  if (previous) checkIncidentRecord(previous, vaultId);
+  if (Number.isSafeInteger(previous?.sourceHold?.revision) &&
+      report.revision <= previous.sourceHold.revision) {
+    return { record: previous, alertKeys: [] };
+  }
   const signature = reportSignature(report);
   const scope = scopeSignature(matches);
   if (previous && report.revision < previous.revision) return { record: previous, alertKeys: [] };
   if (previous && report.revision === previous.revision) {
     if (signature !== previous.signature) throw new TypeError("Incident revision changed in place");
-    if (scope === previous.scope) return { record: previous, alertKeys: [] };
+    if (scope === previous.scope && !previous.sourceHold) return { record: previous, alertKeys: [] };
   }
   const material = previous?.signature !== signature;
   const prior = new Map(previous?.actions.map(step => [step.id, step]) ?? []);
@@ -219,7 +261,9 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
       reportedOn: report.reportedOn, state: report.state, types: [...report.types],
       coveredHosts: [...(report.coveredHosts ?? [])] },
     matches: matches.map(match => ({ ...match })), actions: current, history,
-    inbox: previous ? { ...previous.inbox, updated: material || previous.inbox.updated } :
+    sourceHold: null,
+    inbox: previous ? { ...previous.inbox,
+      updated: material || Boolean(previous.sourceHold) || previous.inbox.updated } :
       { read: false, dismissed: false, reminderOn: null, updated: false },
   };
   const currentSites = affectedSites(matches);
@@ -296,6 +340,7 @@ export function changeIncidentAction(record, id, update) {
 }
 
 function incidentStatus(record, current, outstanding, resolved) {
+  if (record.sourceHold) return "source-on-hold";
   if (record.inbox.updated) return "updated";
   if (record.inbox.dismissed) return "dismissed";
   if (record.report.state === "retracted") return "retracted";
@@ -316,6 +361,7 @@ export function incidentView(record, vaultId, unlocked) {
     report: { ...record.report, types: [...record.report.types],
       coveredHosts: [...record.report.coveredHosts] },
     actions: current.map(step => ({ ...step })), outstanding, resolved,
+    sourceHold: record.sourceHold ? { ...record.sourceHold } : null,
     inbox: { ...record.inbox } };
 }
 

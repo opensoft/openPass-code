@@ -6,6 +6,8 @@ const { importVaultKey } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 const { runManualHibpAudit } = await import(
   new URL("../../src/human-vault/web/hibp-audit-client.mjs", import.meta.url).href);
+const { readOwnerIncidentHistory } = await import(
+  new URL("../../src/human-vault/web/incident-history-client.mjs", import.meta.url).href);
 
 const now = Date.parse("2026-12-28T00:00:00Z");
 const vaultId = "personal-1";
@@ -27,6 +29,7 @@ test("manual HIBP audit persists encrypted cases, reuses the snapshot and never 
     put: async (url: string, response: Response) => { cached.set(url, response.clone()); },
   }) };
   const calls: string[] = [];
+  let latest = [breach];
   const api = async (path: string, options?: { method: string; payload: { expectedVersion: number; sealed: unknown } }) => {
     if (!options) return [...rows.values()];
     const id = path.split("/").at(-1)!;
@@ -38,7 +41,7 @@ test("manual HIBP audit persists encrypted cases, reuses the snapshot and never 
   };
   const fetcher = async (url: string, options: RequestInit) => {
     calls.push(JSON.stringify([url, options]));
-    return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify(latest), { headers: { "content-type": "application/json" } });
   };
   const entries = [
     { id: "exact", version: 1, summary: { type: "login", website: "https://example.test/login" } },
@@ -58,6 +61,21 @@ test("manual HIBP audit persists encrypted cases, reuses the snapshot and never 
   assert.equal(second?.changed, 0);
   assert.equal(calls.length, 1);
   assert.equal(rows.size, 1);
+  latest = [{ ...breach, IsRetired: true, ModifiedDate: "2025-03-05T11:22:33Z" }];
+  const retired = await runManualHibpAudit({ ...args, now: now + 2 * 86_400_000 });
+  assert.equal(retired?.changed, 1);
+  assert.equal(retired?.held, 1);
+  const held = await readOwnerIncidentHistory(api, key, vaultId, () => true);
+  assert.equal(held[0].view.status, "source-on-hold");
+  assert.equal(held[0].view.sourceHold.reason, "retired");
+  assert.equal(held[0].record.actions.length, 2);
+  assert.equal(JSON.stringify([...rows.values()]).includes("retired"), false);
+  assert.equal((await runManualHibpAudit({ ...args, now: now + 2 * 86_400_000 }))?.changed, 0);
+  latest = [{ ...breach, ModifiedDate: "2025-03-06T11:22:33Z" }];
+  const restored = await runManualHibpAudit({ ...args, now: now + 4 * 86_400_000 });
+  assert.equal(restored?.changed, 1);
+  assert.equal(restored?.held, 0);
+  assert.equal((await readOwnerIncidentHistory(api, key, vaultId, () => true))[0].view.sourceHold, null);
 });
 
 test("manual audit drops a result when vault access is lost before persistence", async () => {

@@ -91,7 +91,8 @@ test("opted-in cycle refreshes daily but records a weekly full audit independent
     }), now: now + 2 * 86_400_000 });
   assert.equal(held.state, "incomplete");
   assert.equal(held.result.held, 1);
-  assert.equal(f.writes(), 2);
+  assert.equal(held.result.changed, 1, "the earlier case records its source hold encrypted");
+  assert.equal(f.writes(), 3);
 });
 
 test("off policy and lost access cannot fetch or write", async () => {

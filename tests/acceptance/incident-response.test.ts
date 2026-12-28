@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
-const { changeIncidentAction, changeIncidentInbox, genericIncidentAlert,
+const { changeIncidentAction, changeIncidentInbox, genericIncidentAlert, holdIncidentSource,
   incidentView, matchActiveIncidentLogins, reconcileValidatedIncident } = await import(
   new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
 
@@ -117,6 +117,28 @@ test("a changed item revision reopens only its actions and a retraction retires 
     step.id === reusedPassword && step.state === "verified" && !step.applicable));
   assert.equal(incidentView(changeIncidentInbox(withdrawn, { kind: "read" }),
     "personal-1", true).status, "retracted");
+});
+
+test("source eligibility loss holds the case without erasing prior work or asserting retraction", () => {
+  const initial = reconcileValidatedIncident(null, "personal-1", report, [affected]).record;
+  const completed = changeIncidentAction(initial, actionId("change-password", affected.itemId),
+    { state: "verified", evidence: "site-and-vault-confirmed", itemVersion: 1 });
+  const observedAt = "2026-12-29T12:00:00.000Z";
+  const held = holdIncidentSource(completed, "retired", observedAt, 2);
+  assert.equal(incidentView(held, "personal-1", true).status, "source-on-hold");
+  assert.equal(incidentView(held, "personal-1", true).sourceHold.reason, "retired");
+  assert.equal(held.actions[0].state, "verified");
+  assert.equal(held.report.state, "active", "retirement must not claim the breach was false");
+  assert.equal(holdIncidentSource(held, "retired", "2026-12-30T12:00:00.000Z", 2), held);
+  assert.equal(reconcileValidatedIncident(held, "personal-1", report, [affected]).record, held,
+    "an older active revision cannot clear the hold");
+  const restored = reconcileValidatedIncident(held, "personal-1",
+    { ...report, revision: 3 }, [affected]);
+  assert.equal(restored.record.sourceHold, null);
+  assert.equal(restored.record.actions[0].state, "verified");
+  assert.deepEqual(restored.alertKeys, []);
+  assert.equal(incidentView(restored.record, "personal-1", true).status, "updated");
+  assert.throws(() => holdIncidentSource(completed, "unknown", observedAt, 2), /source hold/);
 });
 
 test("owner decisions never imply site acceptance or erase actual completion", () => {

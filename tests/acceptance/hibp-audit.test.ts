@@ -46,13 +46,30 @@ test("HIBP audit holds withdrawn or missing source records and refuses stale sna
   const first = planHibpAudit(catalog([breach()]), entries, [], vault, now).changes[0].record;
   const retired = planHibpAudit(catalog([breach({ IsRetired: true,
     ModifiedDate: "2025-03-05T11:22:33Z" })]), entries, [first], vault, now);
-  assert.deepEqual(retired.changes, []);
+  assert.equal(retired.changes.length, 1);
+  assert.equal(retired.changes[0].record.sourceHold.reason, "retired");
+  assert.equal(retired.changes[0].record.report.state, "active");
+  assert.equal(retired.changes[0].record.actions.length, first.actions.length);
+  assert.deepEqual(retired.changes[0].alertKeys, []);
   assert.deepEqual(retired.held, [{ identity: first.identity, reason: "retired" }]);
+  assert.equal(planHibpAudit(catalog([breach({ IsRetired: true,
+    ModifiedDate: "2025-03-05T11:22:33Z" })]), entries,
+  [retired.changes[0].record], vault, now).changes.length, 0);
+  const stale = planHibpAudit(catalog([breach()]), entries,
+    [retired.changes[0].record], vault, now);
+  assert.equal(stale.changes.length, 0, "older source revision cannot reactivate a held case");
+  const restored = planHibpAudit(catalog([breach({
+    ModifiedDate: "2025-03-06T11:22:33Z",
+  })]), entries, [retired.changes[0].record], vault, now);
+  assert.equal(restored.changes[0].record.sourceHold, null);
+  assert.deepEqual(restored.changes[0].alertKeys, []);
   const uncertain = planHibpAudit(catalog([breach({ IsVerified: false })]), entries, [], vault, now);
   assert.deepEqual(uncertain.changes, []);
   assert.deepEqual(uncertain.held, [{ identity: first.identity, reason: "unverified" }]);
   const missing = planHibpAudit(catalog([breach({ Name: "Another", Domain: "another.test" })]),
     entries, [first], vault, now);
+  assert.equal(missing.changes[0].record.sourceHold.reason, "missing-from-full-catalog");
+  assert.equal(missing.changes[0].record.actions.length, first.actions.length);
   assert.deepEqual(missing.held, [{ identity: first.identity, reason: "missing-from-full-catalog" }]);
   assert.throws(() => planHibpAudit(catalog([breach()]), entries, [], vault,
     now + 48 * 60 * 60 * 1000));

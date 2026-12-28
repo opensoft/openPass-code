@@ -1,5 +1,6 @@
 import { currentHibpSnapshot, hibpIncidentReport } from "./hibp-catalog.mjs";
-import { checkIncidentRecord, matchActiveIncidentLogins, reconcileValidatedIncident } from
+import { checkIncidentRecord, holdIncidentSource, matchActiveIncidentLogins,
+  reconcileValidatedIncident } from
   "./incident-response.mjs";
 
 // Plan against authorized, unlocked login summaries and an already validated
@@ -30,6 +31,10 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
     const previous = prior.get(identity) ?? null;
     prior.delete(identity);
     if (notice.held) {
+      if (previous) {
+        const record = holdIncidentSource(previous, notice.held, snapshot.fetchedAt, notice.revision);
+        if (record !== previous) changes.push({ record, alertKeys: [] });
+      }
       if (previous || eligibleHosts.has(notice.host)) held.push({ identity, reason: notice.held });
       continue;
     }
@@ -39,7 +44,11 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
     const result = reconcileValidatedIncident(previous, vaultId, report, matches);
     if (result.record !== previous) changes.push(result);
   }
-  for (const identity of prior.keys()) held.push({ identity, reason: "missing-from-full-catalog" });
+  for (const [identity, previous] of prior) {
+    const record = holdIncidentSource(previous, "missing-from-full-catalog", snapshot.fetchedAt);
+    if (record !== previous) changes.push({ record, alertKeys: [] });
+    held.push({ identity, reason: "missing-from-full-catalog" });
+  }
   if (changes.length > 128) throw new TypeError("Too many incident records for Personal");
   return { changes, held };
 }

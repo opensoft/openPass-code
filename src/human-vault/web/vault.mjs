@@ -848,12 +848,24 @@ function renderIncidentHistory() {
   const list = incidentRows.map(row => {
     const li = document.createElement("li");
     const heading = document.createElement("h3");
-    heading.textContent = row.view.report.host + " — " + row.view.status;
+    heading.textContent = row.view.report.host + " — " +
+      (row.view.status === "source-on-hold" ? "source needs review" : row.view.status);
     const evidence = document.createElement("p");
     evidence.textContent = "Reported " + row.view.report.reportedOn + " by " +
-      row.view.report.source + ". Potentially affected accounts need review. " +
+      row.view.report.source + ". " + (row.view.sourceHold ?
+        "The earlier report remains in history while its source is checked. " :
+        "Potentially affected accounts need review. ") +
       row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
     li.append(heading, evidence);
+    if (row.view.sourceHold) {
+      const sourceStatus = document.createElement("p");
+      sourceStatus.textContent = row.view.sourceHold.reason === "retired" ?
+        "Source review needed: HIBP retired this catalog entry. This does not prove the breach was false. Previous response work is preserved; no new alert is based on this entry." :
+        "Source review needed: the latest catalog no longer qualifies this entry (" +
+          row.view.sourceHold.reason.replaceAll("-", " ") +
+          "). Previous response work is preserved; no new alert is based on it.";
+      li.append(sourceStatus);
+    }
     if (row.view.report.source === "Have I Been Pwned") {
       const attribution = document.createElement("a");
       attribution.href = "https://haveibeenpwned.com/PwnedWebsites";
