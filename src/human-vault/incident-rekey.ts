@@ -90,6 +90,26 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
       }
     }
 
+    const archivedIncidentTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'incident_history_revisions'")
+      .get();
+    const archivedIncidents = archivedIncidentTable ? db.prepare(
+      "SELECT id, version FROM incident_history_revisions WHERE vault = ? ORDER BY id, version",
+    ).all(vault) as { id: string; version: number }[] : [];
+    if (archivedIncidentTable) {
+      const readArchived = db.prepare(
+        "SELECT sealed FROM incident_history_revisions WHERE vault = ? AND id = ? AND version = ?",
+      );
+      const writeArchived = db.prepare(
+        "UPDATE incident_history_revisions SET sealed = ? WHERE vault = ? AND id = ? AND version = ?",
+      );
+      for (const { id, version } of archivedIncidents) {
+        const { sealed } = readArchived.get(vault, id, version)!;
+        const next = await crypto.rekeyIncidentRecord(previous, replacement, vault, id, version,
+          JSON.parse(String(sealed)));
+        writeArchived.run(JSON.stringify(next), vault, id, version);
+      }
+    }
+
     const monitoringTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'breach_monitoring'")
       .get();
     const monitoring = monitoringTable ? db.prepare("SELECT version, sealed FROM breach_monitoring WHERE vault = ?")
@@ -106,7 +126,8 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
       .run(randomUUID(), new Date(now).toISOString(), row.issuer, row.tenant, row.subject);
     db.exec("COMMIT");
     return { vault, revisions: revisions.length, attachments: attachments.length, collections: collections ? 1 : 0,
-      migrationReceipts: receipts.length, incidents: incidents.length };
+      migrationReceipts: receipts.length, incidents: incidents.length,
+      incidentRevisions: archivedIncidents.length };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

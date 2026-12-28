@@ -721,6 +721,14 @@ export function createVaultServer(options: VaultServerOptions) {
       expectedVersion, envelope(sealed, 18, 32_768), audit.requestId));
   }
 
+  function serveIncidentRevisions(request: IncomingMessage, response: ServerResponse, vault: string,
+    incident: string, after: number, access: AuthorizedSession, audit: RequestAudit) {
+    if (request.method !== "GET" || !Number.isSafeInteger(after)) throw new Problem(400);
+    audit.action = "read_incident_revisions";
+    return sendJson(response, 200, db.readIncidentRevisions(access.session.actor, vault, incident,
+      after, 50, audit.requestId));
+  }
+
   async function serveBreachMonitoring(request: IncomingMessage, response: ServerResponse, vault: string,
     access: AuthorizedSession, audit: RequestAudit) {
     const { actor } = access.session;
@@ -1232,6 +1240,9 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    const incidentRevisions = /^\/v1\/vault\/([^/]+)\/incidents\/([^/]+)\/revisions\/(0|[1-9]\d{0,15})$/.exec(path);
+    if (incidentRevisions) return serveIncidentRevisions(request, response,
+      uuid(incidentRevisions[1]), uuid(incidentRevisions[2]), Number(incidentRevisions[3]), access, audit);
     const incidents = /^\/v1\/vault\/([^/]+)\/incidents(?:\/([^/]+))?$/.exec(path);
     if (incidents) return serveIncidentHistory(request, response, uuid(incidents[1]),
       incidents[2] ? uuid(incidents[2]) : undefined, access, audit);

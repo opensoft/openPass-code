@@ -3372,7 +3372,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
         .waitFor();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
-      await page.getByText("Source update history (1)").click();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (1)").waitFor();
       await page.getByRole("list", { name: "Source updates for example.test" })
         .getByText(/reported — revision .*categories credentials/).waitFor();
       const savedAudit = await page.evaluate(async secret => {
@@ -3426,7 +3427,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
       await page.getByText(/Report revision .*Reported categories: identity\./).waitFor();
-      await page.getByText("Source update history (2)").click();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (2)").waitFor();
       await page.getByRole("list", { name: "Source updates for example.test" })
         .getByText(/corrected — revision .*categories identity/).waitFor();
       const currentSteps = page.getByRole("list", {
@@ -3447,7 +3449,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("heading", { name: "example.test — source needs review" }).waitFor();
       await page.getByText(/HIBP retired this catalog entry.*does not prove the breach was false/)
         .waitFor();
-      await page.getByText("Source update history (3)").click();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (3)").waitFor();
       await page.getByRole("list", { name: "Source updates for example.test" })
         .getByText(/held — revision .*categories identity, reason retired/).waitFor();
       await page.getByText(/Latest Personal audit incomplete/).waitFor();
@@ -3456,7 +3459,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await expirePublicSnapshot();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
-      await page.getByText("Source update history (4)").click();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (4)").waitFor();
       await page.getByRole("list", { name: "Source updates for example.test" })
         .getByText(/restored — revision .*categories identity/).waitFor();
       await page.getByText(/Latest Personal audit complete/).waitFor();

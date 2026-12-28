@@ -125,6 +125,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, version INTEGER NOT NULL,
         sealed TEXT NOT NULL, PRIMARY KEY (vault, id)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS incident_history_revisions (
+        vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, version INTEGER NOT NULL,
+        sealed TEXT NOT NULL, PRIMARY KEY (vault, id, version)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS breach_monitoring (
         vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL
       ) STRICT;
@@ -399,18 +403,41 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return rows.map(row => ({ id: row.id, version: row.version, sealed: JSON.parse(row.sealed) as Envelope }));
   }
 
+  function readIncidentRevisions(actor: Actor, vault: string, id: string, after: number,
+    limit: number, request: string) {
+    if (!UUID_PATTERN.test(id) || id !== id.toLowerCase() ||
+        !Number.isSafeInteger(after) || after < 0 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Problem(400);
+    requireVault(actor, vault);
+    const current = db.prepare("SELECT version FROM incident_history WHERE vault = ? AND id = ?")
+      .get(vault, id) as { version: number } | undefined;
+    if (!current) throw new Problem(400);
+    const rows = db.prepare(`
+      SELECT version, sealed FROM incident_history_revisions
+      WHERE vault = ? AND id = ? AND version > ? ORDER BY version LIMIT ?
+    `).all(vault, id, after, limit + 1) as { version: number; sealed: string }[];
+    audit(actor, request, "read_incident_revisions", 200, null);
+    return { revisions: rows.slice(0, limit).map(row => ({ version: row.version,
+      sealed: JSON.parse(row.sealed) as Envelope })), hasMore: rows.length > limit };
+  }
+
   function writeIncidentHistory(actor: Actor, vault: string, id: string, expectedVersion: number,
     sealed: Envelope, request: string) {
     if (!UUID_PATTERN.test(id) || id !== id.toLowerCase()) throw new Problem(400);
     return atomic(() => {
       requireVault(actor, vault);
-      const row = db.prepare("SELECT version FROM incident_history WHERE vault = ? AND id = ?")
-        .get(vault, id) as { version: number } | undefined;
+      const row = db.prepare("SELECT version, sealed FROM incident_history WHERE vault = ? AND id = ?")
+        .get(vault, id) as { version: number; sealed: string } | undefined;
       const current = row?.version ?? 0;
       if (current !== expectedVersion) throw new Problem(409);
       if (current === 0 && Number(db.prepare("SELECT COUNT(*) AS total FROM incident_history WHERE vault = ?")
         .get(vault)?.total) >= maxIncidentRecords) throw new Problem(409);
       const version = current + 1;
+      // Archive the prior ciphertext in the same transaction as its successor.
+      // A failed CAS never creates a partial source-update history.
+      if (row) db.prepare(`
+        INSERT INTO incident_history_revisions (vault, id, version, sealed) VALUES (?, ?, ?, ?)
+      `).run(vault, id, current, row.sealed);
       db.prepare(`
         INSERT INTO incident_history (vault, id, version, sealed) VALUES (?, ?, ?, ?)
         ON CONFLICT(vault, id) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
@@ -694,7 +721,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     family, household: householdVaults(db, family.householdMembership, shared.audit, atomic),
     employees: employeeVaults(db, clock, atomic),
     devices: trustedDevices(db, clock, atomic, getVault, audit, applyKit),
-    getVault, createVault, rotateVaultKey, readCollections, writeCollections, readIncidentHistory, writeIncidentHistory,
+    getVault, createVault, rotateVaultKey, readCollections, writeCollections, readIncidentHistory,
+    readIncidentRevisions, writeIncidentHistory,
     readBreachMonitoring, writeBreachMonitoring,
     latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,

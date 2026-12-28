@@ -24,6 +24,61 @@ export async function readOwnerIncidentHistory(api, key, vaultId, active) {
   return history.sort((a, b) => b.record.report.reportedOn.localeCompare(a.record.report.reportedOn));
 }
 
+function extendSourceTimeline(events, next) {
+  if (!Array.isArray(next) || next.length === 0) return { events, overlap: false };
+  if (events.length === 0) return { events: [...next], overlap: true };
+  for (let shared = Math.min(events.length, next.length); shared > 0; shared--) {
+    if (JSON.stringify(events.slice(-shared)) === JSON.stringify(next.slice(0, shared))) {
+      return { events: [...events, ...next.slice(shared)], overlap: true };
+    }
+  }
+  return { events: [...events, ...next], overlap: false };
+}
+
+// Read prior ciphertext versions only when the owner opens one source timeline.
+// Versions archived before this feature may be missing, which is reported
+// explicitly. No protected event is returned after the vault unlock epoch ends.
+export async function readOwnerIncidentTimeline(api, key, vaultId, current, active) {
+  if (!active()) return;
+  if (!current || current.record?.vaultId !== vaultId ||
+      !Number.isSafeInteger(current.version) || current.version < 1) {
+    throw new TypeError("Invalid incident timeline scope");
+  }
+  let after = 0;
+  let expected = 1;
+  let complete = true;
+  let events = [];
+  while (true) {
+    const page = await api(path(vaultId) + "/" + current.id + "/revisions/" + after);
+    if (!active()) return;
+    if (!page || !Array.isArray(page.revisions) || page.revisions.length > 50 ||
+        typeof page.hasMore !== "boolean" || page.hasMore && page.revisions.length === 0) {
+      throw new TypeError("Invalid incident revision page");
+    }
+    for (const row of page.revisions) {
+      if (!Number.isSafeInteger(row?.version) || row.version <= after ||
+          row.version >= current.version) throw new TypeError("Invalid incident revision order");
+      if (row.version !== expected) complete = false;
+      const record = await openIncidentRecord(key, vaultId, current.id, row.version, row.sealed);
+      if (!active()) return;
+      if (record.identity !== current.record.identity) throw new TypeError("Incident timeline changed scope");
+      if (row.version === 1 && record.sourceTimelineIncomplete) complete = false;
+      const merged = extendSourceTimeline(events, record.sourceEvents);
+      events = merged.events;
+      if (!merged.overlap) complete = false;
+      after = row.version;
+      expected = after + 1;
+    }
+    if (!page.hasMore) break;
+  }
+  if (expected !== current.version) complete = false;
+  if (current.version === 1 && current.record.sourceTimelineIncomplete) complete = false;
+  const merged = extendSourceTimeline(events, current.record.sourceEvents);
+  events = merged.events;
+  if (!merged.overlap || events.length === 0) complete = false;
+  return { events, complete };
+}
+
 export async function decideOwnerIncidentInbox(api, key, vaultId, current, decision, active) {
   if (!active() || !current || current.record.vaultId !== vaultId) return;
   const record = changeIncidentInbox(current.record, decision);

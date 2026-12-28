@@ -25,7 +25,7 @@ import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
-import { readOwnerIncidentHistory, decideOwnerIncidentAction,
+import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerIncidentAction,
   decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
@@ -894,28 +894,38 @@ function renderIncidentHistory() {
       ". Reported categories: " + (row.view.report.types.length ?
         row.view.report.types.join(", ") : "none in the current notice") + ".";
     li.append(reportDetails);
-    if (row.view.sourceEvents.length) {
-      const timeline = document.createElement("details");
-      const timelineSummary = document.createElement("summary");
-      timelineSummary.textContent = "Source update history (" + row.view.sourceEvents.length + ")";
-      const timelineList = document.createElement("ol");
-      timelineList.setAttribute("aria-label", "Source updates for " + row.view.report.host);
-      for (const event of row.view.sourceEvents) {
+    const timeline = document.createElement("details");
+    const timelineSummary = document.createElement("summary");
+    timelineSummary.textContent = "Source update history (open to load)";
+    const timelineList = document.createElement("ol");
+    timelineList.setAttribute("aria-label", "Source updates for " + row.view.report.host);
+    const timelineStatus = document.createElement("p");
+    timelineStatus.setAttribute("role", "status");
+    timeline.append(timelineSummary, timelineList, timelineStatus);
+    const loadTimeline = run(async active => {
+      if (!key || !timeline.isConnected) return;
+      timelineStatus.textContent = "Loading protected source updates.";
+      const result = await readOwnerIncidentTimeline(api, key, vault.id, row, active);
+      if (!active() || !timeline.isConnected || !timeline.open || !result) return;
+      const updates = result.events.map(event => {
         const update = document.createElement("li");
         update.textContent = event.observedAt.slice(0, 10) + ": " + event.kind +
           " — revision " + (event.revision ?? "unknown") +
           ", categories " + (event.types.length ? event.types.join(", ") : "none") +
           (event.reason ? ", reason " + event.reason.replaceAll("-", " ") : "") + ".";
-        timelineList.append(update);
-      }
-      timeline.append(timelineSummary, timelineList);
-      if (row.view.sourceTimelineIncomplete) {
-        const limitation = document.createElement("p");
-        limitation.textContent = "Earlier source updates are unavailable in this record. The current report and response work remain available.";
-        timeline.append(limitation);
-      }
-      li.append(timeline);
-    }
+        return update;
+      });
+      timelineList.replaceChildren(...updates);
+      timelineSummary.textContent = "Source update history (" + updates.length + ")";
+      timelineStatus.textContent = result.complete ?
+        "Complete source update history for this incident." :
+        "Earlier source updates are unavailable in this record. The current report and response work remain available.";
+      timeline.dataset.loaded = "true";
+    }, "Could not load source update history. Check your connection and try again.");
+    timeline.addEventListener("toggle", event => {
+      if (timeline.open && !timeline.dataset.loaded) void loadTimeline(event);
+    });
+    li.append(timeline);
     if (row.view.inbox.updated && !row.view.sourceHold) {
       const update = document.createElement("p");
       update.textContent = "This notice changed. Review the current categories and response steps. Earlier completed work remains in history.";

@@ -501,6 +501,10 @@ test("incident restore replaces the data key and can be backed up and restored a
     source: "synthetic", notice: "restore-case", revision: 1, reportedOn: "2026-12-01",
     host: "service.example.test", state: "active", types: ["credentials"],
   }, [{ itemId: migration, itemVersion: 1, origin: contents.website, relationship: "affected" }]).record;
+  const correctedIncident = reconcileValidatedIncident(incidentRecord, vault, {
+    source: "synthetic", notice: "restore-case", revision: 2, reportedOn: "2026-12-01",
+    host: "service.example.test", state: "active", types: ["credentials", "identity"],
+  }, [{ itemId: migration, itemVersion: 1, origin: contents.website, relationship: "affected" }]).record;
   const secondPassword = randomBytes(24).toString("base64url");
   const noteContents = { note: "Retained encrypted note" };
   const retiredCodes = [randomUUID(), randomUUID()];
@@ -601,6 +605,8 @@ test("incident restore replaces the data key and can be backed up and restored a
     source.writeCollections(owner, vault, 0, await cryptoClient.sealCollections(retiredKey, vault, 1, collections), randomUUID());
     source.writeIncidentHistory(owner, vault, incidentId, 0,
       await cryptoClient.sealIncidentRecord(retiredKey, vault, incidentId, 1, incidentRecord), randomUUID());
+    source.writeIncidentHistory(owner, vault, incidentId, 1,
+      await cryptoClient.sealIncidentRecord(retiredKey, vault, incidentId, 2, correctedIncident), randomUUID());
     source.writeBreachMonitoring(owner, vault, 0,
       await cryptoClient.sealBreachMonitoring(retiredKey, vault, 1, monitoringPolicy), randomUUID());
     oldProof = source.enrollOfflineDevice(owner, vault, randomUUID()).proof;
@@ -632,6 +638,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   assert.equal(receipt.hold, "pending");
   assert.deepEqual(receipt.rekey, {
     vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1, incidents: 1,
+    incidentRevisions: 1,
   });
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.equal(receipt.retired.offlineEnrollments, 1);
@@ -686,9 +693,17 @@ test("incident restore replaces the data key and can be backed up and restored a
     const [savedIncident] = restored.readIncidentHistory(owner, vault, randomUUID());
     assert.ok(savedIncident);
     assert.deepEqual(await cryptoClient.openIncidentRecord(replacementKey, vault, incidentId,
-      savedIncident.version, savedIncident.sealed), incidentRecord);
+      savedIncident.version, savedIncident.sealed), correctedIncident);
     await assert.rejects(cryptoClient.openIncidentRecord(retiredKey, vault, incidentId,
       savedIncident.version, savedIncident.sealed));
+    const archivedIncidents = restored.readIncidentRevisions(owner, vault, incidentId, 0, 50, randomUUID());
+    assert.equal(archivedIncidents.hasMore, false);
+    assert.deepEqual(archivedIncidents.revisions.map(row => row.version), [1]);
+    assert.deepEqual(await cryptoClient.openIncidentRecord(replacementKey, vault, incidentId,
+      1, archivedIncidents.revisions[0]!.sealed), incidentRecord);
+    await assert.rejects(cryptoClient.openIncidentRecord(retiredKey, vault, incidentId,
+      1, archivedIncidents.revisions[0]!.sealed));
+    assert.throws(() => restored.readIncidentRevisions(peer, vault, incidentId, 0, 50, randomUUID()));
     const savedMonitoring = restored.readBreachMonitoring(owner, vault, randomUUID());
     assert.ok(savedMonitoring);
     assert.deepEqual(await cryptoClient.openBreachMonitoring(replacementKey, vault,
