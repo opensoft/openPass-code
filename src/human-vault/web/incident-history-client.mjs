@@ -1,5 +1,5 @@
 import { openIncidentRecord, sealIncidentRecord } from "./crypto.mjs";
-import { changeIncidentInbox, claimExternalAlertDelivery, incidentView,
+import { changeIncidentAction, changeIncidentInbox, claimExternalAlertDelivery, incidentView,
   recordExternalAlertDelivery } from
   "./incident-response.mjs";
 
@@ -35,6 +35,37 @@ export async function decideOwnerIncidentInbox(api, key, vaultId, current, decis
   });
   if (!active()) return;
   if (result.version !== version) throw new TypeError("Incident history version changed");
+  return { ...current, version, record, view: incidentView(record, vaultId, true) };
+}
+
+// Owner-reported external work and inapplicable decisions are versioned under
+// the vault key. A site change cannot be credited through this manual path.
+export async function decideOwnerIncidentAction(api, key, vaultId, current, id, update,
+  readScope, active) {
+  if (!active() || !current || current.record.vaultId !== vaultId) return;
+  if (!["owner-reported", "inapplicable"].includes(update?.state)) {
+    throw new TypeError("Use the verified site workflow for a password change");
+  }
+  const step = current.record.actions.find(candidate => candidate.id === id && candidate.applicable);
+  if (!step) throw new TypeError("Incident action is no longer current");
+  if (step.itemId) {
+    const entries = await readScope(active);
+    if (!active()) return;
+    if (!Array.isArray(entries) || !entries.some(entry => entry.id === step.itemId &&
+      entry.version === step.itemVersion && !entry.archived && entry.summary?.type === "login")) {
+      throw new TypeError("Saved login changed; refresh the incident before acting");
+    }
+  }
+  const record = changeIncidentAction(current.record, id, update);
+  if (record === current.record) return current;
+  const version = current.version + 1;
+  const sealed = await sealIncidentRecord(key, vaultId, current.id, version, record);
+  if (!active()) return;
+  const result = await api(path(vaultId) + "/" + current.id, {
+    method: "PUT", payload: { expectedVersion: current.version, sealed },
+  });
+  if (!active()) return;
+  if (result?.version !== version) throw new TypeError("Incident action version changed");
   return { ...current, version, record, view: incidentView(record, vaultId, true) };
 }
 

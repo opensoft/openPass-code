@@ -25,7 +25,8 @@ import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
-import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
+import { readOwnerIncidentHistory, decideOwnerIncidentAction,
+  decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
@@ -858,6 +859,18 @@ const incidentActionNames = {
   "review-agent-grants": "Review agent grants",
 };
 
+const incidentActionHelp = {
+  "change-password": "Change this login at its saved HTTPS site. Confirm that the site accepted the new password, then update the saved login separately. This step stays open until both are verified.",
+  "review-sessions": "Review active sessions at the provider and end unfamiliar sessions. Record what you did; a report does not prove that a session was accessed.",
+  "replace-factors": "Review the affected account's sign-in factors at its provider. Replace a factor only when the provider confirms it is affected.",
+  "replace-recovery-codes": "Review recovery codes at the provider. Replace affected codes and store the new codes through the normal vault flow.",
+  "review-activity": "Review this account's activity at its provider. Record suspicious activity through the provider's own process.",
+  "contact-payment-provider": "Contact the payment provider through a verified channel and follow its guidance for the affected payment data.",
+  "review-identity": "Review the reported identity data and use the relevant identity provider or authority's recovery process.",
+  "rotate-api-access": "Review affected API credentials with their custodian. Rotate and revoke them through the provider's authorized workflow.",
+  "review-agent-grants": "Review affected agent grants with their custodian. Revoke or replace only grants in the reported scope.",
+};
+
 function renderIncidentHistory() {
   if (!key || byId("unlocked").hidden) return;
   const list = incidentRows.map(row => {
@@ -897,6 +910,37 @@ function renderIncidentHistory() {
       detail.textContent = incidentActionNames[step.kind] +
         (step.itemId ? item ? " for " + item.summary.title : " for a login that needs rechecking" : "") +
         " — " + step.state + (step.evidence ? " (" + step.evidence + ")" : "");
+      const help = document.createElement("p");
+      help.textContent = incidentActionHelp[step.kind];
+      detail.append(help);
+      if (step.reason) {
+        const reason = document.createElement("p");
+        reason.textContent = "Reason marked inapplicable: " + step.reason;
+        detail.append(reason);
+      }
+      if (!row.view.sourceHold && row.view.report.state === "active" &&
+          ["outstanding", "pending"].includes(step.state)) {
+        if (step.kind === "change-password" && item) {
+          detail.append(incidentButton("Open saved login for manual change", () => {
+            select(item, { focus: true });
+            status("Review the saved login and its site. A password change is not credited until the site and saved item are verified.");
+          }));
+        } else if (step.kind !== "change-password") {
+          detail.append(incidentButton("Confirm external step completed", saveIncidentAction(row.id,
+            step.id, { state: "owner-reported", evidence: "owner-confirmed" })));
+        }
+        const reason = document.createElement("input");
+        reason.type = "text";
+        reason.maxLength = 300;
+        reason.minLength = 8;
+        reason.required = true;
+        reason.setAttribute("aria-label", "Reason this step does not apply to " + row.view.report.host);
+        detail.append(reason, incidentButton("Mark step inapplicable", event => {
+          if (!reason.reportValidity()) return;
+          void saveIncidentAction(row.id, step.id, { state: "inapplicable",
+            reason: reason.value })(event);
+        }));
+      }
       checklist.append(detail);
     }
     li.append(checklist);
@@ -1310,6 +1354,19 @@ function saveIncidentDecision(id, decision) {
     incidentRows[index] = updated;
     renderIncidentHistory();
   }, "Could not update the notice. Refresh history and try again.");
+}
+
+function saveIncidentAction(id, stepId, update) {
+  return run(async active => {
+    if (!key || byId("unlocked").hidden) return;
+    const index = incidentRows.findIndex(row => row.id === id);
+    if (index < 0) return;
+    const updated = await decideOwnerIncidentAction(api, key, vault.id, incidentRows[index],
+      stepId, update, readEntries, active);
+    if (!active() || !updated) return;
+    incidentRows[index] = updated;
+    renderIncidentHistory();
+  }, "Could not update the response step. Refresh history and check the saved login before retrying.");
 }
 
 byId("incident-refresh").onclick = loadIncidentHistory;

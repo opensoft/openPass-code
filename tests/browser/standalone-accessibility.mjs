@@ -3234,7 +3234,8 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
         const item = (await (await fetch("/v1/vault/" + vault.id + "/items")).json())[0];
         const key = await unlockKey(vault.id, vault.key, secret);
         const report = { source: "Have I Been Pwned", notice: "synthetic-notice-1", revision: 1,
-          reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] };
+          reportedOn: "2026-12-01", host: "example.test", state: "active",
+          types: ["credentials", "sessions"] };
         const match = { itemId: item.id, itemVersion: item.version,
           origin: "https://example.test", relationship: "affected" };
         const record = reconcileValidatedIncident(null, vault.id, report, [match]).record;
@@ -3268,6 +3269,17 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
       await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
       await page.getByRole("button", { name: "Reopen notice" }).click();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      const checklist = page.getByRole("list", { name: "Current response steps for example.test" });
+      const sessions = checklist.locator("li").filter({ hasText: "Review sessions for Incident fixture" });
+      await sessions.getByRole("button", { name: "Confirm external step completed" }).click();
+      await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
+      await sessions.getByText("owner-reported (owner-confirmed)", { exact: false }).waitFor();
+      await checklist.getByText("Change the password for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
+      await page.getByRole("button", { name: "Open saved login for manual change" }).click();
+      await page.getByRole("heading", { name: "Incident fixture" }).waitFor();
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-history-list").innerText(), "");
       assert.equal(await page.locator("#incident-history-status").innerText(), "");

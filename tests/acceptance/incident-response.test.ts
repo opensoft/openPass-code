@@ -384,6 +384,50 @@ test("owner history loads only after unlock and saves inbox decisions with CAS",
   await assert.rejects(readOwnerIncidentHistory(api, key, randomUUID(), () => true));
 });
 
+test("manual response records only current external work under encrypted CAS", async () => {
+  const { importVaultKey, openIncidentRecord } =
+    await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+  const { decideOwnerIncidentAction } =
+    await import(new URL("../../src/human-vault/web/incident-history-client.mjs", import.meta.url).href);
+  const vault = randomUUID();
+  const id = randomUUID();
+  const key = await importVaultKey(randomBytes(32));
+  const record = reconcileValidatedIncident(null, vault,
+    { ...report, types: ["credentials", "sessions"] }, [affected]).record;
+  const current = { id, version: 1, record, view: incidentView(record, vault, true) };
+  const scope = async () => [{ id: affected.itemId, version: affected.itemVersion,
+    summary: { type: "login" } }];
+  let saved: { expectedVersion: number; sealed: unknown } | undefined;
+  const api = async (_path: string, options: { payload: { expectedVersion: number; sealed: unknown } }) => {
+    saved = options.payload;
+    return { version: 2 };
+  };
+  const done = await decideOwnerIncidentAction(api, key, vault, current,
+    actionId("review-sessions", affected.itemId),
+    { state: "owner-reported", evidence: "owner-confirmed" }, scope, () => true);
+  assert.equal(saved?.expectedVersion, 1);
+  assert.equal(JSON.stringify(saved?.sealed).includes(report.host), false);
+  assert.deepEqual(await openIncidentRecord(key, vault, id, 2, saved?.sealed), done.record);
+  assert.equal(done.view.status, "in-progress");
+  assert.equal(done.view.outstanding, 2, "owner report does not credit the password change");
+  saved = undefined;
+  await assert.rejects(decideOwnerIncidentAction(api, key, vault, current,
+    actionId("change-password", affected.itemId),
+    { state: "owner-reported", evidence: "owner-confirmed" }, scope, () => true),
+  /password change/);
+  assert.equal(saved, undefined);
+  await assert.rejects(decideOwnerIncidentAction(api, key, vault, current,
+    actionId("review-sessions", affected.itemId),
+    { state: "owner-reported", evidence: "owner-confirmed" },
+    async () => [{ id: affected.itemId, version: 2, summary: { type: "login" } }],
+    () => true), /Saved login changed/);
+  assert.equal(saved, undefined, "a changed saved revision cannot write response progress");
+  assert.equal(await decideOwnerIncidentAction(api, key, vault, current,
+    actionId("review-sessions", affected.itemId),
+    { state: "owner-reported", evidence: "owner-confirmed" }, scope, () => false), undefined);
+  assert.equal(saved, undefined, "a locked vault cannot write response progress");
+});
+
 test("external claim survives a lost reply and binds the receipt to one target", async () => {
   const { importVaultKey, sealIncidentRecord } =
     await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
