@@ -3549,7 +3549,8 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
         const key = await unlockKey(vault.id, vault.key, secret);
         const policy = await openBreachMonitoring(key, vault.id, row.version, row.sealed);
         const at = new Date(Date.now() - 8 * 86_400_000).toISOString();
-        const next = { ...policy, lastAudit: { ...policy.lastAudit, at }, lastCompleteAt: at };
+        const next = { ...policy, lastAudit: { ...policy.lastAudit, at, catalogAt: at },
+          lastCompleteAt: at };
         const sealed = await sealBreachMonitoring(key, vault.id, row.version + 1, next);
         const { csrf } = await (await fetch("/v1/session")).json();
         const response = await fetch(address, {
