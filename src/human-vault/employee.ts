@@ -2,7 +2,8 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
-import { envelope, loginSummary, recoveryDescriptor, releaseKey, requireRetainedKeys } from "./company-keys.ts";
+import { envelope, loginSummary, recoveryDescriptor, releaseIncidentKey, releaseKey,
+  requireRetainedKeys } from "./company-keys.ts";
 import type { Company } from "./company-keys.ts";
 import { isOrganizationId } from "./organizations.ts";
 import type { Actor } from "./store.ts";
@@ -10,6 +11,7 @@ import type { Actor } from "./store.ts";
 type Body = Record<string, unknown>;
 type Item = { id: string; creator: string; holder: string | null; generation: number; revision: number; rotate: number };
 type Grant = { recipient: string; role: "viewer" | "editor" };
+type Incident = { item: string; id: string; version: number; sealed: string; key_id: string; kid: string };
 export type EmployeeAccess = {
   actor: Actor; company: Company; assuranceUntil: number; handle: string;
   current: () => void;
@@ -19,7 +21,8 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const scopeId = (actor: Actor, company: string) => hash([actor.issuer, actor.tenant, company]);
 const reasons = new Set(["lost-device", "departure", "continuity", "incident"]);
 const isId = (v: unknown): v is string => typeof v === "string" && UUID_PATTERN.test(v);
-const privileged = new Set(["inventory", "recover", "preview", "transfer", "depart"]);
+const privileged = new Set(["inventory", "recover", "preview", "transfer", "depart",
+  "incidentindex", "incidentrecover"]);
 const fields: Record<string, string[]> = {
   unlock: [], list: [], inventory: ["reason"], depart: ["reason", "subject"],
   summary: ["item", "generation"],
@@ -29,6 +32,10 @@ const fields: Record<string, string[]> = {
   grant: ["item", "generation", "recipient", "role"],
   preview: ["item", "generation", "recipient", "reason"],
   transfer: ["item", "generation", "recipient", "reason", "proof", "operation"],
+  incidentlist: [], incidentindex: ["reason"],
+  incidentwrite: ["item", "generation", "case", "expectedVersion", "expectedItemRevision", "audience", "sealed"],
+  incidentpage: ["item", "generation", "case", "after"],
+  incidentrecover: ["item", "generation", "case", "version", "reason"],
 };
 
 function validate(action: string, body: Body) {
@@ -147,6 +154,109 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       });
     }
 
+    const incident = (id: string) => db.prepare("SELECT * FROM employee_incidents WHERE scope=? AND id=?")
+      .get(scope, id) as Incident | undefined;
+    const incidentRows = () => db.prepare("SELECT * FROM employee_incidents WHERE scope=? ORDER BY id")
+      .all(scope) as Incident[];
+    function retainedKids(kid: string) {
+      const rows = db.prepare(`
+        SELECT DISTINCT kid FROM (
+          SELECT kid FROM employee_history WHERE scope=?
+          UNION ALL SELECT kid FROM employee_incidents WHERE scope=?
+          UNION ALL SELECT kid FROM employee_incident_revisions WHERE scope=?
+        ) WHERE kid<>?
+      `).all(scope, scope, scope, kid);
+      requireRetainedKeys(company, rows.map(row => String(row.kid)));
+    }
+
+    function incidentKey(row: Pick<Incident, "item" | "id" | "version" | "sealed">) {
+      return releaseIncidentKey(company, scope, row.item, row.id, row.version,
+        envelope(JSON.parse(row.sealed)));
+    }
+
+    function incidentList(recovery: boolean) {
+      reconcile();
+      const rows = incidentRows();
+      if (recovery) {
+        audit("indexed");
+        return { cases: rows.map(row => ({ id: row.id, item: row.item, version: row.version })) };
+      }
+      const visible = rows.flatMap(row => {
+        const item = get(row.item);
+        return item && permissions(item) ? [{ id: row.id, item: row.item, version: row.version,
+          sealed: envelope(JSON.parse(row.sealed)), key: incidentKey(row) }] : [];
+      });
+      audit("listed");
+      return { cases: visible };
+    }
+
+    function incidentItem() {
+      if (!isId(body.case)) throw new Problem(400);
+      const item = get(body.item as string);
+      if (!item) throw new Problem(403);
+      if (item.generation !== body.generation) throw new Problem(409);
+      const row = incident(body.case);
+      if (row && row.item !== item.id) throw new Problem(409);
+      return { item, row };
+    }
+
+    function incidentWrite() {
+      reconcile();
+      const { item, row } = incidentItem();
+      if (!["editor", "custodian"].includes(permissions(item) ?? "")) throw new Problem(403);
+      if (!Number.isSafeInteger(body.expectedVersion) || (body.expectedVersion as number) < 0 ||
+          (body.expectedVersion as number) >= 1_000_000 ||
+          body.expectedItemRevision !== item.revision || body.audience !== sharing(item).audience ||
+          (row?.version ?? 0) !== body.expectedVersion) throw new Problem(409);
+      if (!row && incidentRows().length >= 128) throw new Problem(409);
+      const version = (body.expectedVersion as number) + 1;
+      const sealed = envelope(body.sealed);
+      if (sealed.kid !== company.keys[0]!.id) throw new Problem(409);
+      retainedKids(sealed.kid);
+      const keyId = hash(releaseIncidentKey(company, scope, item.id, body.case as string, version,
+        sealed, item.revision));
+      for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions"]) {
+        if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
+      }
+      if (row) db.prepare(`
+        INSERT INTO employee_incident_revisions (scope,item,id,version,sealed,key_id,kid)
+        VALUES (?,?,?,?,?,?,?)
+      `).run(scope, item.id, row.id, row.version, row.sealed, row.key_id, row.kid);
+      db.prepare(`
+        INSERT INTO employee_incidents (scope,item,id,version,sealed,key_id,kid) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(scope,id) DO UPDATE SET version=excluded.version, sealed=excluded.sealed,
+          key_id=excluded.key_id, kid=excluded.kid
+      `).run(scope, item.id, body.case as string, version, JSON.stringify(sealed), keyId, sealed.kid);
+      audit("saved", item);
+      return { version };
+    }
+
+    function incidentRead(recovery: boolean) {
+      reconcile();
+      const { item, row } = incidentItem();
+      if (!row || (!recovery && !permissions(item))) throw new Problem(403);
+      if (recovery) {
+        if (!Number.isSafeInteger(body.version) || (body.version as number) < 1) throw new Problem(400);
+        const requested = body.version === row.version ? row : db.prepare(`
+          SELECT * FROM employee_incident_revisions WHERE scope=? AND id=? AND version=?
+        `).get(scope, row.id, body.version as number) as Incident | undefined;
+        if (!requested) throw new Problem(409);
+        const result = { item: item.id, id: row.id, version: requested.version,
+          sealed: envelope(JSON.parse(requested.sealed)), key: incidentKey(requested) };
+        audit("released", item);
+        return result;
+      }
+      if (!Number.isSafeInteger(body.after) || (body.after as number) < 0) throw new Problem(400);
+      const rows = db.prepare(`
+        SELECT * FROM employee_incident_revisions
+        WHERE scope=? AND id=? AND version>? ORDER BY version LIMIT 51
+      `).all(scope, row.id, body.after as number) as Incident[];
+      const revisions = rows.slice(0, 50).map(previous => ({ version: previous.version,
+        sealed: envelope(JSON.parse(previous.sealed)), key: incidentKey(previous) }));
+      audit("released", item);
+      return { revisions, hasMore: rows.length > 50 };
+    }
+
     function save(id: string, existing?: Item) {
       const revision = (existing?.revision ?? 0) + 1;
       if (existing && !["editor", "custodian"].includes(permissions(existing) ?? "")) throw new Problem(403);
@@ -154,8 +264,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       if (!company.superAdmins.some(member)) throw new Problem(503);
       const sealed = envelope(body.sealed);
       if (sealed.kid !== company.keys[0]!.id) throw new Problem(409);
-      const retained = db.prepare("SELECT DISTINCT kid FROM employee_history WHERE scope=? AND kid<>?").all(scope, sealed.kid);
-      requireRetainedKeys(company, retained.map(row => String(row.kid)));
+      retainedKids(sealed.kid);
       const keyId = hash(releaseKey(company, scope, id, revision, sealed));
       if (db.prepare("SELECT 1 FROM employee_history WHERE key_id=?").get(keyId)) throw new Problem(409);
       if (existing) {
@@ -284,6 +393,9 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
     function apply() {
       if (action === "unlock") return unlock();
       if (action === "list" || action === "inventory") return { items: inventory() };
+      if (action === "incidentlist" || action === "incidentindex") return incidentList(action === "incidentindex");
+      if (action === "incidentwrite") return incidentWrite();
+      if (action === "incidentpage" || action === "incidentrecover") return incidentRead(action === "incidentrecover");
       if (action === "depart") return depart(body.subject);
       if (action === "transfer" && alreadyTransferred()) return { transferred: true };
       return applyItem();

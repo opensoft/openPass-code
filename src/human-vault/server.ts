@@ -1163,7 +1163,8 @@ export function createVaultServer(options: VaultServerOptions) {
     action: string) {
     if (request.method !== "POST" || !/^[a-z]{1,16}$/.test(action)) throw new Problem(400);
     const { company: id, handle, details } = await readWrite(request, access,
-      ["company", "details"], (action === "save" || action === "confirm") ? 2_010_000 : 8192, ["handle"]);
+      ["company", "details"], (action === "save" || action === "confirm") ? 2_010_000 :
+        action === "incidentwrite" ? 49_152 : 8192, ["handle"]);
     if (!isOrganizationId(id) || !details || typeof details !== "object" || Array.isArray(details)) throw new Problem(400);
     const { session } = access;
     const { actor, assuranceUntil } = session;

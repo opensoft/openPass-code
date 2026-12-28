@@ -14,7 +14,7 @@ import { familyBenefitTables, familyPairTables } from "./family-benefits.ts";
 import { personalRegistrationTables } from "./personal-registration.ts";
 import { reportingTables } from "./reporting.ts";
 import { directoryTables } from "./directory.ts";
-import { employeeTables } from "./employee-schema.ts";
+import { employeeIncidentTables, employeeTables } from "./employee-schema.ts";
 import { organizationTables } from "./organizations.ts";
 import { householdTables, hasHouseholds } from "./household-vaults.ts";
 import { familyTables } from "./families.ts";
@@ -41,7 +41,8 @@ function checkStandalone(db: DatabaseSync) {
   // Older backups can be restored before this encrypted owner setting exists.
   tables.delete("breach_monitoring");
   // Older snapshots may lack an entire feature schema.
-  const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
+  const incomplete = [householdTables, familyTables, employeeTables, employeeIncidentTables,
+    organizationTables, directoryTables, reportingTables,
     familyBenefitTables, familyPairTables, personalRegistrationTables,
     browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables, stagedRotationTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;

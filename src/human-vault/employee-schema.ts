@@ -18,6 +18,18 @@ export function initializeEmployees(db: DatabaseSync) {
       key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id,revision),
       FOREIGN KEY(scope,id) REFERENCES employee_items(scope,id)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_incidents (
+      scope TEXT NOT NULL, item TEXT NOT NULL, id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1), sealed TEXT NOT NULL,
+      key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id),
+      FOREIGN KEY(scope,item) REFERENCES employee_items(scope,id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_incident_revisions (
+      scope TEXT NOT NULL, item TEXT NOT NULL, id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1), sealed TEXT NOT NULL,
+      key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id,version),
+      FOREIGN KEY(scope,id) REFERENCES employee_incidents(scope,id)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS employee_grants (
       scope TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT NULL, role TEXT NOT NULL,
       PRIMARY KEY(scope,id,recipient), FOREIGN KEY(scope,id) REFERENCES employee_items(scope,id)
@@ -63,3 +75,4 @@ export function initializeEmployees(db: DatabaseSync) {
 export const employeeTables = [
   "employee_scopes", "employee_items", "employee_history", "employee_grants", "employee_departures", "employee_events",
 ];
+export const employeeIncidentTables = ["employee_incidents", "employee_incident_revisions"];
