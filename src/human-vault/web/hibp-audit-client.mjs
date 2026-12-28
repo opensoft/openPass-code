@@ -29,14 +29,14 @@ function coveredScope(entries) {
 // Each case is sealed before a caller may offer a notification. A partial write
 // or lost reply is retried by rereading the encrypted history and replanning.
 export async function runManualHibpAudit({ api, key, vaultId, entries, active,
-  fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(),
+  fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(), signal,
   newId = () => crypto.randomUUID() }) {
   if (!active()) return;
   if (!Array.isArray(entries) || !vaultId || !key) throw new TypeError("Invalid audit scope");
   let snapshot = await readHibpSnapshot(storage, origin);
   if (!active()) return;
   if (!snapshot || !currentHibpSnapshot(snapshot, now)) {
-    snapshot = await fetchHibpCatalog(fetcher, now);
+    snapshot = await fetchHibpCatalog(fetcher, now, signal);
     if (!active()) return;
     await replaceHibpSnapshot(snapshot, storage, origin);
     if (!active()) return;

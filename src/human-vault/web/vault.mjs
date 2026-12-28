@@ -39,6 +39,7 @@ let vault;
 let key;
 let entries = [];
 let incidentRows = [];
+let incidentAuditController;
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -336,6 +337,8 @@ byId("unlock-current").onclick = () => {
 };
 
 function lock({ deviceFailure, keepVerification = false, leaving = false } = {}) {
+  incidentAuditController?.abort();
+  incidentAuditController = undefined;
   showAccount(false);
   byId("add-vault-view").close();
   picker.clear();
@@ -902,12 +905,15 @@ function saveIncidentDecision(id, decision) {
 byId("incident-refresh").onclick = loadIncidentHistory;
 byId("incident-audit").onclick = run(async active => {
   if (!key || byId("unlocked").hidden) return;
+  const controller = new AbortController();
+  incidentAuditController = controller;
   const output = byId("incident-audit-status");
   output.textContent = "Checking the current catalog and saved login sites…";
   try {
     await reload(active);
     if (!active()) return;
-    const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active });
+    const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active,
+      signal: controller.signal });
     if (!active() || !result) return;
     const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
     if (!active() || !rows) return;
@@ -921,6 +927,8 @@ byId("incident-audit").onclick = run(async active => {
   } catch (error) {
     if (active()) output.textContent = "Audit incomplete. No all-clear was recorded. Retry when connected.";
     throw error;
+  } finally {
+    if (incidentAuditController === controller) incidentAuditController = undefined;
   }
 }, "Could not complete the audit. No all-clear was recorded. Check the connection and retry.");
 byId("incident-history-panel").addEventListener("toggle", () => {

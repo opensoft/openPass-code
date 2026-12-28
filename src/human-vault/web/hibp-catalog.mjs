@@ -107,14 +107,24 @@ async function boundedBody(response) {
 
 // The only network request is the public full catalog. The caller must opt in
 // and schedule refreshes; no saved sites, accounts or passwords enter this API.
-export async function fetchHibpCatalog(fetcher = fetch, fetchedAt = Date.now()) {
-  const response = await fetcher(hibpCatalogUrl, { method: "GET", credentials: "omit",
-    redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
-    headers: { accept: "application/json" } });
-  if (!response.ok || !/^application\/json(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
-    throw new TypeError("HIBP catalog unavailable");
+export async function fetchHibpCatalog(fetcher = fetch, fetchedAt = Date.now(), externalSignal) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timeout = setTimeout(abort, 30_000);
+  externalSignal?.addEventListener("abort", abort, { once: true });
+  if (externalSignal?.aborted) abort();
+  try {
+    const response = await fetcher(hibpCatalogUrl, { method: "GET", credentials: "omit",
+      redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
+      headers: { accept: "application/json" }, signal: controller.signal });
+    if (!response.ok || !/^application\/json(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+      throw new TypeError("HIBP catalog unavailable");
+    }
+    return parseHibpCatalog(await boundedBody(response), fetchedAt);
+  } finally {
+    clearTimeout(timeout);
+    externalSignal?.removeEventListener("abort", abort);
   }
-  return parseHibpCatalog(await boundedBody(response), fetchedAt);
 }
 
 export function hibpIncidentReport(notice) {

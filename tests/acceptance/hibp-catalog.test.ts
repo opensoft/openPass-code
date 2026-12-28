@@ -62,7 +62,9 @@ test("HIBP fetch sends one credential-free, unfiltered full-catalog request", as
   if (!first) throw new Error("Expected one catalog request");
   assert.equal(first.url, hibpCatalogUrl);
   assert.equal(new URL(first.url).search, "");
-  assert.deepEqual(first.options, { method: "GET", credentials: "omit", redirect: "error",
+  assert.ok(first.options.signal instanceof AbortSignal);
+  const { signal, ...request } = first.options;
+  assert.deepEqual(request, { method: "GET", credentials: "omit", redirect: "error",
     referrerPolicy: "no-referrer", cache: "no-store", headers: { accept: "application/json" } });
   assert.equal(JSON.stringify(calls).includes("example.test"), false);
   await assert.rejects(fetchHibpCatalog(async () => new Response("[]", {
@@ -74,6 +76,21 @@ test("HIBP fetch sends one credential-free, unfiltered full-catalog request", as
   await assert.rejects(fetchHibpCatalog(async () => new Response(new Uint8Array(10 * 1024 * 1024 + 1), {
     headers: { "content-type": "application/json" },
   }), fetchedAt));
+});
+
+test("HIBP fetch aborts when the unlocked audit is cancelled", async () => {
+  const external = new AbortController();
+  let requestSignal: AbortSignal | undefined;
+  const pending = fetchHibpCatalog(async (_url: string, options: RequestInit) => {
+    requestSignal = options.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      requestSignal?.addEventListener("abort", () => reject(new Error("catalog fetch aborted")),
+        { once: true });
+    });
+  }, fetchedAt, external.signal);
+  external.abort();
+  await assert.rejects(pending, /catalog fetch aborted/);
+  assert.equal(requestSignal?.aborted, true);
 });
 
 test("HIBP keeps one local public snapshot and refuses stale or corrupted cache data", async () => {
