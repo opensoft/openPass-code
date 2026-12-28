@@ -7,6 +7,7 @@ const shell = new Set([
   "/assets/offline-sync.mjs",
   "/assets/crypto.mjs",
   "/assets/incident-response.mjs",
+  "/assets/breach-monitoring.mjs",
   "/assets/vault-lock.mjs",
   "/assets/item-types.mjs",
   "/assets/item-controls.mjs",

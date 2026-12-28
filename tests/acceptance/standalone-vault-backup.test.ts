@@ -46,6 +46,8 @@ const cryptoClient = await import(cryptoModule.href) as {
     stored: { version: number; sealed: Envelope }): Promise<SavedCollection[]>;
   sealIncidentRecord(key: BrowserKey, vault: string, id: string, version: number, record: object): Promise<Envelope>;
   openIncidentRecord(key: BrowserKey, vault: string, id: string, version: number, sealed: Envelope): Promise<object>;
+  sealBreachMonitoring(key: BrowserKey, vault: string, version: number, policy: object): Promise<Envelope>;
+  openBreachMonitoring(key: BrowserKey, vault: string, version: number, sealed: Envelope): Promise<object>;
   sealMigrationReceipt(key: BrowserKey, vault: string, item: string, fingerprint: string): Promise<Envelope>;
   openMigrationReceipt(key: BrowserKey, vault: string, receipt: { id: string; sealed: Envelope }): Promise<string>;
   prepareRecoveryKit(vault: string, stored: VaultKey, passphrase: string): Promise<{
@@ -564,6 +566,8 @@ test("incident restore replaces the data key and can be backed up and restored a
   assert.equal((await relyingRequest("/recover", retiredCodes[0]!)).status, 204);
   const file = { name: "incident-fixture.txt", data: Uint8Array.from(randomBytes(27)) };
   const collections = [{ name: "Incident collection", query: "incident", tag: "", mode: "items" }];
+  const monitoringPolicy = { enabled: true, auditSchedule: "daily", externalAlerts: false,
+    lastAudit: null, lastCompleteAt: null };
   const fingerprint = randomBytes(32).toString("hex");
 
   const source = openHumanVault(sourcePath);
@@ -597,6 +601,8 @@ test("incident restore replaces the data key and can be backed up and restored a
     source.writeCollections(owner, vault, 0, await cryptoClient.sealCollections(retiredKey, vault, 1, collections), randomUUID());
     source.writeIncidentHistory(owner, vault, incidentId, 0,
       await cryptoClient.sealIncidentRecord(retiredKey, vault, incidentId, 1, incidentRecord), randomUUID());
+    source.writeBreachMonitoring(owner, vault, 0,
+      await cryptoClient.sealBreachMonitoring(retiredKey, vault, 1, monitoringPolicy), randomUUID());
     oldProof = source.enrollOfflineDevice(owner, vault, randomUUID()).proof;
     const oldKit = await cryptoClient.prepareRecoveryKit(vault, source.getVault(owner)!.key, previousPassphrase);
     previousKitCode = oldKit.code;
@@ -683,6 +689,12 @@ test("incident restore replaces the data key and can be backed up and restored a
       savedIncident.version, savedIncident.sealed), incidentRecord);
     await assert.rejects(cryptoClient.openIncidentRecord(retiredKey, vault, incidentId,
       savedIncident.version, savedIncident.sealed));
+    const savedMonitoring = restored.readBreachMonitoring(owner, vault, randomUUID());
+    assert.ok(savedMonitoring);
+    assert.deepEqual(await cryptoClient.openBreachMonitoring(replacementKey, vault,
+      savedMonitoring.version, savedMonitoring.sealed), monitoringPolicy);
+    await assert.rejects(cryptoClient.openBreachMonitoring(retiredKey, vault,
+      savedMonitoring.version, savedMonitoring.sealed));
     const [migrationReceipt] = restored.readMigration(owner, vault, randomUUID()).receipts;
     assert.ok(await cryptoClient.openMigrationReceipt(replacementKey, vault, migrationReceipt!) === fingerprint);
     await assert.rejects(cryptoClient.openMigrationReceipt(retiredKey, vault, migrationReceipt!));

@@ -36,6 +36,7 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
   sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation,
   sealIncidentRecord, openIncidentRecord,
+  sealBreachMonitoring, openBreachMonitoring,
   prepareRecoveryKit, prepareRecoveryKitRetirement, prepareVaultRecovery } =
   await import(cryptoModule.href) as {
 
@@ -51,6 +52,9 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealIncidentRecord: (key: webcrypto.CryptoKey, vault: string, id: string, version: number,
     record: object) => Promise<Envelope>;
   openIncidentRecord: (key: webcrypto.CryptoKey, vault: string, id: string, version: number,
+    sealed: Envelope) => Promise<Record<string, unknown>>;
+  sealBreachMonitoring: (key: webcrypto.CryptoKey, vault: string, version: number, policy: object) => Promise<Envelope>;
+  openBreachMonitoring: (key: webcrypto.CryptoKey, vault: string, version: number,
     sealed: Envelope) => Promise<Record<string, unknown>>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
     file: { name: string; data: Uint8Array }) => Promise<Envelope>;
@@ -157,12 +161,14 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.match(await page.text(), /src="\/assets\/vault.mjs"/);
   assert.equal((await send("/assets/crypto.mjs")).status, 200);
   assert.equal((await send("/assets/incident-response.mjs")).status, 200);
+  assert.equal((await send("/assets/breach-monitoring.mjs")).status, 200);
   assert.equal((await send("/assets/incident-history-client.mjs")).status, 200);
   assert.equal((await send("/assets/hibp-catalog.mjs")).status, 200);
   assert.equal((await send("/assets/hibp-audit.mjs")).status, 200);
   assert.equal((await send("/assets/hibp-audit-client.mjs")).status, 200);
   assert.match(page.headers.get("Content-Security-Policy")!, /connect-src 'self' https:\/\/haveibeenpwned\.com/);
   assert.match(await (await send("/offline-worker.js")).text(), /"\/assets\/incident-response\.mjs"/);
+  assert.match(await (await send("/offline-worker.js")).text(), /"\/assets\/breach-monitoring\.mjs"/);
   assert.equal((await send("/assets/item-types.mjs")).status, 200);
   assert.equal((await send("/assets/totp.mjs")).status, 200);
 
@@ -544,6 +550,27 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.deepEqual(await openIncidentRecord(reopened, vault, incidentId, 2, updatedIncident.sealed), readIncident);
   await assert.rejects(openIncidentRecord(reopened, vault, incidentId, 1, updatedIncident.sealed));
 
+  const monitoringPath = "/v1/vault/" + vault + "/breach-monitoring";
+  const monitoringPolicy = { enabled: true, auditSchedule: "weekly", externalAlerts: false,
+    lastAudit: null, lastCompleteAt: null };
+  const monitoringSealed = await sealBreachMonitoring(reopened, vault, 1, monitoringPolicy);
+  assert.equal((await send(monitoringPath)).status, 401);
+  assert.equal(await (await signedIn.get(monitoringPath)).json(), null);
+  assert.equal((await signedIn.write(monitoringPath, "PUT", { expectedVersion: 0, sealed: monitoringSealed },
+    "https://wrong.invalid")).status, 403);
+  const monitoringWrites = await Promise.all([
+    signedIn.write(monitoringPath, "PUT", { expectedVersion: 0, sealed: monitoringSealed }),
+    signedIn.write(monitoringPath, "PUT", { expectedVersion: 0, sealed: monitoringSealed }),
+  ]);
+  assert.deepEqual(monitoringWrites.map(response => response.status).sort(), [200, 409]);
+  const savedMonitoring = await (await signedIn.get(monitoringPath)).json() as
+    { version: number; sealed: Envelope };
+  assert.equal(savedMonitoring.version, 1);
+  assert.equal(JSON.stringify(savedMonitoring).includes("weekly"), false);
+  assert.deepEqual(await openBreachMonitoring(reopened, vault, 1, savedMonitoring.sealed), monitoringPolicy);
+  await assert.rejects(openBreachMonitoring(reopened, randomUUID(), 1, savedMonitoring.sealed));
+  await assert.rejects(openBreachMonitoring(reopened, vault, 2, savedMonitoring.sealed));
+
   const archivePath = itemPath + "/archive";
   assert.equal((await send(archivePath, { method: "PUT" })).status, 401);
   assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 5, archived: true },
@@ -567,6 +594,9 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal((await other.get(incidentListPath)).status, 403);
     assert.equal((await other.write(incidentPath, "PUT",
       { expectedVersion: 2, sealed: incidentSealed2 })).status, 403);
+    assert.equal((await other.get(monitoringPath)).status, 403);
+    assert.equal((await other.write(monitoringPath, "PUT",
+      { expectedVersion: 1, sealed: monitoringSealed })).status, 403);
     assert.equal((await other.get("/v1/vault/" + vault + "/items")).status, 403);
     assert.equal((await other.write(itemPath, "PUT", { expectedVersion: 4, envelope: first })).status, 403);
   }
@@ -595,6 +625,10 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(storedIncidents.length, 1);
     assert.equal(storedIncidents[0]?.version, 2);
     assert.equal(JSON.stringify(storedIncidents).includes("incident.example.test"), false);
+    const storedMonitoring = storage.prepare("SELECT version, sealed FROM breach_monitoring").all();
+    assert.equal(storedMonitoring.length, 1);
+    assert.equal(storedMonitoring[0]?.version, 1);
+    assert.equal(JSON.stringify(storedMonitoring).includes("weekly"), false);
     const rows = storage.prepare("SELECT * FROM revisions").all();
     assert.equal(rows.length, 4 * (2 + typedItems.length) + 1);
 
@@ -610,6 +644,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM attachments").get()?.count, 3);
     assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM collections").get()?.count, 1);
     assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM incident_history").get()?.count, 1);
+    assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM breach_monitoring").get()?.count, 1);
     const wrap = snapshot.prepare("SELECT key FROM vaults WHERE id = ?").get(vault);
     assert.ok(wrap && typeof wrap.key === "string");
     const snapshotKey = JSON.parse(wrap.key) as VaultKey;

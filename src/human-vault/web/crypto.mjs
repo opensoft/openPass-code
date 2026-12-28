@@ -2,6 +2,7 @@ import { itemTypes } from "./item-types.mjs";
 import { validateTotpSetup } from "./totp.mjs";
 import { checkCollections, checkOrganization } from "./organization.mjs";
 import { checkIncidentRecord } from "./incident-response.mjs";
+import { checkBreachMonitoring } from "./breach-monitoring.mjs";
 
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
@@ -496,6 +497,28 @@ export async function openIncidentRecord(key, vault, id, version, sealed) {
 
 export function rekeyIncidentRecord(key, replacement, vault, id, version, sealed) {
   return reencrypt(key, replacement, sealed, incidentHistoryBind(vault, id, version));
+}
+
+function breachMonitoringBind(vault, version) {
+  if (typeof vault !== "string" || !vault || !Number.isSafeInteger(version) || version < 1) {
+    throw new TypeError("Invalid breach monitoring address");
+  }
+  return associatedData(vault, version, "breach-monitoring");
+}
+
+export function sealBreachMonitoring(key, vault, version, policy) {
+  checkBreachMonitoring(policy);
+  return seal(key, { format: 1, policy }, breachMonitoringBind(vault, version));
+}
+
+export async function openBreachMonitoring(key, vault, version, sealed) {
+  const payload = await unseal(key, sealed, breachMonitoringBind(vault, version));
+  if (payload?.format !== 1) throw new TypeError("Unknown breach monitoring format");
+  return checkBreachMonitoring(payload.policy);
+}
+
+export function rekeyBreachMonitoring(key, replacement, vault, version, sealed) {
+  return reencrypt(key, replacement, sealed, breachMonitoringBind(vault, version));
 }
 
 export const attachmentFileLimit = 1024 * 1024;

@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+
+const monitoring = await import(new URL("../../src/human-vault/web/breach-monitoring.mjs", import.meta.url).href);
+const vaultCrypto = await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+const at = Date.parse("2026-12-29T12:00:00.000Z");
+const fetchedAt = "2026-12-29T11:00:00.000Z";
+
+test("breach monitoring remains off by default and validates encrypted policy input", () => {
+  const policy = monitoring.defaultBreachMonitoring();
+  assert.deepEqual(policy, { enabled: false, auditSchedule: "manual", externalAlerts: false,
+    lastAudit: null, lastCompleteAt: null });
+  assert.equal(monitoring.fullBreachAuditDue(policy, at), false);
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, sites: ["private.example"] }));
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, auditSchedule: "hourly" }));
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, lastCompleteAt: fetchedAt }));
+});
+
+test("full audit scheduling retains the last complete result and retries incomplete coverage", () => {
+  const policy = { ...monitoring.defaultBreachMonitoring(), enabled: true, auditSchedule: "weekly" };
+  assert.equal(monitoring.fullBreachAuditDue(policy, at), true);
+  const completed = monitoring.recordBreachAudit(policy, { covered: 4, skipped: 0, held: 0, fetchedAt }, at);
+  assert.equal(completed.lastCompleteAt, new Date(at).toISOString());
+  assert.equal(monitoring.fullBreachAuditDue(completed, at + 86_400_000), false);
+  assert.equal(monitoring.fullBreachAuditDue(completed, at + 7 * 86_400_000), true);
+  const partial = monitoring.recordBreachAudit(completed, {
+    covered: 3, skipped: 1, held: 0, fetchedAt,
+  }, at + 7 * 86_400_000);
+  assert.equal(partial.lastAudit.complete, false);
+  assert.equal(partial.lastCompleteAt, completed.lastCompleteAt);
+  assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 + 59 * 60_000), false);
+  assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 + 60 * 60_000), true);
+  assert.equal(monitoring.fullBreachAuditDue({ ...partial, enabled: false }, at + 8 * 86_400_000), false);
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...partial,
+    lastAudit: { ...partial.lastAudit, complete: true } }));
+});
+
+test("encrypted monitoring settings bind to their vault and version", async () => {
+  const vault = randomUUID();
+  const { key } = await vaultCrypto.createKey(vault, "breach-monitoring-test-passphrase-1");
+  const { key: otherKey } = await vaultCrypto.createKey(vault, "breach-monitoring-test-passphrase-2");
+  const policy = { ...monitoring.defaultBreachMonitoring(), enabled: true, auditSchedule: "daily" };
+  const sealed = await vaultCrypto.sealBreachMonitoring(key, vault, 1, policy);
+  assert.equal(JSON.stringify(sealed).includes("auditSchedule"), false);
+  assert.deepEqual(await vaultCrypto.openBreachMonitoring(key, vault, 1, sealed), policy);
+  await assert.rejects(vaultCrypto.openBreachMonitoring(key, randomUUID(), 1, sealed));
+  await assert.rejects(vaultCrypto.openBreachMonitoring(key, vault, 2, sealed));
+  await assert.rejects(vaultCrypto.openBreachMonitoring(otherKey, vault, 1, sealed));
+  const rekeyed = await vaultCrypto.rekeyBreachMonitoring(key, otherKey, vault, 1, sealed);
+  assert.deepEqual(await vaultCrypto.openBreachMonitoring(otherKey, vault, 1, rekeyed), policy);
+  await assert.rejects(vaultCrypto.openBreachMonitoring(key, vault, 1, rekeyed));
+});

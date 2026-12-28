@@ -24,6 +24,7 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
     rekeyCollections(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyMigrationReceipt(key: Key, next: Key, vault: string, item: string, sealed: Envelope): Promise<Envelope>;
     rekeyIncidentRecord(key: Key, next: Key, vault: string, id: string, version: number, sealed: Envelope): Promise<Envelope>;
+    rekeyBreachMonitoring(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
   };
 
   db.exec("BEGIN IMMEDIATE");
@@ -87,6 +88,16 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
           JSON.parse(String(sealed)));
         writeIncident.run(JSON.stringify(next), vault, id);
       }
+    }
+
+    const monitoringTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'breach_monitoring'")
+      .get();
+    const monitoring = monitoringTable ? db.prepare("SELECT version, sealed FROM breach_monitoring WHERE vault = ?")
+      .get(vault) as { version: number; sealed: string } | undefined : undefined;
+    if (monitoring) {
+      const sealed = await crypto.rekeyBreachMonitoring(previous, replacement, vault, monitoring.version,
+        JSON.parse(monitoring.sealed));
+      db.prepare("UPDATE breach_monitoring SET sealed = ? WHERE vault = ?").run(JSON.stringify(sealed), vault);
     }
 
     const nextKey: VaultKey = { ...wrap, rotation: { ...rotation, generation: randomInt(2 ** 47, 2 ** 48) } };
