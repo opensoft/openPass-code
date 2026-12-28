@@ -78,14 +78,20 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     }, 0);
   }
 
-  function currentRow(vault: string, row: Pick<RotationRow, "kind" | "id" | "version">) {
+  function rowAddress(vault: string, row: Pick<RotationRow, "kind" | "id" | "version">,
+    exactVersion = false) {
     const source = activeTables.find(entry => entry.kind === row.kind)!;
-    const where = row.kind === "revision"
-      ? "destination = ? AND vault = ? AND id = ? AND version = ?"
-      : source.kind === "item" ? "vault = ? AND id = ?" : "destination = ? AND vault = ? AND id = ?";
-    const args = source.kind === "item" ? [vault, row.id]
-      : row.kind === "revision" ? [destination, vault, row.id, row.version]
-        : [destination, vault, row.id];
+    const args: Array<string | number> = source.kind === "item" ? [vault, row.id] : [destination, vault, row.id];
+    let where = source.kind === "item" ? "vault = ? AND id = ?" : "destination = ? AND vault = ? AND id = ?";
+    if (row.kind === "revision" || exactVersion) {
+      where += " AND version = ?";
+      args.push(row.version);
+    }
+    return { source, where, args };
+  }
+
+  function currentRow(vault: string, row: Pick<RotationRow, "kind" | "id" | "version">) {
+    const { source, where, args } = rowAddress(vault, row);
     const found = db.prepare(`SELECT id, version, ${source.column} AS sealed FROM ${source.table} WHERE ${where}`)
       .get(...args) as { id: string; version: number; sealed: string } | undefined;
     return found && { ...found, kind: row.kind };
@@ -128,7 +134,7 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     return atomic(() => {
       requireRotation(actor, vault, generation, epoch);
       const stage = readStage(vault);
-      if (!stage || stage.epoch !== epoch || stage.generation !== generation ||
+      if (stage?.epoch !== epoch || stage?.generation !== generation ||
           !rows.length || rows.length > rotationPageLimit) throw new Problem(409);
       const seen = new Set<string>();
       for (const row of rows) {
@@ -137,7 +143,7 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
         seen.add(identity);
         const active = currentRow(vault, row);
         const sealed = JSON.stringify(row.sealed);
-        if (!active || active.version !== row.version || active.sealed === sealed) throw new Problem(409);
+        if (active?.version !== row.version || active?.sealed === sealed) throw new Problem(409);
         const digest = hash(active.sealed);
         const previous = db.prepare(`
           SELECT old_digest, sealed FROM shared_rotation_rows
@@ -156,11 +162,22 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     });
   }
 
+  function replaceStagedRow(vault: string, next: StagedRow) {
+    const current = currentRow(vault, next);
+    if (!current || next.old_digest !== hash(current.sealed) || next.sealed === current.sealed) {
+      throw new Problem(409);
+    }
+    const { source, where, args } = rowAddress(vault, next, true);
+    const changed = db.prepare(`UPDATE ${source.table} SET ${source.column} = ?
+      WHERE ${where} AND ${source.column} = ?`).run(next.sealed, ...args, current.sealed).changes;
+    if (changed !== 1) throw new Problem(409);
+  }
+
   function finishRotation(actor: Actor, vault: string, generation: number, epoch: number, event: SharedAudit) {
     return atomic(() => {
       requireRotation(actor, vault, generation, epoch);
       const stage = readStage(vault);
-      if (!stage || stage.epoch !== epoch || stage.generation !== generation) throw new Problem(409);
+      if (stage?.epoch !== epoch || stage?.generation !== generation) throw new Problem(409);
       const stagedCount = db.prepare(`
         SELECT COUNT(*) AS total FROM shared_rotation_rows WHERE destination = ? AND vault = ? AND epoch = ?
       `).get(destination, vault, epoch) as { total: number };
@@ -169,22 +186,7 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
         SELECT kind, id, version, old_digest, sealed FROM shared_rotation_rows
         WHERE destination = ? AND vault = ? AND epoch = ?
       `).iterate(destination, vault, epoch) as IterableIterator<StagedRow>;
-      for (const next of rows) {
-        const current = currentRow(vault, next);
-        if (!current || next.old_digest !== hash(current.sealed) || next.sealed === current.sealed) {
-          throw new Problem(409);
-        }
-        const source = activeTables.find(entry => entry.kind === next.kind)!;
-        const where = next.kind === "revision"
-          ? "destination = ? AND vault = ? AND id = ? AND version = ? AND sealed = ?"
-          : source.kind === "item" ? "vault = ? AND id = ? AND version = ? AND envelope = ?"
-            : "destination = ? AND vault = ? AND id = ? AND version = ? AND sealed = ?";
-        const args = source.kind === "item" ? [vault, next.id, next.version, current.sealed]
-          : [destination, vault, next.id, next.version, current.sealed];
-        const changed = db.prepare(`UPDATE ${source.table} SET ${source.column} = ? WHERE ${where}`)
-          .run(next.sealed, ...args).changes;
-        if (changed !== 1) throw new Problem(409);
-      }
+      for (const next of rows) replaceStagedRow(vault, next);
       const keyGeneration = generation + 1;
       replaceKey(vault, JSON.parse(stage.key) as VaultKeyWrap, keyGeneration);
       db.prepare("DELETE FROM shared_rotation_rows WHERE destination = ? AND vault = ?").run(destination, vault);
