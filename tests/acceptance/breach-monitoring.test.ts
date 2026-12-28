@@ -23,6 +23,8 @@ test("encrypted opt-in binds each browser or Android installation and legacy pol
   const android = { id: "22222222-2222-4222-8222-222222222222", channel: "android" };
   const anotherBrowser = { id: "33333333-3333-4333-8333-333333333333", channel: "browser" };
   const base = { ...monitoring.defaultBreachMonitoring(), enabled: true };
+  assert.throws(() => monitoring.setBreachAlertTarget(monitoring.defaultBreachMonitoring(),
+    browser, true));
   const browserOnly = monitoring.setBreachAlertTarget(base, browser, true);
   assert.equal(monitoring.breachAlertAllowed(browserOnly, browser), true);
   assert.equal(monitoring.breachAlertAllowed(browserOnly, android), false);
@@ -30,6 +32,13 @@ test("encrypted opt-in binds each browser or Android installation and legacy pol
   const both = monitoring.setBreachAlertTarget(browserOnly, android, true);
   assert.equal(monitoring.breachAlertAllowed(both, android), true);
   assert.equal(monitoring.breachAlertAllowed({ ...both, enabled: false }, android), false);
+  const rescheduled = monitoring.setBreachMonitoringChoice(both, true, "weekly");
+  assert.equal(monitoring.breachAlertAllowed(rescheduled, android), true);
+  const stopped = monitoring.setBreachMonitoringChoice(rescheduled, false, "weekly");
+  assert.deepEqual(stopped.alertTargets, []);
+  assert.equal(stopped.externalAlerts, false);
+  assert.equal(monitoring.breachAlertAllowed(monitoring.setBreachMonitoringChoice(stopped,
+    true, "weekly"), android), false, "restarting checks needs fresh device consent");
   assert.equal(monitoring.breachAlertAllowed(monitoring.setBreachAlertTarget(both, browser, false), browser), false);
   assert.deepEqual(monitoring.setBreachAlertTarget(
     monitoring.setBreachAlertTarget(both, browser, false), android, false).alertTargets, []);

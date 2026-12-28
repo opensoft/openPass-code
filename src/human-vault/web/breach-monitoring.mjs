@@ -68,7 +68,8 @@ export function checkBreachMonitoring(policy) {
 // Browser permission or an Android OS grant alone cannot enable another device.
 export function setBreachAlertTarget(policy, target, allowed) {
   checkBreachMonitoring(policy);
-  if (!validTarget(target) || typeof allowed !== "boolean") {
+  if (!validTarget(target) || typeof allowed !== "boolean" ||
+      (allowed && !policy.enabled)) {
     throw new TypeError("Invalid breach alert target");
   }
   const prior = policy.alertTargets ?? [];
@@ -76,6 +77,16 @@ export function setBreachAlertTarget(policy, target, allowed) {
   if (allowed) targets.push({ id: target.id, channel: target.channel });
   return checkBreachMonitoring({ ...policy, alertTargets: targets,
     externalAlerts: targets.length > 0 });
+}
+
+export function setBreachMonitoringChoice(policy, enabled, auditSchedule) {
+  checkBreachMonitoring(policy);
+  const next = { ...policy, enabled, auditSchedule };
+  if (enabled === false) {
+    next.alertTargets = [];
+    next.externalAlerts = false;
+  }
+  return checkBreachMonitoring(next);
 }
 
 export function breachAlertAllowed(policy, target) {

@@ -28,7 +28,7 @@ import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
-  recordBreachAudit } from "./breach-monitoring.mjs";
+  recordBreachAudit, setBreachMonitoringChoice } from "./breach-monitoring.mjs";
 import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
 import { readHibpSnapshot } from "./hibp-catalog.mjs";
@@ -1063,10 +1063,9 @@ const saveIncidentMonitoringSettings = run(async active => {
   if (!key || byId("unlocked").hidden) return;
   const current = await readOwnerBreachMonitoring(api, key, vault.id, active);
   if (!active() || !current) return;
-  const policy = checkBreachMonitoring({ ...current.policy,
-    enabled: byId("incident-monitoring-enabled").checked,
-    auditSchedule: byId("incident-monitoring-schedule").value,
-    externalAlerts: false });
+  const policy = setBreachMonitoringChoice(current.policy,
+    byId("incident-monitoring-enabled").checked,
+    byId("incident-monitoring-schedule").value);
   const saved = await saveOwnerBreachMonitoring(api, key, vault.id, current, policy, active);
   if (!active() || !saved) return;
   showIncidentMonitoringSettings(saved.policy);
