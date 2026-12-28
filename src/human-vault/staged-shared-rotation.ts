@@ -7,7 +7,6 @@ import type { Actor, Envelope, ItemEnvelope, VaultKeyWrap } from "./store.ts";
 type Destination = "shared" | "household";
 export type RotationRow = { kind: "item"; id: string; version: number; sealed: ItemEnvelope } |
   { kind: "case" | "revision"; id: string; version: number; sealed: Envelope };
-type StoredRow = { kind: RotationRow["kind"]; id: string; version: number; sealed: string };
 type StagedRow = { kind: RotationRow["kind"]; id: string; version: number; old_digest: string; sealed: string };
 type Rotation = { epoch: number; generation: number; key: string };
 
@@ -57,7 +56,7 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     { kind: "revision", table: "shared_incident_revisions", column: "sealed" },
   ] as const;
   const hash = (value: string) => createHash("sha256").update(value).digest("base64url");
-  const keyOf = (row: Pick<StoredRow, "kind" | "id" | "version">) =>
+  const keyOf = (row: Pick<RotationRow, "kind" | "id" | "version">) =>
     JSON.stringify([row.kind, row.id, row.version]);
   const readStage = (vault: string) => db.prepare(`
     SELECT epoch, generation, key FROM shared_rotation_stage WHERE destination = ? AND vault = ?
@@ -70,16 +69,16 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     return current;
   }
 
-  function activeRows(vault: string) {
-    return activeTables.flatMap(({ kind, table, column }) => {
+  function activeRowCount(vault: string) {
+    return activeTables.reduce((total, { table }) => {
       const source = table === itemTable ? "WHERE vault = ?" : "WHERE destination = ? AND vault = ?";
       const args = table === itemTable ? [vault] : [destination, vault];
-      return (db.prepare(`SELECT id, version, ${column} AS sealed FROM ${table} ${source}`).all(...args) as
-        Array<{ id: string; version: number; sealed: string }>).map(row => ({ ...row, kind }));
-    });
+      const row = db.prepare(`SELECT COUNT(*) AS total FROM ${table} ${source}`).get(...args) as { total: number };
+      return total + row.total;
+    }, 0);
   }
 
-  function currentRow(vault: string, row: RotationRow): StoredRow | undefined {
+  function currentRow(vault: string, row: Pick<RotationRow, "kind" | "id" | "version">) {
     const source = activeTables.find(entry => entry.kind === row.kind)!;
     const where = row.kind === "revision"
       ? "destination = ? AND vault = ? AND id = ? AND version = ?"
@@ -162,27 +161,26 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
       requireRotation(actor, vault, generation, epoch);
       const stage = readStage(vault);
       if (!stage || stage.epoch !== epoch || stage.generation !== generation) throw new Problem(409);
-      const active = activeRows(vault);
-      const staged = db.prepare(`
+      const stagedCount = db.prepare(`
+        SELECT COUNT(*) AS total FROM shared_rotation_rows WHERE destination = ? AND vault = ? AND epoch = ?
+      `).get(destination, vault, epoch) as { total: number };
+      if (activeRowCount(vault) !== stagedCount.total) throw new Problem(409);
+      const rows = db.prepare(`
         SELECT kind, id, version, old_digest, sealed FROM shared_rotation_rows
         WHERE destination = ? AND vault = ? AND epoch = ?
-      `).all(destination, vault, epoch) as StagedRow[];
-      if (active.length !== staged.length) throw new Problem(409);
-      const replacements = new Map(staged.map(row => [keyOf(row), row]));
-      if (replacements.size !== staged.length) throw new Problem(409);
-      for (const row of active) {
-        const next = replacements.get(keyOf(row));
-        if (!next || next.old_digest !== hash(row.sealed) || next.sealed === row.sealed) throw new Problem(409);
-      }
-      for (const row of active) {
-        const next = replacements.get(keyOf(row))!;
-        const source = activeTables.find(entry => entry.kind === row.kind)!;
-        const where = row.kind === "revision"
+      `).iterate(destination, vault, epoch) as IterableIterator<StagedRow>;
+      for (const next of rows) {
+        const current = currentRow(vault, next);
+        if (!current || next.old_digest !== hash(current.sealed) || next.sealed === current.sealed) {
+          throw new Problem(409);
+        }
+        const source = activeTables.find(entry => entry.kind === next.kind)!;
+        const where = next.kind === "revision"
           ? "destination = ? AND vault = ? AND id = ? AND version = ? AND sealed = ?"
           : source.kind === "item" ? "vault = ? AND id = ? AND version = ? AND envelope = ?"
             : "destination = ? AND vault = ? AND id = ? AND version = ? AND sealed = ?";
-        const args = source.kind === "item" ? [vault, row.id, row.version, row.sealed]
-          : [destination, vault, row.id, row.version, row.sealed];
+        const args = source.kind === "item" ? [vault, next.id, next.version, current.sealed]
+          : [destination, vault, next.id, next.version, current.sealed];
         const changed = db.prepare(`UPDATE ${source.table} SET ${source.column} = ? WHERE ${where}`)
           .run(next.sealed, ...args).changes;
         if (changed !== 1) throw new Problem(409);
