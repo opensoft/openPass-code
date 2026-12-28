@@ -162,6 +162,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.equal((await send("/assets/crypto.mjs")).status, 200);
   assert.equal((await send("/assets/incident-response.mjs")).status, 200);
   assert.equal((await send("/assets/breach-monitoring.mjs")).status, 200);
+  assert.equal((await send("/assets/breach-monitoring-client.mjs")).status, 200);
   assert.equal((await send("/assets/incident-history-client.mjs")).status, 200);
   assert.equal((await send("/assets/hibp-catalog.mjs")).status, 200);
   assert.equal((await send("/assets/hibp-audit.mjs")).status, 200);

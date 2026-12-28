@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 const monitoring = await import(new URL("../../src/human-vault/web/breach-monitoring.mjs", import.meta.url).href);
 const vaultCrypto = await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+const client = await import(new URL("../../src/human-vault/web/breach-monitoring-client.mjs", import.meta.url).href);
 const at = Date.parse("2026-12-29T12:00:00.000Z");
 const fetchedAt = "2026-12-29T11:00:00.000Z";
 
@@ -50,4 +51,35 @@ test("encrypted monitoring settings bind to their vault and version", async () =
   const rekeyed = await vaultCrypto.rekeyBreachMonitoring(key, otherKey, vault, 1, sealed);
   assert.deepEqual(await vaultCrypto.openBreachMonitoring(otherKey, vault, 1, rekeyed), policy);
   await assert.rejects(vaultCrypto.openBreachMonitoring(key, vault, 1, rekeyed));
+});
+
+test("owner client persists ciphertext with a compare-and-swap version and honors cancellation", async () => {
+  const vault = randomUUID();
+  const { key } = await vaultCrypto.createKey(vault, "breach-monitoring-client-test-passphrase");
+  const address = "/v1/vault/" + vault + "/breach-monitoring";
+  let stored: { version: number; sealed: unknown } | undefined;
+  const requests: Array<{ method: string; payload: { expectedVersion: number; sealed: unknown } }> = [];
+  const api = async (path: string, options?: { method: string; payload: { expectedVersion: number; sealed: unknown } }) => {
+    assert.equal(path, address);
+    if (!options) return stored ?? null;
+    requests.push(options);
+    assert.equal(options.method, "PUT");
+    assert.equal(options.payload.expectedVersion, stored?.version ?? 0);
+    stored = { version: (stored?.version ?? 0) + 1, sealed: options.payload.sealed };
+    return { version: stored.version };
+  };
+  let active = true;
+  const current = await client.readOwnerBreachMonitoring(api, key, vault, () => active);
+  assert.equal(current.version, 0);
+  assert.equal(current.policy.enabled, false);
+  const policy = { ...current.policy, enabled: true, auditSchedule: "daily" };
+  const saved = await client.saveOwnerBreachMonitoring(api, key, vault, current, policy, () => active);
+  assert.equal(saved.version, 1);
+  assert.equal(JSON.stringify(requests[0]).includes("daily"), false);
+  assert.deepEqual(await client.readOwnerBreachMonitoring(api, key, vault, () => active), saved);
+  active = false;
+  assert.equal(await client.readOwnerBreachMonitoring(api, key, vault, () => active), undefined);
+  assert.equal(await client.saveOwnerBreachMonitoring(api, key, vault, saved,
+    { ...policy, enabled: false }, () => active), undefined);
+  assert.equal(requests.length, 1);
 });
