@@ -1026,6 +1026,11 @@ test(chromiumClient + " keeps browser breach notices off until this installation
           BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
           ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
           IsVerified: true, IsFabricated: false, IsSensitive: false,
+          IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false },
+        { Name: "AndroidExample", Title: "Android Service", Domain: "second.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: true, IsFabricated: false, IsSensitive: false,
           IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
         const sourceRequests = [];
         await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
@@ -1124,6 +1129,71 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         }, passphrase);
         assert.deepEqual(off.alertTargets, []);
         assert.equal(off.externalAlerts, false);
+
+        // A separate installation simulates the Android WebView bridge. Its
+        // notification tap still requires a fresh Personal unlock and a
+        // non-prompting OS permission-status read before protected review.
+        const androidContext = await browser.newContext({ ignoreHTTPSErrors: true });
+        await androidContext.addInitScript(() => {
+          const target = "22222222-2222-4222-8222-222222222222";
+          const bridge = {
+            postMessage(data) {
+              const request = JSON.parse(data);
+              window.__noticeActions.push(request.action);
+              const value = request.action === "target" ? { target } :
+                ["permission", "status"].includes(request.action) ? { permission: "granted" } :
+                  { receipt: "receipt_android_123" };
+              queueMicrotask(() => bridge.onmessage?.({ data: JSON.stringify({
+                request: request.request, value,
+              }) }));
+            },
+          };
+          window.__noticeActions = [];
+          window.openPassNotice = bridge;
+        });
+        const androidPage = await androidContext.newPage();
+        await androidPage.route("https://haveibeenpwned.com/api/v3/breaches", route =>
+          route.fulfill({ status: 200, contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(catalog) }));
+        await androidPage.goto(origin);
+        await androidPage.getByRole("link", { name: "Sign in", exact: true }).click();
+        await unlock(androidPage);
+        await seedPersonalItem(androidPage, "Android incident fixture", "https://second.test",
+          "android@example.test");
+        await androidPage.getByText("Security incident history", { exact: true }).click();
+        await androidPage.getByRole("button", { name: "Run full Personal audit" }).click();
+        await androidPage.getByRole("heading", { name: "second.test — new" }).waitFor();
+        await androidPage.getByRole("button", { name: "Turn on notices on this device" }).click();
+        await androidPage.getByText("Generic notices are enabled for this device.").waitFor();
+        let androidReceipt;
+        for (let attempt = 0; attempt < 120 && !androidReceipt; attempt++) {
+          androidReceipt = await androidPage.evaluate(async secret => {
+            const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+            const vault = await (await fetch("/v1/vault")).json();
+            const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+            const key = await unlockKey(vault.id, vault.key, secret);
+            for (const row of rows) {
+              const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+              if (record.report.host === "second.test") {
+                return record.externalDelivery?.find(delivery => delivery.state === "delivered" &&
+                  delivery.target === "22222222-2222-4222-8222-222222222222")?.receipt;
+              }
+            }
+            return null;
+          }, passphrase);
+          if (!androidReceipt) await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert.equal(androidReceipt, "receipt_android_123");
+        await androidPage.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await androidPage.goto(origin + "/?security=review");
+        assert.equal(new URL(androidPage.url()).search, "");
+        assert.equal(await androidPage.getByRole("heading", { name: "second.test — new" }).count(), 0);
+        await unlock(androidPage);
+        await androidPage.getByRole("heading", { name: "second.test — new" }).waitFor();
+        assert.deepEqual(await androidPage.evaluate(() => ({
+          status: window.__noticeActions.includes("status"),
+          permissionPrompt: window.__noticeActions.includes("permission"),
+        })), { status: true, permissionPrompt: false });
       } finally {
         await browser.close();
       }

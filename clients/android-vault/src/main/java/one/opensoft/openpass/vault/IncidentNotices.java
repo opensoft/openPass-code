@@ -42,6 +42,7 @@ final class IncidentNotices {
         manager.createNotificationChannel(new NotificationChannel(IncidentNoticeContract.CHANNEL,
             activity.getString(R.string.security_notice_channel), NotificationManager.IMPORTANCE_DEFAULT));
         Intent open = new Intent(activity, VaultActivity.class)
+            .putExtra(IncidentNoticeContract.REVIEW_EXTRA, true)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent intent = PendingIntent.getActivity(activity, 0, open,
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);

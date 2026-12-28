@@ -54,11 +54,21 @@ public final class VaultActivity extends ComponentActivity {
     private final Runnable expireLogin = () -> failLogin("expired");
     private boolean foreground;
     private boolean reloadWhenVisible;
+    private boolean reviewNoticePending;
+    private static boolean vaultEntry(String url) {
+        return IncidentNoticeContract.isVaultEntry(HOME, url);
+    }
+
+    private String nextEntryUrl() {
+        String url = reviewNoticePending ? IncidentNoticeContract.reviewUrl(HOME) : HOME;
+        reviewNoticePending = false;
+        return url;
+    }
     private final ActivityResultLauncher<String> noticePermission = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), granted -> {
             Reply reply = noticePermissionReply;
             noticePermissionReply = null;
-            if (reply == null || !foreground || view == null || !HOME.equals(view.getUrl())) return;
+            if (reply == null || !foreground || view == null || !vaultEntry(view.getUrl())) return;
             try { reply.send(new JSONObject().put("permission",
                 granted && IncidentNotices.enabled(this) ? "granted" : "denied")); }
             catch (Exception ignored) { reply.send(null); }
@@ -79,6 +89,8 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        reviewNoticePending = getIntent() != null &&
+            getIntent().getBooleanExtra(IncidentNoticeContract.REVIEW_EXTRA, false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             TextView unavailable = new TextView(this);
@@ -106,7 +118,7 @@ public final class VaultActivity extends ComponentActivity {
                 Uri uri = request.getUrl();
                 if (PhoneCheckMenu.LINK.equals(uri.toString())) {
                     if (foreground && pending == null && compatibility == null && login == null && !isFinishing() &&
-                            HOME.equals(browser.getUrl()) && request.isForMainFrame() &&
+                            vaultEntry(browser.getUrl()) && request.isForMainFrame() &&
                             request.hasGesture() && !request.isRedirect() && "GET".equals(request.getMethod())) {
                         startActivity(new Intent(VaultActivity.this, one.opensoft.openpass.keycheck.KeyCheck.class));
                     }
@@ -129,7 +141,7 @@ public final class VaultActivity extends ComponentActivity {
             parent.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             return new WindowInsets.Builder(insets).setInsets(types, Insets.NONE).build();
         });
-        view.loadUrl(HOME);
+        view.loadUrl(nextEntryUrl());
     }
 
     // Vault decryption runs in same-origin JS modules. No file access, injected JS
@@ -143,8 +155,8 @@ public final class VaultActivity extends ComponentActivity {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
         WebViewCompat.addWebMessageListener(view, name, Set.of(ORIGIN),
             (browser, message, source, main, target) -> {
-                if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
-                if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
+                if (!foreground || !main || !vaultEntry(browser.getUrl())) return;
+                if (!ORIGIN.equals(source.toString()) && !vaultEntry(source.toString())) return;
                 handle(message.getData(), target, account);
             });
     }
@@ -152,8 +164,8 @@ public final class VaultActivity extends ComponentActivity {
     private void installNoticeBridge() {
         WebViewCompat.addWebMessageListener(view, "openPassNotice", Set.of(ORIGIN),
             (browser, message, source, main, target) -> {
-                if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
-                if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
+                if (!foreground || !main || !vaultEntry(browser.getUrl())) return;
+                if (!ORIGIN.equals(source.toString()) && !vaultEntry(source.toString())) return;
                 handleNotice(message.getData(), target);
             });
     }
@@ -177,6 +189,13 @@ public final class VaultActivity extends ComponentActivity {
                     noticePermission.launch(Manifest.permission.POST_NOTIFICATIONS);
                 } else reply.send(new JSONObject().put("permission",
                     IncidentNotices.enabled(this) ? "granted" : "denied"));
+                return;
+            }
+            if ("status".equals(action) && request.length() == 2) {
+                boolean granted = (Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
+                    IncidentNotices.enabled(this);
+                reply.send(new JSONObject().put("permission", granted ? "granted" : "denied"));
                 return;
             }
             if ("show".equals(action) && request.length() == 3 &&
@@ -242,10 +261,10 @@ public final class VaultActivity extends ComponentActivity {
                 }
                 CompatibilityKeys compatKeys = new CompatibilityKeys(this, scope);
                 Reply current = reply;
-                compatibility = new CompatibilityFlow(this, () -> foreground && HOME.equals(view.getUrl()),
+                compatibility = new CompatibilityFlow(this, () -> foreground && vaultEntry(view.getUrl()),
                     compatKeys, value -> {
                         compatibility = null;
-                        if (foreground && HOME.equals(view.getUrl())) current.send(value);
+                        if (foreground && vaultEntry(view.getUrl())) current.send(value);
                     });
                 compatibility.start(action, request);
                 return;
@@ -307,7 +326,7 @@ public final class VaultActivity extends ComponentActivity {
                         pending = null;
                         try {
                             if (!foreground || signal.isCanceled() || result.getCryptoObject() == null ||
-                                result.getCryptoObject().getSignature() != operation || !HOME.equals(view.getUrl())) {
+                                result.getCryptoObject().getSignature() != operation || !vaultEntry(view.getUrl())) {
                                 throw new SecurityException();
                             }
                             reply.send(peer == null ? keys.verifyOnly(operation, nonce) :
@@ -373,6 +392,12 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (intent.getBooleanExtra(IncidentNoticeContract.REVIEW_EXTRA, false)) {
+            if (login != null) failLogin("cancelled");
+            reviewNoticePending = true;
+            if (view != null && foreground) view.loadUrl(nextEntryUrl());
+            return;
+        }
         // Only the Custom Tabs fallback can use the existing verified App Link.
         // An unrelated intent must not replace a pending Auth Tab result.
         if (login != null && login.allowAppLink() && Intent.ACTION_VIEW.equals(intent.getAction())) {
@@ -399,7 +424,7 @@ public final class VaultActivity extends ComponentActivity {
         try {
             long now = SystemClock.elapsedRealtime();
             String code = SignInReturn.code(ORIGIN, uri, viaAppLink, attempt.expires(), now);
-            if (code == null || view == null || !HOME.equals(view.getUrl()) || isFinishing()) {
+            if (code == null || view == null || !vaultEntry(view.getUrl()) || isFinishing()) {
                 attempt.reply().send(null, now >= attempt.expires() ? "expired" : "response");
                 return;
             }
@@ -412,7 +437,9 @@ public final class VaultActivity extends ComponentActivity {
         foreground = true;
         if (view != null && reloadWhenVisible) {
             reloadWhenVisible = false;
-            view.loadUrl(HOME);
+            view.loadUrl(nextEntryUrl());
+        } else if (view != null && reviewNoticePending) {
+            view.loadUrl(nextEntryUrl());
         }
     }
 

@@ -191,6 +191,15 @@ export async function requestAndroidIncidentPermission({ bridge = globalThis.ope
     result?.permission === "denied" ? "denied" : result?.state ?? "unavailable";
 }
 
+// A notification tap checks the current OS setting without invoking the
+// runtime permission dialog. Only the explicit owner opt-in uses "permission".
+export async function androidIncidentPermissionStatus({ bridge = globalThis.openPassNotice,
+  active = () => true } = {}) {
+  const result = await androidRequest(bridge, "status", null, active, 10_000);
+  return result?.permission === "granted" ? "granted" :
+    result?.permission === "denied" ? "denied" : result?.state ?? "unavailable";
+}
+
 export async function androidIncidentTargetId({ bridge = globalThis.openPassNotice,
   active = () => true } = {}) {
   const result = await androidRequest(bridge, "target", null, active, 10_000);

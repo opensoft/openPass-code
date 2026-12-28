@@ -197,6 +197,21 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
   assert.equal(sent.length, 3);
 });
 
+test("Android review reads notification status without requesting permission", async () => {
+  const actions: string[] = [];
+  const bridge: { onmessage?: (event: { data: string }) => void; postMessage: (data: string) => void } = {
+    postMessage(data) {
+      const request = JSON.parse(data);
+      actions.push(request.action);
+      queueMicrotask(() => bridge.onmessage?.({ data: JSON.stringify({ request: request.request,
+        value: { permission: "granted" } }) }));
+    },
+  };
+  assert.equal(await notices.androidIncidentPermissionStatus({ bridge }), "granted");
+  assert.deepEqual(actions, ["status"]);
+  assert.equal(await notices.androidIncidentPermissionStatus({ bridge: null }), "unsupported");
+});
+
 test("a notification click opens only the sign-in entry point", async () => {
   const source = await readFile(new URL("../../src/human-vault/web/incident-worker.js", import.meta.url), "utf8");
   const handlers = new Map<string, (event: unknown) => void>();

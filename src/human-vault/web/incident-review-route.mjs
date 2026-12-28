@@ -41,7 +41,7 @@ export function clearIncidentReviewHint({ storage } = {}) {
 // against the latest authorized Personal summaries before showing history.
 export function canOpenIncidentReview({ policy, target, permission, snapshot,
   entries, history, vaultId, now = Date.now() }) {
-  if (!target || target.channel !== "browser" || permission !== "granted" ||
+  if (!target || !["browser", "android"].includes(target.channel) || permission !== "granted" ||
       !breachAlertAllowed(policy, target) ||
       !snapshot || !currentHibpSnapshot(snapshot, now) ||
       !Array.isArray(entries) || !Array.isArray(history)) return false;

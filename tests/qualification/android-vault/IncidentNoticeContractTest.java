@@ -26,6 +26,16 @@ public final class IncidentNoticeContractTest {
                 throw new AssertionError("Accepted an untrusted notification tag");
             } catch (IllegalArgumentException expected) { /* Refused. */ }
         }
-        System.out.println("Android generic notice and opaque replacement tag checks passed");
+        String home = "https://vault.example.test/";
+        String review = IncidentNoticeContract.reviewUrl(home);
+        if (!review.equals(home + "?security=review") ||
+                !IncidentNoticeContract.isVaultEntry(home, home) ||
+                !IncidentNoticeContract.isVaultEntry(home, review) ||
+                IncidentNoticeContract.isVaultEntry(home, home + "?security=example.test") ||
+                IncidentNoticeContract.isVaultEntry(home, home + "other") ||
+                review.contains(token) || review.contains("example.test/login")) {
+            throw new AssertionError("Review entry must be exact and generic");
+        }
+        System.out.println("Android generic notice, replacement tag and review entry checks passed");
     }
 }

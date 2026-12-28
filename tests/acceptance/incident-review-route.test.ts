@@ -24,17 +24,17 @@ const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.t
   IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
   IsSpamList: false, IsMalware: false, IsStealerLog: false }];
 
-function fixture() {
+function fixture(notificationTarget = target) {
   const snapshot = parseHibpCatalog(JSON.stringify(catalog), time);
   const policy = setBreachAlertTarget({ ...defaultBreachMonitoring(), enabled: true },
-    target, true);
+    notificationTarget, true);
   let record = planHibpAudit(snapshot, [entry], [], vaultId, time,
     { queueExternal: true }).changes[0].record;
   const delivery = record.externalDelivery[0];
-  record = claimExternalAlertDelivery(record, delivery.key, delivery.token, target.id);
-  record = recordExternalAlertDelivery(record, delivery.key, delivery.token, target.id,
+  record = claimExternalAlertDelivery(record, delivery.key, delivery.token, notificationTarget.id);
+  record = recordExternalAlertDelivery(record, delivery.key, delivery.token, notificationTarget.id,
     "receipt_123", new Date(time).toISOString());
-  return { policy, target, permission: "granted", snapshot, entries: [entry],
+  return { policy, target: notificationTarget, permission: "granted", snapshot, entries: [entry],
     history: [{ record }], vaultId, now: time };
 }
 
@@ -75,4 +75,13 @@ test("post-unlock routing requires current consent, source, scope and delivered 
   const corrected = parseHibpCatalog(JSON.stringify([{ ...catalog[0],
     ModifiedDate: "2025-04-04T11:22:33Z" }]), time);
   assert.equal(route.canOpenIncidentReview({ ...current, snapshot: corrected }), false);
+});
+
+test("Android review uses the same current consent and delivered-scope gate", () => {
+  const current = fixture({ id: randomUUID(), channel: "android" });
+  assert.equal(route.canOpenIncidentReview(current), true);
+  assert.equal(route.canOpenIncidentReview({ ...current, permission: "denied" }), false);
+  assert.equal(route.canOpenIncidentReview({ ...current, target: target }), false);
+  assert.equal(route.canOpenIncidentReview({ ...current, entries: [] }), false);
+  assert.equal(route.canOpenIncidentReview({ ...current, history: [] }), false);
 });

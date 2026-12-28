@@ -36,7 +36,8 @@ import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
 import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 import { readHibpSnapshot } from "./hibp-catalog.mjs";
 import { androidIncidentTargetId, browserIncidentTargetId, installBrowserIncidentWorker,
-  requestAndroidIncidentPermission, requestBrowserIncidentPermission } from "./incident-notifications.mjs";
+  androidIncidentPermissionStatus, requestAndroidIncidentPermission,
+  requestBrowserIncidentPermission } from "./incident-notifications.mjs";
 import { captureIncidentReviewHint, incidentReviewHintPending, clearIncidentReviewHint,
   canOpenIncidentReview } from "./incident-review-route.mjs";
 
@@ -950,7 +951,7 @@ const loadIncidentHistory = run(async active => {
 async function openIncidentReviewFromHint(active) {
   if (!incidentReviewHintPending()) return;
   clearIncidentReviewHint();
-  if (!key || byId("unlocked").hidden || globalThis.openPassNotice) return;
+  if (!key || byId("unlocked").hidden) return;
   const currentKey = key;
   const vaultId = vault.id;
   const unavailable = "Security notice could not be opened automatically. Check access and refresh incident history.";
@@ -958,6 +959,9 @@ async function openIncidentReviewFromHint(active) {
     const target = await incidentNoticeTarget(active);
     if (!active() || key !== currentKey || vault?.id !== vaultId) return;
     if (!target) { status(unavailable); return; }
+    const permission = target.channel === "android" ?
+      await androidIncidentPermissionStatus({ active }) : globalThis.Notification?.permission;
+    if (!active() || key !== currentKey || vault?.id !== vaultId) return;
     const [monitoring, snapshot, rows] = await Promise.all([
       readOwnerBreachMonitoring(api, currentKey, vaultId, active),
       readHibpSnapshot(),
@@ -965,7 +969,7 @@ async function openIncidentReviewFromHint(active) {
     ]);
     if (!active() || key !== currentKey || vault?.id !== vaultId) return;
     if (!monitoring || !rows || !canOpenIncidentReview({ policy: monitoring.policy,
-      target, permission: globalThis.Notification?.permission, snapshot, entries,
+      target, permission, snapshot, entries,
       history: rows, vaultId })) {
       status(unavailable);
       return;
