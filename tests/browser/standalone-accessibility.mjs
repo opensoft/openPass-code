@@ -1065,18 +1065,22 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         assert.equal(chosen.policy.alertTargets[0].channel, "browser");
         assert.equal(chosen.ciphertext.includes(chosen.policy.alertTargets[0].id), false);
         assert.equal(new URL(chosen.worker).pathname, "/incident-worker.js");
-        const delivered = await page.waitForFunction(async secret => {
-          const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
-          const vault = await (await fetch("/v1/vault")).json();
-          const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
-          if (rows.length !== 1) return false;
-          const key = await unlockKey(vault.id, vault.key, secret);
-          const record = await openIncidentRecord(key, vault.id, rows[0].id,
-            rows[0].version, rows[0].sealed);
-          return record.externalDelivery?.[0]?.state === "delivered" ?
-            record.externalDelivery[0].receipt : false;
-        }, passphrase, { timeout: 30_000 });
-        assert.match(await delivered.jsonValue(), /^[A-Za-z0-9_-]{8,128}$/);
+        let receipt;
+        for (let attempt = 0; attempt < 120 && !receipt; attempt++) {
+          receipt = await page.evaluate(async secret => {
+            const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+            const vault = await (await fetch("/v1/vault")).json();
+            const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+            if (rows.length !== 1) return null;
+            const key = await unlockKey(vault.id, vault.key, secret);
+            const record = await openIncidentRecord(key, vault.id, rows[0].id,
+              rows[0].version, rows[0].sealed);
+            return record.externalDelivery?.[0]?.state === "delivered" ?
+              record.externalDelivery[0].receipt : null;
+          }, passphrase);
+          if (!receipt) await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert.match(receipt, /^[A-Za-z0-9_-]{8,128}$/);
         const shown = await page.evaluate(async () => {
           const registration = await navigator.serviceWorker.getRegistration("/");
           const list = await registration.getNotifications();
