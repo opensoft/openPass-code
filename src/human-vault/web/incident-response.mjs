@@ -161,7 +161,8 @@ function action(kind, match, host) {
 }
 
 function recommendedActions(report, matches) {
-  if (report.state === "retracted") return [];
+  if (report.state === "retracted" ||
+      !matches.some(match => match.relationship === "affected")) return [];
   const types = new Set(report.types);
   const result = [];
   for (const match of matches) {

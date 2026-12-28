@@ -383,22 +383,23 @@ test("a changed saved-login scope keeps the source revision and alerts only a ne
 });
 
 test("loss of the last saved-login match retires current advice without erasing owner work", () => {
-  const first = reconcileValidatedIncident(null, "personal-1", report, [affected]).record;
+  const identityReport = { ...report, types: ["credentials", "identity"] };
+  const first = reconcileValidatedIncident(null, "personal-1", identityReport, [affected]).record;
   const done = changeIncidentAction(first, actionId("review-activity", affected.itemId),
     { state: "owner-reported", evidence: "owner-confirmed" });
-  const lost = reconcileValidatedIncident(done, "personal-1", report, []);
+  const lost = reconcileValidatedIncident(done, "personal-1", identityReport, []);
   assert.deepEqual(lost.alertKeys, []);
   assert.equal(lost.record.matches.length, 0);
   assert.equal(incidentView(lost.record, "personal-1", true).status, "no-current-match");
   assert.equal(incidentView(lost.record, "personal-1", true).actions.length, 0);
   assert.ok(incidentView(lost.record, "personal-1", true).retiredActions.some(
     (step: { state: string }) => step.state === "owner-reported"));
-  assert.equal(reconcileValidatedIncident(lost.record, "personal-1", report, []).record,
+  assert.equal(reconcileValidatedIncident(lost.record, "personal-1", identityReport, []).record,
     lost.record, "an unchanged empty scope must not reopen advice");
   assert.deepEqual(incidentView(lost.record, "personal-1", false),
     { locked: true, notice: "openPass has a security notice to review." });
   assert.equal(incidentView(lost.record, "other-vault", true), null);
-  const restored = reconcileValidatedIncident(lost.record, "personal-1", report, [affected]).record;
+  const restored = reconcileValidatedIncident(lost.record, "personal-1", identityReport, [affected]).record;
   assert.equal(incidentView(restored, "personal-1", true).actions.length, first.actions.length);
   assert.equal(restored.actions.every((step: { state: string }) => step.state === "outstanding"),
     true, "prior work does not silently complete a newly matched account");
