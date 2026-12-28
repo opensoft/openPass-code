@@ -359,6 +359,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("incident-history-panel").open = false;
   byId("incident-history-status").textContent = "";
   byId("incident-audit-status").textContent = "";
+  byId("incident-coverage-status").textContent = "";
   byId("incident-history-list").replaceChildren();
   selected = undefined;
   byId("items").replaceChildren();
@@ -888,9 +889,35 @@ const loadIncidentHistory = run(async active => {
   if (!key || byId("unlocked").hidden) return;
   const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
   if (!active() || !rows) return;
+  let monitoring;
+  try {
+    monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+  }
+  if (!active()) return;
   incidentRows = rows;
   renderIncidentHistory();
+  if (monitoring) renderIncidentCoverage(monitoring.policy);
+  else byId("incident-coverage-status").textContent =
+    "Audit coverage unavailable. No all-clear can be shown; refresh after checking your connection.";
 }, "Could not load incident history. Check your connection and try again.");
+
+function renderIncidentCoverage(policy) {
+  const output = byId("incident-coverage-status");
+  if (!key || byId("unlocked").hidden) return;
+  const audit = policy.lastAudit;
+  if (!audit) {
+    output.textContent = "No full Personal audit recorded. Automatic monitoring is " +
+      (policy.enabled ? "on." : "off.");
+    return;
+  }
+  output.textContent = "Latest Personal audit " + (audit.complete ? "complete" : "incomplete") +
+    " at " + audit.at + ". " + audit.covered + " eligible logins checked, " + audit.skipped +
+    " skipped, " + audit.held + " source notices held. Catalog fetched " + audit.catalogAt +
+    ". Last complete audit: " + (policy.lastCompleteAt ?? "none") + ". Automatic monitoring is " +
+    (policy.enabled ? "on." : "off.");
+}
 
 function saveIncidentDecision(id, decision) {
   return run(async active => {
@@ -926,6 +953,7 @@ byId("incident-audit").onclick = run(async active => {
     if (!active() || !rows) return;
     incidentRows = rows;
     renderIncidentHistory();
+    renderIncidentCoverage(savedMonitoring.policy);
     output.textContent = (result.skipped || result.held ? "Personal audit incomplete. " :
       "Full Personal audit complete. ") + result.covered +
       " eligible logins checked, " + result.skipped + " skipped, " + result.changed +

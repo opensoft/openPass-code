@@ -3116,6 +3116,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
       await page.getByText("Security incident history", { exact: true }).click();
       await page.getByText("No reported incidents are stored for Personal.", { exact: false }).waitFor();
+      await page.getByText("No full Personal audit recorded. Automatic monitoring is off.").waitFor();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
         .waitFor();
@@ -3134,6 +3135,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       assert.equal(savedAudit.policy.lastAudit.covered, 1);
       assert.equal(savedAudit.policy.lastCompleteAt, savedAudit.policy.lastAudit.at);
       assert.equal(savedAudit.ciphertext.includes("example.test"), false);
+      await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
+        .waitFor();
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
@@ -3152,7 +3155,13 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       assert.equal(secondAudit.policy.lastAudit.complete, true);
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-audit-status").innerText(), "");
+      assert.equal(await page.locator("#incident-coverage-status").innerText(), "");
       assert.equal(await page.getByText("example.test — new").count(), 0);
+      await unlock(page);
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
+        .waitFor();
+      assert.equal(sourceRequests.length, 1, "unlock must not enable monitoring or fetch a catalog");
     } finally {
       await browser.close();
     }
