@@ -10,11 +10,43 @@ on:
         description: Also test macOS, Safari, VoiceOver and iPhone (including mobile exports)
         type: boolean
         default: false
+      qualify_hibp_live:
+        description: Run one public HIBP catalog audit with a disposable Personal vault
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  hibp-live:
+    name: openPass one-shot HIBP browser audit
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_hibp_live }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install disposable Chromium
+        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
+
+      - name: Verify an explicit audit against the public catalog
+        env:
+          OPENPASS_TEST_HIBP_LIVE: '1'
+        run: >-
+          node --test --test-name-pattern="qualifies the public HIBP catalog"
+          tests/browser/standalone-accessibility.mjs
+
   brave-extension:
     name: openPass Brave extension and vault
     if: ${{ github.event_name == 'workflow_dispatch' }}

@@ -3341,6 +3341,63 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
   });
 });
 
+test(chromiumClient + " qualifies the public HIBP catalog in a disposable Personal vault",
+  { skip: process.env.OPENPASS_TEST_HIBP_LIVE !== "1", timeout: 120_000 }, async () => {
+    const { fetchHibpCatalog } = await import("../../src/human-vault/web/hibp-catalog.mjs");
+    const catalog = await fetchHibpCatalog();
+    const counts = new Map();
+    for (const notice of catalog.notices) counts.set(notice.host, (counts.get(notice.host) ?? 0) + 1);
+    const eligible = catalog.notices.find(notice => notice.held === null && counts.get(notice.host) === 1);
+    assert.ok(eligible, "The public catalog has no unambiguous eligible host for the synthetic login");
+
+    await withAccessibilityVault(async ({ issuer, now }) => {
+      const browser = await chromium.launch({ ...browserSource, headless: true,
+        args: ["--ignore-certificate-errors"] });
+      try {
+        issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+        const context = await browser.newContext({ ignoreHTTPSErrors: true });
+        const requests = [];
+        context.on("request", request => {
+          if (request.url().startsWith("https://haveibeenpwned.com/")) requests.push(request);
+        });
+        const page = await context.newPage();
+        await page.goto(origin);
+        await page.getByRole("link", { name: "Sign in", exact: true }).click();
+        await unlock(page, true);
+        await seedPersonalItem(page, "Synthetic catalog login", `https://${eligible.host}/login`,
+          "synthetic@example.test");
+        await page.getByText("Security incident history", { exact: true }).click();
+        await page.getByRole("button", { name: "Run full Personal audit" }).click();
+        await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
+          .waitFor({ timeout: 60_000 });
+        await page.getByRole("heading", { name: eligible.host + " — new" }).waitFor();
+        const stored = await page.evaluate(async secret => {
+          const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const incidents = await (await fetch(`/v1/vault/${vault.id}/incidents`)).json();
+          const setting = await (await fetch(`/v1/vault/${vault.id}/breach-monitoring`)).json();
+          const key = await unlockKey(vault.id, vault.key, secret);
+          return { incidents, policy: await openBreachMonitoring(key, vault.id,
+            setting.version, setting.sealed) };
+        }, passphrase);
+        assert.equal(stored.incidents.length, 1);
+        assert.equal(JSON.stringify(stored.incidents).includes(eligible.host), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("synthetic@example.test"), false);
+        assert.equal(stored.policy.enabled, false);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].url(), "https://haveibeenpwned.com/api/v3/breaches");
+        assert.equal(requests[0].method(), "GET");
+        const headers = await requests[0].allHeaders();
+        assert.equal(headers.origin, origin);
+        assert.equal(headers.cookie, undefined);
+        assert.equal(headers.authorization, undefined);
+        assert.equal(headers.referer, undefined);
+      } finally {
+        await browser.close();
+      }
+    });
+  });
+
 test(chromiumClient + " runs an explicit private HIBP audit without enabling monitoring", { timeout: 120_000 }, async () => {
   await withAccessibilityVault(async ({ issuer, now }) => {
     const browser = await chromium.launch({ ...browserSource, headless: true,
