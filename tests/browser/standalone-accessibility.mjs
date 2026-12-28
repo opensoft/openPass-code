@@ -3413,8 +3413,29 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
         snapshot.fetchedAt = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
         await cache.put(address.href, new Response(JSON.stringify(snapshot)));
       });
-      catalog[0].IsRetired = true;
+      await page.getByRole("button", {
+        name: "Confirm completed: Review account activity for Incident fixture at example.test",
+      }).click();
+      await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
+      catalog[0].DataClasses = ["Email addresses"];
       catalog[0].ModifiedDate = "2025-03-05T11:22:33Z";
+      await expirePublicSnapshot();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText(/Report revision .*Reported categories: identity\./).waitFor();
+      const currentSteps = page.getByRole("list", {
+        name: "Current response steps for example.test",
+      });
+      await currentSteps.getByText("Review identity exposure — outstanding", { exact: false })
+        .waitFor();
+      await currentSteps.getByText("Review account activity for Incident fixture — owner-reported",
+        { exact: false }).waitFor();
+      await page.getByText("Earlier response steps (1)").click();
+      await page.getByRole("list", { name: "Earlier response steps for example.test" })
+        .getByText("Change the password for a previously matched login at example.test — outstanding",
+          { exact: false }).waitFor();
+      catalog[0].IsRetired = true;
+      catalog[0].ModifiedDate = "2025-03-06T11:22:33Z";
       await expirePublicSnapshot();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByRole("heading", { name: "example.test — source needs review" }).waitFor();
@@ -3422,12 +3443,12 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
         .waitFor();
       await page.getByText(/Latest Personal audit incomplete/).waitFor();
       catalog[0].IsRetired = false;
-      catalog[0].ModifiedDate = "2025-03-06T11:22:33Z";
+      catalog[0].ModifiedDate = "2025-03-07T11:22:33Z";
       await expirePublicSnapshot();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
       await page.getByText(/Latest Personal audit complete/).waitFor();
-      assert.equal(sourceRequests.length, 3, "only stale public snapshots trigger a new fetch");
+      assert.equal(sourceRequests.length, 4, "only stale public snapshots trigger a new fetch");
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-audit-status").innerText(), "");
       assert.equal(await page.locator("#incident-coverage-status").innerText(), "");
@@ -3436,7 +3457,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByText("Security incident history", { exact: true }).click();
       await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
         .waitFor();
-      assert.equal(sourceRequests.length, 3, "unlock must not enable monitoring or fetch a catalog");
+      assert.equal(sourceRequests.length, 4, "unlock must not enable monitoring or fetch a catalog");
     } finally {
       await browser.close();
     }
