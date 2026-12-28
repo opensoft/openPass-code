@@ -1059,13 +1059,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
     popup = await openNativeFieldPicker();
-    if (installedEdge) {
-      await popup.tabTo("#fill");
-      await popup.press("Enter", 13);
-    } else {
-      await assertUnfilled();
-      await popup.click("#fill");
-    }
+    await assertUnfilled();
+    await popup.click("#fill");
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
