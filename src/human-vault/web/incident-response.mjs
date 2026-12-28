@@ -9,6 +9,11 @@ const externalActions = new Set(["review-sessions", "replace-factors", "replace-
   "review-agent-grants"]);
 const genericNotice = "openPass has a security notice to review.";
 const hostPattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const alphabetical = (a, b) => a.localeCompare(b);
+const perAccountActions = [["credentials", "change-password"], ["sessions", "review-sessions"],
+  ["factors", "replace-factors"], ["recovery-codes", "replace-recovery-codes"]];
+const providerActions = [["payment", "contact-payment-provider"], ["identity", "review-identity"],
+  ["api", "rotate-api-access"], ["agent", "review-agent-grants"]];
 
 function label(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 128 &&
@@ -71,23 +76,22 @@ function recommendedActions(report, matches) {
   const types = new Set(report.types);
   const result = [];
   for (const match of matches) {
-    if (types.has("credentials")) result.push(action("change-password", match, report.host));
-    if (match.relationship !== "affected") continue;
-    if (types.has("sessions")) result.push(action("review-sessions", match, report.host));
-    if (types.has("factors")) result.push(action("replace-factors", match, report.host));
-    if (types.has("recovery-codes")) result.push(action("replace-recovery-codes", match, report.host));
-    if (types.size) result.push(action("review-activity", match, report.host));
+    for (const [type, kind] of perAccountActions) {
+      if (types.has(type) && (match.relationship === "affected" || type === "credentials")) {
+        result.push(action(kind, match, report.host));
+      }
+    }
+    if (match.relationship === "affected") result.push(action("review-activity", match, report.host));
   }
-  for (const [type, kind] of [
-    ["payment", "contact-payment-provider"], ["identity", "review-identity"],
-    ["api", "rotate-api-access"], ["agent", "review-agent-grants"],
-  ]) if (types.has(type)) result.push(action(kind, null, report.host));
+  for (const [type, kind] of providerActions) {
+    if (types.has(type)) result.push(action(kind, null, report.host));
+  }
   return result;
 }
 
 function reportSignature(report) {
   return JSON.stringify([report.source, report.notice, report.host, report.reportedOn,
-    report.state, [...report.types].sort(), [...(report.coveredHosts ?? [])].sort()]);
+    report.state, [...report.types].sort(alphabetical), [...(report.coveredHosts ?? [])].sort(alphabetical)]);
 }
 
 function scopeSignature(matches) {
@@ -118,7 +122,7 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
     if (signature !== previous.signature) throw new TypeError("Incident revision changed in place");
     if (scope === previous.scope) return { record: previous, alertKeys: [] };
   }
-  const material = !previous || signature !== previous.signature;
+  const material = previous?.signature !== signature;
   const prior = new Map(previous?.actions.map(step => [step.id, step]) ?? []);
   const history = [...(previous?.history ?? [])];
   const current = recommendedActions(report, matches).map(step => {
@@ -143,7 +147,7 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
   const candidates = material ? new Set([...currentSites, ...previousSites]) :
     new Set([...currentSites].filter(site => !previousSites.has(site)));
   const alerted = new Set(previous?.alertedKeys ?? []);
-  const alertKeys = [...candidates].sort().map(site => JSON.stringify([identity, report.revision, site]))
+  const alertKeys = [...candidates].sort(alphabetical).map(site => JSON.stringify([identity, report.revision, site]))
     .filter(key => !alerted.has(key));
   for (const key of alertKeys) alerted.add(key);
   record.alertedKeys = [...alerted];
@@ -204,16 +208,23 @@ export function changeIncidentAction(record, id, update) {
   return { ...record, actions };
 }
 
+function incidentStatus(record, current, outstanding, resolved) {
+  if (record.inbox.updated) return "updated";
+  if (record.inbox.dismissed) return "dismissed";
+  if (record.report.state === "retracted") return "retracted";
+  if (!outstanding && current.length) return "completed";
+  if (record.inbox.reminderOn) return "deferred";
+  if (resolved || current.some(step => step.state === "pending")) return "in-progress";
+  return "new";
+}
+
 export function incidentView(record, vaultId, unlocked) {
   if (!record || record.vaultId !== vaultId) return null;
   if (!unlocked) return { locked: true, notice: genericNotice };
   const current = record.actions.filter(step => step.applicable);
   const outstanding = current.filter(step => ["outstanding", "pending"].includes(step.state)).length;
   const resolved = current.length - outstanding;
-  const status = record.inbox.updated ? "updated" : record.inbox.dismissed ? "dismissed" :
-    record.report.state === "retracted" ? "retracted" :
-      !outstanding && current.length ? "completed" : record.inbox.reminderOn ? "deferred" :
-      resolved || current.some(step => step.state === "pending") ? "in-progress" : "new";
+  const status = incidentStatus(record, current, outstanding, resolved);
   return { locked: false, status,
     report: { ...record.report, types: [...record.report.types],
       coveredHosts: [...record.report.coveredHosts] },
