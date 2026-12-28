@@ -3271,14 +3271,17 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       const checklist = page.getByRole("list", { name: "Current response steps for example.test" });
       const sessions = checklist.locator("li").filter({ hasText: "Review sessions for Incident fixture" });
-      await sessions.getByRole("button", { name: "Confirm external step completed" }).click();
+      await sessions.getByRole("button", {
+        name: "Confirm completed: Review sessions for Incident fixture at example.test",
+      }).click();
       await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
       await sessions.getByText("owner-reported (owner-confirmed)", { exact: false }).waitFor();
       await checklist.getByText("Change the password for Incident fixture — outstanding", { exact: false })
         .waitFor();
       await page.getByRole("button", { name: "Refresh history" }).click();
       await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
-      await page.getByRole("button", { name: "Open saved login for manual change" }).click();
+      await page.getByRole("button", { name: "Open Incident fixture for manual password change" })
+        .click();
       await page.getByRole("heading", { name: "Incident fixture" }).waitFor();
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-history-list").innerText(), "");

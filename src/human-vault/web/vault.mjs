@@ -907,8 +907,9 @@ function renderIncidentHistory() {
       const item = step.itemId && entries.find(entry => entry.id === step.itemId &&
         entry.version === step.itemVersion && !entry.archived && entry.summary?.type === "login");
       const detail = document.createElement("li");
-      detail.textContent = incidentActionNames[step.kind] +
-        (step.itemId ? item ? " for " + item.summary.title : " for a login that needs rechecking" : "") +
+      const actionLabel = incidentActionNames[step.kind] +
+        (step.itemId ? item ? " for " + item.summary.title : " for a login that needs rechecking" : "");
+      detail.textContent = actionLabel +
         " — " + step.state + (step.evidence ? " (" + step.evidence + ")" : "");
       const help = document.createElement("p");
       help.textContent = incidentActionHelp[step.kind];
@@ -921,25 +922,34 @@ function renderIncidentHistory() {
       if (!row.view.sourceHold && row.view.report.state === "active" &&
           ["outstanding", "pending"].includes(step.state)) {
         if (step.kind === "change-password" && item) {
-          detail.append(incidentButton("Open saved login for manual change", () => {
+          const open = incidentButton("Open saved login for manual change", () => {
             select(item, { focus: true });
             status("Review the saved login and its site. A password change is not credited until the site and saved item are verified.");
-          }));
+          });
+          open.setAttribute("aria-label", "Open " + item.summary.title + " for manual password change");
+          detail.append(open);
         } else if (step.kind !== "change-password") {
-          detail.append(incidentButton("Confirm external step completed", saveIncidentAction(row.id,
-            step.id, { state: "owner-reported", evidence: "owner-confirmed" })));
+          const confirm = incidentButton("Confirm external step completed", saveIncidentAction(row.id,
+            step.id, { state: "owner-reported", evidence: "owner-confirmed" }));
+          confirm.setAttribute("aria-label", "Confirm completed: " + actionLabel +
+            " at " + row.view.report.host);
+          detail.append(confirm);
         }
         const reason = document.createElement("input");
         reason.type = "text";
         reason.maxLength = 300;
         reason.minLength = 8;
         reason.required = true;
-        reason.setAttribute("aria-label", "Reason this step does not apply to " + row.view.report.host);
-        detail.append(reason, incidentButton("Mark step inapplicable", event => {
+        reason.setAttribute("aria-label", "Reason " + actionLabel +
+          " is inapplicable at " + row.view.report.host);
+        const mark = incidentButton("Mark step inapplicable", event => {
           if (!reason.reportValidity()) return;
           void saveIncidentAction(row.id, step.id, { state: "inapplicable",
             reason: reason.value })(event);
-        }));
+        });
+        mark.setAttribute("aria-label", "Mark inapplicable: " + actionLabel +
+          " at " + row.view.report.host);
+        detail.append(reason, mark);
       }
       checklist.append(detail);
     }
