@@ -17,7 +17,7 @@ const providerActions = [["payment", "contact-payment-provider"], ["identity", "
 const matchFields = new Set(["itemId", "itemVersion", "origin", "relationship"]);
 const recordFields = new Set(["identity", "vaultId", "revision", "signature", "scope", "report",
   "matches", "actions", "history", "inbox", "alertedKeys", "plannedAlertKeys",
-  "externalDelivery", "sourceHold"]);
+  "externalDelivery", "sourceHold", "sourceEvents", "sourceTimelineIncomplete"]);
 const reportFields = new Set(["source", "notice", "revision", "reportedOn", "host", "state",
   "types", "coveredHosts"]);
 const actionFields = new Set(["id", "kind", "itemId", "itemVersion", "origin", "binding",
@@ -26,6 +26,10 @@ const inboxFields = new Set(["read", "dismissed", "reminderOn", "updated"]);
 const sourceHoldFields = new Set(["reason", "observedAt", "revision"]);
 const sourceHoldReasons = new Set(["unmatched-domain", "unverified", "fabricated", "sensitive",
   "retired", "spam-list", "malware", "stealer-log", "missing-from-full-catalog"]);
+const sourceEventFields = new Set(["kind", "revision", "observedAt", "host", "state",
+  "types", "reason"]);
+const sourceEventKinds = new Set(["reported", "corrected", "retracted", "held", "restored"]);
+const maxSourceEvents = 16;
 const deliveryFields = new Set(["key", "token", "state", "target", "deliveredAt", "receipt"]);
 const deliveryStates = new Set(["pending", "claimed", "delivered", "superseded"]);
 const opaqueToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -49,6 +53,32 @@ function timestamp(value) {
   }
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+}
+
+function sourceEvent(report, kind, observedAt, reason = null, revision = report.revision) {
+  return { kind, revision, observedAt, host: report.host, state: report.state,
+    types: [...report.types], reason };
+}
+
+function appendSourceEvent(previous, event) {
+  const existing = previous?.sourceEvents ?? [];
+  const next = [...existing, event];
+  return { sourceEvents: next.slice(-maxSourceEvents),
+    sourceTimelineIncomplete: Boolean(previous && !previous.sourceEvents) ||
+      Boolean(previous?.sourceTimelineIncomplete) || next.length > maxSourceEvents };
+}
+
+function validSourceEvent(event) {
+  return onlyFields(event, sourceEventFields) &&
+    Object.keys(event).length === sourceEventFields.size &&
+    sourceEventKinds.has(event.kind) &&
+    (event.revision === null || (Number.isSafeInteger(event.revision) && event.revision > 0)) &&
+    timestamp(event.observedAt) && typeof event.host === "string" && event.host.length <= 253 &&
+    hostPattern.test(event.host) && reportStates.has(event.state) &&
+    Array.isArray(event.types) && event.types.every(type => reportedTypes.has(type)) &&
+    new Set(event.types).size === event.types.length &&
+    (event.reason === null || sourceHoldReasons.has(event.reason)) &&
+    (event.kind === "held" ? event.reason !== null : event.reason === null);
 }
 
 function validReport(report) {
@@ -259,6 +289,16 @@ export function checkIncidentRecord(record, vaultId) {
           (!Number.isSafeInteger(record.sourceHold.revision) || record.sourceHold.revision < 1)))) {
     throw new TypeError("Invalid incident source hold");
   }
+  if (record.sourceEvents !== undefined &&
+      (!Array.isArray(record.sourceEvents) || record.sourceEvents.length < 1 ||
+        record.sourceEvents.length > maxSourceEvents ||
+        record.sourceEvents.some(event => !validSourceEvent(event)) ||
+        typeof record.sourceTimelineIncomplete !== "boolean")) {
+    throw new TypeError("Invalid incident source timeline");
+  }
+  if (record.sourceEvents === undefined && record.sourceTimelineIncomplete !== undefined) {
+    throw new TypeError("Invalid incident source timeline");
+  }
   if (record.externalDelivery !== undefined) {
     const deliveries = record.externalDelivery;
     const currentSites = affectedSites(record.matches);
@@ -301,6 +341,7 @@ export function holdIncidentSource(previous, reason, observedAt, revision = null
       revision < prior.revision) return previous;
   if (prior?.reason === reason && prior?.revision === revision) return previous;
   return { ...previous, sourceHold: { reason, observedAt, revision },
+    ...appendSourceEvent(previous, sourceEvent(previous.report, "held", observedAt, reason, revision)),
     externalDelivery: supersedePending(previous.externalDelivery, new Set()),
     inbox: { ...previous.inbox, updated: true } };
 }
@@ -308,12 +349,14 @@ export function holdIncidentSource(previous, reason, observedAt, revision = null
 // The caller must validate the source and match only authorized, active items
 // before calling this reducer. It neither contacts a source nor starts a change.
 export function reconcileValidatedIncident(previous, vaultId, report, matches,
-  { queueExternal = false, newToken = () => crypto.randomUUID() } = {}) {
+  { queueExternal = false, newToken = () => crypto.randomUUID(),
+    observedAt = new Date().toISOString() } = {}) {
   if (!label(vaultId)) throw new TypeError("Invalid incident vault");
   if (typeof queueExternal !== "boolean" || typeof newToken !== "function") {
     throw new TypeError("Invalid incident alert policy");
   }
   validReport(report);
+  if (!timestamp(observedAt)) throw new TypeError("Invalid incident observation time");
   validMatches(report, matches);
   const identity = JSON.stringify([vaultId, report.source, report.notice]);
   if (previous && (previous.identity !== identity || previous.vaultId !== vaultId)) {
@@ -352,6 +395,10 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches,
       coveredHosts: [...(report.coveredHosts ?? [])] },
     matches: matches.map(match => ({ ...match })), actions: current, history,
     sourceHold: null,
+    ...(material || previous?.sourceHold || !previous ? appendSourceEvent(previous,
+      sourceEvent(report, previous?.sourceHold ? "restored" : !previous ? "reported" :
+        report.state === "retracted" ? "retracted" : "corrected", observedAt)) :
+      { sourceEvents: previous.sourceEvents, sourceTimelineIncomplete: previous.sourceTimelineIncomplete }),
     inbox: previous ? { ...previous.inbox,
       updated: material || Boolean(previous.sourceHold) || previous.inbox.updated } :
       { read: false, dismissed: false, reminderOn: null, updated: false },
@@ -518,6 +565,8 @@ export function incidentView(record, vaultId, unlocked) {
     actions: current.map(step => ({ ...step })), outstanding, resolved,
     retiredActions: record.history.map(step => ({ ...step })),
     sourceHold: record.sourceHold ? { ...record.sourceHold } : null,
+    sourceEvents: record.sourceEvents?.map(event => ({ ...event, types: [...event.types] })) ?? [],
+    sourceTimelineIncomplete: record.sourceTimelineIncomplete ?? true,
     inbox: { ...record.inbox } };
 }
 

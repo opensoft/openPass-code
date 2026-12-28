@@ -152,6 +152,56 @@ test("source eligibility loss holds the case without erasing prior work or asser
   assert.throws(() => holdIncidentSource(completed, "unknown", observedAt, 2), /source hold/);
 });
 
+test("protected source history records corrections and holds without claiming a complete legacy timeline", () => {
+  const firstAt = "2026-12-28T12:00:00.000Z";
+  const nextAt = "2026-12-29T12:00:00.000Z";
+  const initial = reconcileValidatedIncident(null, "personal-1", report, [affected],
+    { observedAt: firstAt }).record;
+  assert.deepEqual(initial.sourceEvents.map((event: { kind: string }) => event.kind), ["reported"]);
+  assert.equal(initial.sourceTimelineIncomplete, false);
+  const correctedReport = { ...report, revision: 2, types: ["identity"] };
+  const corrected = reconcileValidatedIncident(initial, "personal-1", correctedReport, [affected],
+    { observedAt: nextAt }).record;
+  assert.deepEqual(corrected.sourceEvents.map((event: { kind: string }) => event.kind),
+    ["reported", "corrected"]);
+  assert.deepEqual(corrected.sourceEvents[1].types, ["identity"]);
+  assert.equal(reconcileValidatedIncident(corrected, "personal-1", correctedReport,
+    [affected]).record, corrected, "a repeat must not append an event");
+  const held = holdIncidentSource(corrected, "retired", "2026-12-30T12:00:00.000Z", 3);
+  assert.equal(held.sourceEvents.at(-1).kind, "held");
+  assert.equal(held.sourceEvents.at(-1).reason, "retired");
+  assert.equal(holdIncidentSource(held, "retired", "2026-12-31T12:00:00.000Z", 3), held);
+  const restored = reconcileValidatedIncident(held, "personal-1",
+    { ...correctedReport, revision: 4 }, [affected],
+    { observedAt: "2027-01-01T12:00:00.000Z" }).record;
+  assert.equal(restored.sourceEvents.at(-1).kind, "restored");
+  assert.equal(restored.sourceHold, null);
+  assert.equal(incidentView(restored, "personal-1", false).sourceEvents, undefined);
+  assert.equal(incidentView(restored, "other-vault", true), null);
+  const legacy = { ...initial };
+  delete legacy.sourceEvents;
+  delete legacy.sourceTimelineIncomplete;
+  checkIncidentRecord(legacy, "personal-1");
+  const migrated = reconcileValidatedIncident(legacy, "personal-1", correctedReport, [affected]).record;
+  assert.equal(migrated.sourceTimelineIncomplete, true);
+  assert.deepEqual(migrated.sourceEvents.map((event: { kind: string }) => event.kind), ["corrected"]);
+  assert.throws(() => checkIncidentRecord({ ...restored,
+    sourceEvents: [{ ...restored.sourceEvents[0], password: "must-never-enter-history" },
+      ...restored.sourceEvents.slice(1)] }, "personal-1"), /timeline/);
+  assert.throws(() => checkIncidentRecord({ ...restored,
+    sourceEvents: Array(17).fill(restored.sourceEvents[0]) }, "personal-1"), /timeline/);
+  let rolling = initial;
+  for (let revision = 2; revision <= 18; revision++) {
+    rolling = reconcileValidatedIncident(rolling, "personal-1",
+      { ...report, revision, types: revision % 2 ? ["credentials"] : ["identity"] },
+      [affected], { observedAt: new Date(Date.UTC(2027, 0, revision)).toISOString() }).record;
+  }
+  assert.equal(rolling.sourceEvents.length, 16);
+  assert.equal(rolling.sourceTimelineIncomplete, true);
+  assert.equal(rolling.sourceEvents.at(-1).revision, 18);
+  checkIncidentRecord(rolling, "personal-1");
+});
+
 test("external alert intents stay pending until an opaque provider receipt is recorded", () => {
   const vault = "personal-1";
   const firstToken = "11111111-1111-4111-8111-111111111111";

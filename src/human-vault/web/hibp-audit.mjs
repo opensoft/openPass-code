@@ -43,7 +43,7 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
     const { matches } = matchActiveIncidentLogins(entries, report);
     if (!matches.length && !previous) continue;
     const result = reconcileValidatedIncident(previous, vaultId, report, matches,
-      { queueExternal, newToken });
+      { queueExternal, newToken, observedAt: snapshot.fetchedAt });
     if (result.record !== previous) changes.push(result);
   }
   for (const [identity, previous] of prior) {
