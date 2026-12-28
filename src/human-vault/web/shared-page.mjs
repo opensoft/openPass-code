@@ -283,11 +283,13 @@ function lockAfterAccessLoss(id, error) {
   updateUnlockControls();
 }
 
-async function recheck(current) {
+async function recheck(current, allowEpochChange = false) {
   // A background poll may return after a newer check for a save or reveal.
   const check = ++accessCheck;
   const generation = current.keyGeneration;
-  const stillCurrent = () => view === current && check === accessCheck && current.keyGeneration === generation;
+  const epoch = current.rotationEpoch;
+  const stillCurrent = () => view === current && check === accessCheck &&
+    current.keyGeneration === generation && current.rotationEpoch === epoch;
   let latest;
   try {
     latest = await api(vaultPath(current.id));
@@ -304,8 +306,10 @@ async function recheck(current) {
     return false;
   }
   const changed = current.audience?.version !== latest.audience?.version;
+  const epochChanged = current.rotationEpoch !== latest.rotationEpoch;
   const reviewing = !byId("item-form").hidden;
   current.audience = latest.audience;
+  current.rotationEpoch = latest.rotationEpoch;
   if (current.role !== latest.role || current.rotationRequired !== latest.rotationRequired) {
     current.rotationRequired = latest.rotationRequired;
     renderRole(latest.role);
@@ -320,6 +324,13 @@ async function recheck(current) {
     status("Family access changed. Reopen the login to review who can read it before saving.");
     byId("vault-title").focus();
     return false;
+  }
+  if (epochChanged) {
+    resetRotation();
+    if (!allowEpochChange) {
+      status("Membership changed. Prepare a new replacement key before rotating this vault.");
+      return false;
+    }
   }
   return true;
 }
@@ -388,7 +399,7 @@ async function loadMembers(current, active) {
 async function setMember(current, subject, role, active) {
   if (!await recheck(current) || !active() || !canManage(current.role)) return;
   await api(vaultPath(current.id) + "/members", "PUT", { subject, role });
-  if (!active() || !await recheck(current)) return;
+  if (!active() || !await recheck(current, true)) return;
   byId("member-form").reset();
   await loadMembers(current, active);
   if (active()) status(role === null ? "Member access removed." : "Member role saved.");
@@ -609,7 +620,8 @@ byId("rotation-form").onsubmit = run(async active => {
     items.push({ id, version, envelope: replacement });
   }
   const { keyGeneration } = await api(vaultPath(current.id) + "/rotation", "PUT", {
-    expectedKeyGeneration: current.keyGeneration, salt, wrapped, items,
+    expectedKeyGeneration: current.keyGeneration, expectedRotationEpoch: current.rotationEpoch,
+    salt, wrapped, items,
   });
   if (!active()) return;
   current.key = key;

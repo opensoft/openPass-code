@@ -388,7 +388,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const sharedState = async () => {
     const response = await client.get(sharedPath);
     assert.equal(response.status, 200);
-    return await response.json() as { key: VaultKey; role: string; keyGeneration: number; rotationRequired: boolean };
+    return await response.json() as { key: VaultKey; role: string; keyGeneration: number;
+      rotationRequired: boolean; rotationEpoch: number };
   };
   const readSharedItem = async () => {
     const response = await client.get(sharedPath + "/items");
@@ -423,7 +424,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
     const replacementCode = randomBytes(32).toString("base64url");
     const { key: freshKey, salt, wrapped } = await cryptoClient.createKey(sharedId, replacementCode);
     const rotation = {
-      expectedKeyGeneration: shared.keyGeneration, salt, wrapped,
+      expectedKeyGeneration: shared.keyGeneration, expectedRotationEpoch: shared.rotationEpoch, salt, wrapped,
       items: [{ id: sharedItem, version: 1, envelope: await cryptoClient.sealLogin(freshKey, sharedId, sharedItem, 1, contents) }],
     };
     const rotatePath = sharedPath + "/rotation";

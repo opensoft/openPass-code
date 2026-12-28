@@ -10,7 +10,7 @@ type Membership = ReturnType<typeof families>["householdMembership"];
 type Role = "manager" | "editor" | "viewer";
 type Destination = { family: string; group: string };
 type Row = Destination & {
-  id: string; key: string; role: Role; generation: number; held: number;
+  id: string; key: string; role: Role; generation: number; held: number; epoch: number;
 };
 
 export const householdTables = ["household_vaults", "household_grants", "household_items"] as const;
@@ -26,7 +26,8 @@ function initialize(db: DatabaseSync) {
       id TEXT PRIMARY KEY, issuer TEXT NOT NULL, tenant TEXT NOT NULL, family TEXT NOT NULL,
       group_id TEXT NOT NULL, creator TEXT NOT NULL, key TEXT NOT NULL,
       generation INTEGER NOT NULL DEFAULT 1 CHECK (generation > 0),
-      held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0,1))
+      held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0,1)),
+      epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0)
     ) STRICT;
     CREATE TABLE household_grants (
       vault TEXT NOT NULL REFERENCES household_vaults(id), subject TEXT NOT NULL, membership TEXT NOT NULL,
@@ -48,6 +49,20 @@ function initialize(db: DatabaseSync) {
       UPDATE household_vaults SET held = 1 WHERE id = OLD.vault;
     END;
   `);
+  ensureRotationEpoch(db);
+}
+
+function ensureRotationEpoch(db: DatabaseSync) {
+  const columns = db.prepare("PRAGMA table_info(household_vaults)").all() as Array<{ name: string }>;
+  if (!columns.some(column => column.name === "epoch")) {
+    db.exec("ALTER TABLE household_vaults ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0)");
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS household_rotation_repeat AFTER UPDATE OF held ON household_vaults
+    WHEN NEW.held = 1 BEGIN
+      UPDATE household_vaults SET epoch = epoch + 1 WHERE id = NEW.id;
+    END;
+  `);
 }
 
 export function revokeHouseholdAccess(db: DatabaseSync, actor: Actor) {
@@ -60,6 +75,7 @@ export function revokeHouseholdAccess(db: DatabaseSync, actor: Actor) {
 
 export function householdVaults(db: DatabaseSync, membership: Membership,
   audit: (actor: Actor, event: SharedAudit, status: number) => void, atomic: <T>(operation: () => T) => T) {
+  if (hasHouseholds(db)) ensureRotationEpoch(db);
   function eligible(actor: Actor, destination: Destination) {
     const current = membership(actor);
     if (current?.family === destination.family && current.groups.includes(destination.group)) return current.membership;
@@ -109,7 +125,7 @@ export function householdVaults(db: DatabaseSync, membership: Membership,
     const current = membership(actor);
     if (!current || !hasHouseholds(db)) throw new Problem(403);
     const row = db.prepare(`
-      SELECT v.id, v.family, v.group_id AS "group", v.key, v.generation, v.held, g.role
+      SELECT v.id, v.family, v.group_id AS "group", v.key, v.generation, v.held, v.epoch, g.role
       FROM household_vaults v JOIN household_grants g ON g.vault = v.id
       WHERE v.issuer = ? AND v.tenant = ? AND v.family = ? AND g.subject = ? AND g.membership = ? AND v.id = ?
     `).get(actor.issuer, actor.tenant, current.family, actor.subject, current.membership, id) as Row | undefined;
@@ -117,7 +133,7 @@ export function householdVaults(db: DatabaseSync, membership: Membership,
         (scope === "editor" && row.role === "viewer")) throw new Problem(403);
     return { id, family: row.family, group: row.group, role: row.role, key: row.key,
       ...(row.role !== "viewer" && { audience: audience(id) }),
-      keyGeneration: row.generation, rotationRequired: Boolean(row.held) };
+      keyGeneration: row.generation, rotationRequired: Boolean(row.held), rotationEpoch: row.epoch };
   }
 
   function create(actor: Actor, id: string, key: VaultKeyWrap, event: SharedAudit, destination: Destination) {

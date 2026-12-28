@@ -278,7 +278,10 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   const second = { expectedVersion: 1, envelope: envelope(7), audienceVersion: (await recipients(remaining)).version };
   await expectStatus(remaining.put(write, second), 409);
   await expectStatus(remaining.put(path + "/members", { subject: "member", role: "editor" }), 409);
-  const replacement = { expectedKeyGeneration: 1, ...key(4), items: [{ ...rows[0], envelope: envelope(5) }] };
+  const held = await expectStatus(remaining.read(path), 200) as { rotationEpoch: number };
+  assert.ok(held.rotationEpoch > 0);
+  const replacement = { expectedKeyGeneration: 1, expectedRotationEpoch: held.rotationEpoch,
+    ...key(4), items: [{ ...rows[0], envelope: envelope(5) }] };
   await expectStatus(viewer.put(path + "/rotation", replacement), 403);
   await expectStatus(remaining.put(path + "/rotation", { ...replacement, items: [] }), 409);
   assert.deepEqual(await expectStatus(remaining.put(path + "/rotation", replacement), 200), { keyGeneration: 2 });
@@ -289,6 +292,8 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   await expectStatus(admin.read(path), 403);
   assert.deepEqual(await expectStatus(viewer.read(path + "/items"), 200), [{ id: item, version: 2, envelope: second.envelope }]);
   await expectStatus(remaining.put(path + "/members", { subject: "other", role: null }), 200);
+  const removed = await expectStatus(remaining.read(path), 200) as { rotationEpoch: number };
+  assert.ok(removed.rotationEpoch > held.rotationEpoch);
   await expectStatus(viewer.read(path), 403);
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {

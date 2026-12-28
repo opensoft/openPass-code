@@ -99,12 +99,13 @@ test("organization restrictions cap direct grants and apply to existing sessions
   const policy = { vault: id, group, limit: "viewer" };
   const encoded = (size: number, byte = 0) => Buffer.alloc(size, byte).toString("base64url");
   const wrap = { salt: encoded(16), wrapped: { iv: encoded(12), data: encoded(48) } };
+  let rotationEpoch = 0;
   const replacement = (expectedKeyGeneration: number, items: object[]) => ({
-    expectedKeyGeneration, items, salt: encoded(16, expectedKeyGeneration),
+    expectedKeyGeneration, expectedRotationEpoch: rotationEpoch, items, salt: encoded(16, expectedKeyGeneration),
     wrapped: { iv: encoded(12, expectedKeyGeneration), data: encoded(48, expectedKeyGeneration) },
   });
   const rotationPath = vault + "/rotation";
-  const open = () => owner.request<{ rotationRequired: boolean; keyGeneration: number }>(vault, 200);
+  const open = () => owner.request<{ rotationRequired: boolean; keyGeneration: number; rotationEpoch: number }>(vault, 200);
 
   await owner.request(vault, 201, "PUT", wrap);
   await owner.request(shared + "/" + legacy, 201, "PUT", wrap);
@@ -134,6 +135,17 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await owner.request(vault + "/members", 403, "PUT", { subject: "other-org", role: "editor" });
   for (const actor of [member, foreignOrg, guest]) await actor.request(vault, 403);
   assert.equal((await open()).rotationRequired, true);
+  const firstEpoch = (await open()).rotationEpoch;
+  assert.ok(firstEpoch > 0);
+  rotationEpoch = firstEpoch;
+  await owner.request(vault + "/members", 200, "PUT", { subject: "guest", role: null });
+  rotationEpoch = (await open()).rotationEpoch;
+  assert.ok(rotationEpoch > firstEpoch);
+  const { expectedRotationEpoch: omitted, ...withoutEpoch } = replacement(1, []);
+  assert.ok(omitted > 0);
+  await owner.request(rotationPath, 400, "PUT", withoutEpoch);
+  await owner.request(rotationPath, 409, "PUT", { ...replacement(1, []), expectedRotationEpoch: firstEpoch });
+  assert.equal((await open()).keyGeneration, 1);
   await owner.request(rotationPath, 200, "PUT", replacement(1, []));
 
   await admin.request(organization + "/membership", 200, "PUT", payload("admin"));
@@ -173,6 +185,9 @@ test("organization restrictions cap direct grants and apply to existing sessions
   assert.deepEqual(await member.request(shared, 200), [{ id: legacy, role: "editor" }]);
   assert.equal((await owner.request<{ role: string }>(vault, 200)).role, "owner");
   assert.equal((await open()).rotationRequired, true);
+  const previousEpoch = rotationEpoch;
+  rotationEpoch = (await open()).rotationEpoch;
+  assert.ok(rotationEpoch > previousEpoch);
   await owner.request(item, 409, "PUT", { ...write, expectedVersion: 1 });
   await viewer.request(rotationPath, 403, "PUT", replacement(2, []));
   await owner.request(rotationPath, 409, "PUT", replacement(2, []));

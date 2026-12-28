@@ -1401,8 +1401,11 @@ export function createVaultServer(options: VaultServerOptions) {
       case "PUT rotation": {
         audit.action = "rotate_shared_vault_key";
         if (service.open(actor, vault).role !== (audit.household ? "manager" : "owner")) throw new Problem(403);
-        const { expectedKeyGeneration, salt, wrapped, items } = await readWrite(request, access,
-          ["expectedKeyGeneration", "salt", "wrapped", "items"], maxSharedItems * 49_152 + 1024);
+        const { expectedKeyGeneration, expectedRotationEpoch, salt, wrapped, items } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "salt", "wrapped", "items"],
+          maxSharedItems * 49_152 + 1024);
+        if (typeof expectedRotationEpoch !== "number" || !Number.isSafeInteger(expectedRotationEpoch) ||
+            expectedRotationEpoch < 0 || expectedRotationEpoch === Number.MAX_SAFE_INTEGER) throw new Problem(400);
         if (!Array.isArray(items) || items.length > maxSharedItems) throw new Problem(400);
         const replacements = items.map(value => {
           if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
@@ -1414,7 +1417,7 @@ export function createVaultServer(options: VaultServerOptions) {
           if (!sealed || attachment) throw new Problem(400);
           return { id: uuid(id), version, envelope: sealed };
         });
-        const generation = service.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
+        const generation = service.rotate(actor, vault, keyGeneration(expectedKeyGeneration), expectedRotationEpoch,
           { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, replacements, sharedEvent(audit));
         return sendJson(response, 200, { keyGeneration: generation });
       }
