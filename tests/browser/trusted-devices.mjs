@@ -579,11 +579,12 @@ async function webOwnerApprovesPhone(fixture) {
   assert.equal((await verified).status(), 200);
   await checkSavedLogin(phone, password);
   await remove.click();
-  // Either the device check or the travel-policy poll can observe the ended
-  // session first. Require a real denial and the signed-out UI without reload.
+  // Device check, travel poll, or the unlocked owner's monitoring-policy read
+  // may observe the ended session first. Require a real denial and sign-out.
   const [denial] = await Promise.all([
     phone.waitForResponse(response => response.status() === 401 &&
-      [origin + "/v1/trusted-devices/check", origin + "/v1/travel"].includes(response.url()), { timeout: 30_000 }),
+      ([origin + "/v1/trusted-devices/check", origin + "/v1/travel"].includes(response.url()) ||
+        /^\/v1\/vault\/[^/]+\/breach-monitoring$/.test(new URL(response.url()).pathname)), { timeout: 30_000 }),
     owner.click("#remove-confirm"),
   ]);
   await owner.getByText(/Device removed/).waitFor();

@@ -769,9 +769,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       assert.equal(response.status(), 401);
       diagnostic.log("The stale " + pending + " click was rejected by its own session check.");
     } else {
-      // Exercise the real periodic check without reloading the original vault.
+      // The periodic travel poll or the unlocked owner's monitoring-policy
+      // check may observe the ended session first, without a reload.
       await Promise.all([
-        vaultPage.waitForResponse(response => response.url() === policy &&
+        vaultPage.waitForResponse(response =>
+          (response.url() === policy ||
+            /^\/v1\/vault\/[^/]+\/breach-monitoring$/.test(new URL(response.url()).pathname)) &&
           response.request().method() === "GET" && response.status() === 401, { timeout: 45_000 }),
         recoverWithKit(replacement, code, next),
       ]);
