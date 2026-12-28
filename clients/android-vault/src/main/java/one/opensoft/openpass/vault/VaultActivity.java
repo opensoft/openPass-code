@@ -42,15 +42,6 @@ public final class VaultActivity extends ComponentActivity {
     private static final String HOME = ORIGIN + "/";
     private final ActivityResultLauncher<Intent> authTab =
         AuthTabIntent.registerActivityResultLauncher(this, this::onAuthResult);
-    private final ActivityResultLauncher<String> noticePermission = registerForActivityResult(
-        new ActivityResultContracts.RequestPermission(), granted -> {
-            Reply reply = noticePermissionReply;
-            noticePermissionReply = null;
-            if (reply == null || !foreground || view == null || !HOME.equals(view.getUrl())) return;
-            try { reply.send(new JSONObject().put("permission",
-                granted && IncidentNotices.enabled(this) ? "granted" : "denied")); }
-            catch (Exception ignored) { reply.send(null); }
-        });
     private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG |
         BiometricManager.Authenticators.DEVICE_CREDENTIAL;
     // Android 12 can run on a device upgraded from a pre-KeyMint release.
@@ -63,6 +54,15 @@ public final class VaultActivity extends ComponentActivity {
     private final Runnable expireLogin = () -> failLogin("expired");
     private boolean foreground;
     private boolean reloadWhenVisible;
+    private final ActivityResultLauncher<String> noticePermission = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), granted -> {
+            Reply reply = noticePermissionReply;
+            noticePermissionReply = null;
+            if (reply == null || !foreground || view == null || !HOME.equals(view.getUrl())) return;
+            try { reply.send(new JSONObject().put("permission",
+                granted && IncidentNotices.enabled(this) ? "granted" : "denied")); }
+            catch (Exception ignored) { reply.send(null); }
+        });
 
     private record Reply(String request, JavaScriptReplyProxy target) {
         void send(JSONObject value) { send(value, null); }

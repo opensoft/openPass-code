@@ -79,9 +79,12 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
   assert.equal(await notices.requestAndroidIncidentPermission({ bridge }), "granted");
   assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge }),
     { state: "accepted", receipt: "receipt_123" });
-  assert.deepEqual(Object.keys(sent[0]).sort(), ["action", "request"]);
-  assert.deepEqual(Object.keys(sent[1]).sort(), ["action", "request", "token"]);
-  assert.equal(sent[1].token, token);
+  const permissionMessage = sent.at(0);
+  const noticeMessage = sent.at(1);
+  assert.ok(permissionMessage && noticeMessage);
+  assert.deepEqual(Object.keys(permissionMessage).sort(), ["action", "request"]);
+  assert.deepEqual(Object.keys(noticeMessage).sort(), ["action", "request", "token"]);
+  assert.equal(noticeMessage.token, token);
   assert.equal(JSON.stringify(sent).includes("example.test"), false);
   await assert.rejects(notices.showAndroidIncidentNotice("example.test", { bridge }), /token/);
   assert.equal(sent.length, 2);
