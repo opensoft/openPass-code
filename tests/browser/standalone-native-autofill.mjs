@@ -52,7 +52,7 @@ async function waitFor(read, predicate, description) {
 }
 
 function popupConnectionError(error) {
-  return /No session with given id|No target with given id found|Native popup timed out: Runtime\.evaluate/.test(error.message);
+  return /No session with given id|No target with given id found|Native popup timed out: (?:Runtime\.evaluate|Input\.dispatchMouseEvent)/.test(error.message);
 }
 
 class NativePopup {
@@ -641,6 +641,25 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return response.url();
   }
 
+  async function confirmCaptureAfterNativeDismissal(popup, previousVersion, password) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await confirmCapture(popup, previousVersion);
+      } catch (error) {
+        const target = await popupTarget();
+        if (!installedEdge || attempt || !popupConnectionError(error) || target ||
+            !allowConfirmedWrite || writes !== 0) throw error;
+        await delay(150);
+        assert.equal(allowConfirmedWrite, true, "A dismissed confirmation must not reach the vault");
+        allowConfirmedWrite = false;
+        diagnostic.log("Edge dismissed the confirmation before any vault write; reopening a fresh review.");
+        await site.reload();
+        popup = await openCaptureReview(password, previousVersion === 0 ? "Save login" : "Update login");
+      }
+    }
+    assert.fail("The native confirmation did not finish");
+  }
+
   async function openCaptureReview(password, action, { transientOrigin = false } = {}) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (attempt > 1) await site.reload();
@@ -703,11 +722,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
     await site.reload();
     const save = await openCaptureReview(password, "Save login");
-    const first = await confirmCapture(save, 0);
+    const first = await confirmCaptureAfterNativeDismissal(save, 0, password);
 
     await site.reload();
     const update = await openCaptureReview(diagnostic.currentSecret, "Update login");
-    const second = await confirmCapture(update, 1);
+    const second = await confirmCaptureAfterNativeDismissal(update, 1, diagnostic.currentSecret);
     assert.equal(second, first, "Update must preserve the original vault item");
     const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
     await saved.waitFor();
