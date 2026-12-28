@@ -69,6 +69,12 @@ test("post-unlock routing requires current consent, source, scope and delivered 
     policy: setBreachAlertTarget(current.policy, target, false) }), false);
   assert.equal(route.canOpenIncidentReview({ ...current, target: { ...target, id: randomUUID() } }), false);
   assert.equal(route.canOpenIncidentReview({ ...current, entries: [] }), false);
+  const noCurrentMatch = planHibpAudit(current.snapshot, [],
+    [current.history[0]!.record], vaultId, time).changes[0].record;
+  assert.equal(noCurrentMatch.matches.length, 0);
+  assert.equal(route.canOpenIncidentReview({ ...current, entries: [],
+    history: [{ record: noCurrentMatch }] }), false,
+  "an earlier delivered alert cannot reopen a case after saved-site scope is removed");
   assert.equal(route.canOpenIncidentReview({ ...current, now: time + 49 * 60 * 60_000 }), false);
   assert.equal(route.canOpenIncidentReview({ ...current, history: [{ record:
     holdIncidentSource(current.history[0]!.record, "retired", new Date(time).toISOString()) }] }), false);

@@ -3341,7 +3341,7 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
   });
 });
 
-test(chromiumClient + " runs an explicit private HIBP audit without enabling monitoring", { timeout: 90_000 }, async () => {
+test(chromiumClient + " runs an explicit private HIBP audit without enabling monitoring", { timeout: 120_000 }, async () => {
   await withAccessibilityVault(async ({ issuer, now }) => {
     const browser = await chromium.launch({ ...browserSource, headless: true,
       args: ["--ignore-certificate-errors"] });
@@ -3461,6 +3461,17 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
         .getByText(/restored — revision .*categories identity/).waitFor();
       await page.getByText(/Latest Personal audit complete/).waitFor();
       assert.equal(sourceRequests.length, 4, "only stale public snapshots trigger a new fetch");
+      await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
+      await page.getByRole("button", { name: "Archive item", exact: true }).click();
+      await page.getByText("Item archived.", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByRole("heading", { name: "example.test — no-current-match" }).waitFor();
+      await page.getByText(/No saved login currently matches this report.*Earlier response work remains/)
+        .waitFor();
+      assert.equal(await page.getByRole("list", {
+        name: "Current response steps for example.test",
+      }).locator("li").count(), 0);
+      assert.equal(sourceRequests.length, 4, "scope loss reuses the current public snapshot");
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-audit-status").innerText(), "");
       assert.equal(await page.locator("#incident-coverage-status").innerText(), "");

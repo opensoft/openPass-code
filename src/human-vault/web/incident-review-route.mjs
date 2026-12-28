@@ -49,6 +49,7 @@ export function canOpenIncidentReview({ policy, target, permission, snapshot,
     if (planHibpAudit(snapshot, entries, history.map(row => row.record), vaultId, now)
       .changes.length) return false;
     return history.some(row => !row.record.sourceHold && row.record.report.state === "active" &&
+      row.record.matches.some(match => match.relationship === "affected") &&
       row.record.externalDelivery?.some(delivery => delivery.state === "delivered" &&
         delivery.target === target.id));
   } catch { return false; }

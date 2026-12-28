@@ -543,6 +543,8 @@ export function changeIncidentAction(record, id, update) {
 
 function incidentStatus(record, current, outstanding, resolved) {
   if (record.sourceHold) return "source-on-hold";
+  if (record.report.state === "active" &&
+      !record.matches.some(match => match.relationship === "affected")) return "no-current-match";
   if (record.inbox.updated) return "updated";
   if (record.inbox.dismissed) return "dismissed";
   if (record.report.state === "retracted") return "retracted";

@@ -882,6 +882,8 @@ function renderIncidentHistory() {
     evidence.textContent = "Reported " + row.view.report.reportedOn + " by " +
       row.view.report.source + ". " + (row.view.sourceHold ?
         "The earlier report remains in history while its source is checked. " :
+        row.view.status === "no-current-match" ?
+          "No saved login currently matches this report. Earlier response work remains in history; no new alert is based on this case. " :
         row.view.report.state === "retracted" ?
           "The source retracted this notice. Earlier response work is preserved; a retraction does not undo changes already made. " :
           "Potentially affected accounts need review. ") +
