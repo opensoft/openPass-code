@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { Problem } from "../../src/api/problems.ts";
+import { initializeStagedSharedRotation, stagedSharedRotation } from "../../src/human-vault/staged-shared-rotation.ts";
+import type { Actor, VaultKeyWrap } from "../../src/human-vault/store.ts";
+import type { SharedAudit } from "../../src/human-vault/shared-vaults.ts";
+
+test("staged shared rotation survives restart and rolls back an interrupted final switch", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "openpass-staged-rotation-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "vault.sqlite");
+  const actor: Actor = { issuer: "issuer", tenant: "tenant", subject: "owner" };
+  const vault = "vault";
+  const previousKey: VaultKeyWrap = { salt: "previous", wrapped: { iv: "old-iv", data: "old-key" } };
+  const nextKey: VaultKeyWrap = { salt: "replacement", wrapped: { iv: "new-iv", data: "new-key" } };
+  const oldItem = { summary: { iv: "old", data: "summary" }, secret: { iv: "old", data: "secret" } };
+  const newItem = { summary: { iv: "new", data: "summary" }, secret: { iv: "new", data: "secret" } };
+  const oldCase = { iv: "old", data: "case" };
+  const newCase = { iv: "new", data: "case" };
+  const oldRevision = { iv: "old", data: "revision" };
+  const newRevision = { iv: "new", data: "revision" };
+  const event: SharedAudit = { requestId: "request", action: "rotate", vault, item: null, target: null, role: null };
+
+  function open(failAfterKeyWrite = false) {
+    const db = new DatabaseSync(path);
+    initializeStagedSharedRotation(db);
+    const atomic = <T>(operation: () => T): T => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = operation();
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    };
+    const rotation = stagedSharedRotation(db, "shared", (requester, id) => {
+      if (requester.subject !== actor.subject || id !== vault) throw new Problem(403);
+      const row = db.prepare("SELECT key, generation, held, epoch FROM test_key_state WHERE vault = ?")
+        .get(id) as { key: string; generation: number; held: number; epoch: number };
+      return { key: row.key, keyGeneration: row.generation, rotationRequired: Boolean(row.held),
+        rotationEpoch: row.epoch };
+    }, (id, key, generation) => {
+      db.prepare("UPDATE test_key_state SET key = ?, generation = ?, held = 0 WHERE vault = ?")
+        .run(JSON.stringify(key), generation, id);
+      if (failAfterKeyWrite) throw new Error("interrupted before commit");
+    }, () => {}, atomic);
+    return { db, rotation };
+  }
+
+  let connection = open();
+  connection.db.exec(`
+    CREATE TABLE test_key_state (vault TEXT PRIMARY KEY, key TEXT NOT NULL, generation INTEGER NOT NULL,
+      held INTEGER NOT NULL, epoch INTEGER NOT NULL) STRICT;
+    CREATE TABLE shared_vault_items (vault TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
+      envelope TEXT NOT NULL, PRIMARY KEY (vault, id)) STRICT;
+  `);
+  connection.db.prepare("INSERT INTO test_key_state VALUES (?, ?, 1, 1, 2)").run(vault, JSON.stringify(previousKey));
+  connection.db.prepare("INSERT INTO shared_vault_items VALUES (?, 'item', 1, ?)")
+    .run(vault, JSON.stringify(oldItem));
+  connection.db.prepare("INSERT INTO shared_incident_history VALUES ('shared', ?, 'case', 2, ?)")
+    .run(vault, JSON.stringify(oldCase));
+  connection.db.prepare("INSERT INTO shared_incident_revisions VALUES ('shared', ?, 'case', 1, ?)")
+    .run(vault, JSON.stringify(oldRevision));
+  connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
+  connection.rotation.stageRotation(actor, vault, 1, 2,
+    [{ kind: "item", id: "item", version: 1, sealed: newItem }], event);
+  connection.db.close();
+
+  connection = open();
+  assert.deepEqual(connection.rotation.rotationStatus(actor, vault, event).stage, { key: nextKey });
+  connection.rotation.stageRotation(actor, vault, 1, 2,
+    [{ kind: "case", id: "case", version: 2, sealed: newCase },
+      { kind: "revision", id: "case", version: 1, sealed: newRevision }], event);
+  connection.db.close();
+
+  connection = open(true);
+  assert.throws(() => connection.rotation.finishRotation(actor, vault, 1, 2, event),
+    /interrupted before commit/);
+  assert.deepEqual({ ...connection.db.prepare("SELECT generation, held FROM test_key_state WHERE vault = ?")
+    .get(vault) }, { generation: 1, held: 1 });
+  assert.equal(connection.db.prepare("SELECT envelope FROM shared_vault_items WHERE vault = ?")
+    .get(vault)?.envelope, JSON.stringify(oldItem));
+  assert.equal(connection.db.prepare("SELECT sealed FROM shared_incident_history WHERE vault = ?")
+    .get(vault)?.sealed, JSON.stringify(oldCase));
+  assert.equal(connection.db.prepare("SELECT sealed FROM shared_incident_revisions WHERE vault = ?")
+    .get(vault)?.sealed, JSON.stringify(oldRevision));
+  connection.db.close();
+
+  connection = open();
+  assert.equal(connection.rotation.finishRotation(actor, vault, 1, 2, event), 2);
+  assert.deepEqual({ ...connection.db.prepare("SELECT generation, held FROM test_key_state WHERE vault = ?")
+    .get(vault) }, { generation: 2, held: 0 });
+  assert.equal(connection.db.prepare("SELECT envelope FROM shared_vault_items WHERE vault = ?")
+    .get(vault)?.envelope, JSON.stringify(newItem));
+  assert.equal(connection.db.prepare("SELECT sealed FROM shared_incident_history WHERE vault = ?")
+    .get(vault)?.sealed, JSON.stringify(newCase));
+  assert.equal(connection.db.prepare("SELECT sealed FROM shared_incident_revisions WHERE vault = ?")
+    .get(vault)?.sealed, JSON.stringify(newRevision));
+  assert.equal(connection.db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows")
+    .get()?.total, 0);
+  connection.db.close();
+});

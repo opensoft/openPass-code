@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import type { organizations } from "./organizations.ts";
 import type { Actor, ItemEnvelope, VaultKeyWrap } from "./store.ts";
+import { initializeStagedSharedRotation, stagedSharedRotation } from "./staged-shared-rotation.ts";
 
 export type MemberRole = "editor" | "viewer" | "guest";
 export type SharedVaultRole = MemberRole | "owner";
@@ -69,6 +70,7 @@ export function initializeSharedVaults(db: DatabaseSync) {
     ) STRICT;
   `);
   initializeSharedVaultKeyState(db);
+  initializeStagedSharedRotation(db);
 }
 
 export function sharedVaults(db: DatabaseSync, clock: () => number, guest: GuestPolicy,
@@ -196,6 +198,7 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
   replaceKey: (vault: string, key: VaultKeyWrap, generation: number) => void,
   audit: (actor: Actor, event: SharedAudit, status: number) => void, atomic: <T>(operation: () => T) => T) {
   const table = destination === "household" ? "household_items" : "shared_vault_items";
+  const staged = stagedSharedRotation(db, destination, authorized, replaceKey, audit, atomic);
 
   function items(actor: Actor, id: string, event: SharedAudit) {
     return atomic(() => {
@@ -240,6 +243,7 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
       const previous = JSON.parse(current.key) as VaultKeyWrap;
       if (!current.rotationRequired || current.keyGeneration !== expectedKeyGeneration ||
           current.rotationEpoch !== expectedRotationEpoch ||
+          staged.hasIncidentHistory(vault) ||
           previous.salt === key.salt || previous.wrapped.data === key.wrapped.data) throw new Problem(409);
       const rows = db.prepare(`SELECT id, version, envelope FROM ${table} WHERE vault = ?`).all(vault);
       const updates = new Map(replacements.map(row => [row.id, row]));
@@ -253,11 +257,13 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
         replace.run(JSON.stringify(next.envelope), vault, next.id);
       }
       const keyGeneration = current.keyGeneration + 1;
+      staged.discardStage(vault);
       replaceKey(vault, key, keyGeneration);
       audit(actor, event, 200);
       return keyGeneration;
     });
   }
 
-  return { items, write, rotate };
+  return { items, write, rotate, rotationStatus: staged.rotationStatus, beginRotation: staged.beginRotation,
+    stageRotation: staged.stageRotation, finishRotation: staged.finishRotation };
 }

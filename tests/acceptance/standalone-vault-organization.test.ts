@@ -225,4 +225,97 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await admin.request(organization + "/policy", 200, "PUT", { ...policy, group: emptyGroup });
   await viewer.request(vault, 403);
   assert.equal((await open()).rotationRequired, true);
+
+  const incident = randomUUID();
+  const archived = { iv: encoded(12, 5), data: encoded(32, 5) };
+  const currentCase = { iv: encoded(12, 6), data: encoded(32, 6) };
+  const records = new DatabaseSync(dbPath);
+  try {
+    records.prepare("INSERT INTO shared_incident_history VALUES (?, ?, ?, ?, ?)")
+      .run("shared", id, incident, 2, JSON.stringify(currentCase));
+    records.prepare("INSERT INTO shared_incident_revisions VALUES (?, ?, ?, ?, ?)")
+      .run("shared", id, incident, 1, JSON.stringify(archived));
+  } finally {
+    records.close();
+  }
+  const heldState = await open();
+  const stagedEpoch = heldState.rotationEpoch;
+  const stagedGeneration = heldState.keyGeneration;
+  rotationEpoch = stagedEpoch;
+  const originalItems = await owner.request<{ id: string; version: number; envelope: typeof write.envelope }[]>(
+    vault + "/items", 200);
+  await owner.request(rotationPath, 409, "PUT", replacement(stagedGeneration,
+    originalItems.map(row => ({ ...row, envelope: { summary: ciphertext, secret: ciphertext } }))));
+  const start = { expectedKeyGeneration: stagedGeneration, expectedRotationEpoch: stagedEpoch,
+    salt: encoded(16, 20), wrapped: { iv: encoded(12, 20), data: encoded(48, 20) } };
+  await owner.request(rotationPath + "/start", 409, "POST", { ...start, expectedKeyGeneration: stagedGeneration - 1 });
+  await owner.request(rotationPath + "/start", 200, "POST", start);
+  await viewer.request(rotationPath, 403);
+  const stagedStatus = await owner.request<{ stage: { key: object }; rotationRequired: boolean }>(rotationPath, 200);
+  assert.equal(stagedStatus.rotationRequired, true);
+  assert.deepEqual(stagedStatus.stage.key, { salt: start.salt, wrapped: start.wrapped });
+  const page = (rows: object[], expectedRotationEpoch = stagedEpoch) =>
+    ({ expectedKeyGeneration: stagedGeneration, expectedRotationEpoch, rows });
+  const finish = (expectedRotationEpoch = stagedEpoch) =>
+    ({ expectedKeyGeneration: stagedGeneration, expectedRotationEpoch });
+  const itemRows = originalItems.map(row => ({ kind: "item", id: row.id, version: row.version,
+    sealed: { summary: { iv: encoded(12, 21), data: encoded(32, 21) },
+      secret: { iv: encoded(12, 21), data: encoded(32, 21) } } }));
+  const caseRow = { kind: "case", id: incident, version: 2,
+    sealed: { iv: encoded(12, 22), data: encoded(32, 22) } };
+  const archiveRow = { kind: "revision", id: incident, version: 1,
+    sealed: { iv: encoded(12, 23), data: encoded(32, 23) } };
+  await owner.request(rotationPath + "/page", 200, "PUT", page([itemRows[0]!]));
+  await owner.request(rotationPath + "/page", 200, "PUT", page([itemRows[0]!]));
+  await owner.request(rotationPath + "/page", 409, "PUT", page([itemRows[0]!, itemRows[0]!]));
+  const conflicting = { summary: { iv: encoded(12, 24), data: encoded(32, 24) },
+    secret: { iv: encoded(12, 24), data: encoded(32, 24) } };
+  await owner.request(rotationPath + "/page", 409, "PUT", page([{ ...itemRows[0]!, sealed: conflicting }]));
+  await owner.request(rotationPath + "/finish", 409, "POST", finish());
+  assert.equal((await open()).rotationRequired, true);
+  assert.deepEqual(await owner.request(vault + "/items", 200), originalItems);
+  await owner.request(vault + "/members", 200, "PUT", { subject: "multi", role: null });
+  const newerEpoch = (await open()).rotationEpoch;
+  assert.ok(newerEpoch > stagedEpoch);
+  await owner.request(rotationPath + "/finish", 409, "POST", finish());
+  await owner.request(rotationPath + "/start", 409, "POST", start);
+  await owner.request(rotationPath + "/start", 200, "POST", { ...start, expectedRotationEpoch: newerEpoch });
+  assert.deepEqual((await owner.request<{ stage: object }>(rotationPath, 200)).stage,
+    { key: { salt: start.salt, wrapped: start.wrapped } });
+  await owner.request(rotationPath + "/page", 200, "PUT", page(itemRows, newerEpoch));
+  await owner.request(rotationPath + "/finish", 409, "POST", finish(newerEpoch));
+  await owner.request(rotationPath + "/page", 200, "PUT", page([caseRow, archiveRow], newerEpoch));
+  const changedActive = new DatabaseSync(dbPath);
+  try {
+    changedActive.prepare("UPDATE shared_vault_items SET envelope = ? WHERE vault = ? AND id = ?")
+      .run(JSON.stringify({ summary: { iv: encoded(12, 30), data: encoded(32, 30) },
+        secret: { iv: encoded(12, 30), data: encoded(32, 30) } }), id, originalItems[0]!.id);
+  } finally {
+    changedActive.close();
+  }
+  await owner.request(rotationPath + "/finish", 409, "POST", finish(newerEpoch));
+  const restoreActive = new DatabaseSync(dbPath);
+  try {
+    restoreActive.prepare("UPDATE shared_vault_items SET envelope = ? WHERE vault = ? AND id = ?")
+      .run(JSON.stringify(originalItems[0]!.envelope), id, originalItems[0]!.id);
+  } finally {
+    restoreActive.close();
+  }
+  assert.equal((await open()).rotationRequired, true);
+  assert.deepEqual(await owner.request(rotationPath + "/finish", 200, "POST", finish(newerEpoch)),
+    { keyGeneration: stagedGeneration + 1 });
+  assert.equal((await open()).rotationRequired, false);
+  assert.deepEqual(await owner.request(vault + "/items", 200),
+    itemRows.map(row => ({ id: row.id, version: row.version, envelope: row.sealed })));
+  const rotated = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(rotated.prepare("SELECT sealed FROM shared_incident_history WHERE vault = ? AND id = ?")
+      .get(id, incident)?.sealed, JSON.stringify(caseRow.sealed));
+    assert.equal(rotated.prepare("SELECT sealed FROM shared_incident_revisions WHERE vault = ? AND id = ?")
+      .get(id, incident)?.sealed, JSON.stringify(archiveRow.sealed));
+    assert.equal(rotated.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows WHERE vault = ?")
+      .get(id)?.total, 0);
+  } finally {
+    rotated.close();
+  }
 });

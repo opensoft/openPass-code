@@ -5,6 +5,7 @@ import type { families } from "./families.ts";
 import { encryptedVaultContents } from "./shared-vaults.ts";
 import type { SharedAudit } from "./shared-vaults.ts";
 import type { Actor, VaultKeyWrap } from "./store.ts";
+import { initializeStagedSharedRotation } from "./staged-shared-rotation.ts";
 
 type Membership = ReturnType<typeof families>["householdMembership"];
 type Role = "manager" | "editor" | "viewer";
@@ -50,6 +51,7 @@ function initialize(db: DatabaseSync) {
     END;
   `);
   ensureRotationEpoch(db);
+  initializeStagedSharedRotation(db);
 }
 
 function ensureRotationEpoch(db: DatabaseSync) {
@@ -75,7 +77,10 @@ export function revokeHouseholdAccess(db: DatabaseSync, actor: Actor) {
 
 export function householdVaults(db: DatabaseSync, membership: Membership,
   audit: (actor: Actor, event: SharedAudit, status: number) => void, atomic: <T>(operation: () => T) => T) {
-  if (hasHouseholds(db)) ensureRotationEpoch(db);
+  if (hasHouseholds(db)) {
+    ensureRotationEpoch(db);
+    initializeStagedSharedRotation(db);
+  }
   function eligible(actor: Actor, destination: Destination) {
     const current = membership(actor);
     if (current?.family === destination.family && current.groups.includes(destination.group)) return current.membership;

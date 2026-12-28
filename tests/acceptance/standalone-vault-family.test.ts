@@ -73,6 +73,7 @@ async function familyFixture(t: TestContext, sharedGroups?: string[]) {
       available: session.familyAvailable,
       read: (path: string) => request(path, cookie),
       mutate: (action: string, payload: object) => request("/v1/family/" + action, cookie, payload, session.csrf),
+      post: (path: string, payload: object) => request(path, cookie, payload, session.csrf),
       put: (path: string, payload: object) => request(path, cookie, payload, session.csrf, "PUT"),
       createVault: (payload: object) => request("/v1/vault", cookie, payload, session.csrf, "PUT"),
       withoutCsrf: (payload: object) => request("/v1/family/invite", cookie, payload),
@@ -307,4 +308,42 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   } finally {
     db.close();
   }
+  const incident = randomUUID();
+  const prior = sealed(11);
+  const current = sealed(12);
+  const incidentDb = new DatabaseSync(dbPath);
+  try {
+    incidentDb.prepare("INSERT INTO shared_incident_history VALUES (?, ?, ?, ?, ?)")
+      .run("household", id, incident, 2, JSON.stringify(current));
+    incidentDb.prepare("INSERT INTO shared_incident_revisions VALUES (?, ?, ?, ?, ?)")
+      .run("household", id, incident, 1, JSON.stringify(prior));
+  } finally {
+    incidentDb.close();
+  }
+  const generation = 2;
+  const epoch = removed.rotationEpoch;
+  const rotationPath = path + "/rotation";
+  await expectStatus(remaining.put(rotationPath, { expectedKeyGeneration: generation,
+    expectedRotationEpoch: epoch, ...key(8), items: [{ id: item, version: 2, envelope: envelope(9) }] }), 409);
+  await expectStatus(remaining.post(rotationPath + "/start", {
+    expectedKeyGeneration: generation, expectedRotationEpoch: epoch, ...key(8),
+  }), 200);
+  const scoped = { expectedKeyGeneration: generation, expectedRotationEpoch: epoch };
+  await expectStatus(remaining.put(rotationPath + "/page", { ...scoped, rows: [
+    { kind: "item", id: item, version: 2, sealed: envelope(9) },
+    { kind: "case", id: incident, version: 2, sealed: sealed(13) },
+  ] }), 200);
+  await expectStatus(remaining.post(rotationPath + "/finish", scoped), 409);
+  await expectStatus(remaining.put(rotationPath + "/page", { ...scoped, rows: [
+    { kind: "revision", id: incident, version: 1, sealed: sealed(14) },
+  ] }), 200);
+  assert.deepEqual(await expectStatus(remaining.post(rotationPath + "/finish", scoped), 200),
+    { keyGeneration: 3 });
+  const finished = await expectStatus(remaining.read(path), 200) as
+    { rotationRequired: boolean; rotationEpoch: number };
+  assert.equal(finished.rotationRequired, false);
+  assert.equal(finished.rotationEpoch, epoch);
+  assert.deepEqual(await expectStatus(remaining.read(path + "/items"), 200),
+    [{ id: item, version: 2, envelope: envelope(9) }]);
+  await expectStatus(viewer.read(path), 403);
 });

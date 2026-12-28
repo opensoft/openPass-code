@@ -36,6 +36,7 @@ import type { VaultAccount } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
 import { isMemberRole, maxSharedItems } from "./shared-vaults.ts";
+import { rotationPageLimit } from "./staged-shared-rotation.ts";
 import type { MemberRole } from "./shared-vaults.ts";
 import { itemLinkDurations, maxItemLinkCiphertext } from "./item-links.ts";
 
@@ -227,6 +228,12 @@ function keyGeneration(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value === Number.MAX_SAFE_INTEGER) {
     throw new Problem(400);
   }
+  return value;
+}
+
+function rotationEpoch(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 ||
+      value === Number.MAX_SAFE_INTEGER) throw new Problem(400);
   return value;
 }
 
@@ -1337,8 +1344,10 @@ export function createVaultServer(options: VaultServerOptions) {
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
     audit.sharedVault = vault;
-    const section = match[2] ?? "vault";
-    if (match[3] && section !== "items") throw new Problem(400);
+    let section = match[2] ?? "vault";
+    if (match[3] && section === "rotation" && ["start", "page", "finish"].includes(match[3])) {
+      section += "-" + match[3];
+    } else if (match[3] && section !== "items") throw new Problem(400);
     switch (request.method + " " + section) {
       case "GET vault":
         audit.action = "open_shared_vault";
@@ -1398,14 +1407,54 @@ export function createVaultServer(options: VaultServerOptions) {
           generation === undefined ? 1 : keyGeneration(generation), audit.household ? encoded(audienceVersion, 32) : undefined);
         return sendJson(response, 201, { version });
       }
+      case "GET rotation":
+        audit.action = "read_shared_rotation";
+        return sendJson(response, 200, service.rotationStatus(actor, vault, sharedEvent(audit)));
+      case "POST rotation-start": {
+        audit.action = "start_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch, salt, wrapped } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "salt", "wrapped"], 1024);
+        const key = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
+        return sendJson(response, 200, service.beginRotation(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch), key, sharedEvent(audit)));
+      }
+      case "PUT rotation-page": {
+        audit.action = "stage_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch, rows } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "rows"], rotationPageLimit * 49_152 + 1024);
+        if (!Array.isArray(rows) || rows.length < 1 || rows.length > rotationPageLimit) throw new Problem(400);
+        const replacements = rows.map(value => {
+          if (!value || typeof value !== "object" || Object.keys(value).length !== 4) throw new Problem(400);
+          const { kind, id, version, sealed } = value as Record<string, unknown>;
+          if (!Number.isSafeInteger(version) || (version as number) < 1 || (version as number) > maxItemVersion) {
+            throw new Problem(400);
+          }
+          if (kind === "item") {
+            const content = itemContent(sealed);
+            if (!content.sealed || content.attachment) throw new Problem(400);
+            return { kind: "item" as const, id: uuid(id), version: version as number, sealed: content.sealed };
+          }
+          if (kind !== "case" && kind !== "revision") throw new Problem(400);
+          return { kind: kind as "case" | "revision", id: uuid(id), version: version as number,
+            sealed: envelope(sealed, 18, 32_768) };
+        });
+        return sendJson(response, 200, service.stageRotation(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch), replacements, sharedEvent(audit)));
+      }
+      case "POST rotation-finish": {
+        audit.action = "finish_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch"], 256);
+        const generation = service.finishRotation(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch), sharedEvent(audit));
+        return sendJson(response, 200, { keyGeneration: generation });
+      }
       case "PUT rotation": {
         audit.action = "rotate_shared_vault_key";
         if (service.open(actor, vault).role !== (audit.household ? "manager" : "owner")) throw new Problem(403);
         const { expectedKeyGeneration, expectedRotationEpoch, salt, wrapped, items } = await readWrite(request, access,
           ["expectedKeyGeneration", "expectedRotationEpoch", "salt", "wrapped", "items"],
           maxSharedItems * 49_152 + 1024);
-        if (typeof expectedRotationEpoch !== "number" || !Number.isSafeInteger(expectedRotationEpoch) ||
-            expectedRotationEpoch < 0 || expectedRotationEpoch === Number.MAX_SAFE_INTEGER) throw new Problem(400);
         if (!Array.isArray(items) || items.length > maxSharedItems) throw new Problem(400);
         const replacements = items.map(value => {
           if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
@@ -1417,7 +1466,8 @@ export function createVaultServer(options: VaultServerOptions) {
           if (!sealed || attachment) throw new Problem(400);
           return { id: uuid(id), version, envelope: sealed };
         });
-        const generation = service.rotate(actor, vault, keyGeneration(expectedKeyGeneration), expectedRotationEpoch,
+        const generation = service.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch),
           { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, replacements, sharedEvent(audit));
         return sendJson(response, 200, { keyGeneration: generation });
       }

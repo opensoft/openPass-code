@@ -19,6 +19,7 @@ import { organizationTables } from "./organizations.ts";
 import { householdTables, hasHouseholds } from "./household-vaults.ts";
 import { familyTables } from "./families.ts";
 import { initializeSharedVaultKeyState, sharedVaultKeyTables } from "./shared-vaults.ts";
+import { initializeStagedSharedRotation, stagedRotationTables } from "./staged-shared-rotation.ts";
 
 const dbSidecars = ["-wal", "-shm", "-journal"];
 const standaloneTables = [
@@ -42,7 +43,7 @@ function checkStandalone(db: DatabaseSync) {
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
     familyBenefitTables, familyPairTables, personalRegistrationTables,
-    browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
+    browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables, stagedRotationTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);
@@ -163,6 +164,8 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
     `);
     const offlineEnrollments = db.prepare("DELETE FROM offline_devices").run().changes;
     initializeSharedVaultKeyState(db);
+    initializeStagedSharedRotation(db);
+    db.exec("PRAGMA secure_delete=ON; DELETE FROM shared_rotation_rows; DELETE FROM shared_rotation_stage;");
     let sharedMemberships = Number(db.prepare("DELETE FROM shared_vault_members").run().changes);
     if (hasHouseholds(db)) {
       sharedMemberships += Number(db.prepare("DELETE FROM household_grants").run().changes);
