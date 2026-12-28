@@ -27,9 +27,11 @@ import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
-import { checkBreachMonitoring, recordBreachAudit } from "./breach-monitoring.mjs";
+import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
+  recordBreachAudit } from "./breach-monitoring.mjs";
 import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
+import { readHibpSnapshot } from "./hibp-catalog.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -986,6 +988,11 @@ async function runIncidentMonitoringCycle() {
       renderIncidentCoverage(current.policy);
       return;
     }
+    const snapshot = await readHibpSnapshot();
+    if (!active()) return;
+    const now = Date.now();
+    if (!breachCatalogRefreshDue(current.policy, snapshot?.fetchedAt ?? null, now) &&
+        !fullBreachAuditDue(current.policy, now)) return;
     const scope = await readEntries(active);
     if (!active() || !scope) return;
     const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,

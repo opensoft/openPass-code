@@ -126,6 +126,24 @@ test("failed daily refresh retains the last public snapshot and encrypted audit 
   assert.equal(first.current.policy.lastCompleteAt, new Date(now).toISOString());
 });
 
+test("future-dated public snapshot is replaced before matching", async () => {
+  const key = await importVaultKey(randomBytes(32));
+  const f = fixture();
+  const args = { api: f.api, key, vaultId, entries, active: () => true,
+    storage: f.storage, origin, fetcher: f.fetcher,
+    newId: () => "11111111-1111-4111-8111-111111111111" };
+  const policy = { ...defaultBreachMonitoring(), enabled: true, auditSchedule: "weekly" };
+  const first = await runOptedInBreachCycle({ ...args, current: { version: 0, policy }, now });
+  const address = [...f.cached.keys()][0]!;
+  const snapshot = await f.cached.get(address)!.clone().json() as { fetchedAt: string };
+  snapshot.fetchedAt = new Date(now + 60_000).toISOString();
+  f.cached.set(address, new Response(JSON.stringify(snapshot)));
+  const next = await runOptedInBreachCycle({ ...args, current: first.current, now });
+  assert.equal(next.state, "matched");
+  assert.equal(next.result.changed, 0);
+  assert.equal(f.fetches(), 2, "future snapshot must not be reused for findings");
+});
+
 test("loss of unlock during the source fetch discards the reply before any write", async () => {
   const key = await importVaultKey(randomBytes(32));
   const f = fixture();

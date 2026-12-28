@@ -45,7 +45,7 @@ test("daily catalog refresh is independent of the full-audit schedule", () => {
   assert.equal(monitoring.fullBreachAuditDue(policy, at), true);
   assert.equal(monitoring.breachCatalogRefreshDue({ ...policy, enabled: false }, null, at), false);
   assert.throws(() => monitoring.breachCatalogRefreshDue(policy, "not-a-date", at));
-  assert.throws(() => monitoring.breachCatalogRefreshDue(policy, "2026-12-30T00:00:00.000Z", at));
+  assert.equal(monitoring.breachCatalogRefreshDue(policy, "2026-12-30T00:00:00.000Z", at), true);
 });
 
 test("encrypted monitoring settings bind to their vault and version", async () => {

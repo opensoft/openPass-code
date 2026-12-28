@@ -82,6 +82,7 @@ export function breachCatalogRefreshDue(policy, fetchedAt, now = Date.now()) {
   if (fetchedAt === null) return true;
   if (!timestamp(fetchedAt)) throw new TypeError("Invalid catalog refresh time");
   const age = now - Date.parse(fetchedAt);
-  if (age < 0) throw new TypeError("Catalog refresh time is in the future");
-  return age >= 86_400_000;
+  // A browser clock that moved back cannot make a future-dated snapshot
+  // current. Replace it with a fresh validated catalog when authorized.
+  return age < 0 || age >= 86_400_000;
 }
