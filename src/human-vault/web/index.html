@@ -353,6 +353,19 @@
         <summary>Security incident history</summary>
         <p>Review reported incidents for this unlocked vault. A report about a site does not confirm that your account was exposed.</p>
         <p>A manual audit downloads the public <a href="https://haveibeenpwned.com/PwnedWebsites" rel="noopener noreferrer">Have I Been Pwned breach catalog</a>. Saved sites, accounts and passwords stay in this vault. Running it does not enable monitoring.</p>
+        <form id="incident-monitoring-form">
+          <p>Automatic local checks run only while Personal is unlocked in this browser. The public catalog refreshes daily when enabled. No external alerts are sent yet.</p>
+          <label><input id="incident-monitoring-enabled" type="checkbox"> Enable automatic local checks</label>
+          <label>Full audit frequency
+            <select id="incident-monitoring-schedule">
+              <option value="manual">Manual full audits</option>
+              <option value="daily">Daily full audits</option>
+              <option value="weekly">Weekly full audits</option>
+            </select>
+          </label>
+          <button type="submit">Save monitoring settings</button>
+        </form>
+        <p id="incident-monitoring-status" role="status"></p>
         <button type="button" id="incident-audit">Run full Personal audit</button>
         <p id="incident-audit-status" role="status"></p>
         <p id="incident-coverage-status" role="status"></p>

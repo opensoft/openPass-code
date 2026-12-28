@@ -3168,6 +3168,79 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
   });
 });
 
+test(chromiumClient + " opts into local breach checks only while unlocked", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "monitor-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",
+        BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+        ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+        IsVerified: true, IsFabricated: false, IsSensitive: false,
+        IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
+      const sourceRequests = [];
+      await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+        sourceRequests.push(route.request().url());
+        return route.fulfill({ status: 200, contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(catalog) });
+      });
+      await page.goto(origin);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText("No full Personal audit recorded. Automatic monitoring is off.").waitFor();
+      assert.deepEqual(sourceRequests, [], "unlock and history view are not consent");
+      await page.getByLabel("Enable automatic local checks").check();
+      await page.getByLabel("Full audit frequency").selectOption("weekly");
+      await page.getByRole("button", { name: "Save monitoring settings" }).click();
+      await page.getByText("Scheduled full Personal audit completed locally. No external alert was sent.")
+        .waitFor();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+      const first = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version, sealed: JSON.stringify(row),
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(first.version, 2);
+      assert.equal(first.policy.enabled, true);
+      assert.equal(first.policy.auditSchedule, "weekly");
+      assert.equal(first.policy.externalAlerts, false);
+      assert.equal(first.policy.lastAudit.complete, true);
+      assert.equal(first.sealed.includes("example.test"), false);
+      assert.equal(first.sealed.includes("weekly"), false);
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-monitoring-status").innerText(), "");
+      await unlock(page);
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText(/Latest Personal audit complete.*Automatic monitoring is on\./).waitFor();
+      assert.equal(sourceRequests.length, 1, "a current weekly audit does not refetch on unlock");
+      await page.getByLabel("Enable automatic local checks").uncheck();
+      await page.getByRole("button", { name: "Save monitoring settings" }).click();
+      await page.getByText("Automatic local checks turned off. External alerts are unavailable.").waitFor();
+      const off = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return await openBreachMonitoring(key, vault.id, row.version, row.sealed);
+      }, passphrase);
+      assert.equal(off.enabled, false);
+      assert.equal(off.lastCompleteAt, first.policy.lastCompleteAt);
+      assert.equal(sourceRequests.length, 1);
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
 for (const disconnected of [false, true]) {
   test("standalone " + browserNames.get(offlineBrowser) + " keeps retired item links revoked after restore with openWallet " +
     (disconnected ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {

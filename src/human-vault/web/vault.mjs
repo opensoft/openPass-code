@@ -27,8 +27,9 @@ import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
-import { recordBreachAudit } from "./breach-monitoring.mjs";
+import { checkBreachMonitoring, recordBreachAudit } from "./breach-monitoring.mjs";
 import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
+import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
@@ -42,6 +43,10 @@ let key;
 let entries = [];
 let incidentRows = [];
 let incidentAuditController;
+let incidentMonitoringController;
+let incidentMonitoringTask;
+let incidentMonitoringTimer;
+let incidentMonitoringStart;
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -341,6 +346,12 @@ byId("unlock-current").onclick = () => {
 function lock({ deviceFailure, keepVerification = false, leaving = false } = {}) {
   incidentAuditController?.abort();
   incidentAuditController = undefined;
+  incidentMonitoringController?.abort();
+  incidentMonitoringController = undefined;
+  clearInterval(incidentMonitoringTimer);
+  clearTimeout(incidentMonitoringStart);
+  incidentMonitoringTimer = undefined;
+  incidentMonitoringStart = undefined;
   showAccount(false);
   byId("add-vault-view").close();
   picker.clear();
@@ -360,6 +371,8 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("incident-history-status").textContent = "";
   byId("incident-audit-status").textContent = "";
   byId("incident-coverage-status").textContent = "";
+  byId("incident-monitoring-status").textContent = "";
+  byId("incident-monitoring-form").reset();
   byId("incident-history-list").replaceChildren();
   selected = undefined;
   byId("items").replaceChildren();
@@ -898,10 +911,139 @@ const loadIncidentHistory = run(async active => {
   if (!active()) return;
   incidentRows = rows;
   renderIncidentHistory();
-  if (monitoring) renderIncidentCoverage(monitoring.policy);
+  if (monitoring) {
+    renderIncidentCoverage(monitoring.policy);
+    showIncidentMonitoringSettings(monitoring.policy);
+  }
   else byId("incident-coverage-status").textContent =
     "Audit coverage unavailable. No all-clear can be shown; refresh after checking your connection.";
 }, "Could not load incident history. Check your connection and try again.");
+
+function showIncidentMonitoringSettings(policy) {
+  checkBreachMonitoring(policy);
+  byId("incident-monitoring-enabled").checked = policy.enabled;
+  byId("incident-monitoring-schedule").value = policy.auditSchedule;
+}
+
+function stopIncidentMonitoring() {
+  clearInterval(incidentMonitoringTimer);
+  clearTimeout(incidentMonitoringStart);
+  incidentMonitoringTimer = undefined;
+  incidentMonitoringStart = undefined;
+}
+
+function queueIncidentMonitoringCycle() {
+  if (incidentMonitoringTask) return;
+  incidentMonitoringTask = runIncidentMonitoringCycle().finally(() => {
+    incidentMonitoringTask = undefined;
+  });
+}
+
+// The owner must be signed in and unlocked for each check. A timer is only a
+// wake-up hint; the latest encrypted policy and fresh item scope are read again
+// before a public catalog request. Nothing runs while the page is hidden.
+function scheduleIncidentMonitoring() {
+  stopIncidentMonitoring();
+  if (!key || byId("unlocked").hidden) return;
+  const started = epoch;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const active = () => epoch === started && key === currentKey && vault?.id === vaultId &&
+    !byId("unlocked").hidden && Boolean(csrf) && autoLock.check();
+  incidentMonitoringStart = setTimeout(async () => {
+    try {
+      const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+      if (!active() || !current) return;
+      renderIncidentCoverage(current.policy);
+      if (!current.policy.enabled) return;
+      incidentMonitoringTimer = setInterval(() => {
+        if (!document.hidden) queueIncidentMonitoringCycle();
+      }, 60_000);
+      if (!document.hidden) queueIncidentMonitoringCycle();
+    } catch {
+      if (active()) byId("incident-monitoring-status").textContent =
+        "Could not check monitoring settings. No automatic audit was run.";
+    }
+  }, 1000);
+}
+
+async function runIncidentMonitoringCycle() {
+  if (busy || editing || document.hidden || !key || byId("unlocked").hidden || !autoLock.check()) return;
+  busy = true;
+  const started = epoch;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const active = () => epoch === started && key === currentKey && vault?.id === vaultId &&
+    !byId("unlocked").hidden && Boolean(csrf) && autoLock.check();
+  const controller = new AbortController();
+  incidentMonitoringController = controller;
+  try {
+    const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+    if (!active() || !current) return;
+    if (!current.policy.enabled) {
+      stopIncidentMonitoring();
+      showIncidentMonitoringSettings(current.policy);
+      renderIncidentCoverage(current.policy);
+      return;
+    }
+    const scope = await readEntries(active);
+    if (!active() || !scope) return;
+    const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,
+      current, active, signal: controller.signal });
+    if (!active() || !outcome) return;
+    if (outcome.current) renderIncidentCoverage(outcome.current.policy);
+    if (outcome.result?.changed) {
+      const rows = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
+      if (!active() || !rows) return;
+      incidentRows = rows;
+      renderIncidentHistory();
+    }
+    if (outcome.state === "incomplete") byId("incident-monitoring-status").textContent =
+      "Automatic local check incomplete. No all-clear was recorded; retry while unlocked.";
+    else if (outcome.state === "complete" || outcome.state === "matched") {
+      byId("incident-monitoring-status").textContent = outcome.state === "complete"
+        ? "Scheduled full Personal audit completed locally. No external alert was sent."
+        : "Public catalog refreshed and saved sites checked locally. No external alert was sent.";
+    }
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
+    else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
+    else byId("incident-monitoring-status").textContent =
+      "Automatic local check could not finish. History is unchanged; retry while connected and unlocked.";
+  } finally {
+    if (incidentMonitoringController === controller) incidentMonitoringController = undefined;
+    busy = false;
+  }
+}
+
+const saveIncidentMonitoringSettings = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const current = await readOwnerBreachMonitoring(api, key, vault.id, active);
+  if (!active() || !current) return;
+  const policy = checkBreachMonitoring({ ...current.policy,
+    enabled: byId("incident-monitoring-enabled").checked,
+    auditSchedule: byId("incident-monitoring-schedule").value,
+    externalAlerts: false });
+  const saved = await saveOwnerBreachMonitoring(api, key, vault.id, current, policy, active);
+  if (!active() || !saved) return;
+  showIncidentMonitoringSettings(saved.policy);
+  renderIncidentCoverage(saved.policy);
+  byId("incident-monitoring-status").textContent = saved.policy.enabled
+    ? "Automatic local checks enabled while Personal is unlocked. External alerts are unavailable."
+    : "Automatic local checks turned off. External alerts are unavailable.";
+  scheduleIncidentMonitoring();
+}, "Could not save monitoring settings. Refresh them before trying again.");
+byId("incident-monitoring-form").onsubmit = async event => {
+  event.preventDefault();
+  // Turning checks off takes priority over a pending public fetch. Wait for
+  // the aborted cycle before writing the encrypted opt-out policy.
+  if (!byId("incident-monitoring-enabled").checked && incidentMonitoringTask) {
+    incidentMonitoringController?.abort();
+    await incidentMonitoringTask;
+  }
+  await saveIncidentMonitoringSettings(event);
+};
 
 function renderIncidentCoverage(policy) {
   const output = byId("incident-coverage-status");
@@ -1458,6 +1600,7 @@ async function showUnlocked(active, unlocked, device) {
       ? "Check the active kit ID against your saved copies. Keep both until you find a match."
       : "No emergency kit is active. Generate a new kit to set up recovery.");
   }
+  if (active()) scheduleIncidentMonitoring();
 }
 
 
