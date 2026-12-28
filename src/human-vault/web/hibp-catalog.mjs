@@ -183,7 +183,15 @@ function snapshotAddress(origin) {
 export async function readHibpSnapshot(storage = caches, origin = location.origin) {
   const cache = await storage.open(snapshotCache);
   const response = await cache.match(snapshotAddress(origin));
-  return response ? checkHibpSnapshot(await response.json()) : null;
+  if (!response) return null;
+  try {
+    return checkHibpSnapshot(await response.json());
+  } catch (error) {
+    // A malformed public cache entry is never used for findings. Treat it as
+    // absent so a subsequent authorized audit can fetch a complete catalog.
+    if (error instanceof SyntaxError || error instanceof TypeError) return null;
+    throw error;
+  }
 }
 
 export async function replaceHibpSnapshot(snapshot, storage = caches, origin = location.origin) {

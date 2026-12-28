@@ -117,6 +117,13 @@ test("HIBP keeps one local public snapshot and refuses stale or corrupted cache 
   assert.equal(JSON.stringify(await readHibpSnapshot(storage, origin)).includes("<script>"), false);
   await assert.rejects(replaceHibpSnapshot({ ...second, source: "untrusted" }, storage, origin));
   assert.deepEqual(await readHibpSnapshot(storage, origin), second);
+  const address = [...responses.keys()][0]!;
+  responses.set(address, new Response("{malformed"));
+  assert.equal(await readHibpSnapshot(storage, origin), null);
+  responses.set(address, new Response(JSON.stringify({ ...second, source: "untrusted" })));
+  assert.equal(await readHibpSnapshot(storage, origin), null);
+  await replaceHibpSnapshot(second, storage, origin);
+  assert.deepEqual(await readHibpSnapshot(storage, origin), second);
   await removeHibpSnapshot(storage, origin);
   assert.equal(await readHibpSnapshot(storage, origin), null);
   assert.throws(() => checkHibpSnapshot({ ...first, notices: [first.notices[0], first.notices[0]] }));
