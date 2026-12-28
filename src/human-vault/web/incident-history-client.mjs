@@ -52,7 +52,7 @@ export async function claimOwnerExternalDelivery(api, key, vaultId, current, del
     method: "PUT", payload: { expectedVersion: current.version, sealed },
   });
   if (!active()) return;
-  if (result.version !== version) throw new TypeError("Incident claim version changed");
+  if (result?.version !== version) throw new TypeError("Incident claim version changed");
   return { ...current, version, record, view: incidentView(record, vaultId, true) };
 }
 

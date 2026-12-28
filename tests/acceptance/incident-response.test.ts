@@ -379,7 +379,7 @@ test("owner history loads only after unlock and saves inbox decisions with CAS",
   await assert.rejects(readOwnerIncidentHistory(api, key, randomUUID(), () => true));
 });
 
-test("external claim and receipt are encrypted, versioned and bound to one target", async () => {
+test("external claim survives a lost reply and binds the receipt to one target", async () => {
   const { importVaultKey, sealIncidentRecord } =
     await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
   const { claimOwnerExternalDelivery, readOwnerIncidentHistory, saveOwnerExternalDelivery } =
@@ -394,17 +394,24 @@ test("external claim and receipt are encrypted, versioned and bound to one targe
     { queueExternal: true, newToken: () => token }).record;
   let row = { id, version: 1, sealed: await sealIncidentRecord(key, vault, id, 1, planned) };
   let writes = 0;
+  let loseClaimReply = true;
   const api = async (_path: string, options?: { payload: { expectedVersion: number; sealed: unknown } }) => {
     if (!options) return [row];
     assert.equal(options.payload.expectedVersion, row.version, "stale delivery cannot overwrite progress");
     writes++;
     row = { id, version: row.version + 1, sealed: options.payload.sealed };
+    if (loseClaimReply) {
+      loseClaimReply = false;
+      return undefined;
+    }
     return { version: row.version };
   };
   const current = (await readOwnerIncidentHistory(api, key, vault, () => true))[0];
   assert.equal(current.record.externalDelivery[0].state, "pending");
   const intent = { key: current.record.externalDelivery[0].key, token, target };
-  const claimed = await claimOwnerExternalDelivery(api, key, vault, current, intent, () => true);
+  await assert.rejects(claimOwnerExternalDelivery(api, key, vault, current, intent, () => true),
+    /claim version/);
+  const claimed = (await readOwnerIncidentHistory(api, key, vault, () => true))[0];
   assert.equal(claimed.version, 2);
   assert.equal(writes, 1);
   assert.equal(JSON.stringify(row).includes(target), false);
