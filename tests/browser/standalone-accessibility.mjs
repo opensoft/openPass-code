@@ -3173,7 +3173,7 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
     const browser = await chromium.launch({ ...browserSource, headless: true,
       args: ["--ignore-certificate-errors"] });
     try {
-      issuer.setClaims({ sub: "monitor-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
       const page = await context.newPage();
       const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",

@@ -951,7 +951,7 @@ function scheduleIncidentMonitoring() {
   const currentKey = key;
   const vaultId = vault.id;
   const active = () => epoch === started && key === currentKey && vault?.id === vaultId &&
-    !byId("unlocked").hidden && Boolean(csrf) && autoLock.check();
+    !byId("unlocked").hidden && Boolean(csrf);
   incidentMonitoringStart = setTimeout(async () => {
     try {
       const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
@@ -967,7 +967,9 @@ function scheduleIncidentMonitoring() {
       if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
       else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
       else if (error instanceof RequestError && error.statusCode === 403) {
-        lockWithMessage("Vault access changed. Unlock again to check monitoring settings.");
+        stopIncidentMonitoring();
+        byId("incident-monitoring-status").textContent =
+          "Automatic checks are unavailable for this vault. Refresh your access before retrying.";
       } else byId("incident-monitoring-status").textContent =
         "Could not check monitoring settings. No automatic audit was run.";
     }
@@ -1022,7 +1024,9 @@ async function runIncidentMonitoringCycle() {
     if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
     else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
     else if (error instanceof RequestError && error.statusCode === 403) {
-      lockWithMessage("Vault access changed. Unlock again before checking incidents.");
+      stopIncidentMonitoring();
+      byId("incident-monitoring-status").textContent =
+        "Automatic checks stopped because this account cannot access monitoring settings.";
     }
     else byId("incident-monitoring-status").textContent =
       "Automatic local check could not finish. Refresh history and retry while connected and unlocked.";
