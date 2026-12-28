@@ -18,12 +18,19 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
   }
   const changes = [];
   const held = [];
+  const eligibleHosts = new Set(entries.flatMap(entry => {
+    if (entry?.archived || entry?.summary?.type !== "login") return [];
+    try {
+      const site = new URL(entry.summary.website);
+      return site.protocol === "https:" && !site.username && !site.password ? [site.hostname] : [];
+    } catch { return []; }
+  }));
   for (const notice of snapshot.notices) {
     const identity = JSON.stringify([vaultId, snapshot.source, notice.name]);
     const previous = prior.get(identity) ?? null;
     prior.delete(identity);
     if (notice.held) {
-      if (previous) held.push({ identity, reason: notice.held });
+      if (previous || eligibleHosts.has(notice.host)) held.push({ identity, reason: notice.held });
       continue;
     }
     const report = hibpIncidentReport(notice);

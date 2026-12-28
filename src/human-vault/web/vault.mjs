@@ -913,7 +913,8 @@ byId("incident-audit").onclick = run(async active => {
     if (!active() || !rows) return;
     incidentRows = rows;
     renderIncidentHistory();
-    output.textContent = "Full Personal audit complete. " + result.covered +
+    output.textContent = (result.skipped || result.held ? "Personal audit incomplete. " :
+      "Full Personal audit complete. ") + result.covered +
       " eligible logins checked, " + result.skipped + " skipped, " + result.changed +
       " case updates. " + result.held + " source notices held for review. Catalog fetched " +
       result.fetchedAt + ". A site report does not confirm account exposure.";

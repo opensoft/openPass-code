@@ -48,6 +48,9 @@ test("HIBP audit holds withdrawn or missing source records and refuses stale sna
     ModifiedDate: "2025-03-05T11:22:33Z" })]), entries, [first], vault, now);
   assert.deepEqual(retired.changes, []);
   assert.deepEqual(retired.held, [{ identity: first.identity, reason: "retired" }]);
+  const uncertain = planHibpAudit(catalog([breach({ IsVerified: false })]), entries, [], vault, now);
+  assert.deepEqual(uncertain.changes, []);
+  assert.deepEqual(uncertain.held, [{ identity: first.identity, reason: "unverified" }]);
   const missing = planHibpAudit(catalog([breach({ Name: "Another", Domain: "another.test" })]),
     entries, [first], vault, now);
   assert.deepEqual(missing.held, [{ identity: first.identity, reason: "missing-from-full-catalog" }]);
