@@ -26,6 +26,7 @@ import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
+import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
   breachAlertAllowed, recordBreachAudit, setBreachAlertTarget,
@@ -1090,7 +1091,22 @@ async function runIncidentMonitoringCycle() {
     const now = Date.now();
     if (!breachCatalogRefreshDue(current.policy, snapshot?.fetchedAt ?? null, now) &&
         !fullBreachAuditDue(current.policy, now)) {
-      if (current.policy.externalAlerts) await deliverIncidentNotice(active, currentKey, vaultId);
+      if (current.policy.externalAlerts) {
+        const history = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
+        if (!active() || !history) return;
+        if (history.some(row => hasUnqueuedExternalAlerts(row.record))) {
+          const scope = await readEntries(active);
+          if (!active() || !scope) return;
+          await runManualHibpAudit({ api, key: currentKey, vaultId, entries: scope,
+            active, signal: controller.signal, queueExternal: true });
+          if (!active()) return;
+          const rows = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
+          if (!active() || !rows) return;
+          incidentRows = rows;
+          renderIncidentHistory();
+        }
+        await deliverIncidentNotice(active, currentKey, vaultId);
+      }
       return;
     }
     const scope = await readEntries(active);

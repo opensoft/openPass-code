@@ -1018,18 +1018,33 @@ test(chromiumClient + " keeps browser breach notices off until this installation
       const browser = await chromium.launch({ ...browserSource, headless: true,
         args: ["--ignore-certificate-errors"] });
       try {
-        issuer.setClaims({ sub: "notice-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+        issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
         const context = await browser.newContext({ ignoreHTTPSErrors: true });
         await context.grantPermissions(["notifications"], { origin });
         const page = await context.newPage();
+        const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: true, IsFabricated: false, IsSensitive: false,
+          IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
+        const sourceRequests = [];
+        await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+          sourceRequests.push(route.request().url());
+          return route.fulfill({ status: 200, contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(catalog) });
+        });
         await page.goto(origin);
         await page.getByRole("link", { name: "Sign in", exact: true }).click();
         await unlock(page, true);
+        await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
         await page.getByText("Security incident history", { exact: true }).click();
         await page.getByText("Turn on automatic local checks before choosing device notices.")
           .waitFor();
         assert.equal(await page.getByRole("button", { name: "Turn on notices on this device" })
           .isDisabled(), true);
+        await page.getByRole("button", { name: "Run full Personal audit" }).click();
+        await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+        assert.equal(sourceRequests.length, 1);
         await page.getByLabel("Enable automatic local checks").check();
         await page.getByRole("button", { name: "Save monitoring settings" }).click();
         await page.getByText("Device notices are off. Choosing them will request notification permission.")
@@ -1050,6 +1065,27 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         assert.equal(chosen.policy.alertTargets[0].channel, "browser");
         assert.equal(chosen.ciphertext.includes(chosen.policy.alertTargets[0].id), false);
         assert.equal(new URL(chosen.worker).pathname, "/incident-worker.js");
+        await page.waitForFunction(async secret => {
+          const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+          if (rows.length !== 1) return false;
+          const key = await unlockKey(vault.id, vault.key, secret);
+          const record = await openIncidentRecord(key, vault.id, rows[0].id,
+            rows[0].version, rows[0].sealed);
+          return record.externalDelivery?.[0]?.state === "delivered";
+        }, passphrase, { timeout: 30_000 });
+        const shown = await page.evaluate(async () => {
+          const registration = await navigator.serviceWorker.getRegistration("/");
+          const list = await registration.getNotifications();
+          return list.map(notice => ({ title: notice.title, body: notice.body, tag: notice.tag }));
+        });
+        assert.equal(shown.length, 1);
+        assert.equal(shown[0].title, "openPass");
+        assert.equal(shown[0].body, "openPass has a security notice to review.");
+        assert.match(shown[0].tag, /^openpass-security-[0-9a-f-]{36}$/);
+        assert.equal(JSON.stringify(shown).includes("example.test"), false);
+        assert.equal(sourceRequests.length, 1, "notice catch-up reuses the current public catalog");
         await page.getByRole("button", { name: "Turn off notices on this device" }).click();
         await page.getByText("Device notices are off. Choosing them will request notification permission.")
           .waitFor();
@@ -3304,7 +3340,8 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
       assert.equal(sourceRequests.length, 1, "a current weekly audit does not refetch on unlock");
       await page.getByLabel("Enable automatic local checks").uncheck();
       await page.getByRole("button", { name: "Save monitoring settings" }).click();
-      await page.getByText("Automatic local checks turned off. External alerts are unavailable.").waitFor();
+      await page.getByText("Automatic local checks turned off and device notice choices cleared.")
+        .waitFor();
       const off = await page.evaluate(async secret => {
         const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
         const vault = await (await fetch("/v1/vault")).json();

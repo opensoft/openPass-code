@@ -3,7 +3,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
 const { changeIncidentAction, changeIncidentInbox, checkIncidentRecord,
-  claimExternalAlertDelivery, genericIncidentAlert, holdIncidentSource, incidentView,
+  claimExternalAlertDelivery, genericIncidentAlert, hasUnqueuedExternalAlerts,
+  holdIncidentSource, incidentView,
   matchActiveIncidentLogins, pendingExternalAlerts, retryableExternalAlerts,
   reconcileValidatedIncident, recordExternalAlertDelivery } = await import(
   new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
@@ -229,8 +230,10 @@ test("alert opt-in queues an already saved current finding once after unlock", (
   const vault = "personal-1";
   const token = "33333333-3333-4333-8333-333333333333";
   const manual = reconcileValidatedIncident(null, vault, report, [affected]).record;
+  assert.equal(hasUnqueuedExternalAlerts(manual), true);
   const catchup = reconcileValidatedIncident(manual, vault, report, [affected],
     { queueExternal: true, newToken: () => token });
+  assert.equal(hasUnqueuedExternalAlerts(catchup.record), false);
   assert.deepEqual(catchup.alertKeys, []);
   assert.deepEqual(pendingExternalAlerts(catchup.record, vault),
     [{ key: manual.plannedAlertKeys[0], token }]);
@@ -241,6 +244,8 @@ test("alert opt-in queues an already saved current finding once after unlock", (
   delete legacy.externalDelivery;
   assert.equal(pendingExternalAlerts(reconcileValidatedIncident(legacy, vault, report,
     [affected], { queueExternal: true, newToken: () => token }).record, vault).length, 1);
+  assert.equal(hasUnqueuedExternalAlerts(holdIncidentSource(manual,
+    "retired", "2026-12-28T12:00:00.000Z", 2)), false);
 });
 
 test("owner decisions never imply site acceptance or erase actual completion", () => {

@@ -198,6 +198,20 @@ function queueCurrentExternalAlerts(record, newToken) {
     externalDelivery: [...(record.externalDelivery ?? []), ...additions] }, record.vaultId);
 }
 
+// An owner may choose device notices after an earlier manual audit. This
+// detects only current, eligible keys that still need a durable pending entry;
+// old revisions and source-held cases never force a catch-up audit.
+export function hasUnqueuedExternalAlerts(record) {
+  checkIncidentRecord(record, record?.vaultId);
+  if (record.sourceHold || record.report.state !== "active") return false;
+  const existing = new Set((record.externalDelivery ?? []).map(entry => entry.key));
+  const sites = affectedSites(record.matches);
+  return plannedAlertKeys(record).some(key => {
+    const parts = alertKeyParts(key, record.identity, record.revision);
+    return parts?.[1] === record.revision && sites.has(parts[2]) && !existing.has(key);
+  });
+}
+
 function validActionForStorage(step, applicable) {
   return onlyFields(step, actionFields) && step.applicable === applicable &&
     actionKinds.has(step.kind) && actionStates.has(step.state) &&
