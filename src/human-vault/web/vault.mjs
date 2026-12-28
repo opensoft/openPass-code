@@ -831,6 +831,13 @@ function renderIncidentHistory() {
       row.view.report.source + ". Potentially affected accounts need review. " +
       row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
     li.append(heading, evidence);
+    if (row.view.report.source === "Have I Been Pwned") {
+      const attribution = document.createElement("a");
+      attribution.href = "https://haveibeenpwned.com/PwnedWebsites";
+      attribution.textContent = "Source: Have I Been Pwned breach catalog";
+      attribution.rel = "noopener noreferrer";
+      li.append(attribution);
+    }
     const checklist = document.createElement("ul");
     checklist.setAttribute("aria-label", "Current response steps for " + row.view.report.host);
     for (const step of row.view.actions) {

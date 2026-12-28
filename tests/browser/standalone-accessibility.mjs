@@ -3045,7 +3045,7 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
         const vault = await (await fetch("/v1/vault")).json();
         const item = (await (await fetch("/v1/vault/" + vault.id + "/items")).json())[0];
         const key = await unlockKey(vault.id, vault.key, secret);
-        const report = { source: "synthetic-source", notice: "notice-1", revision: 1,
+        const report = { source: "Have I Been Pwned", notice: "synthetic-notice-1", revision: 1,
           reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] };
         const match = { itemId: item.id, itemVersion: item.version,
           origin: "https://example.test", relationship: "affected" };
@@ -3061,6 +3061,8 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
       await page.getByText("Security incident history", { exact: true }).click();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       await page.getByText("Potentially affected accounts need review.", { exact: false }).waitFor();
+      assert.equal(await page.getByRole("link", { name: "Source: Have I Been Pwned breach catalog" })
+        .getAttribute("href"), "https://haveibeenpwned.com/PwnedWebsites");
       await page.getByRole("list", { name: "Current response steps for example.test" })
         .getByText("Change the password for Incident fixture — outstanding").waitFor();
       await page.getByRole("button", { name: "Mark read" }).click();
