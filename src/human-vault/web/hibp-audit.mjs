@@ -1,0 +1,38 @@
+import { currentHibpSnapshot, hibpIncidentReport } from "./hibp-catalog.mjs";
+import { checkIncidentRecord, matchActiveIncidentLogins, reconcileValidatedIncident } from
+  "./incident-response.mjs";
+
+// Plan against authorized, unlocked login summaries and an already validated
+// local snapshot. The caller persists each encrypted change before sending its
+// generic alert; this function never contacts HIBP or reads a password.
+export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.now()) {
+  if (!currentHibpSnapshot(snapshot, now)) throw new TypeError("HIBP catalog needs a fresh full refresh");
+  if (!Array.isArray(entries) || !Array.isArray(history) ||
+      typeof vaultId !== "string" || !vaultId) throw new TypeError("Invalid HIBP audit scope");
+  const prior = new Map();
+  for (const record of history) {
+    checkIncidentRecord(record, vaultId);
+    if (record.report.source !== snapshot.source) continue;
+    if (prior.has(record.identity)) throw new TypeError("Duplicate incident history identity");
+    prior.set(record.identity, record);
+  }
+  const changes = [];
+  const held = [];
+  for (const notice of snapshot.notices) {
+    const identity = JSON.stringify([vaultId, snapshot.source, notice.name]);
+    const previous = prior.get(identity) ?? null;
+    prior.delete(identity);
+    if (notice.held) {
+      if (previous) held.push({ identity, reason: notice.held });
+      continue;
+    }
+    const report = hibpIncidentReport(notice);
+    const { matches } = matchActiveIncidentLogins(entries, report);
+    if (!matches.length && !previous) continue;
+    const result = reconcileValidatedIncident(previous, vaultId, report, matches);
+    if (result.record !== previous) changes.push(result);
+  }
+  for (const identity of prior.keys()) held.push({ identity, reason: "missing-from-full-catalog" });
+  if (changes.length > 128) throw new TypeError("Too many incident records for Personal");
+  return { changes, held };
+}

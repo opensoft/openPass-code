@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const { parseHibpCatalog } = await import(
+  new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
+const { planHibpAudit } = await import(
+  new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
+const now = Date.parse("2026-12-28T00:00:00Z");
+const vault = "personal-1";
+const breach = (changes: Record<string, unknown> = {}) => ({
+  Name: "Example", Title: "Example Service", Domain: "example.test", BreachDate: "2024-01-02",
+  AddedDate: "2024-02-03T10:20:30Z", ModifiedDate: "2025-03-04T11:22:33Z",
+  DataClasses: ["Passwords"], IsVerified: true, IsFabricated: false, IsSensitive: false,
+  IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false, ...changes,
+});
+const catalog = (rows: unknown[]) => parseHibpCatalog(JSON.stringify(rows), now);
+const entries = [
+  { id: "exact", version: 1, summary: { type: "login", website: "https://example.test/login" } },
+  { id: "lookalike", version: 1, summary: { type: "login", website: "https://example.test.evil.test/" } },
+  { id: "archived", version: 1, archived: true,
+    summary: { type: "login", website: "https://example.test/" } },
+];
+
+test("HIBP audit plans private exact-site cases once and tracks source corrections", () => {
+  const first = planHibpAudit(catalog([breach()]), entries, [], vault, now);
+  assert.equal(first.changes.length, 1);
+  assert.equal(first.changes[0].alertKeys.length, 1);
+  assert.deepEqual(first.changes[0].record.matches.map((match: { itemId: string }) => match.itemId), ["exact"]);
+  assert.equal(first.changes[0].record.report.types[0], "credentials");
+  assert.equal(planHibpAudit(catalog([breach()]), entries, [first.changes[0].record], vault, now)
+    .changes.length, 0);
+
+  const added = [...entries, { id: "second", version: 1,
+    summary: { type: "login", website: "https://example.test/other" } }];
+  const scoped = planHibpAudit(catalog([breach()]), added, [first.changes[0].record], vault, now);
+  assert.equal(scoped.changes.length, 1);
+  assert.deepEqual(scoped.changes[0].alertKeys, []);
+  const corrected = planHibpAudit(catalog([breach({ ModifiedDate: "2025-03-05T11:22:33Z",
+    DataClasses: ["Email addresses"] })]), added, [scoped.changes[0].record], vault, now);
+  assert.equal(corrected.changes.length, 1);
+  assert.equal(corrected.changes[0].record.report.types[0], "identity");
+  assert.equal(corrected.changes[0].alertKeys.length, 1);
+});
+
+test("HIBP audit holds withdrawn or missing source records and refuses stale snapshots", () => {
+  const first = planHibpAudit(catalog([breach()]), entries, [], vault, now).changes[0].record;
+  const retired = planHibpAudit(catalog([breach({ IsRetired: true,
+    ModifiedDate: "2025-03-05T11:22:33Z" })]), entries, [first], vault, now);
+  assert.deepEqual(retired.changes, []);
+  assert.deepEqual(retired.held, [{ identity: first.identity, reason: "retired" }]);
+  const missing = planHibpAudit(catalog([breach({ Name: "Another", Domain: "another.test" })]),
+    entries, [first], vault, now);
+  assert.deepEqual(missing.held, [{ identity: first.identity, reason: "missing-from-full-catalog" }]);
+  assert.throws(() => planHibpAudit(catalog([breach()]), entries, [], vault,
+    now + 48 * 60 * 60 * 1000));
+  assert.throws(() => planHibpAudit(catalog([breach()]), entries, [first], "another-vault", now));
+});
