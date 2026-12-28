@@ -1,6 +1,7 @@
 import { itemTypes } from "./item-types.mjs";
 import { validateTotpSetup } from "./totp.mjs";
 import { checkCollections, checkOrganization } from "./organization.mjs";
+import { checkIncidentRecord } from "./incident-response.mjs";
 
 const text = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
@@ -466,6 +467,35 @@ export async function openCollections(key, vault, { version, sealed }) {
   const collections = await unseal(key, sealed, associatedData(vault, version, "collections"));
   checkCollections(collections);
   return collections;
+}
+
+const incidentHistoryBytes = 24 * 1024;
+const incidentIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function incidentHistoryBind(vault, id, version) {
+  if (typeof vault !== "string" || !vault || !incidentIdPattern.test(id) ||
+      !Number.isSafeInteger(version) || version < 1) throw new TypeError("Invalid incident history address");
+  return associatedData(vault, id, version, "incident-history");
+}
+
+export function sealIncidentRecord(key, vault, id, version, record) {
+  const bind = incidentHistoryBind(vault, id, version);
+  checkIncidentRecord(record, vault);
+  const payload = { format: 1, record };
+  if (text.encode(JSON.stringify(payload)).length > incidentHistoryBytes) {
+    throw new TypeError("Incident history record exceeds 24 KiB");
+  }
+  return seal(key, payload, bind);
+}
+
+export async function openIncidentRecord(key, vault, id, version, sealed) {
+  const payload = await unseal(key, sealed, incidentHistoryBind(vault, id, version));
+  if (payload?.format !== 1) throw new TypeError("Unknown incident history format");
+  return checkIncidentRecord(payload.record, vault);
+}
+
+export function rekeyIncidentRecord(key, replacement, vault, id, version, sealed) {
+  return reencrypt(key, replacement, sealed, incidentHistoryBind(vault, id, version));
 }
 
 export const attachmentFileLimit = 1024 * 1024;

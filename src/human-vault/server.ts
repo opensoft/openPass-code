@@ -693,6 +693,22 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, result);
   }
 
+  async function serveIncidentHistory(request: IncomingMessage, response: ServerResponse, vault: string,
+    incident: string | undefined, access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    if (request.method === "GET" && !incident) {
+      audit.action = "read_incident_history";
+      return sendJson(response, 200, db.readIncidentHistory(actor, vault, audit.requestId));
+    }
+    if (request.method !== "PUT" || !incident) throw new Problem(400);
+    audit.action = "write_incident_history";
+    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 49_152);
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    return sendJson(response, 200, db.writeIncidentHistory(actor, vault, incident,
+      expectedVersion, envelope(sealed, 18, 32_768), audit.requestId));
+  }
+
   async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (request.method !== "PUT") throw new Problem(400);
@@ -1188,6 +1204,9 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    const incidents = /^\/v1\/vault\/([^/]+)\/incidents(?:\/([^/]+))?$/.exec(path);
+    if (incidents) return serveIncidentHistory(request, response, uuid(incidents[1]),
+      incidents[2] ? uuid(incidents[2]) : undefined, access, audit);
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       if (!browserOfflineAccess) {
         audit.action = "offline_access_disabled";

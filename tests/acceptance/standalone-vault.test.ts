@@ -35,6 +35,7 @@ const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
   sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation,
+  sealIncidentRecord, openIncidentRecord,
   prepareRecoveryKit, prepareRecoveryKitRetirement, prepareVaultRecovery } =
   await import(cryptoModule.href) as {
 
@@ -47,6 +48,10 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
     Omit<Rotation, "signature"> & { vault: string; kitSignature: string; vaultSignature: string; approval?: string }>;
   sealCollections: (key: webcrypto.CryptoKey, vault: string, version: number, saved: Collection[]) => Promise<Envelope>;
   openCollections: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<Collection[]>;
+  sealIncidentRecord: (key: webcrypto.CryptoKey, vault: string, id: string, version: number,
+    record: object) => Promise<Envelope>;
+  openIncidentRecord: (key: webcrypto.CryptoKey, vault: string, id: string, version: number,
+    sealed: Envelope) => Promise<Record<string, unknown>>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
     file: { name: string; data: Uint8Array }) => Promise<Envelope>;
   openAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
@@ -492,6 +497,46 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     ...stored, sealed: { ...stored.sealed, data: changedCollection.toString("base64url") },
   }));
 
+  const { changeIncidentInbox, reconcileValidatedIncident } = await import(
+    new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
+  const incidentId = randomUUID();
+  const incidentListPath = "/v1/vault/" + vault + "/incidents";
+  const incidentPath = incidentListPath + "/" + incidentId;
+  const incidentRecord = reconcileValidatedIncident(null, vault, {
+    source: "synthetic", notice: "case-1", revision: 1, reportedOn: "2026-12-01",
+    host: "incident.example.test", state: "active", types: ["credentials"],
+  }, [{ itemId: item, itemVersion: 5, origin: "https://incident.example.test", relationship: "affected" }]).record;
+  const incidentSealed = await sealIncidentRecord(reopened, vault, incidentId, 1, incidentRecord);
+  assert.equal((await send(incidentListPath)).status, 401);
+  assert.deepEqual(await (await signedIn.get(incidentListPath)).json(), []);
+  assert.equal((await signedIn.write(incidentPath, "PUT", { expectedVersion: 0, sealed: incidentSealed },
+    "https://wrong.invalid")).status, 403);
+  const incidentWrites = await Promise.all([
+    signedIn.write(incidentPath, "PUT", { expectedVersion: 0, sealed: incidentSealed }),
+    signedIn.write(incidentPath, "PUT", { expectedVersion: 0, sealed: incidentSealed }),
+  ]);
+  assert.deepEqual(incidentWrites.map(response => response.status).sort(), [200, 409]);
+  const [savedIncident] = await (await signedIn.get(incidentListPath)).json() as
+    { id: string; version: number; sealed: Envelope }[];
+  assert.ok(savedIncident);
+  assert.equal(savedIncident.id, incidentId);
+  assert.equal(savedIncident.version, 1);
+  assert.equal(JSON.stringify(savedIncident).includes("incident.example.test"), false);
+  assert.deepEqual(await openIncidentRecord(reopened, vault, incidentId, 1, savedIncident.sealed), incidentRecord);
+  await assert.rejects(openIncidentRecord(reopened, randomUUID(), incidentId, 1, savedIncident.sealed));
+  const readIncident = changeIncidentInbox(incidentRecord, { kind: "read" });
+  const incidentSealed2 = await sealIncidentRecord(reopened, vault, incidentId, 2, readIncident);
+  assert.equal((await signedIn.write(incidentPath, "PUT",
+    { expectedVersion: 0, sealed: incidentSealed2 })).status, 409);
+  assert.equal((await signedIn.write(incidentPath, "PUT",
+    { expectedVersion: 1, sealed: incidentSealed2 })).status, 200);
+  const [updatedIncident] = await (await signedIn.get(incidentListPath)).json() as
+    { id: string; version: number; sealed: Envelope }[];
+  assert.ok(updatedIncident);
+  assert.equal(updatedIncident.version, 2);
+  assert.deepEqual(await openIncidentRecord(reopened, vault, incidentId, 2, updatedIncident.sealed), readIncident);
+  await assert.rejects(openIncidentRecord(reopened, vault, incidentId, 1, updatedIncident.sealed));
+
   const archivePath = itemPath + "/archive";
   assert.equal((await send(archivePath, { method: "PUT" })).status, 401);
   assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 5, archived: true },
@@ -512,6 +557,9 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal((await other.write(archivePath, "PUT", { expectedVersion: 5, archived: true })).status, 403);
     assert.equal((await other.get(collectionsPath)).status, 403);
     assert.equal((await other.write(collectionsPath, "PUT", { expectedVersion: 1, sealed })).status, 403);
+    assert.equal((await other.get(incidentListPath)).status, 403);
+    assert.equal((await other.write(incidentPath, "PUT",
+      { expectedVersion: 2, sealed: incidentSealed2 })).status, 403);
     assert.equal((await other.get("/v1/vault/" + vault + "/items")).status, 403);
     assert.equal((await other.write(itemPath, "PUT", { expectedVersion: 4, envelope: first })).status, 403);
   }
@@ -536,6 +584,10 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     const storedCollections = storage.prepare("SELECT version, sealed FROM collections").all();
     assert.equal(storedCollections.length, 1);
     assert.equal(storedCollections[0]?.version, 1);
+    const storedIncidents = storage.prepare("SELECT version, sealed FROM incident_history").all();
+    assert.equal(storedIncidents.length, 1);
+    assert.equal(storedIncidents[0]?.version, 2);
+    assert.equal(JSON.stringify(storedIncidents).includes("incident.example.test"), false);
     const rows = storage.prepare("SELECT * FROM revisions").all();
     assert.equal(rows.length, 4 * (2 + typedItems.length) + 1);
 
@@ -550,6 +602,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM revisions").get()?.count, 4 * (2 + typedItems.length) + 1);
     assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM attachments").get()?.count, 3);
     assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM collections").get()?.count, 1);
+    assert.equal(snapshot.prepare("SELECT COUNT(*) AS count FROM incident_history").get()?.count, 1);
     const wrap = snapshot.prepare("SELECT key FROM vaults WHERE id = ?").get(vault);
     assert.ok(wrap && typeof wrap.key === "string");
     const snapshotKey = JSON.parse(wrap.key) as VaultKey;

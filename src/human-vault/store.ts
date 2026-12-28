@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { trustedDevices } from "./trusted-devices.ts";
 import { Problem } from "../api/problems.ts";
+import { UUID_PATTERN } from "../api/http.ts";
 import { verifyKitUpdate, verifyRecovery } from "./recovery.ts";
 import type { RecoveryKit } from "./recovery.ts";
 import { initializeRecoveryRequests, recoveryRequests } from "./recovery-requests.ts";
@@ -69,6 +70,7 @@ export const maxAttachmentCiphertext = 1024 * 1024 + 2 + 255 + 16;
 export const maxRetainedAttachments = 16 * 1024 * 1024;
 export const maxVaultItems = 100;
 const maxMigrationReceipts = 1024;
+const maxIncidentRecords = 128;
 
 export interface MigratedItem {
   id: string;
@@ -118,6 +120,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
       ) STRICT;
       CREATE TABLE IF NOT EXISTS collections (
         vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS incident_history (
+        vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, version INTEGER NOT NULL,
+        sealed TEXT NOT NULL, PRIMARY KEY (vault, id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS item_lifecycle (
         vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL,
@@ -382,6 +388,35 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     });
   }
 
+  function readIncidentHistory(actor: Actor, vault: string, request: string) {
+    requireVault(actor, vault);
+    const rows = db.prepare("SELECT id, version, sealed FROM incident_history WHERE vault = ? ORDER BY id")
+      .all(vault) as { id: string; version: number; sealed: string }[];
+    audit(actor, request, "read_incident_history", 200, null);
+    return rows.map(row => ({ id: row.id, version: row.version, sealed: JSON.parse(row.sealed) as Envelope }));
+  }
+
+  function writeIncidentHistory(actor: Actor, vault: string, id: string, expectedVersion: number,
+    sealed: Envelope, request: string) {
+    if (!UUID_PATTERN.test(id) || id !== id.toLowerCase()) throw new Problem(400);
+    return atomic(() => {
+      requireVault(actor, vault);
+      const row = db.prepare("SELECT version FROM incident_history WHERE vault = ? AND id = ?")
+        .get(vault, id) as { version: number } | undefined;
+      const current = row?.version ?? 0;
+      if (current !== expectedVersion) throw new Problem(409);
+      if (current === 0 && Number(db.prepare("SELECT COUNT(*) AS total FROM incident_history WHERE vault = ?")
+        .get(vault)?.total) >= maxIncidentRecords) throw new Problem(409);
+      const version = current + 1;
+      db.prepare(`
+        INSERT INTO incident_history (vault, id, version, sealed) VALUES (?, ?, ?, ?)
+        ON CONFLICT(vault, id) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
+      `).run(vault, id, version, JSON.stringify(sealed));
+      audit(actor, request, "write_incident_history", 200, null);
+      return { version };
+    });
+  }
+
   function initializeTrash() {
     const now = clock();
     atomic(() => {
@@ -630,7 +665,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     family, household: householdVaults(db, family.householdMembership, shared.audit, atomic),
     employees: employeeVaults(db, clock, atomic),
     devices: trustedDevices(db, clock, atomic, getVault, audit, applyKit),
-    getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
+    getVault, createVault, rotateVaultKey, readCollections, writeCollections, readIncidentHistory, writeIncidentHistory,
+    latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,

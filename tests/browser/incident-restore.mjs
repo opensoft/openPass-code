@@ -142,7 +142,7 @@ async function stageVerificationCopy(dir, incident) {
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.equal(receipt.retired.offlineEnrollments, 1);
   assert.deepEqual(receipt.rekey, {
-    vault: incident.vault, revisions: 5, attachments: 2, collections: 1, migrationReceipts: 0,
+    vault: incident.vault, revisions: 5, attachments: 2, collections: 1, migrationReceipts: 0, incidents: 0,
   });
   assert.throws(() => openHumanVault(held), RestoreHoldError);
   const after = await createArchive(held, replacement, recipient);

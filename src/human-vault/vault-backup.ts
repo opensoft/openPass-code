@@ -33,6 +33,8 @@ function checkStandalone(db: DatabaseSync) {
   tables.delete("vault_restore_receipt");
   tables.delete("vault_trusted_devices");
   tables.delete("account_devices");
+  // Incident history was added after older standalone backups were written.
+  tables.delete("incident_history");
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
     familyBenefitTables, familyPairTables, personalRegistrationTables,

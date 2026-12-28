@@ -23,6 +23,7 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
     rekeyAttachment(key: Key, next: Key, vault: string, item: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyCollections(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyMigrationReceipt(key: Key, next: Key, vault: string, item: string, sealed: Envelope): Promise<Envelope>;
+    rekeyIncidentRecord(key: Key, next: Key, vault: string, id: string, version: number, sealed: Envelope): Promise<Envelope>;
   };
 
   db.exec("BEGIN IMMEDIATE");
@@ -73,13 +74,28 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
       writeReceipt.run(JSON.stringify(next), vault, item);
     }
 
+    const incidentTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'incident_history'")
+      .get();
+    const incidents = incidentTable ? db.prepare("SELECT id, version FROM incident_history WHERE vault = ?")
+      .all(vault) as { id: string; version: number }[] : [];
+    if (incidentTable) {
+      const readIncident = db.prepare("SELECT sealed FROM incident_history WHERE vault = ? AND id = ?");
+      const writeIncident = db.prepare("UPDATE incident_history SET sealed = ? WHERE vault = ? AND id = ?");
+      for (const { id, version } of incidents) {
+        const { sealed } = readIncident.get(vault, id)!;
+        const next = await crypto.rekeyIncidentRecord(previous, replacement, vault, id, version,
+          JSON.parse(String(sealed)));
+        writeIncident.run(JSON.stringify(next), vault, id);
+      }
+    }
+
     const nextKey: VaultKey = { ...wrap, rotation: { ...rotation, generation: randomInt(2 ** 47, 2 ** 48) } };
     db.prepare("UPDATE vaults SET key = ? WHERE id = ?").run(JSON.stringify(nextKey), vault);
     db.prepare("INSERT INTO vault_audit VALUES (?, ?, ?, ?, ?, NULL, 'incident_rekey_vault', 200)")
       .run(randomUUID(), new Date(now).toISOString(), row.issuer, row.tenant, row.subject);
     db.exec("COMMIT");
     return { vault, revisions: revisions.length, attachments: attachments.length, collections: collections ? 1 : 0,
-      migrationReceipts: receipts.length };
+      migrationReceipts: receipts.length, incidents: incidents.length };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

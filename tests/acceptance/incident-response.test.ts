@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
 const { changeIncidentAction, changeIncidentInbox, genericIncidentAlert,
@@ -144,6 +145,7 @@ test("unmatched, malformed and cross-scope notices cannot create an actionable f
     { ...affected, origin: "https://person@example.test" },
     { ...affected, origin: "https://other.test" },
     { ...affected, itemVersion: 0 },
+    { ...affected, password: "must-never-enter-history" },
   ]) assert.throws(() => reconcileValidatedIncident(null, "personal-1", report, [invalid]));
   assert.throws(() => reconcileValidatedIncident(null, "personal-1", report,
     [affected, affected]), /Ambiguous/);
@@ -170,4 +172,28 @@ test("a changed saved-login scope keeps the source revision and alerts only a ne
   assert.equal(incidentView(correction.record, "personal-1", true).status, "updated");
   assert.deepEqual(reconcileValidatedIncident(correction.record, "personal-1",
     { ...expanded, revision: 2, types: ["credentials", "sessions"] }, [affected, sub]).alertKeys, []);
+});
+
+test("incident history is encrypted and bound to its vault, opaque ID and version", async () => {
+  const { importVaultKey, sealIncidentRecord, openIncidentRecord, rekeyIncidentRecord } =
+    await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+  const vault = randomUUID();
+  const id = randomUUID();
+  const record = reconcileValidatedIncident(null, vault, report, [affected]).record;
+  const key = await importVaultKey(randomBytes(32));
+  const replacement = await importVaultKey(randomBytes(32));
+  const sealed = await sealIncidentRecord(key, vault, id, 1, record);
+  assert.equal(JSON.stringify(sealed).includes(report.host), false);
+  assert.deepEqual(await openIncidentRecord(key, vault, id, 1, sealed), record);
+  await assert.rejects(openIncidentRecord(key, randomUUID(), id, 1, sealed));
+  await assert.rejects(openIncidentRecord(key, vault, randomUUID(), 1, sealed));
+  await assert.rejects(openIncidentRecord(key, vault, id, 2, sealed));
+  await assert.rejects(openIncidentRecord(key, vault, id, 1, { ...sealed, data: "AA" }));
+  assert.throws(() => sealIncidentRecord(key, vault, id, 1,
+    { ...record, matches: [{ ...affected, password: "must-not-persist" }] }));
+  assert.throws(() => sealIncidentRecord(key, vault, id, 1,
+    { ...record, history: Array(1000).fill({ ...record.actions[0], applicable: false }) }), /24 KiB/);
+  const rekeyed = await rekeyIncidentRecord(key, replacement, vault, id, 1, sealed);
+  assert.deepEqual(await openIncidentRecord(replacement, vault, id, 1, rekeyed), record);
+  await assert.rejects(openIncidentRecord(key, vault, id, 1, rekeyed));
 });

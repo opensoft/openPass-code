@@ -14,6 +14,21 @@ const perAccountActions = [["credentials", "change-password"], ["sessions", "rev
   ["factors", "replace-factors"], ["recovery-codes", "replace-recovery-codes"]];
 const providerActions = [["payment", "contact-payment-provider"], ["identity", "review-identity"],
   ["api", "rotate-api-access"], ["agent", "review-agent-grants"]];
+const matchFields = new Set(["itemId", "itemVersion", "origin", "relationship"]);
+const recordFields = new Set(["identity", "vaultId", "revision", "signature", "scope", "report",
+  "matches", "actions", "history", "inbox", "alertedKeys"]);
+const reportFields = new Set(["source", "notice", "revision", "reportedOn", "host", "state",
+  "types", "coveredHosts"]);
+const actionFields = new Set(["id", "kind", "itemId", "itemVersion", "origin", "binding",
+  "applicable", "state", "evidence", "reason"]);
+const inboxFields = new Set(["read", "dismissed", "reminderOn", "updated"]);
+const actionKinds = new Set(["review-activity", ...perAccountActions.map(([, kind]) => kind),
+  ...providerActions.map(([, kind]) => kind)]);
+
+function onlyFields(value, fields) {
+  return value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).every(field => fields.has(field));
+}
 
 function label(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 128 &&
@@ -56,6 +71,7 @@ function validMatches(report, matches) {
     if (!match || !label(match.itemId) || !exactHttpsOrigin(match.origin) ||
         !Number.isSafeInteger(match.itemVersion) ||
         match.itemVersion < 1 || !["affected", "reused"].includes(match.relationship) ||
+        Object.keys(match).some(field => !matchFields.has(field)) ||
         (match.relationship === "affected" && !covered.has(new URL(match.origin).hostname)) ||
         seen.has(match.itemId)) throw new TypeError("Ambiguous incident match");
     seen.add(match.itemId);
@@ -105,6 +121,43 @@ function affectedSites(matches) {
     .map(match => new URL(match.origin).hostname));
 }
 
+function validActionForStorage(step, applicable) {
+  return onlyFields(step, actionFields) && step.applicable === applicable &&
+    actionKinds.has(step.kind) && actionStates.has(step.state) &&
+    (step.itemId === null || label(step.itemId)) &&
+    (step.itemVersion === null || Number.isSafeInteger(step.itemVersion) && step.itemVersion > 0) &&
+    (step.origin === null || exactHttpsOrigin(step.origin)) &&
+    step.id === JSON.stringify([step.kind, step.itemId]) &&
+    typeof step.binding === "string" && step.binding.length <= 512 &&
+    [null, "owner-confirmed", "site-and-vault-confirmed", "site-unchanged-confirmed"].includes(step.evidence) &&
+    (step.reason === null || typeof step.reason === "string" && step.reason.length <= 300);
+}
+
+// Check the bounded, password-free state shape before it enters encrypted history.
+// Source trust and site outcomes still belong to their separate callers.
+export function checkIncidentRecord(record, vaultId) {
+  if (!onlyFields(record, recordFields) || record.vaultId !== vaultId ||
+      !onlyFields(record.report, reportFields) || !Array.isArray(record.matches) ||
+      !Array.isArray(record.actions) || !Array.isArray(record.history) ||
+      !Array.isArray(record.alertedKeys) || !onlyFields(record.inbox, inboxFields)) {
+    throw new TypeError("Invalid incident history record");
+  }
+  validReport(record.report);
+  validMatches(record.report, record.matches);
+  if (record.identity !== JSON.stringify([vaultId, record.report.source, record.report.notice]) ||
+      record.revision !== record.report.revision ||
+      record.signature !== reportSignature(record.report) || record.scope !== scopeSignature(record.matches) ||
+      record.actions.some(step => !validActionForStorage(step, true)) ||
+      record.history.some(step => !validActionForStorage(step, false)) ||
+      typeof record.inbox.read !== "boolean" || typeof record.inbox.dismissed !== "boolean" ||
+      typeof record.inbox.updated !== "boolean" ||
+      (record.inbox.reminderOn !== null && !isCalendarDate(record.inbox.reminderOn)) ||
+      record.alertedKeys.some(key => typeof key !== "string" || key.length > 512)) {
+    throw new TypeError("Invalid incident history record");
+  }
+  return record;
+}
+
 // The caller must validate the source and match only authorized, active items
 // before calling this reducer. It neither contacts a source nor starts a change.
 export function reconcileValidatedIncident(previous, vaultId, report, matches) {
@@ -135,7 +188,7 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
   history.push(...[...prior.values()].map(step => ({ ...step, applicable: false })));
   const record = {
     identity, vaultId, revision: report.revision, signature, scope,
-    report: { source: report.source, notice: report.notice, host: report.host,
+    report: { source: report.source, notice: report.notice, revision: report.revision, host: report.host,
       reportedOn: report.reportedOn, state: report.state, types: [...report.types],
       coveredHosts: [...(report.coveredHosts ?? [])] },
     matches: matches.map(match => ({ ...match })), actions: current, history,

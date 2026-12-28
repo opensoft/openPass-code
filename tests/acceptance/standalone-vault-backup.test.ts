@@ -44,6 +44,8 @@ const cryptoClient = await import(cryptoModule.href) as {
   sealCollections(key: BrowserKey, vault: string, version: number, collections: SavedCollection[]): Promise<Envelope>;
   openCollections(key: BrowserKey, vault: string,
     stored: { version: number; sealed: Envelope }): Promise<SavedCollection[]>;
+  sealIncidentRecord(key: BrowserKey, vault: string, id: string, version: number, record: object): Promise<Envelope>;
+  openIncidentRecord(key: BrowserKey, vault: string, id: string, version: number, sealed: Envelope): Promise<object>;
   sealMigrationReceipt(key: BrowserKey, vault: string, item: string, fingerprint: string): Promise<Envelope>;
   openMigrationReceipt(key: BrowserKey, vault: string, receipt: { id: string; sealed: Envelope }): Promise<string>;
   prepareRecoveryKit(vault: string, stored: VaultKey, passphrase: string): Promise<{
@@ -482,6 +484,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   const recoveryCodes = randomUUID();
   const apiCredential = randomUUID();
   const migration = randomUUID();
+  const incidentId = randomUUID();
   const peerVault = randomUUID();
   const previousPassphrase = randomBytes(24).toString("base64url");
   const replacementPassphrase = randomBytes(24).toString("base64url").padEnd(256, "x");
@@ -490,6 +493,12 @@ test("incident restore replaces the data key and can be backed up and restored a
   const { key: _peerKey, ...peerWrap } = await cryptoClient.createKey(peerVault, previousPassphrase);
   const contents = { title: "Incident login", username: "fixture", website: "https://service.example.test",
     password: randomBytes(24).toString("base64url") };
+  const { reconcileValidatedIncident } = await import(
+    new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
+  const incidentRecord = reconcileValidatedIncident(null, vault, {
+    source: "synthetic", notice: "restore-case", revision: 1, reportedOn: "2026-12-01",
+    host: "service.example.test", state: "active", types: ["credentials"],
+  }, [{ itemId: migration, itemVersion: 1, origin: contents.website, relationship: "affected" }]).record;
   const secondPassword = randomBytes(24).toString("base64url");
   const noteContents = { note: "Retained encrypted note" };
   const retiredCodes = [randomUUID(), randomUUID()];
@@ -586,6 +595,8 @@ test("incident restore replaces the data key and can be backed up and restored a
       receipt: await cryptoClient.sealMigrationReceipt(retiredKey, vault, migration, fingerprint),
     }], randomUUID());
     source.writeCollections(owner, vault, 0, await cryptoClient.sealCollections(retiredKey, vault, 1, collections), randomUUID());
+    source.writeIncidentHistory(owner, vault, incidentId, 0,
+      await cryptoClient.sealIncidentRecord(retiredKey, vault, incidentId, 1, incidentRecord), randomUUID());
     oldProof = source.enrollOfflineDevice(owner, vault, randomUUID()).proof;
     const oldKit = await cryptoClient.prepareRecoveryKit(vault, source.getVault(owner)!.key, previousPassphrase);
     previousKitCode = oldKit.code;
@@ -613,7 +624,9 @@ test("incident restore replaces the data key and can be backed up and restored a
   assert.equal(sha256(await readFile(archive)), digest);
   const receipt = await restoreVaultBackup(archive, heldPath, privateKey, digest, incident);
   assert.equal(receipt.hold, "pending");
-  assert.deepEqual(receipt.rekey, { vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1 });
+  assert.deepEqual(receipt.rekey, {
+    vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1, incidents: 1,
+  });
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.equal(receipt.retired.offlineEnrollments, 1);
   assert.throws(() => openHumanVault(heldPath), RestoreHoldError);
@@ -664,6 +677,12 @@ test("incident restore replaces the data key and can be backed up and restored a
     const savedCollections = restored.readCollections(owner, vault, randomUUID()) as { version: number; sealed: Envelope };
     assert.deepEqual(await cryptoClient.openCollections(replacementKey, vault, savedCollections), collections);
     await assert.rejects(cryptoClient.openCollections(retiredKey, vault, savedCollections));
+    const [savedIncident] = restored.readIncidentHistory(owner, vault, randomUUID());
+    assert.ok(savedIncident);
+    assert.deepEqual(await cryptoClient.openIncidentRecord(replacementKey, vault, incidentId,
+      savedIncident.version, savedIncident.sealed), incidentRecord);
+    await assert.rejects(cryptoClient.openIncidentRecord(retiredKey, vault, incidentId,
+      savedIncident.version, savedIncident.sealed));
     const [migrationReceipt] = restored.readMigration(owner, vault, randomUUID()).receipts;
     assert.ok(await cryptoClient.openMigrationReceipt(replacementKey, vault, migrationReceipt!) === fingerprint);
     await assert.rejects(cryptoClient.openMigrationReceipt(retiredKey, vault, migrationReceipt!));
