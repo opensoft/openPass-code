@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
-const { changeIncidentAction, changeIncidentInbox, genericIncidentAlert, holdIncidentSource,
-  incidentView, matchActiveIncidentLogins, reconcileValidatedIncident } = await import(
+const { changeIncidentAction, changeIncidentInbox, checkIncidentRecord, genericIncidentAlert,
+  holdIncidentSource, incidentView, matchActiveIncidentLogins, pendingExternalAlerts,
+  reconcileValidatedIncident, recordExternalAlertDelivery } = await import(
   new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
 
 const report = { source: "synthetic-source", notice: "notice-1", revision: 1,
@@ -141,6 +142,84 @@ test("source eligibility loss holds the case without erasing prior work or asser
   assert.throws(() => holdIncidentSource(completed, "unknown", observedAt, 2), /source hold/);
 });
 
+test("external alert intents stay pending until an opaque provider receipt is recorded", () => {
+  const vault = "personal-1";
+  const firstToken = "11111111-1111-4111-8111-111111111111";
+  const nextToken = "22222222-2222-4222-8222-222222222222";
+  const at = "2026-12-29T12:00:00.000Z";
+  const first = reconcileValidatedIncident(null, vault, report, [affected],
+    { queueExternal: true, newToken: () => firstToken });
+  assert.equal(first.record.plannedAlertKeys.length, 1);
+  assert.deepEqual(pendingExternalAlerts(first.record, vault),
+    [{ key: first.alertKeys[0], token: firstToken }]);
+  assert.equal(first.record.externalDelivery[0].state, "pending");
+  assert.equal(first.record.externalDelivery[0].receipt, null);
+  assert.equal(first.record.externalDelivery[0].token.includes(report.host), false);
+  assert.equal(genericIncidentAlert().includes(report.host), false);
+  assert.throws(() => recordExternalAlertDelivery(first.record, first.alertKeys[0],
+    nextToken, "receipt_123", at), /not pending/);
+  const delivered = recordExternalAlertDelivery(first.record, first.alertKeys[0],
+    firstToken, "receipt_123", at);
+  assert.equal(delivered.externalDelivery[0].state, "delivered");
+  assert.equal(pendingExternalAlerts(delivered, vault).length, 0);
+  assert.equal(recordExternalAlertDelivery(delivered, first.alertKeys[0],
+    firstToken, "receipt_123", at), delivered);
+  assert.throws(() => recordExternalAlertDelivery(delivered, first.alertKeys[0],
+    firstToken, "receipt_456", at), /Conflicting/);
+  assert.equal(reconcileValidatedIncident(delivered, vault, report, [affected],
+    { queueExternal: true }).record, delivered);
+
+  const corrected = reconcileValidatedIncident(delivered, vault,
+    { ...report, revision: 2, types: ["credentials", "sessions"] }, [affected],
+    { queueExternal: true, newToken: () => nextToken });
+  assert.equal(corrected.record.externalDelivery.filter(
+    (entry: { state: string }) => entry.state === "delivered").length, 1);
+  assert.deepEqual(pendingExternalAlerts(corrected.record, vault),
+    [{ key: corrected.alertKeys[0], token: nextToken }]);
+  const held = holdIncidentSource(corrected.record, "retired", at, 3);
+  assert.equal(held.externalDelivery[1].state, "superseded");
+  assert.equal(pendingExternalAlerts(held, vault).length, 0);
+  assert.throws(() => recordExternalAlertDelivery(held, corrected.alertKeys[0],
+    nextToken, "receipt_789", at), /not pending/);
+});
+
+test("manual findings and legacy planned keys never claim an external delivery", () => {
+  const vault = "personal-1";
+  const manual = reconcileValidatedIncident(null, vault, report, [affected]);
+  assert.equal(manual.alertKeys.length, 1);
+  assert.deepEqual(manual.record.externalDelivery, []);
+  assert.deepEqual(pendingExternalAlerts(manual.record, vault), []);
+  const legacy = { ...manual.record, alertedKeys: [...manual.record.plannedAlertKeys] };
+  delete legacy.plannedAlertKeys;
+  delete legacy.externalDelivery;
+  checkIncidentRecord(legacy, vault);
+  const second = { ...affected, itemId: "another-login" };
+  const migrated = reconcileValidatedIncident(legacy, vault, report, [affected, second]);
+  assert.deepEqual(migrated.record.plannedAlertKeys, manual.record.plannedAlertKeys);
+  assert.deepEqual(migrated.record.externalDelivery, []);
+  assert.equal("alertedKeys" in migrated.record, false);
+  assert.throws(() => checkIncidentRecord({ ...manual.record,
+    alertedKeys: manual.record.plannedAlertKeys }, vault), /history record/);
+});
+
+test("alert opt-in queues an already saved current finding once after unlock", () => {
+  const vault = "personal-1";
+  const token = "33333333-3333-4333-8333-333333333333";
+  const manual = reconcileValidatedIncident(null, vault, report, [affected]).record;
+  const catchup = reconcileValidatedIncident(manual, vault, report, [affected],
+    { queueExternal: true, newToken: () => token });
+  assert.deepEqual(catchup.alertKeys, []);
+  assert.deepEqual(pendingExternalAlerts(catchup.record, vault),
+    [{ key: manual.plannedAlertKeys[0], token }]);
+  assert.equal(reconcileValidatedIncident(catchup.record, vault, report, [affected],
+    { queueExternal: true }).record, catchup.record);
+  const legacy = { ...manual, alertedKeys: [...manual.plannedAlertKeys] };
+  delete legacy.plannedAlertKeys;
+  delete legacy.externalDelivery;
+  assert.equal(pendingExternalAlerts(reconcileValidatedIncident(legacy, vault, report,
+    [affected], { queueExternal: true, newToken: () => token }).record, vault).length, 1);
+});
+
 test("owner decisions never imply site acceptance or erase actual completion", () => {
   const initial = reconcileValidatedIncident(null, "personal-1", report, [affected]).record;
   const password = actionId("change-password", affected.itemId);
@@ -275,4 +354,44 @@ test("owner history loads only after unlock and saves inbox decisions with CAS",
   assert.equal(await decideOwnerIncidentInbox(api, key, vault, history[0],
     { kind: "read" }, () => false), undefined);
   await assert.rejects(readOwnerIncidentHistory(api, key, randomUUID(), () => true));
+});
+
+test("external delivery receipt is encrypted, versioned and never inferred from a planned key", async () => {
+  const { importVaultKey, sealIncidentRecord } =
+    await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+  const { readOwnerIncidentHistory, saveOwnerExternalDelivery } =
+    await import(new URL("../../src/human-vault/web/incident-history-client.mjs", import.meta.url).href);
+  const vault = randomUUID();
+  const id = randomUUID();
+  const key = await importVaultKey(randomBytes(32));
+  const token = randomUUID();
+  const planned = reconcileValidatedIncident(null, vault, report, [affected],
+    { queueExternal: true, newToken: () => token }).record;
+  let row = { id, version: 1, sealed: await sealIncidentRecord(key, vault, id, 1, planned) };
+  let writes = 0;
+  const api = async (_path: string, options?: { payload: { expectedVersion: number; sealed: unknown } }) => {
+    if (!options) return [row];
+    assert.equal(options.payload.expectedVersion, row.version, "stale delivery cannot overwrite progress");
+    writes++;
+    row = { id, version: row.version + 1, sealed: options.payload.sealed };
+    return { version: row.version };
+  };
+  const current = (await readOwnerIncidentHistory(api, key, vault, () => true))[0];
+  assert.equal(current.record.externalDelivery[0].state, "pending");
+  const receipt = { key: current.record.externalDelivery[0].key, token,
+    receipt: "receipt_123", at: "2026-12-29T12:00:00.000Z" };
+  const saved = await saveOwnerExternalDelivery(api, key, vault, current, receipt, () => true);
+  assert.equal(saved.version, 2);
+  assert.equal(writes, 1);
+  assert.equal(JSON.stringify(row).includes(report.host), false);
+  assert.equal(JSON.stringify(row).includes(token), false);
+  assert.equal(JSON.stringify(row).includes(receipt.receipt), false);
+  assert.equal((await readOwnerIncidentHistory(api, key, vault, () => true))[0]
+    .record.externalDelivery[0].state, "delivered");
+  assert.equal((await saveOwnerExternalDelivery(api, key, vault, saved, receipt, () => true)), saved);
+  assert.equal(writes, 1);
+  assert.equal(await saveOwnerExternalDelivery(api, key, vault, saved, receipt, () => false), undefined);
+  await assert.rejects(saveOwnerExternalDelivery(api, key, vault, current, receipt, () => true),
+    /stale delivery/);
+  assert.equal(writes, 1);
 });

@@ -16,7 +16,8 @@ const providerActions = [["payment", "contact-payment-provider"], ["identity", "
   ["api", "rotate-api-access"], ["agent", "review-agent-grants"]];
 const matchFields = new Set(["itemId", "itemVersion", "origin", "relationship"]);
 const recordFields = new Set(["identity", "vaultId", "revision", "signature", "scope", "report",
-  "matches", "actions", "history", "inbox", "alertedKeys", "sourceHold"]);
+  "matches", "actions", "history", "inbox", "alertedKeys", "plannedAlertKeys",
+  "externalDelivery", "sourceHold"]);
 const reportFields = new Set(["source", "notice", "revision", "reportedOn", "host", "state",
   "types", "coveredHosts"]);
 const actionFields = new Set(["id", "kind", "itemId", "itemVersion", "origin", "binding",
@@ -25,6 +26,10 @@ const inboxFields = new Set(["read", "dismissed", "reminderOn", "updated"]);
 const sourceHoldFields = new Set(["reason", "observedAt", "revision"]);
 const sourceHoldReasons = new Set(["unmatched-domain", "unverified", "fabricated", "sensitive",
   "retired", "spam-list", "malware", "stealer-log", "missing-from-full-catalog"]);
+const deliveryFields = new Set(["key", "token", "state", "deliveredAt", "receipt"]);
+const deliveryStates = new Set(["pending", "delivered", "superseded"]);
+const opaqueToken = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const opaqueReceipt = /^[A-Za-z0-9_-]{8,128}$/;
 const actionKinds = new Set(["review-activity", ...perAccountActions.map(([, kind]) => kind),
   ...providerActions.map(([, kind]) => kind)]);
 
@@ -159,6 +164,40 @@ function affectedSites(matches) {
     .map(match => new URL(match.origin).hostname));
 }
 
+function alertKeyParts(key, identity, maximumRevision) {
+  if (typeof key !== "string" || key.length > 512) return null;
+  let parts;
+  try { parts = JSON.parse(key); } catch { return null; }
+  if (!Array.isArray(parts) || parts.length !== 3 || parts[0] !== identity ||
+      !Number.isSafeInteger(parts[1]) || parts[1] < 1 || parts[1] > maximumRevision ||
+      typeof parts[2] !== "string" || !hostPattern.test(parts[2]) ||
+      key !== JSON.stringify(parts)) return null;
+  return parts;
+}
+
+function plannedAlertKeys(record) {
+  return record?.plannedAlertKeys ?? record?.alertedKeys;
+}
+
+function supersedePending(deliveries, eligible) {
+  return (deliveries ?? []).map(entry => entry.state === "pending" && !eligible.has(entry.key) ?
+    { ...entry, state: "superseded" } : { ...entry });
+}
+
+function queueCurrentExternalAlerts(record, newToken) {
+  if (record.sourceHold || record.report.state !== "active") return record;
+  const existing = new Set((record.externalDelivery ?? []).map(entry => entry.key));
+  const currentSites = affectedSites(record.matches);
+  const additions = plannedAlertKeys(record).filter(key => {
+    const parts = alertKeyParts(key, record.identity, record.revision);
+    return parts?.[1] === record.revision && currentSites.has(parts[2]) && !existing.has(key);
+  }).map(key => ({ key, token: newToken(), state: "pending",
+    deliveredAt: null, receipt: null }));
+  if (additions.length === 0) return record;
+  return checkIncidentRecord({ ...record,
+    externalDelivery: [...(record.externalDelivery ?? []), ...additions] }, record.vaultId);
+}
+
 function validActionForStorage(step, applicable) {
   return onlyFields(step, actionFields) && step.applicable === applicable &&
     actionKinds.has(step.kind) && actionStates.has(step.state) &&
@@ -174,10 +213,13 @@ function validActionForStorage(step, applicable) {
 // Check the bounded, password-free state shape before it enters encrypted history.
 // Source trust and site outcomes still belong to their separate callers.
 export function checkIncidentRecord(record, vaultId) {
+  const planned = plannedAlertKeys(record);
   if (!onlyFields(record, recordFields) || record.vaultId !== vaultId ||
       !onlyFields(record.report, reportFields) || !Array.isArray(record.matches) ||
       !Array.isArray(record.actions) || !Array.isArray(record.history) ||
-      !Array.isArray(record.alertedKeys) || !onlyFields(record.inbox, inboxFields)) {
+      !Array.isArray(planned) ||
+      (record.plannedAlertKeys !== undefined && record.alertedKeys !== undefined) ||
+      !onlyFields(record.inbox, inboxFields)) {
     throw new TypeError("Invalid incident history record");
   }
   validReport(record.report);
@@ -190,7 +232,8 @@ export function checkIncidentRecord(record, vaultId) {
       typeof record.inbox.read !== "boolean" || typeof record.inbox.dismissed !== "boolean" ||
       typeof record.inbox.updated !== "boolean" ||
       (record.inbox.reminderOn !== null && !isCalendarDate(record.inbox.reminderOn)) ||
-      record.alertedKeys.some(key => typeof key !== "string" || key.length > 512)) {
+      planned.length > 128 || new Set(planned).size !== planned.length ||
+      planned.some(key => !alertKeyParts(key, record.identity, record.revision))) {
     throw new TypeError("Invalid incident history record");
   }
   if (record.sourceHold !== undefined && record.sourceHold !== null &&
@@ -201,6 +244,26 @@ export function checkIncidentRecord(record, vaultId) {
         (record.sourceHold.revision !== null &&
           (!Number.isSafeInteger(record.sourceHold.revision) || record.sourceHold.revision < 1)))) {
     throw new TypeError("Invalid incident source hold");
+  }
+  if (record.externalDelivery !== undefined) {
+    const deliveries = record.externalDelivery;
+    const currentSites = affectedSites(record.matches);
+    if (!Array.isArray(deliveries) || deliveries.length > 128 ||
+        new Set(deliveries.map(entry => entry?.key)).size !== deliveries.length ||
+        deliveries.some(entry => {
+          const parts = alertKeyParts(entry?.key, record.identity, record.revision);
+          return !onlyFields(entry, deliveryFields) ||
+            Object.keys(entry).length !== deliveryFields.size || !parts ||
+            !planned.includes(entry.key) || typeof entry.token !== "string" ||
+            !opaqueToken.test(entry.token) ||
+            !deliveryStates.has(entry.state) ||
+            (entry.state === "delivered" ?
+              !timestamp(entry.deliveredAt) || typeof entry.receipt !== "string" ||
+              !opaqueReceipt.test(entry.receipt) :
+              entry.deliveredAt !== null || entry.receipt !== null) ||
+            (entry.state === "pending" && (record.sourceHold || record.report.state !== "active" ||
+              parts[1] !== record.revision || !currentSites.has(parts[2])));
+        })) throw new TypeError("Invalid incident alert delivery");
   }
   return record;
 }
@@ -219,13 +282,18 @@ export function holdIncidentSource(previous, reason, observedAt, revision = null
       revision < prior.revision) return previous;
   if (prior?.reason === reason && prior?.revision === revision) return previous;
   return { ...previous, sourceHold: { reason, observedAt, revision },
+    externalDelivery: supersedePending(previous.externalDelivery, new Set()),
     inbox: { ...previous.inbox, updated: true } };
 }
 
 // The caller must validate the source and match only authorized, active items
 // before calling this reducer. It neither contacts a source nor starts a change.
-export function reconcileValidatedIncident(previous, vaultId, report, matches) {
+export function reconcileValidatedIncident(previous, vaultId, report, matches,
+  { queueExternal = false, newToken = () => crypto.randomUUID() } = {}) {
   if (!label(vaultId)) throw new TypeError("Invalid incident vault");
+  if (typeof queueExternal !== "boolean" || typeof newToken !== "function") {
+    throw new TypeError("Invalid incident alert policy");
+  }
   validReport(report);
   validMatches(report, matches);
   const identity = JSON.stringify([vaultId, report.source, report.notice]);
@@ -242,7 +310,10 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
   if (previous && report.revision < previous.revision) return { record: previous, alertKeys: [] };
   if (previous && report.revision === previous.revision) {
     if (signature !== previous.signature) throw new TypeError("Incident revision changed in place");
-    if (scope === previous.scope && !previous.sourceHold) return { record: previous, alertKeys: [] };
+    if (scope === previous.scope && !previous.sourceHold) return {
+      record: queueExternal ? queueCurrentExternalAlerts(previous, newToken) : previous,
+      alertKeys: [],
+    };
   }
   const material = previous?.signature !== signature;
   const prior = new Map(previous?.actions.map(step => [step.id, step]) ?? []);
@@ -270,12 +341,45 @@ export function reconcileValidatedIncident(previous, vaultId, report, matches) {
   const previousSites = affectedSites(previous?.matches ?? []);
   const candidates = material ? new Set([...currentSites, ...previousSites]) :
     new Set([...currentSites].filter(site => !previousSites.has(site)));
-  const alerted = new Set(previous?.alertedKeys ?? []);
+  const planned = new Set(plannedAlertKeys(previous) ?? []);
   const alertKeys = [...candidates].sort(alphabetical).map(site => JSON.stringify([identity, report.revision, site]))
-    .filter(key => !alerted.has(key));
-  for (const key of alertKeys) alerted.add(key);
-  record.alertedKeys = [...alerted];
-  return { record, alertKeys };
+    .filter(key => !planned.has(key));
+  for (const candidate of alertKeys) planned.add(candidate);
+  record.plannedAlertKeys = [...planned];
+  const currentKeys = new Set([...currentSites].map(site =>
+    JSON.stringify([identity, report.revision, site])));
+  record.externalDelivery = supersedePending(previous?.externalDelivery, currentKeys);
+  const queued = queueExternal ? queueCurrentExternalAlerts(record, newToken) : record;
+  checkIncidentRecord(queued, vaultId);
+  return { record: queued, alertKeys };
+}
+
+// This reducer records a provider's opaque, idempotent receipt only after a
+// successful send. A planned key or pending intent is never proof of delivery.
+// The sender must recheck owner consent, current access and unlock before use.
+export function recordExternalAlertDelivery(record, key, token, receipt, at) {
+  checkIncidentRecord(record, record?.vaultId);
+  if (typeof receipt !== "string" || !opaqueReceipt.test(receipt) || !timestamp(at)) {
+    throw new TypeError("Invalid external alert receipt");
+  }
+  const entry = record.externalDelivery?.find(candidate => candidate.key === key);
+  if (!entry || entry.token !== token || entry.state === "superseded") {
+    throw new TypeError("External alert is not pending");
+  }
+  if (entry.state === "delivered") {
+    if (entry.receipt !== receipt) throw new TypeError("Conflicting external alert receipt");
+    return record;
+  }
+  const next = { ...record, externalDelivery: record.externalDelivery.map(candidate =>
+    candidate.key === key ? { ...candidate, state: "delivered", deliveredAt: at, receipt } :
+      { ...candidate }) };
+  return checkIncidentRecord(next, record.vaultId);
+}
+
+export function pendingExternalAlerts(record, vaultId) {
+  checkIncidentRecord(record, vaultId);
+  return (record.externalDelivery ?? []).filter(entry => entry.state === "pending")
+    .map(entry => ({ key: entry.key, token: entry.token }));
 }
 
 export function changeIncidentInbox(record, decision) {

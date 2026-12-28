@@ -1,5 +1,6 @@
 import { openIncidentRecord, sealIncidentRecord } from "./crypto.mjs";
-import { changeIncidentInbox, incidentView } from "./incident-response.mjs";
+import { changeIncidentInbox, incidentView, recordExternalAlertDelivery } from
+  "./incident-response.mjs";
 
 const path = vaultId => "/v1/vault/" + vaultId + "/incidents";
 
@@ -33,5 +34,24 @@ export async function decideOwnerIncidentInbox(api, key, vaultId, current, decis
   });
   if (!active()) return;
   if (result.version !== version) throw new TypeError("Incident history version changed");
+  return { ...current, version, record, view: incidentView(record, vaultId, true) };
+}
+
+// The delivery adapter must first obtain an opaque idempotent provider receipt.
+// This stores that receipt under the vault key with CAS; a lost reply can be
+// retried with the same token instead of treating a planned key as delivered.
+export async function saveOwnerExternalDelivery(api, key, vaultId, current, delivery, active) {
+  if (!active() || !current || current.record.vaultId !== vaultId) return;
+  const record = recordExternalAlertDelivery(current.record, delivery.key, delivery.token,
+    delivery.receipt, delivery.at);
+  if (record === current.record) return current;
+  const version = current.version + 1;
+  const sealed = await sealIncidentRecord(key, vaultId, current.id, version, record);
+  if (!active()) return;
+  const result = await api(path(vaultId) + "/" + current.id, {
+    method: "PUT", payload: { expectedVersion: current.version, sealed },
+  });
+  if (!active()) return;
+  if (result.version !== version) throw new TypeError("Incident delivery version changed");
   return { ...current, version, record, view: incidentView(record, vaultId, true) };
 }
