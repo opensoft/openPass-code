@@ -167,6 +167,20 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     });
   }
 
+  // A browser may lose an accepted page reply and its randomized replacement
+  // ciphertext. Resetting only the staged copy lets the current manager start
+  // again with the saved replacement code; active ciphertext and the write
+  // hold remain untouched.
+  function resetRotation(actor: Actor, vault: string, generation: number, epoch: number,
+    event: SharedAudit) {
+    return atomic(() => {
+      requireRotation(actor, vault, generation, epoch);
+      discardStage(vault);
+      audit(actor, event, 200);
+      return {};
+    });
+  }
+
   function replaceStagedRow(vault: string, next: StagedRow) {
     const current = currentRow(vault, next);
     if (!current || next.old_digest !== hash(current.sealed) || next.sealed === current.sealed) {
@@ -213,5 +227,6 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     db.prepare("DELETE FROM shared_rotation_stage WHERE destination = ? AND vault = ?").run(destination, vault);
   }
 
-  return { rotationStatus, beginRotation, stageRotation, finishRotation, hasIncidentHistory, discardStage };
+  return { rotationStatus, beginRotation, stageRotation, resetRotation, finishRotation,
+    hasIncidentHistory, discardStage };
 }

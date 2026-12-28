@@ -35,12 +35,12 @@ function extendSourceTimeline(events, next) {
   return { events: [...events, ...next], overlap: false };
 }
 
-// Read prior ciphertext versions only when the owner opens one source timeline.
-// Versions archived before this feature may be missing, which is reported
-// explicitly. No protected event is returned after the vault unlock epoch ends.
-export async function readOwnerIncidentTimeline(api, key, vaultId, current, active) {
+// Page prior ciphertext only while the selected vault is unlocked. The caller
+// supplies an authorized page route and a decoder bound to the same custody
+// scope; missing pre-archive versions are reported rather than hidden.
+export async function readIncidentTimeline(current, active, readPage, openVersion) {
   if (!active()) return;
-  if (!current || current.record?.vaultId !== vaultId ||
+  if (!current?.record?.identity ||
       !Number.isSafeInteger(current.version) || current.version < 1) {
     throw new TypeError("Invalid incident timeline scope");
   }
@@ -49,7 +49,7 @@ export async function readOwnerIncidentTimeline(api, key, vaultId, current, acti
   let complete = true;
   let events = [];
   while (true) {
-    const page = await api(path(vaultId) + "/" + current.id + "/revisions/" + after);
+    const page = await readPage(after);
     if (!active()) return;
     if (!page || !Array.isArray(page.revisions) || page.revisions.length > 50 ||
         typeof page.hasMore !== "boolean" || page.hasMore && page.revisions.length === 0) {
@@ -59,7 +59,7 @@ export async function readOwnerIncidentTimeline(api, key, vaultId, current, acti
       if (!Number.isSafeInteger(row?.version) || row.version <= after ||
           row.version >= current.version) throw new TypeError("Invalid incident revision order");
       if (row.version !== expected) complete = false;
-      const record = await openIncidentRecord(key, vaultId, current.id, row.version, row.sealed);
+      const record = await openVersion(row);
       if (!active()) return;
       if (record.identity !== current.record.identity) throw new TypeError("Incident timeline changed scope");
       if (row.version === 1 && record.sourceTimelineIncomplete) complete = false;
@@ -77,6 +77,15 @@ export async function readOwnerIncidentTimeline(api, key, vaultId, current, acti
   events = merged.events;
   if (!merged.overlap || events.length === 0) complete = false;
   return { events, complete };
+}
+
+// Personal uses its owner-only route and the current unlocked key.
+export async function readOwnerIncidentTimeline(api, key, vaultId, current, active) {
+  if (!active()) return;
+  if (current?.record?.vaultId !== vaultId) throw new TypeError("Invalid incident timeline scope");
+  return readIncidentTimeline(current, active,
+    after => api(path(vaultId) + "/" + current.id + "/revisions/" + after),
+    row => openIncidentRecord(key, vaultId, current.id, row.version, row.sealed));
 }
 
 export async function decideOwnerIncidentInbox(api, key, vaultId, current, decision, active) {

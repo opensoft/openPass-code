@@ -163,6 +163,7 @@ const assetTypes = {
   "/assets/breach-monitoring-cycle.mjs": ["breach-monitoring-cycle.mjs", "text/javascript"],
   "/assets/incident-history-client.mjs": ["incident-history-client.mjs", "text/javascript"],
   "/assets/scoped-incident-history.mjs": ["scoped-incident-history.mjs", "text/javascript"],
+  "/assets/shared-incident-rotation.mjs": ["shared-incident-rotation.mjs", "text/javascript"],
   "/assets/incident-notifications.mjs": ["incident-notifications.mjs", "text/javascript"],
   "/assets/incident-review-route.mjs": ["incident-review-route.mjs", "text/javascript"],
   "/assets/incident-delivery.mjs": ["incident-delivery.mjs", "text/javascript"],
@@ -1378,7 +1379,7 @@ export function createVaultServer(options: VaultServerOptions) {
     const vault = uuid(match[1]);
     audit.sharedVault = vault;
     let section = match[2] ?? "vault";
-    if (match[3] && section === "rotation" && ["start", "page", "finish"].includes(match[3])) {
+    if (match[3] && section === "rotation" && ["start", "reset", "page", "finish"].includes(match[3])) {
       section += "-" + match[3];
     } else if (match[3] && section !== "items") throw new Problem(400);
     switch (request.method + " " + section) {
@@ -1450,6 +1451,13 @@ export function createVaultServer(options: VaultServerOptions) {
         const key = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
         return sendJson(response, 200, service.beginRotation(actor, vault, keyGeneration(expectedKeyGeneration),
           rotationEpoch(expectedRotationEpoch), key, sharedEvent(audit)));
+      }
+      case "POST rotation-reset": {
+        audit.action = "reset_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch"], 256);
+        return sendJson(response, 200, service.resetRotation(actor, vault,
+          keyGeneration(expectedKeyGeneration), rotationEpoch(expectedRotationEpoch), sharedEvent(audit)));
       }
       case "PUT rotation-page": {
         audit.action = "stage_shared_rotation";

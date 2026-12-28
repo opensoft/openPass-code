@@ -3,7 +3,8 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { openWork, sealWork } from "./employee-crypto.mjs";
-import { paintScopedIncidentHistory, readEmployeeIncidentHistory } from "./scoped-incident-history.mjs";
+import { paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
+  readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 
 const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
@@ -279,7 +280,15 @@ el("load-incidents").onclick = () => run(async active => {
   el("incident-history").replaceChildren();
   const history = await readEmployeeIncidentHistory(call, current.scope,
     () => active() && access === current);
-  if (active() && access === current && history) paintScopedIncidentHistory(el("incident-history"), history);
+  if (active() && access === current && history) paintScopedIncidentHistory(el("incident-history"), history,
+    (entry, target, button) => void run(async timelineActive => {
+      const timeline = await readEmployeeIncidentTimeline(call, current.scope, entry,
+        () => timelineActive() && access === current && target.isConnected);
+      if (timelineActive() && access === current && target.isConnected && timeline) {
+        paintScopedIncidentTimeline(target, timeline);
+        button.disabled = true;
+      }
+    }));
 });
 
 async function monitor() {

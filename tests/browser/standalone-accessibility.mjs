@@ -2176,6 +2176,14 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await editor.locator("#secret").waitFor();
     assert.ok(await editor.locator("#revealed").textContent() === sharedPassword);
     assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
+    const { value: held } = await request(owner, sharedPath);
+    const rotationPin = { expectedKeyGeneration: held.keyGeneration,
+      expectedRotationEpoch: held.rotationEpoch };
+    assert.equal((await request(editor, sharedPath + "/rotation/reset", "POST", rotationPin)).status, 403);
+    assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST", {
+      ...rotationPin, expectedRotationEpoch: held.rotationEpoch - 1,
+    })).status, 409);
+    assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST", rotationPin)).status, 200);
     await activate(owner, owner.locator("#rotation summary"));
     await activate(owner, owner.getByRole("button", { name: "Generate replacement code" }));
     const replacement = await owner.locator("#replacement-code").inputValue();

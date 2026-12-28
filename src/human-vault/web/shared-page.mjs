@@ -2,7 +2,9 @@ import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from 
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
-import { paintScopedIncidentHistory, readSharedIncidentHistory } from "./scoped-incident-history.mjs";
+import { paintScopedIncidentHistory, paintScopedIncidentTimeline, readSharedIncidentHistory,
+  readSharedIncidentTimeline } from "./scoped-incident-history.mjs";
+import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -28,6 +30,7 @@ let epoch = 0;
 let accessTimer;
 let accessCheck = 0;
 let observedOnline = false;
+let generatedReplacementCode = "";
 const disconnected = "Shared vault locked while disconnected.";
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
@@ -73,6 +76,7 @@ function closeEditor() {
 }
 
 function resetRotation() {
+  generatedReplacementCode = "";
   byId("rotation-form").reset();
   byId("rotate").disabled = true;
   byId("rotation").open = false;
@@ -523,7 +527,16 @@ byId("load-incidents").onclick = run(async active => {
   byId("incident-history").replaceChildren();
   const history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
     () => active() && view === current);
-  if (active() && view === current && history) paintScopedIncidentHistory(byId("incident-history"), history);
+  if (active() && view === current && history) paintScopedIncidentHistory(byId("incident-history"), history,
+    (entry, target, button) => void run(async timelineActive => {
+      if (!await recheck(current) || !timelineActive() || view !== current) return;
+      const timeline = await readSharedIncidentTimeline(api, current.key, current.id, vaultPath(current.id),
+        entry, () => timelineActive() && view === current && target.isConnected);
+      if (timelineActive() && view === current && target.isConnected && timeline) {
+        paintScopedIncidentTimeline(target, timeline);
+        button.disabled = true;
+      }
+    }, "Could not load protected source updates. Check your access and try again.")());
 }, "Could not load incident history. Check your access and try again.");
 
 byId("reveal").onclick = run(async active => {
@@ -604,45 +617,42 @@ byId("item-form").onsubmit = run(async active => {
 byId("generate-replacement").onclick = () => {
   if (busy || !canManage(view?.role) || !view.rotationRequired || !autoLock.check()) return;
   const code = byId("replacement-code");
-  code.value = generateUnlockCode();
+  generatedReplacementCode = generateUnlockCode();
+  code.value = generatedReplacementCode;
   byId("replacement-saved").checked = false;
   byId("rotate").disabled = true;
   code.focus();
   code.select();
 };
 
-byId("replacement-saved").onchange = event => {
-  byId("rotate").disabled = !event.target.checked || !byId("replacement-code").value;
-};
+function updateRotateButton() {
+  byId("rotate").disabled = !byId("replacement-saved").checked || !byId("replacement-code").value;
+}
+byId("replacement-saved").onchange = updateRotateButton;
+byId("replacement-code").oninput = updateRotateButton;
 
 byId("rotation-form").onsubmit = run(async active => {
   const current = view;
-  const code = byId("replacement-code").value;
+  const code = byId("replacement-code").value.trim();
   if (!current || !code || !byId("replacement-saved").checked || !await recheck(current) ||
       !active() || !canManage(current.role) || !current.rotationRequired) return;
-
-  const { key, salt, wrapped } = await createKey(current.id, code);
-  if (!active()) return;
-  const existing = await loadItems(current, active);
-  if (!active()) return;
-  const items = [];
-  for (const { id, version, envelope, summary } of existing) {
-    const secret = await openItemSecret(current.key, current.id, id, { version, envelope }, summary.type);
-    const replacement = await sealItem(key, current.id, id, version, { summary, secret });
-    if (!active()) return;
-    items.push({ id, version, envelope: replacement });
+  let result;
+  try {
+    result = await rotateSharedIncidentVault(api, current, vaultPath(current.id), code,
+      generatedReplacementCode, () => loadItems(current, active), active);
+  } catch (error) {
+    if (active() && error instanceof TypeError && [
+      "Generate and save a new replacement code",
+      "Use the saved replacement code from the interrupted rotation",
+    ].includes(error.message)) return status(error.message + ".");
+    throw error;
   }
-  const { keyGeneration } = await api(vaultPath(current.id) + "/rotation", "PUT", {
-    expectedKeyGeneration: current.keyGeneration, expectedRotationEpoch: current.rotationEpoch,
-    salt, wrapped, items,
-  });
-  if (!active()) return;
-  current.key = key;
-  current.keyGeneration = keyGeneration;
+  if (!active() || !result) return;
+  current.key = result.key;
+  current.keyGeneration = result.keyGeneration;
   current.rotationRequired = false;
   renderRole(current.role);
-  const summaries = new Map(existing.map(item => [item.id, item.summary]));
-  paintItems(items.map(item => ({ ...item, summary: summaries.get(item.id) })));
+  paintItems(result.items);
   byId("vault-title").focus();
   status("Shared vault key rotated. Share the saved replacement code with current members.");
 }, "Could not confirm key rotation. Refresh to check whether the vault now requires the replacement code.");

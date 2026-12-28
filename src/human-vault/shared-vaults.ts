@@ -267,5 +267,6 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
   }
 
   return { items, write, rotate, incidents, rotationStatus: staged.rotationStatus, beginRotation: staged.beginRotation,
-    stageRotation: staged.stageRotation, finishRotation: staged.finishRotation };
+    stageRotation: staged.stageRotation, resetRotation: staged.resetRotation,
+    finishRotation: staged.finishRotation };
 }

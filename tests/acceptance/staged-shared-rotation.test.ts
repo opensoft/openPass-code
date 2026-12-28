@@ -70,6 +70,16 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
   connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
   connection.rotation.stageRotation(actor, vault, 1, 2,
     [{ kind: "item", id: "item", version: 1, sealed: newItem }], event);
+  assert.throws(() => connection.rotation.resetRotation(actor, vault, 1, 1, event), Problem);
+  assert.deepEqual(connection.rotation.resetRotation(actor, vault, 1, 2, event), {});
+  assert.equal(connection.rotation.rotationStatus(actor, vault, event).stage, null);
+  assert.equal(connection.db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows")
+    .get()?.total, 0);
+  assert.equal(connection.db.prepare("SELECT envelope FROM shared_vault_items WHERE vault = ?")
+    .get(vault)?.envelope, JSON.stringify(oldItem));
+  connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
+  connection.rotation.stageRotation(actor, vault, 1, 2,
+    [{ kind: "item", id: "item", version: 1, sealed: newItem }], event);
   connection.db.close();
 
   connection = open();

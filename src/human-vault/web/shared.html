@@ -86,8 +86,8 @@
       <details id="rotation" hidden>
         <summary>Rotate shared vault key</summary>
         <form id="rotation-form">
-          <p>Save the replacement code before rotating. Share it separately with current members after rotation succeeds.</p>
-          <label>Replacement unlock code<input id="replacement-code" type="text" readonly autocomplete="off"></label>
+          <p>Save the replacement code before rotating. If an earlier attempt stopped, enter that saved code to restart staging. Share it separately with current members after rotation succeeds.</p>
+          <label>Replacement unlock code<input id="replacement-code" type="text" autocomplete="off" maxlength="64"></label>
           <label><input id="replacement-saved" type="checkbox" required> I saved the replacement code</label>
           <div class="actions">
             <button id="generate-replacement" type="button">Generate replacement code</button>
