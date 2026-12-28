@@ -3540,12 +3540,45 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
       assert.equal(first.policy.lastAudit.complete, true);
       assert.equal(first.sealed.includes("example.test"), false);
       assert.equal(first.sealed.includes("weekly"), false);
+      const dueAt = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring, sealBreachMonitoring } =
+          await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const address = "/v1/vault/" + vault.id + "/breach-monitoring";
+        const row = await (await fetch(address)).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const policy = await openBreachMonitoring(key, vault.id, row.version, row.sealed);
+        const at = new Date(Date.now() - 8 * 86_400_000).toISOString();
+        const next = { ...policy, lastAudit: { ...policy.lastAudit, at }, lastCompleteAt: at };
+        const sealed = await sealBreachMonitoring(key, vault.id, row.version + 1, next);
+        const { csrf } = await (await fetch("/v1/session")).json();
+        const response = await fetch(address, {
+          method: "PUT", headers: { "X-CSRF-Token": csrf, "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedVersion: row.version, sealed }),
+        });
+        if (!response.ok) throw new Error("Could not stage an overdue encrypted audit");
+        return at;
+      }, passphrase);
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-monitoring-status").innerText(), "");
       await unlock(page);
       await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText("Scheduled full Personal audit completed locally.").waitFor();
       await page.getByText(/Latest Personal audit complete.*Automatic monitoring is on\./).waitFor();
       assert.equal(sourceRequests.length, 1, "a current weekly audit does not refetch on unlock");
+      const resumed = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version,
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(resumed.version, first.version + 2);
+      assert.equal(resumed.policy.lastAudit.complete, true);
+      assert.equal(resumed.policy.lastAudit.covered, 1);
+      assert.ok(resumed.policy.lastCompleteAt > dueAt, "unlock catches up the overdue audit");
+      assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 1);
       await page.getByLabel("Enable automatic local checks").uncheck();
       await page.getByRole("button", { name: "Save monitoring settings" }).click();
       await page.getByText("Automatic local checks turned off and device notice choices cleared.")
@@ -3558,7 +3591,7 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
         return await openBreachMonitoring(key, vault.id, row.version, row.sealed);
       }, passphrase);
       assert.equal(off.enabled, false);
-      assert.equal(off.lastCompleteAt, first.policy.lastCompleteAt);
+      assert.equal(off.lastCompleteAt, resumed.policy.lastCompleteAt);
       assert.equal(sourceRequests.length, 1);
     } finally {
       await browser.close();
