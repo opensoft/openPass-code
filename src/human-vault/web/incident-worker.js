@@ -3,12 +3,14 @@
 self.addEventListener("notificationclick", event => {
   event.notification.close();
   event.waitUntil((async () => {
+    const route = new URL("/?security=review", self.location.origin).href;
     const pages = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const home = pages.find(page => {
       const url = new URL(page.url);
       return url.origin === self.location.origin && url.pathname === "/";
     });
-    if (home) await home.focus();
-    else await self.clients.openWindow("/");
+    let opened = home?.navigate ? await home.navigate(route) : null;
+    if (!opened) opened = await self.clients.openWindow(route);
+    await opened?.focus();
   })());
 });

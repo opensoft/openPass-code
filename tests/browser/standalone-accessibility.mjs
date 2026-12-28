@@ -1097,9 +1097,24 @@ test(chromiumClient + " keeps browser breach notices off until this installation
           assert.equal(JSON.stringify(shown).includes("example.test"), false);
         }
         assert.equal(sourceRequests.length, 1, "notice catch-up reuses the current public catalog");
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await page.goto(origin + "/?security=review");
+        assert.equal(new URL(page.url()).search, "", "the generic notice hint leaves the URL");
+        assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 0,
+          "a notice tap cannot expose history while Personal is locked");
+        await unlock(page);
+        await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
+          "current consent, catalog and scope permit post-unlock review");
+        assert.equal(sourceRequests.length, 1, "review reuses the current public catalog");
         await page.getByRole("button", { name: "Turn off notices on this device" }).click();
         await page.getByText("Device notices are off. Choosing them will request notification permission.")
           .waitFor();
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await page.goto(origin + "/?security=review");
+        await unlock(page);
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "a stale tap cannot automatically open history after consent is withdrawn");
         const off = await page.evaluate(async secret => {
           const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
           const vault = await (await fetch("/v1/vault")).json();

@@ -37,9 +37,12 @@ import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 import { readHibpSnapshot } from "./hibp-catalog.mjs";
 import { androidIncidentTargetId, browserIncidentTargetId, installBrowserIncidentWorker,
   requestAndroidIncidentPermission, requestBrowserIncidentPermission } from "./incident-notifications.mjs";
+import { captureIncidentReviewHint, incidentReviewHintPending, clearIncidentReviewHint,
+  canOpenIncidentReview } from "./incident-review-route.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
+captureIncidentReviewHint();
 
 let csrf;
 let deviceAccess = false;
@@ -944,6 +947,43 @@ const loadIncidentHistory = run(async active => {
     "Audit coverage unavailable. No all-clear can be shown; refresh after checking your connection.";
 }, "Could not load incident history. Check your connection and try again.");
 
+async function openIncidentReviewFromHint(active) {
+  if (!incidentReviewHintPending()) return;
+  clearIncidentReviewHint();
+  if (!key || byId("unlocked").hidden || globalThis.openPassNotice) return;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const unavailable = "Security notice could not be opened automatically. Check access and refresh incident history.";
+  try {
+    const target = await incidentNoticeTarget(active);
+    if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+    if (!target) { status(unavailable); return; }
+    const [monitoring, snapshot, rows] = await Promise.all([
+      readOwnerBreachMonitoring(api, currentKey, vaultId, active),
+      readHibpSnapshot(),
+      readOwnerIncidentHistory(api, currentKey, vaultId, active),
+    ]);
+    if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+    if (!monitoring || !rows || !canOpenIncidentReview({ policy: monitoring.policy,
+      target, permission: globalThis.Notification?.permission, snapshot, entries,
+      history: rows, vaultId })) {
+      status(unavailable);
+      return;
+    }
+    incidentRows = rows;
+    renderIncidentHistory();
+    showIncidentMonitoringSettings(monitoring.policy);
+    const panel = byId("incident-history-panel");
+    panel.open = true;
+    panel.querySelector("summary")?.focus();
+    status("Security incident history opened after checking current access.");
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
+    status(unavailable);
+  }
+}
+
 function showIncidentMonitoringSettings(policy) {
   checkBreachMonitoring(policy);
   byId("incident-monitoring-enabled").checked = policy.enabled;
@@ -1800,6 +1840,7 @@ async function showUnlocked(active, unlocked, device) {
       ? "Check the active kit ID against your saved copies. Keep both until you find a match."
       : "No emergency kit is active. Generate a new kit to set up recovery.");
   }
+  if (active()) await openIncidentReviewFromHint(active);
   if (active()) scheduleIncidentMonitoring();
 }
 

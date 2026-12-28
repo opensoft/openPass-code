@@ -202,7 +202,10 @@ test("a notification click opens only the sign-in entry point", async () => {
   const handlers = new Map<string, (event: unknown) => void>();
   let opened = "";
   let focused = 0;
-  const home = { url: "https://vault.example.test/", async focus() { focused++; } };
+  let navigated = "";
+  const route = "https://vault.example.test/?security=review";
+  const home = { url: "https://vault.example.test/", async focus() { focused++; },
+    async navigate(url: string) { navigated = url; return home; } };
   const self = { location: { origin: "https://vault.example.test" },
     addEventListener(name: string, handler: (event: unknown) => void) { handlers.set(name, handler); },
     clients: { async matchAll() { return [home]; }, async openWindow(path: string) { opened = path; } },
@@ -218,8 +221,9 @@ test("a notification click opens only the sign-in entry point", async () => {
   assert.equal(closed, 1);
   assert.equal(focused, 1);
   assert.equal(opened, "");
+  assert.equal(navigated, route);
   self.clients.matchAll = async () => [];
   handlers.get("notificationclick")?.(click);
   await waited;
-  assert.equal(opened, "/");
+  assert.equal(opened, route);
 });
