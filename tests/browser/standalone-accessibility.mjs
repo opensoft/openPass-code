@@ -3283,6 +3283,54 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
       await page.getByRole("button", { name: "Open Incident fixture for manual password change" })
         .click();
       await page.getByRole("heading", { name: "Incident fixture" }).waitFor();
+      const reviseNotice = async (revision, types) => {
+        await page.evaluate(async ({ secret, revision, types }) => {
+          const { unlockKey, openIncidentRecord, sealIncidentRecord } =
+            await import("/assets/crypto.mjs");
+          const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
+          const session = await (await fetch("/v1/session")).json();
+          const vault = await (await fetch("/v1/vault")).json();
+          const [row] = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+          const key = await unlockKey(vault.id, vault.key, secret);
+          const prior = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+          const report = { ...prior.report, revision,
+            state: types.length ? "active" : "retracted", types };
+          const next = reconcileValidatedIncident(prior, vault.id, report,
+            types.length ? prior.matches : []).record;
+          const sealed = await sealIncidentRecord(key, vault.id, row.id, row.version + 1, next);
+          const response = await fetch("/v1/vault/" + vault.id + "/incidents/" + row.id, {
+            method: "PUT", headers: { "x-csrf-token": session.csrf,
+              "content-type": "application/json" },
+            body: JSON.stringify({ expectedVersion: row.version, sealed }),
+          });
+          if (!response.ok) throw new Error("Could not revise synthetic incident");
+        }, { secret: passphrase, revision, types });
+        await page.getByRole("button", { name: "Refresh history" }).click();
+      };
+      await reviseNotice(2, ["credentials", "factors"]);
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText("Report revision 2. Reported categories: credentials, factors.")
+        .waitFor();
+      await checklist.getByText("Replace affected sign-in factors for Incident fixture — outstanding",
+        { exact: false }).waitFor();
+      await page.getByText("Earlier response steps (1)").click();
+      await page.getByRole("list", { name: "Earlier response steps for example.test" })
+        .getByText("Review sessions for a previously matched login at example.test — owner-reported",
+          { exact: false }).waitFor();
+      await page.getByRole("button", { name: "Mark read" }).click();
+      await reviseNotice(3, []);
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText("The source retracted this notice.", { exact: false }).waitFor();
+      await page.getByText("Report revision 3. Reported categories: none in the current notice.")
+        .waitFor();
+      assert.equal(await checklist.locator("li").count(), 0,
+        "retraction retires current advice without erasing prior work");
+      await page.getByText("Earlier response steps (4)").click();
+      await page.getByRole("list", { name: "Earlier response steps for example.test" })
+        .getByText("Review sessions for a previously matched login at example.test — owner-reported",
+          { exact: false }).waitFor();
+      await page.getByRole("button", { name: "Mark read" }).click();
+      await page.getByRole("heading", { name: "example.test — retracted" }).waitFor();
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-history-list").innerText(), "");
       assert.equal(await page.locator("#incident-history-status").innerText(), "");

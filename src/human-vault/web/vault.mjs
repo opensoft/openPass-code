@@ -882,9 +882,21 @@ function renderIncidentHistory() {
     evidence.textContent = "Reported " + row.view.report.reportedOn + " by " +
       row.view.report.source + ". " + (row.view.sourceHold ?
         "The earlier report remains in history while its source is checked. " :
-        "Potentially affected accounts need review. ") +
+        row.view.report.state === "retracted" ?
+          "The source retracted this notice. Earlier response work is preserved; a retraction does not undo changes already made. " :
+          "Potentially affected accounts need review. ") +
       row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
     li.append(heading, evidence);
+    const reportDetails = document.createElement("p");
+    reportDetails.textContent = "Report revision " + row.view.report.revision +
+      ". Reported categories: " + (row.view.report.types.length ?
+        row.view.report.types.join(", ") : "none in the current notice") + ".";
+    li.append(reportDetails);
+    if (row.view.inbox.updated && !row.view.sourceHold) {
+      const update = document.createElement("p");
+      update.textContent = "This notice changed. Review the current categories and response steps. Earlier completed work remains in history.";
+      li.append(update);
+    }
     if (row.view.sourceHold) {
       const sourceStatus = document.createElement("p");
       sourceStatus.textContent = row.view.sourceHold.reason === "retired" ?
@@ -954,6 +966,22 @@ function renderIncidentHistory() {
       checklist.append(detail);
     }
     li.append(checklist);
+    if (row.view.retiredActions.length) {
+      const prior = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Earlier response steps (" + row.view.retiredActions.length + ")";
+      const priorList = document.createElement("ul");
+      priorList.setAttribute("aria-label", "Earlier response steps for " + row.view.report.host);
+      for (const step of row.view.retiredActions) {
+        const previous = document.createElement("li");
+        previous.textContent = incidentActionNames[step.kind] +
+          (step.origin ? " for a previously matched login at " + new URL(step.origin).hostname : "") +
+          " — " + step.state + (step.evidence ? " (" + step.evidence + ")" : "");
+        priorList.append(previous);
+      }
+      prior.append(summary, priorList);
+      li.append(prior);
+    }
     const actions = document.createElement("div");
     actions.className = "actions";
     if (!row.view.inbox.read || row.view.inbox.updated) {

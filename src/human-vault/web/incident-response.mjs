@@ -516,6 +516,7 @@ export function incidentView(record, vaultId, unlocked) {
     report: { ...record.report, types: [...record.report.types],
       coveredHosts: [...record.report.coveredHosts] },
     actions: current.map(step => ({ ...step })), outstanding, resolved,
+    retiredActions: record.history.map(step => ({ ...step })),
     sourceHold: record.sourceHold ? { ...record.sourceHold } : null,
     inbox: { ...record.inbox } };
 }

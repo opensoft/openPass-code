@@ -112,12 +112,20 @@ test("a changed item revision reopens only its actions and a retraction retires 
     step.id === affectedPassword && step.state === "verified" && !step.applicable));
   assert.equal(corrected.actions.find((step: { id: string }) => step.id === reusedPassword).state,
     "verified");
+  assert.ok(incidentView(corrected, "personal-1", true).retiredActions.some(
+    (step: { id: string; state: string }) => step.id === affectedPassword &&
+      step.state === "verified"));
   const withdrawn = reconcileValidatedIncident(corrected, "personal-1",
     { ...report, revision: 3, state: "retracted", types: [] }, []).record;
   assert.equal(incidentView(withdrawn, "personal-1", true).status, "updated");
   assert.equal(incidentView(withdrawn, "personal-1", true).actions.length, 0);
   assert.ok(withdrawn.history.some((step: { id: string; state: string; applicable: boolean }) =>
     step.id === reusedPassword && step.state === "verified" && !step.applicable));
+  assert.ok(incidentView(withdrawn, "personal-1", true).retiredActions.some(
+    (step: { id: string; state: string }) => step.id === reusedPassword &&
+      step.state === "verified"));
+  assert.deepEqual(incidentView(withdrawn, "personal-1", false),
+    { locked: true, notice: "openPass has a security notice to review." });
   assert.equal(incidentView(changeIncidentInbox(withdrawn, { kind: "read" }),
     "personal-1", true).status, "retracted");
 });
