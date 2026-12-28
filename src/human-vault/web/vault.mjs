@@ -941,6 +941,11 @@ function queueIncidentMonitoringCycle() {
   });
 }
 
+function incidentMonitoringViewAvailable() {
+  return !document.hidden && !busy && !editing && !byId("device-settings").open &&
+    !document.querySelector("dialog[open]");
+}
+
 // The owner must be signed in and unlocked for each check. A timer is only a
 // wake-up hint; the latest encrypted policy and fresh item scope are read again
 // before a public catalog request. Nothing runs while the page is hidden.
@@ -952,16 +957,21 @@ function scheduleIncidentMonitoring() {
   const vaultId = vault.id;
   const active = () => epoch === started && key === currentKey && vault?.id === vaultId &&
     !byId("unlocked").hidden && Boolean(csrf);
-  incidentMonitoringStart = setTimeout(async () => {
+  const initialize = async () => {
+    if (!active()) return;
+    if (!incidentMonitoringViewAvailable()) {
+      incidentMonitoringStart = setTimeout(initialize, 60_000);
+      return;
+    }
     try {
       const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
       if (!active() || !current) return;
       renderIncidentCoverage(current.policy);
       if (!current.policy.enabled) return;
       incidentMonitoringTimer = setInterval(() => {
-        if (!document.hidden) queueIncidentMonitoringCycle();
+        if (incidentMonitoringViewAvailable()) queueIncidentMonitoringCycle();
       }, 60_000);
-      if (!document.hidden) queueIncidentMonitoringCycle();
+      if (incidentMonitoringViewAvailable()) queueIncidentMonitoringCycle();
     } catch (error) {
       if (!active()) return;
       if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
@@ -973,11 +983,12 @@ function scheduleIncidentMonitoring() {
       } else byId("incident-monitoring-status").textContent =
         "Could not check monitoring settings. No automatic audit was run.";
     }
-  }, 1000);
+  };
+  incidentMonitoringStart = setTimeout(initialize, 5000);
 }
 
 async function runIncidentMonitoringCycle() {
-  if (busy || editing || document.hidden || !key || byId("unlocked").hidden || !autoLock.check()) return;
+  if (!incidentMonitoringViewAvailable() || !key || byId("unlocked").hidden || !autoLock.check()) return;
   busy = true;
   const started = epoch;
   const currentKey = key;
