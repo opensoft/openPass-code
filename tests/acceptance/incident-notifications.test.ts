@@ -82,6 +82,10 @@ test("browser notices require permission and contain only generic text and an op
     shown = { title, options };
   } };
   assert.deepEqual(await notices.showBrowserIncidentNotice(token, { registration, notification }),
+    { state: "inactive" });
+  assert.deepEqual(await notices.showBrowserIncidentNotice(token, {
+    registration, notification, allowed: () => true,
+  }),
     { state: "permission" });
   assert.equal(shown, undefined);
   assert.equal(prompts, 0, "an audit cannot request permission implicitly");
@@ -94,7 +98,7 @@ test("browser notices require permission and contain only generic text and an op
     },
   }).then((value: unknown) => Boolean(value)), true);
   const result = await notices.showBrowserIncidentNotice(token, { registration, notification,
-    newReceipt: () => "receipt_123" });
+    allowed: () => true, newReceipt: () => "receipt_123" });
   assert.deepEqual(result, { state: "accepted", receipt: "receipt_123" });
   assert.deepEqual(shown, { title: "openPass", options: {
     body: "openPass has a security notice to review.",
@@ -111,19 +115,20 @@ test("browser denial, unavailable worker and lost unlock refuse a send", async (
   const registration = { async showNotification() { sends++; } };
   assert.equal(await notices.requestBrowserIncidentPermission({ permission: "denied" }), "denied");
   assert.deepEqual(await notices.showBrowserIncidentNotice(token, {
-    registration, notification: { permission: "denied" },
+    registration, notification: { permission: "denied" }, allowed: () => true,
   }), { state: "permission" });
   assert.deepEqual(await notices.showBrowserIncidentNotice(token, {
-    notification: { permission: "granted" },
+    notification: { permission: "granted" }, allowed: () => true,
   }), { state: "unsupported" });
   assert.deepEqual(await notices.showBrowserIncidentNotice(token, {
     registration, notification: { permission: "granted" }, active: () => false,
+    allowed: () => true,
   }), { state: "inactive" });
   assert.equal(sends, 0);
   let active = true;
   assert.deepEqual(await notices.showBrowserIncidentNotice(token, {
     registration: { async showNotification() { sends++; active = false; } },
-    notification: { permission: "granted" }, active: () => active,
+    notification: { permission: "granted" }, active: () => active, allowed: () => true,
   }), { state: "unconfirmed" });
   assert.equal(sends, 1, "a lost response is not recorded as delivered");
 });
@@ -143,6 +148,8 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
   assert.equal(await notices.androidIncidentTargetId({ bridge }), target);
   assert.equal(await notices.requestAndroidIncidentPermission({ bridge }), "granted");
   assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge }),
+    { state: "inactive" });
+  assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge, allowed: () => true }),
     { state: "accepted", receipt: "receipt_123" });
   const targetMessage = sent.at(0);
   const permissionMessage = sent.at(1);
@@ -155,7 +162,9 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
   assert.deepEqual(Object.keys(noticeMessage).sort(), ["action", "request", "token"]);
   assert.equal(noticeMessage.token, token);
   assert.equal(JSON.stringify(sent).includes("example.test"), false);
-  await assert.rejects(notices.showAndroidIncidentNotice("example.test", { bridge }), /token/);
+  await assert.rejects(notices.showAndroidIncidentNotice("example.test", {
+    bridge, allowed: () => true,
+  }), /token/);
   assert.equal(sent.length, 3);
   const denied = { postMessage(data: string) {
     const request = JSON.parse(data);
@@ -163,9 +172,13 @@ test("Android bridge accepts only an opaque token and refuses denied permission"
       value: { permission: "denied" } }) }));
   }, onmessage: undefined as undefined | ((event: { data: string }) => void) };
   assert.equal(await notices.requestAndroidIncidentPermission({ bridge: denied }), "denied");
-  assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge, active: () => false }),
+  assert.deepEqual(await notices.showAndroidIncidentNotice(token, {
+    bridge, active: () => false, allowed: () => true,
+  }),
     { state: "inactive" });
-  assert.deepEqual(await notices.showAndroidIncidentNotice(token, { bridge: null }),
+  assert.deepEqual(await notices.showAndroidIncidentNotice(token, {
+    bridge: null, allowed: () => true,
+  }),
     { state: "unsupported" });
   assert.equal(sent.length, 3);
 });

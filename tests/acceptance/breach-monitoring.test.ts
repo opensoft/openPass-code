@@ -11,11 +11,37 @@ const fetchedAt = "2026-12-29T11:00:00.000Z";
 test("breach monitoring remains off by default and validates encrypted policy input", () => {
   const policy = monitoring.defaultBreachMonitoring();
   assert.deepEqual(policy, { enabled: false, auditSchedule: "manual", externalAlerts: false,
-    lastAudit: null, lastCompleteAt: null });
+    alertTargets: [], lastAudit: null, lastCompleteAt: null });
   assert.equal(monitoring.fullBreachAuditDue(policy, at), false);
   assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, sites: ["private.example"] }));
   assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, auditSchedule: "hourly" }));
   assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, lastCompleteAt: fetchedAt }));
+});
+
+test("encrypted opt-in binds each browser or Android installation and legacy policy fails closed", () => {
+  const browser = { id: "11111111-1111-4111-8111-111111111111", channel: "browser" };
+  const android = { id: "22222222-2222-4222-8222-222222222222", channel: "android" };
+  const anotherBrowser = { id: "33333333-3333-4333-8333-333333333333", channel: "browser" };
+  const base = { ...monitoring.defaultBreachMonitoring(), enabled: true };
+  const browserOnly = monitoring.setBreachAlertTarget(base, browser, true);
+  assert.equal(monitoring.breachAlertAllowed(browserOnly, browser), true);
+  assert.equal(monitoring.breachAlertAllowed(browserOnly, android), false);
+  assert.equal(monitoring.breachAlertAllowed(browserOnly, anotherBrowser), false);
+  const both = monitoring.setBreachAlertTarget(browserOnly, android, true);
+  assert.equal(monitoring.breachAlertAllowed(both, android), true);
+  assert.equal(monitoring.breachAlertAllowed({ ...both, enabled: false }, android), false);
+  assert.equal(monitoring.breachAlertAllowed(monitoring.setBreachAlertTarget(both, browser, false), browser), false);
+  assert.deepEqual(monitoring.setBreachAlertTarget(
+    monitoring.setBreachAlertTarget(both, browser, false), android, false).alertTargets, []);
+  const old = { enabled: true, auditSchedule: "daily", externalAlerts: false,
+    lastAudit: null, lastCompleteAt: null };
+  assert.equal(monitoring.breachAlertAllowed(old, browser), false);
+  assert.equal(monitoring.breachAlertAllowed(monitoring.setBreachAlertTarget(old, browser, true), browser), true);
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...old, externalAlerts: true }));
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...both, alertTargets: [browser, browser] }));
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...both,
+    alertTargets: [{ ...android, channel: "email" }] }));
+  assert.throws(() => monitoring.setBreachAlertTarget(base, { ...browser, id: "private-site" }, true));
 });
 
 test("full audit scheduling retains the last complete result and retries incomplete coverage", () => {
@@ -52,9 +78,12 @@ test("encrypted monitoring settings bind to their vault and version", async () =
   const vault = randomUUID();
   const { key } = await vaultCrypto.createKey(vault, "breach-monitoring-test-passphrase-1");
   const { key: otherKey } = await vaultCrypto.createKey(vault, "breach-monitoring-test-passphrase-2");
-  const policy = { ...monitoring.defaultBreachMonitoring(), enabled: true, auditSchedule: "daily" };
+  const policy = monitoring.setBreachAlertTarget({ ...monitoring.defaultBreachMonitoring(),
+    enabled: true, auditSchedule: "daily" },
+    { id: "11111111-1111-4111-8111-111111111111", channel: "browser" }, true);
   const sealed = await vaultCrypto.sealBreachMonitoring(key, vault, 1, policy);
   assert.equal(JSON.stringify(sealed).includes("auditSchedule"), false);
+  assert.equal(JSON.stringify(sealed).includes("11111111-1111"), false);
   assert.deepEqual(await vaultCrypto.openBreachMonitoring(key, vault, 1, sealed), policy);
   await assert.rejects(vaultCrypto.openBreachMonitoring(key, randomUUID(), 1, sealed));
   await assert.rejects(vaultCrypto.openBreachMonitoring(key, vault, 2, sealed));

@@ -78,15 +78,16 @@ export async function browserIncidentRegistration(serviceWorker = globalThis.nav
 // adapter receives an opaque tag and fixed text, never the protected finding.
 export async function showBrowserIncidentNotice(token, { registration,
   notification = globalThis.Notification, active = () => true,
+  allowed = () => false,
   newReceipt = () => crypto.randomUUID() } = {}) {
   const tag = incidentNoticeTag(token);
-  if (!active()) return { state: "inactive" };
+  if (!active() || !allowed()) return { state: "inactive" };
   if (notification?.permission !== "granted") return { state: "permission" };
   if (typeof registration?.showNotification !== "function") return { state: "unsupported" };
   await registration.showNotification(incidentNoticeTitle, {
     body: incidentNoticeBody, tag, renotify: false,
   });
-  if (!active()) return { state: "unconfirmed" };
+  if (!active() || !allowed()) return { state: "unconfirmed" };
   const receipt = newReceipt();
   if (typeof receipt !== "string" || !receiptPattern.test(receipt)) {
     throw new TypeError("Invalid incident notification receipt");
@@ -154,9 +155,10 @@ export async function androidIncidentTargetId({ bridge = globalThis.openPassNoti
 }
 
 export async function showAndroidIncidentNotice(token, { bridge = globalThis.openPassNotice,
-  active = () => true } = {}) {
+  active = () => true, allowed = () => false } = {}) {
   incidentNoticeTag(token);
-  const result = await androidRequest(bridge, "show", token, active, 10_000);
+  const authorized = () => active() && allowed();
+  const result = await androidRequest(bridge, "show", token, authorized, 10_000);
   if (result?.state) return result;
   if (typeof result?.receipt !== "string" || !receiptPattern.test(result.receipt)) {
     return { state: "unconfirmed" };
