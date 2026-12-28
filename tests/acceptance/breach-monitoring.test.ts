@@ -37,6 +37,17 @@ test("full audit scheduling retains the last complete result and retries incompl
     lastAudit: { ...partial.lastAudit, complete: true } }));
 });
 
+test("daily catalog refresh is independent of the full-audit schedule", () => {
+  const policy = { ...monitoring.defaultBreachMonitoring(), enabled: true, auditSchedule: "weekly" };
+  assert.equal(monitoring.breachCatalogRefreshDue(policy, null, at), true);
+  assert.equal(monitoring.breachCatalogRefreshDue(policy, fetchedAt, at), false);
+  assert.equal(monitoring.breachCatalogRefreshDue(policy, fetchedAt, Date.parse(fetchedAt) + 86_400_000), true);
+  assert.equal(monitoring.fullBreachAuditDue(policy, at), true);
+  assert.equal(monitoring.breachCatalogRefreshDue({ ...policy, enabled: false }, null, at), false);
+  assert.throws(() => monitoring.breachCatalogRefreshDue(policy, "not-a-date", at));
+  assert.throws(() => monitoring.breachCatalogRefreshDue(policy, "2026-12-30T00:00:00.000Z", at));
+});
+
 test("encrypted monitoring settings bind to their vault and version", async () => {
   const vault = randomUUID();
   const { key } = await vaultCrypto.createKey(vault, "breach-monitoring-test-passphrase-1");

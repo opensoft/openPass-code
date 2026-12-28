@@ -73,3 +73,15 @@ export function fullBreachAuditDue(policy, now = Date.now()) {
   const retry = policy.lastAudit?.complete ? interval : 3_600_000;
   return !last || now - last >= retry;
 }
+
+// Refresh the public catalog once a day after explicit opt-in. Its cadence is
+// separate from the owner's choice of full-audit frequency.
+export function breachCatalogRefreshDue(policy, fetchedAt, now = Date.now()) {
+  checkBreachMonitoring(policy);
+  if (!Number.isSafeInteger(now) || now <= 0 || !policy.enabled) return false;
+  if (fetchedAt === null) return true;
+  if (!timestamp(fetchedAt)) throw new TypeError("Invalid catalog refresh time");
+  const age = now - Date.parse(fetchedAt);
+  if (age < 0) throw new TypeError("Catalog refresh time is in the future");
+  return age >= 86_400_000;
+}
