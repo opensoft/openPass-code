@@ -111,6 +111,14 @@ test("owner decisions never imply site acceptance or erase actual completion", (
   const pending = changeIncidentAction(initial, password, { state: "pending" });
   assert.equal(incidentView(pending, "personal-1", true).status, "in-progress");
   assert.equal(incidentView(pending, "personal-1", true).outstanding, 2);
+  assert.throws(() => changeIncidentAction(pending, password, { state: "outstanding" }), /checked unchanged site/);
+  assert.throws(() => changeIncidentAction(pending, password,
+    { state: "inapplicable", reason: "The service account was retired." }), /checked unchanged site/);
+  assert.throws(() => changeIncidentAction(pending, password,
+    { state: "outstanding", evidence: "site-unchanged-confirmed", itemVersion: 2 }), /current item revision/);
+  const retryable = changeIncidentAction(pending, password,
+    { state: "outstanding", evidence: "site-unchanged-confirmed", itemVersion: 1 });
+  assert.equal(retryable.actions[0].evidence, "site-unchanged-confirmed");
   const reasoned = changeIncidentAction(pending, activity,
     { state: "inapplicable", reason: "No service activity was reported." });
   assert.throws(() => changeIncidentAction(reasoned, activity,

@@ -194,7 +194,14 @@ export function changeIncidentAction(record, id, update) {
   if (update.state === "inapplicable" &&
       (typeof update.reason !== "string" || update.reason.trim().length < 8 ||
         update.reason.length > 300)) throw new TypeError("Explain why the action is inapplicable");
-  const evidence = ["verified", "owner-reported"].includes(update.state) ? update.evidence : null;
+  const retryAfterPending = step.state === "pending" &&
+    ["outstanding", "inapplicable"].includes(update.state);
+  if (retryAfterPending &&
+      (update.evidence !== "site-unchanged-confirmed" || update.itemVersion !== step.itemVersion)) {
+    throw new TypeError("Pending action needs a checked unchanged site and current item revision");
+  }
+  const evidence = ["verified", "owner-reported"].includes(update.state) || retryAfterPending
+    ? update.evidence : null;
   const reason = update.state === "inapplicable" ? update.reason.trim() : null;
   if (["owner-reported", "verified", "inapplicable"].includes(step.state)) {
     if (update.state !== step.state || evidence !== step.evidence || reason !== step.reason) {
