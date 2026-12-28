@@ -808,6 +808,18 @@ function incidentButton(label, click) {
   return button;
 }
 
+const incidentActionNames = {
+  "change-password": "Change the password",
+  "review-sessions": "Review sessions",
+  "replace-factors": "Replace affected sign-in factors",
+  "replace-recovery-codes": "Replace recovery codes",
+  "review-activity": "Review account activity",
+  "contact-payment-provider": "Contact the payment provider",
+  "review-identity": "Review identity exposure",
+  "rotate-api-access": "Rotate API access",
+  "review-agent-grants": "Review agent grants",
+};
+
 function renderIncidentHistory() {
   if (!key || byId("unlocked").hidden) return;
   const list = incidentRows.map(row => {
@@ -819,6 +831,18 @@ function renderIncidentHistory() {
       row.view.report.source + ". Potentially affected accounts need review. " +
       row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
     li.append(heading, evidence);
+    const checklist = document.createElement("ul");
+    checklist.setAttribute("aria-label", "Current response steps for " + row.view.report.host);
+    for (const step of row.view.actions) {
+      const item = step.itemId && entries.find(entry => entry.id === step.itemId &&
+        entry.version === step.itemVersion && !entry.archived && entry.summary?.type === "login");
+      const detail = document.createElement("li");
+      detail.textContent = incidentActionNames[step.kind] +
+        (step.itemId ? item ? " for " + item.summary.title : " for a login that needs rechecking" : "") +
+        " — " + step.state + (step.evidence ? " (" + step.evidence + ")" : "");
+      checklist.append(detail);
+    }
+    li.append(checklist);
     const actions = document.createElement("div");
     actions.className = "actions";
     if (!row.view.inbox.read || row.view.inbox.updated) {

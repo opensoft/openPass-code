@@ -244,6 +244,12 @@ test("owner history loads only after unlock and saves inbox decisions with CAS",
   assert.equal(updated.view.status, "dismissed");
   assert.deepEqual(await openIncidentRecord(key, vault, id, 2, saved?.sealed), updated.record);
   assert.equal(await readOwnerIncidentHistory(api, key, vault, () => false), undefined);
+  let unlocked = true;
+  const lateHistory = await readOwnerIncidentHistory(async () => {
+    unlocked = false;
+    return [{ id, version: 1, sealed }];
+  }, key, vault, () => unlocked);
+  assert.equal(lateHistory, undefined);
   assert.equal(await decideOwnerIncidentInbox(api, key, vault, history[0],
     { kind: "read" }, () => false), undefined);
   await assert.rejects(readOwnerIncidentHistory(api, key, randomUUID(), () => true));

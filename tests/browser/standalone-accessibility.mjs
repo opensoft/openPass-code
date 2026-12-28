@@ -3061,6 +3061,8 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
       await page.getByText("Security incident history", { exact: true }).click();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       await page.getByText("Potentially affected accounts need review.", { exact: false }).waitFor();
+      await page.getByRole("list", { name: "Current response steps for example.test" })
+        .getByText("Change the password for Incident fixture — outstanding").waitFor();
       await page.getByRole("button", { name: "Dismiss notice" }).click();
       await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
       await page.getByRole("button", { name: "Refresh history" }).click();
