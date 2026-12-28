@@ -962,8 +962,13 @@ function scheduleIncidentMonitoring() {
         if (!document.hidden) queueIncidentMonitoringCycle();
       }, 60_000);
       if (!document.hidden) queueIncidentMonitoringCycle();
-    } catch {
-      if (active()) byId("incident-monitoring-status").textContent =
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
+      else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
+      else if (error instanceof RequestError && error.statusCode === 403) {
+        lockWithMessage("Vault access changed. Unlock again to check monitoring settings.");
+      } else byId("incident-monitoring-status").textContent =
         "Could not check monitoring settings. No automatic audit was run.";
     }
   }, 1000);
@@ -1016,8 +1021,11 @@ async function runIncidentMonitoringCycle() {
     if (!active()) return;
     if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
     else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
+    else if (error instanceof RequestError && error.statusCode === 403) {
+      lockWithMessage("Vault access changed. Unlock again before checking incidents.");
+    }
     else byId("incident-monitoring-status").textContent =
-      "Automatic local check could not finish. History is unchanged; retry while connected and unlocked.";
+      "Automatic local check could not finish. Refresh history and retry while connected and unlocked.";
   } finally {
     if (incidentMonitoringController === controller) incidentMonitoringController = undefined;
     busy = false;
