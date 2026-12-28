@@ -20,7 +20,8 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS shared_incident_history (
       destination TEXT NOT NULL CHECK (destination IN ('shared', 'household')),
-      vault TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+      vault TEXT NOT NULL, id TEXT NOT NULL, item TEXT NOT NULL DEFAULT '',
+      version INTEGER NOT NULL CHECK (version >= 1),
       sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, id)
     ) STRICT;
     CREATE TABLE IF NOT EXISTS shared_incident_revisions (
@@ -41,6 +42,10 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
       sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, epoch, kind, id, version)
     ) STRICT;
   `);
+  const columns = db.prepare("PRAGMA table_info(shared_incident_history)").all() as Array<{ name: string }>;
+  if (!columns.some(column => column.name === "item")) {
+    db.exec("ALTER TABLE shared_incident_history ADD COLUMN item TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 export function stagedSharedRotation(db: DatabaseSync, destination: Destination,

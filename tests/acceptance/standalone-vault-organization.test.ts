@@ -205,6 +205,26 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await owner.request(item, 409, "PUT", { ...write, expectedVersion: 1 });
   await owner.request(item, 409, "PUT", { expectedVersion: 1, envelope: write.envelope });
   await owner.request(item, 201, "PUT", { ...write, expectedVersion: 1, keyGeneration: 3 });
+  const incident = randomUUID();
+  const incidentPath = vault + "/incidents/" + incident;
+  const archived = { iv: encoded(12, 5), data: encoded(32, 5) };
+  const currentCase = { iv: encoded(12, 6), data: encoded(32, 6) };
+  const incidentWrite = { item: item.split("/").at(-1), expectedItemVersion: 2,
+    keyGeneration: 3, expectedVersion: 0, sealed: archived };
+  await owner.request(incidentPath, 409, "PUT", { ...incidentWrite, expectedItemVersion: 1 });
+  await owner.request(incidentPath, 409, "PUT", { ...incidentWrite, keyGeneration: 2 });
+  assert.deepEqual(await owner.request(incidentPath, 200, "PUT", incidentWrite), { version: 1 });
+  await owner.request(incidentPath, 409, "PUT", incidentWrite);
+  assert.deepEqual(await owner.request(incidentPath, 200, "PUT", {
+    ...incidentWrite, expectedVersion: 1, sealed: currentCase,
+  }), { version: 2 });
+  const cases = [{ id: incident, item: incidentWrite.item, version: 2, sealed: currentCase }];
+  assert.deepEqual(await viewer.request(vault + "/incidents", 200), cases);
+  assert.deepEqual(await owner.request(incidentPath + "/revisions/0", 200),
+    { revisions: [{ version: 1, sealed: archived }], hasMore: false });
+  await member.request(vault + "/incidents", 403);
+  await owner.request(incidentPath, 409, "PUT", { ...incidentWrite, expectedVersion: 2,
+    item: secondItem.split("/").at(-1), sealed: currentCase });
 
   const audit = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -224,20 +244,9 @@ test("organization restrictions cap direct grants and apply to existing sessions
   await admin.request(organization + "/group", 201, "POST", { group: emptyGroup });
   await admin.request(organization + "/policy", 200, "PUT", { ...policy, group: emptyGroup });
   await viewer.request(vault, 403);
+  await viewer.request(vault + "/incidents", 403);
   assert.equal((await open()).rotationRequired, true);
-
-  const incident = randomUUID();
-  const archived = { iv: encoded(12, 5), data: encoded(32, 5) };
-  const currentCase = { iv: encoded(12, 6), data: encoded(32, 6) };
-  const records = new DatabaseSync(dbPath);
-  try {
-    records.prepare("INSERT INTO shared_incident_history VALUES (?, ?, ?, ?, ?)")
-      .run("shared", id, incident, 2, JSON.stringify(currentCase));
-    records.prepare("INSERT INTO shared_incident_revisions VALUES (?, ?, ?, ?, ?)")
-      .run("shared", id, incident, 1, JSON.stringify(archived));
-  } finally {
-    records.close();
-  }
+  await owner.request(incidentPath, 409, "PUT", { ...incidentWrite, expectedVersion: 2, sealed: currentCase });
   const heldState = await open();
   const stagedEpoch = heldState.rotationEpoch;
   const stagedGeneration = heldState.keyGeneration;

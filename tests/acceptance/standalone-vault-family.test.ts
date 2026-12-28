@@ -289,6 +289,22 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   await expectStatus(remaining.put(write, second), 409);
   assert.deepEqual(await expectStatus(remaining.put(write, { ...second, keyGeneration: 2 }), 201), { version: 2 });
   await expectStatus(remaining.put(write, { ...second, keyGeneration: 2 }), 409);
+  const incident = randomUUID();
+  const incidentPath = path + "/incidents/" + incident;
+  const prior = sealed(11);
+  const current = sealed(12);
+  const incidentWrite = { item, expectedItemVersion: 2, keyGeneration: 2,
+    audienceVersion: (await recipients(remaining)).version, expectedVersion: 0, sealed: prior };
+  await expectStatus(remaining.put(incidentPath, { ...incidentWrite, expectedItemVersion: 1 }), 409);
+  assert.deepEqual(await expectStatus(remaining.put(incidentPath, incidentWrite), 200), { version: 1 });
+  await expectStatus(viewer.put(incidentPath, incidentWrite), 403);
+  assert.deepEqual(await expectStatus(remaining.put(incidentPath, {
+    ...incidentWrite, expectedVersion: 1, sealed: current,
+  }), 200), { version: 2 });
+  assert.deepEqual(await expectStatus(viewer.read(path + "/incidents"), 200),
+    [{ id: incident, item, version: 2, sealed: current }]);
+  assert.deepEqual(await expectStatus(viewer.read(incidentPath + "/revisions/0"), 200),
+    { revisions: [{ version: 1, sealed: prior }], hasMore: false });
   await expectStatus(creator.read(path), 403);
   await expectStatus(admin.read(path), 403);
   assert.deepEqual(await expectStatus(viewer.read(path + "/items"), 200), [{ id: item, version: 2, envelope: second.envelope }]);
@@ -296,6 +312,7 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   const removed = await expectStatus(remaining.read(path), 200) as { rotationEpoch: number };
   assert.ok(removed.rotationEpoch > held.rotationEpoch);
   await expectStatus(viewer.read(path), 403);
+  await expectStatus(viewer.read(path + "/incidents"), 403);
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const row = db.prepare(`SELECT v.family, v.group_id, i.creator, i.version, v.held
@@ -308,18 +325,7 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   } finally {
     db.close();
   }
-  const incident = randomUUID();
-  const prior = sealed(11);
-  const current = sealed(12);
-  const incidentDb = new DatabaseSync(dbPath);
-  try {
-    incidentDb.prepare("INSERT INTO shared_incident_history VALUES (?, ?, ?, ?, ?)")
-      .run("household", id, incident, 2, JSON.stringify(current));
-    incidentDb.prepare("INSERT INTO shared_incident_revisions VALUES (?, ?, ?, ?, ?)")
-      .run("household", id, incident, 1, JSON.stringify(prior));
-  } finally {
-    incidentDb.close();
-  }
+  await expectStatus(remaining.put(incidentPath, { ...incidentWrite, expectedVersion: 2, sealed: current }), 409);
   const generation = 2;
   const epoch = removed.rotationEpoch;
   const rotationPath = path + "/rotation";

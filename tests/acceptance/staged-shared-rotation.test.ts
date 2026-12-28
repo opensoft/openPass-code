@@ -63,7 +63,7 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
   connection.db.prepare("INSERT INTO test_key_state VALUES (?, ?, 1, 1, 2)").run(vault, JSON.stringify(previousKey));
   connection.db.prepare("INSERT INTO shared_vault_items VALUES (?, 'item', 1, ?)")
     .run(vault, JSON.stringify(oldItem));
-  connection.db.prepare("INSERT INTO shared_incident_history VALUES ('shared', ?, 'case', 2, ?)")
+  connection.db.prepare("INSERT INTO shared_incident_history (destination, vault, id, item, version, sealed) VALUES ('shared', ?, 'case', 'item', 2, ?)")
     .run(vault, JSON.stringify(oldCase));
   connection.db.prepare("INSERT INTO shared_incident_revisions VALUES ('shared', ?, 'case', 1, ?)")
     .run(vault, JSON.stringify(oldRevision));

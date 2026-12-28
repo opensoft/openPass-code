@@ -1340,6 +1340,37 @@ export function createVaultServer(options: VaultServerOptions) {
       return sendJson(response, 200, db.shared.list(actor));
     }
     const service = audit.household ? db.household : db.shared;
+    const incidentPath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/incidents(?:\/([^/]+)(?:\/revisions\/(0|[1-9]\d{0,15}))?)?$/.exec(path);
+    if (incidentPath) {
+      const vault = uuid(incidentPath[1]);
+      const incident = incidentPath[2] ? uuid(incidentPath[2]) : null;
+      audit.sharedVault = vault;
+      if (request.method === "GET" && !incident) {
+        audit.action = "read_shared_incident_history";
+        return sendJson(response, 200, service.incidents.list(actor, vault, sharedEvent(audit)));
+      }
+      if (request.method === "GET" && incident && incidentPath[3] !== undefined) {
+        audit.action = "read_shared_incident_revisions";
+        return sendJson(response, 200, service.incidents.revisions(actor, vault, incident,
+          Number(incidentPath[3]), sharedEvent(audit)));
+      }
+      if (request.method !== "PUT" || !incident || incidentPath[3] !== undefined) throw new Problem(400);
+      audit.action = "write_shared_incident_history";
+      const fields = ["item", "expectedVersion", "expectedItemVersion", "keyGeneration", "sealed"];
+      if (audit.household) fields.push("audienceVersion");
+      const body = await readWrite(request, access, fields, 49_152);
+      const item = uuid(body.item);
+      audit.item = item;
+      const { expectedVersion, expectedItemVersion } = body;
+      if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+          expectedVersion < 0 || expectedVersion >= maxItemVersion ||
+          typeof expectedItemVersion !== "number" || !Number.isSafeInteger(expectedItemVersion) ||
+          expectedItemVersion < 1 || expectedItemVersion > maxItemVersion) throw new Problem(400);
+      return sendJson(response, 200, service.incidents.write(actor, vault, incident, item,
+        expectedVersion, expectedItemVersion, keyGeneration(body.keyGeneration),
+        audit.household ? encoded(body.audienceVersion, 32) : undefined,
+        envelope(body.sealed, 18, 32_768), sharedEvent(audit)));
+    }
     const match = /^\/v1\/(?:shared|household)-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
