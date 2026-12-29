@@ -33,7 +33,7 @@ test("scoped audit status distinguishes complete, partial, and unavailable cover
   const partial = scopedHibpAuditStatus({ covered: 1, skipped: 2, held: 1,
     changed: 0, total: 1, fetchedAt }, "vault");
   assert.match(partial, /Audit incomplete\. No all-clear is available/);
-  assert.match(partial, /2 skipped and 1 source notice held/);
+  assert.match(partial, /2 skipped and 1 source check held/);
   assert.doesNotMatch(partial, /No matching reports/);
   assert.match(scopedHibpAuditStatus({ covered: 0, skipped: 1, held: 0,
     changed: 0, total: 0 }, "company"), /No eligible writable logins.*1 skipped/s);

@@ -24,7 +24,7 @@ export function scopedHibpAuditStatus(result, scope) {
     ? "No matching reports in this checked scope."
     : `Review this ${scope}'s incident history for details.`;
   return `${opening} Checked ${result.covered} eligible ${result.covered === 1 ? "login" : "logins"} in this ${scope}; ` +
-    `${result.skipped} skipped and ${result.held} source notice${result.held === 1 ? "" : "s"} held. ` +
+    `${result.skipped} skipped and ${result.held} source check${result.held === 1 ? "" : "s"} held. ` +
     `${result.changed} encrypted incident updates saved. Catalog fetched ${result.fetchedAt}. ${detail}`;
 }
 

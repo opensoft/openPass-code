@@ -71,7 +71,7 @@ test("manual Family and shared checks render only the selected vault's incident 
       await page.getByText("1 encrypted incident updates saved", { exact: false }).waitFor({ timeout: 20_000 });
       const status = await page.locator("#incident-audit-status").innerText();
       assert.match(status, /Audit incomplete\. No all-clear is available/);
-      assert.match(status, /1 source notice held/);
+      assert.match(status, /1 source check held/);
       assert.match(status, /Catalog fetched/);
       await page.click("#load-incidents");
       await page.locator("#incident-history").getByText("example.test").waitFor();
