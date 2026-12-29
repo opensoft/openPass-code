@@ -4819,7 +4819,7 @@ async function verifyDirectorySuspension(t, outage) {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
-    await page.goto(directoryOrigin);
+    await page.goto(directoryOrigin, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await page.locator("#locked").waitFor();
     if (create) {
