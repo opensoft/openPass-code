@@ -255,3 +255,43 @@ test("shared audit cannot finish when a login appears during incident persistenc
   assert.equal((await alice.request(path + "/incidents") as any[]).length, 1,
     "the partial encrypted case remains for retry, without an audit-complete result");
 });
+
+test("shared audit cannot write after member removal starts key rotation during catalog fetch", async t => {
+  const { signIn } = await employeeFixture(t);
+  const alice = await signIn("alice");
+  const id = randomUUID();
+  const item = randomUUID();
+  const key = await createKey(id, randomUUID());
+  const path = "/v1/shared-vaults/" + id;
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped });
+  await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0,
+    keyGeneration: 1, envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/login")) });
+  await alice.request(path + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
+  const current = { ...await alice.request(path), key: key.key } as {
+    key: any; role: string; rotationRequired: boolean;
+    keyGeneration: number; rotationEpoch: number;
+  };
+  const recheck = async () => {
+    const fresh = await alice.request(path);
+    current.role = fresh.role;
+    current.rotationRequired = fresh.rotationRequired;
+    current.rotationEpoch = fresh.rotationEpoch;
+    return fresh.keyGeneration === current.keyGeneration;
+  };
+  let removed = false;
+  await assert.rejects(runManualSharedHibpAudit({
+    api: (url: string, method = "GET", body?: object) => alice.request(url, 200, method, body),
+    current, path, active: () => true, recheck, storage: snapshotCache(), origin, now,
+    fetcher: async () => {
+      await alice.request(path + "/members", 200, "PUT", { subject: "bob", role: null });
+      removed = true;
+      return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+    },
+  }), /access changed/);
+  assert.equal(removed, true);
+  assert.equal((await alice.request(path)).rotationRequired, true);
+  assert.deepEqual(await alice.request(path + "/incidents"), []);
+  assert.equal(await alice.request(path + "/breach-monitoring"), null);
+  const bob = await signIn("bob");
+  await bob.request(path + "/breach-monitoring/head", 403);
+});
