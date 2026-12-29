@@ -32,7 +32,7 @@ async function createSharedLogin(alice, family) {
     envelope: await sealLogin(key.key, id, item, 1, { title: "Synthetic login",
       website: "https://example.test/login", username: "synthetic@example.test",
       password: "synthetic-secret", attachment: null }) });
-  return { id, code, path };
+  return { id, code, path, key: key.key };
 }
 
 test("manual Family and shared checks render only the selected vault's incident in " + engine,
@@ -239,7 +239,7 @@ test("an offline monitoring start retries its due Personal audit after reconnect
   });
 
 test("unlock resumes interrupted scheduled shared and Employee audits until Personal opts out in " + engine,
-  { timeout: 130_000 }, async t => {
+  { timeout: 180_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const personalId = randomUUID();
@@ -269,10 +269,21 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     t.after(() => browser.close());
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const requests = [];
-    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+    let pendingCatalog;
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", async route => {
       requests.push(route.request().url());
-      return route.fulfill({ status: 200, contentType: "application/json",
-        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+      const held = pendingCatalog;
+      if (held) {
+        held.started();
+        await new Promise(resolve => { held.release = resolve; });
+      }
+      try {
+        await route.fulfill({ status: 200, contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+      } catch (error) {
+        if (!held) throw error;
+        // A locked page may discard its intercepted route after aborting fetch.
+      }
     });
     let page = await context.newPage();
     page.setDefaultTimeout(10_000);
@@ -348,6 +359,32 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     assert.equal((await alice.act("coverage")).version, 1);
     assert.equal((await alice.act("incidentlist")).cases.length, 1);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+    const lockDuringScheduledFetch = async open => {
+      let started;
+      const sourcePending = new Promise(resolve => { started = resolve; });
+      pendingCatalog = { started, release: undefined };
+      await page.evaluate(() => {
+        const original = window.fetch;
+        window.fetch = (...args) => {
+          const result = original(...args);
+          if (args[0] === "https://haveibeenpwned.com/api/v3/breaches") {
+            window.__auditSourceSignal = args[1]?.signal;
+            return result.finally(() => { window.__auditSourceSettled = true; });
+          }
+          return result;
+        };
+      });
+      await open();
+      await sourcePending;
+      assert.equal(await page.evaluate(() => window.__auditSourceSignal?.aborted), false);
+      await page.click("#lock");
+      assert.equal(await page.evaluate(() => window.__auditSourceSignal?.aborted), true,
+        "locking the scheduled scope must abort its public catalog request");
+      pendingCatalog.release();
+      await page.waitForFunction(() => window.__auditSourceSettled === true);
+      assert.equal(await page.locator("#locked").isVisible(), true);
+      pendingCatalog = undefined;
+    };
     const currentScopes = inventoryHibpAuditScopes(await alice.request("/v1/vault-directory"), personalId);
     assert.equal(currentScopes.length, 4, "the new tab must retain the fourth authorized scope as pending");
     for (const scope of [{ kind: "personal", id: personalId },
@@ -378,20 +415,47 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("3 of 4 scopes checked"), undefined, { timeout: 25_000 });
     assert.equal((await alice.act("coverage")).version, 1);
-    assert.equal(requests.length, 1, "a new tab reuses current encrypted receipts and one public snapshot");
+    assert.equal(requests.length, 1, "a new tab reuses current encrypted receipts without another source request");
 
-    const disabled = setBreachMonitoringChoice(completed, false, "daily");
-    await alice.request(policyPath, 200, "PUT", { expectedVersion: 2,
-      sealed: await sealBreachMonitoring(personalKey.key, personalId, 3, disabled) });
-    await page.evaluate(() => caches.delete("openpass-hibp-catalog-v1"));
-    await page.evaluate(async scopes => {
+    // A changed inventory makes the old scoped receipts historical. Keep
+    // Personal current, then interrupt each newly pending scheduled audit.
+    const sharedItem = randomUUID();
+    await alice.request(shared.path + "/items/" + sharedItem, 201, "PUT", { expectedVersion: 0,
+      keyGeneration: 1, envelope: await sealLogin(shared.key, shared.id, sharedItem, 1,
+        { title: "New shared login", website: "https://example.test/login",
+          username: "synthetic@example.test", password: "synthetic-secret", attachment: null }) });
+    const changedWork = await alice.act("unlock");
+    const employeeItem = randomUUID();
+    await alice.act("save", { item: employeeItem, generation: 0,
+      sealed: await sealWork(changedWork, employeeItem, 1, { title: "New work login",
+        website: "https://example.test/login", username: "synthetic@example.test",
+        password: "synthetic-secret", attachment: null }) });
+    const markScopedPending = () => page.evaluate(async scopes => {
       const { accountAuditSessionBinding, recordAccountHibpScope } = await import(
         "/assets/account-hibp-progress.mjs");
       const session = await (await fetch("/v1/session")).json();
       const binding = await accountAuditSessionBinding(session);
       for (const scope of scopes) recordAccountHibpScope(binding, scope, null, null);
     }, [{ kind: "shared", id: shared.id }, { kind: "employee", id: "studio" }]);
-    await page.click("#lock");
+    await markScopedPending();
+    await page.evaluate(() => caches.delete("openpass-hibp-catalog-v1"));
+    await page.goto(fixture.origin + "/shared/");
+    await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await lockDuringScheduledFetch(() => page.click("#open"));
+    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
+    assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
+    await page.goto(fixture.origin + "/employee/#company=studio");
+    await lockDuringScheduledFetch(() => page.click("#unlock"));
+    assert.equal((await alice.act("coverage")).version, 1);
+    assert.equal((await alice.act("incidentlist")).cases.length, 1);
+    assert.equal(requests.length, 3, "each interrupted scope made one credential-free source request");
+
+    const disabled = setBreachMonitoringChoice(completed, false, "daily");
+    await alice.request(policyPath, 200, "PUT", { expectedVersion: 2,
+      sealed: await sealBreachMonitoring(personalKey.key, personalId, 3, disabled) });
+    await page.evaluate(() => caches.delete("openpass-hibp-catalog-v1"));
+    await markScopedPending();
     await page.locator("#locked").waitFor();
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
@@ -406,7 +470,7 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
       ?.includes("Scheduled check stopped because Personal monitoring settings changed"), undefined,
     { timeout: 25_000 });
     assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
-    assert.equal(requests.length, 1, "opt-out is checked before another public source request");
+    assert.equal(requests.length, 3, "opt-out is checked before another public source request");
   });
 
 test("one catalog report stays scoped across Personal, Family, shared and two Employee companies in " + engine,
