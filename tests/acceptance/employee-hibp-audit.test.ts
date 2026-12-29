@@ -191,18 +191,23 @@ test("Employee audit cannot complete when inventory changes during fetch or pers
     "the partial encrypted case remains for retry, without an audit-complete result");
 });
 
-test("Employee audit cannot write after a grant changes during catalog fetch", async t => {
+for (const change of ["add", "remove"]) test("Employee audit cannot write after a grant " +
+  change + " during catalog fetch", async t => {
   const { signIn } = await employeeFixture(t);
   const alice = await signIn("alice", "studio");
   const access = await alice.act("unlock");
   const item = randomUUID();
   await alice.act("save", { item, generation: 0,
     sealed: await sealWork(access, item, 1, login("https://example.test/login")) });
+  if (change === "remove") {
+    await alice.act("grant", { item, generation: 1, recipient: "user:bob", role: "viewer" });
+  }
   let changed = false;
   await assert.rejects(runManualEmployeeHibpAudit({ call: alice.act, access,
     active: () => true, storage: snapshotCache(), origin, now,
     fetcher: async () => {
-      await alice.act("grant", { item, generation: 1, recipient: "user:bob", role: "viewer" });
+      await alice.act("grant", { item, generation: change === "remove" ? 2 : 1,
+        recipient: "user:bob", role: change === "remove" ? "remove" : "viewer" });
       changed = true;
       return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
     },
@@ -210,4 +215,8 @@ test("Employee audit cannot write after a grant changes during catalog fetch", a
   assert.equal(changed, true);
   assert.deepEqual((await alice.act("incidentlist")).cases, []);
   assert.equal(await alice.act("coverage"), null);
+  if (change === "remove") {
+    const bob = await signIn("bob", "studio");
+    await bob.act("list", {}, 403);
+  }
 });

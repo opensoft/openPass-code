@@ -258,26 +258,36 @@ test("shared audit cannot finish when a login appears during incident persistenc
     "the partial encrypted case remains for retry, without an audit-complete result");
 });
 
-test("shared audit stops on member removal and resumes only after key rotation", async t => {
-  const { signIn } = await employeeFixture(t);
+for (const family of [false, true]) test((family ? "Family" : "shared") +
+  " audit stops on member removal and resumes only after key rotation", async t => {
+  const { signIn } = await employeeFixture(t, true, undefined, true);
   const alice = await signIn("alice");
   const id = randomUUID();
   const item = randomUUID();
   const key = await createKey(id, randomUUID());
-  const path = "/v1/shared-vaults/" + id;
-  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped });
+  const path = (family ? "/v1/household-vaults/" : "/v1/shared-vaults/") + id;
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped,
+    ...(family && { family: "incident-family", group: "incident-history" }) });
+  const bob = await signIn("bob");
+  if (family) {
+    const invitation = await alice.request("/v1/family/invite", 201, "POST", { subject: "bob" });
+    await bob.request("/v1/family/accept", 200, "POST", { id: invitation.id });
+  }
+  await alice.request(path + "/members", 200, "PUT", { subject: "bob", role: "editor" });
+  const before = await alice.request(path);
   await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0,
-    keyGeneration: 1, envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/login")) });
-  await alice.request(path + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
+    ...(family ? { audienceVersion: before.audience.version } : { keyGeneration: 1 }),
+    envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/login")) });
   const current = { ...await alice.request(path), key: key.key } as {
     key: any; role: string; rotationRequired: boolean;
-    keyGeneration: number; rotationEpoch: number;
+    keyGeneration: number; rotationEpoch: number; audience?: { version: string };
   };
   const recheck = async () => {
     const fresh = await alice.request(path);
     current.role = fresh.role;
     current.rotationRequired = fresh.rotationRequired;
     current.rotationEpoch = fresh.rotationEpoch;
+    current.audience = fresh.audience;
     return fresh.keyGeneration === current.keyGeneration;
   };
   let removed = false;
@@ -294,7 +304,6 @@ test("shared audit stops on member removal and resumes only after key rotation",
   assert.equal((await alice.request(path)).rotationRequired, true);
   assert.deepEqual(await alice.request(path + "/incidents"), []);
   assert.equal(await alice.request(path + "/breach-monitoring"), null);
-  const bob = await signIn("bob");
   await bob.request(path + "/breach-monitoring/head", 403);
   const held = await alice.request(path);
   const replacementCode = randomUUID() + randomUUID();
@@ -305,7 +314,7 @@ test("shared audit stops on member removal and resumes only after key rotation",
   assert.equal(rotated.keyGeneration, 2);
   const reopened = { ...await alice.request(path), key: rotated.key } as {
     key: any; role: string; rotationRequired: boolean;
-    keyGeneration: number; rotationEpoch: number;
+    keyGeneration: number; rotationEpoch: number; audience?: { version: string };
   };
   assert.equal(reopened.rotationRequired, false);
   const result = await runManualSharedHibpAudit({
@@ -316,6 +325,7 @@ test("shared audit stops on member removal and resumes only after key rotation",
       reopened.role = fresh.role;
       reopened.rotationRequired = fresh.rotationRequired;
       reopened.rotationEpoch = fresh.rotationEpoch;
+      reopened.audience = fresh.audience;
       return fresh.keyGeneration === reopened.keyGeneration;
     },
     storage: snapshotCache(), origin, now,
