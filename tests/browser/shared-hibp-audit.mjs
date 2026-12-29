@@ -184,7 +184,28 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     await page.fill("#passphrase", personalPassphrase);
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-coverage-status")?.textContent
-      ?.includes("1 of 3 scopes checked"), undefined, { timeout: 25_000 });
+      ?.includes("1 of 3 scopes checked"), undefined, { timeout: 25_000 }).catch(async error => {
+      const detail = await page.evaluate(async vaultId => {
+        const { accountAuditSessionBinding, readAccountHibpProgress } = await import(
+          "/assets/account-hibp-progress.mjs");
+        const { readHibpSnapshot } = await import("/assets/hibp-catalog.mjs");
+        const session = await (await fetch("/v1/session")).json();
+        const directory = await (await fetch("/v1/vault-directory")).json();
+        const { inventoryHibpAuditScopes } = await import("/assets/hibp-audit.mjs");
+        const binding = await accountAuditSessionBinding(session);
+        const run = readAccountHibpProgress(binding);
+        const head = await (await fetch(`/v1/vault/${vaultId}/breach-monitoring/head`)).json();
+        const catalog = await readHibpSnapshot();
+        return { open: !document.querySelector("#unlocked").hidden,
+          coverage: document.querySelector("#incident-coverage-status").textContent,
+          monitoring: document.querySelector("#incident-monitoring-status").textContent,
+          progress: run && { count: run.checked.length, total: run.scopes.length },
+          directoryCount: inventoryHibpAuditScopes(directory, vaultId).length,
+          head: { current: head.current, version: head.version },
+          catalogAt: catalog?.fetchedAt };
+      }, personalId);
+      throw new Error(`Personal recovery did not appear: ${JSON.stringify(detail)}`, { cause: error });
+    });
     await page.goto(fixture.origin + "/shared/");
     await page.selectOption("#vault", shared.id);
     await page.fill("#unlock-code", shared.code);
