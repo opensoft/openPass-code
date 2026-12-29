@@ -157,8 +157,8 @@ test("an offline monitoring start retries its due Personal audit after reconnect
     assert.equal(await page.locator("#unlocked").isVisible(), true);
   });
 
-test("unlock resumes a pending scheduled shared and Employee audit until Personal opts out in " + engine,
-  { timeout: 100_000 }, async t => {
+test("unlock resumes interrupted scheduled shared and Employee audits until Personal opts out in " + engine,
+  { timeout: 130_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const personalId = randomUUID();
@@ -215,7 +215,26 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
       { kind: "employee", id: "studio" }], audit: completed.lastAudit, head: personalHead });
     await start();
     await page.goto(fixture.origin + "/shared/");
+    let failSharedRead = true;
+    let sharedReadFailures = 0;
+    await page.route("**" + shared.path + "/incidents", route => {
+      if (route.request().method() === "GET" && failSharedRead) {
+        failSharedRead = false;
+        sharedReadFailures++;
+        return route.abort("failed");
+      }
+      return route.continue();
+    });
     await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("The breach check did not finish. No all-clear is available"), undefined,
+    { timeout: 25_000 });
+    assert.equal(sharedReadFailures, 1);
+    assert.equal(await alice.request(shared.path + "/breach-monitoring"), null);
+    assert.deepEqual(await alice.request(shared.path + "/incidents"), []);
+    await page.click("#lock");
     await page.fill("#unlock-code", shared.code);
     await page.click("#open");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
@@ -224,6 +243,24 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
 
     await page.goto(fixture.origin + "/employee/#company=studio");
+    let failEmployeeRead = true;
+    let employeeReadFailures = 0;
+    await page.route("**/v1/employee/incidentlist", route => {
+      if (route.request().method() === "POST" && failEmployeeRead) {
+        failEmployeeRead = false;
+        employeeReadFailures++;
+        return route.abort("failed");
+      }
+      return route.continue();
+    });
+    await page.click("#unlock");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("The breach check did not finish. No all-clear is available"), undefined,
+    { timeout: 25_000 });
+    assert.equal(employeeReadFailures, 1);
+    assert.equal((await alice.act("coverage"))?.version ?? 0, 0);
+    assert.deepEqual((await alice.act("incidentlist")).cases, []);
+    await page.click("#lock");
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("All scopes were checked"), undefined, { timeout: 25_000 });

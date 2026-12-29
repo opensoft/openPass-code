@@ -89,6 +89,29 @@ test("scheduled shared and Employee writes stop at a changed Personal policy whi
     call: employeeCall(expectRefusal), access: work,
     active: () => true, storage, origin, now, fetcher, expectedMonitoringVersion: guard,
   });
+  let sourceFailures = 0;
+  const unavailableSource = async () => {
+    sourceFailures++;
+    throw new Error("source unavailable");
+  };
+  await assert.rejects(runManualSharedHibpAudit({
+    api: sharedApi(), current: shared, path: sharedPath,
+    active: () => true, recheck: async () => true, storage: snapshotCache(), origin, now,
+    fetcher: unavailableSource, expectedMonitoringVersion: 1,
+  }), /source unavailable/);
+  await assert.rejects(runManualEmployeeHibpAudit({
+    call: employeeCall(), access: work, active: () => true,
+    storage: snapshotCache(), origin, now, fetcher: unavailableSource,
+    expectedMonitoringVersion: 1,
+  }), /source unavailable/);
+  assert.equal(sourceFailures, 2);
+  assert.equal(await alice.request(`${sharedPath}/breach-monitoring`), null);
+  assert.deepEqual(await alice.request(`${sharedPath}/incidents`), []);
+  assert.equal((await alice.act("coverage"))?.version ?? 0, 0);
+  assert.deepEqual((await alice.act("incidentlist")).cases, []);
+  assert.equal((await alice.request(personalPath)).version, 1,
+    "an unavailable source cannot claim scheduled completion");
+
   assert.equal((await auditShared(1))?.changed, 1);
   assert.equal((await auditEmployee(1))?.changed, 1);
   assert.equal((await alice.request(`${sharedPath}/breach-monitoring`)).version, 1);
