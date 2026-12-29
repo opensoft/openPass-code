@@ -1491,15 +1491,18 @@ function renderIncidentCoverage(policy) {
   const shownEpoch = epoch;
   const active = () => key === shownKey && vault?.id === shownVault &&
     epoch === shownEpoch && !byId("unlocked").hidden;
+  const catalogRead = policy.lastAudit ? readHibpSnapshot() : Promise.resolve(null);
   void Promise.all([readOwnerBreachMonitoringHead(api, shownVault, active),
-    readHibpSnapshot()]).then(([head, snapshot]) => {
+    catalogRead]).then(([head, snapshot]) => {
     if (!active() || !head) return;
     const catalog = snapshot && currentHibpSnapshot(snapshot);
     let coverage;
-    if (!catalog) coverage =
+    if (!policy.lastAudit) coverage =
+      " No current Personal audit exists. Run a full Personal audit to check current coverage.";
+    else if (!catalog) coverage =
       " Current public catalog is unavailable. Personal coverage is pending; run a full audit while connected.";
-    else if (!policy.lastAudit || policy.lastAudit.catalogAt !== catalog.fetchedAt) coverage =
-      " The public catalog changed or Personal has no audit for it. Run a full Personal audit before checking other vaults.";
+    else if (policy.lastAudit.catalogAt !== catalog.fetchedAt) coverage =
+      " The public catalog changed. Run a full Personal audit before checking other vaults.";
     else if (!policy.lastAudit.complete) coverage =
       " The latest Personal audit is incomplete. Run a full Personal audit before checking other vaults.";
     else coverage = head.current
