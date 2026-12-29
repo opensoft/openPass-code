@@ -101,8 +101,8 @@ test("manual Family and shared checks render only the selected vault's incident 
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
   });
 
-test("locking a scoped vault aborts a pending public catalog fetch in " + engine,
-  { timeout: 100_000 }, async t => {
+test("lock and sign-out abort a pending scoped public catalog fetch in " + engine,
+  { timeout: 140_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const shared = await createSharedLogin(alice, false);
@@ -115,7 +115,7 @@ test("locking a scoped vault aborts a pending public catalog fetch in " + engine
     const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
 
-    for (const kind of ["shared", "employee"]) {
+    for (const action of ["lock", "sign-out"]) for (const kind of ["shared", "employee"]) {
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
       let releaseSource;
       let sourceStarted;
@@ -163,12 +163,16 @@ test("locking a scoped vault aborts a pending public catalog fetch in " + engine
       await page.click("#audit-incidents");
       await sourcePending;
       assert.equal(await page.evaluate(() => window.__auditSourceSignal?.aborted), false);
-      await page.click("#lock");
+      await page.click("#" + action);
       assert.equal(await page.evaluate(() => window.__auditSourceSignal?.aborted), true,
-        kind + " lock must cancel the in-flight catalog request");
+        kind + " " + action + " must cancel the in-flight catalog request");
       releaseSource();
       await page.waitForFunction(() => window.__auditSourceSettled === true);
-      assert.equal(await page.locator("#locked").isVisible(), true);
+      if (action === "lock") assert.equal(await page.locator("#locked").isVisible(), true);
+      else {
+        await page.locator("#sign-in").waitFor();
+        assert.equal((await page.request.get(fixture.origin + "/v1/session")).status(), 401);
+      }
       assert.equal(sourceRequests, 1, "one credential-free catalog request is held per scope");
       if (kind === "shared") {
         assert.deepEqual(await alice.request(shared.path + "/incidents"), []);
