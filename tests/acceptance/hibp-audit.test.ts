@@ -41,6 +41,9 @@ test("full-audit inventory includes every currently authorized scope without log
   ]);
   assert.deepEqual(inventoryHibpAuditScopes({ businesses: [], shared: [] }, "personal-vault"),
     [{ kind: "personal", id: "personal-vault" }]);
+  assert.deepEqual(inventoryHibpAuditScopes({ businesses: [], shared: [{ id: "same-id" }] }, "same-id"), [
+    { kind: "personal", id: "same-id" }, { kind: "shared", id: "same-id" },
+  ]);
   assert.throws(() => inventoryHibpAuditScopes({ businesses: [], shared: [{}] }, "personal-vault"));
   assert.throws(() => inventoryHibpAuditScopes({ businesses: [] }, "personal-vault"));
   assert.throws(() => inventoryHibpAuditScopes({ businesses: [{ id: "studio", employee: "true",

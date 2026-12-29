@@ -41,7 +41,8 @@ export function inventoryHibpAuditScopes(directory, personalId = null) {
     if (typeof id !== "string" || !id || id.length > 256) {
       throw new TypeError("Invalid audit scope identifier");
     }
-    const key = kind === "employee" ? `employee:${id}` : `vault:${id}`;
+    const key = kind === "employee" ? `employee:${id}` :
+      kind === "personal" ? `personal:${id}` : `shared:${id}`;
     if (seen.has(key)) return;
     seen.add(key);
     scopes.push({ kind, id });
