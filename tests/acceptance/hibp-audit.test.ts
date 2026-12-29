@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 const { parseHibpCatalog } = await import(
   new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
-const { planHibpAudit, scopedHibpAuditStatus } = await import(
+const { coveredHibpAuditDomains, planHibpAudit, scopedHibpAuditStatus } = await import(
   new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
 const now = Date.parse("2026-12-28T00:00:00Z");
 const vault = "personal-1";
@@ -22,6 +22,11 @@ const entries = [
 ];
 
 test("scoped audit status distinguishes complete, partial, and unavailable coverage", () => {
+  assert.deepEqual(coveredHibpAuditDomains([
+    { summary: { type: "login", website: "https://a.b.test" } },
+    { summary: { type: "login", website: "https://a-b.test" } },
+    { summary: { type: "login", website: "https://a.b.test/again" } },
+  ]), ["a-b.test", "a.b.test"]);
   const fetchedAt = "2026-12-28T00:00:00.000Z";
   const complete = scopedHibpAuditStatus({ covered: 1, skipped: 0, held: 0,
     changed: 1, total: 1, fetchedAt, coveredDomains: ["example.test"] }, "company");

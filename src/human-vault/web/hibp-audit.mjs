@@ -13,11 +13,17 @@ export function eligibleHibpAuditDomain(summary) {
   } catch { return null; }
 }
 
+export function compareHibpAuditDomains(left, right) {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
 export function coveredHibpAuditDomains(entries) {
   return [...new Set(entries.flatMap(entry => {
     const domain = !entry?.archived && eligibleHibpAuditDomain(entry?.summary);
     return domain ? [domain] : [];
-  }))].sort();
+  }))].sort(compareHibpAuditDomains);
 }
 
 // Describe only the selected scope. A partial check never becomes an all-clear,

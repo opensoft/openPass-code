@@ -1,7 +1,7 @@
 import { sealIncidentRecord } from "./crypto.mjs";
 import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
   currentHibpSnapshot } from "./hibp-catalog.mjs";
-import { eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
+import { compareHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
 import { readOwnerIncidentHistory } from "./incident-history-client.mjs";
 
 const incidentPath = (vaultId, id) => "/v1/vault/" + vaultId + "/incidents/" + id;
@@ -24,7 +24,7 @@ function coveredScope(entries) {
       }
     } catch { skipped++; }
   }
-  return { covered, skipped, coveredDomains: [...domains].sort() };
+  return { covered, skipped, coveredDomains: [...domains].sort(compareHibpAuditDomains) };
 }
 
 // A manual audit is explicit user intent, not an opt-in to background monitoring.
