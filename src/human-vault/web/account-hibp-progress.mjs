@@ -13,6 +13,8 @@ const validScope = scope => scope && ["personal", "family", "shared", "employee"
 const validHead = head => head?.present === true && head.current === true &&
   head.writable === true && Number.isSafeInteger(head.version) && head.version > 0 &&
   typeof head.digest === "string" && /^[A-Za-z0-9_-]{43}$/.test(head.digest);
+const validPolicyVersion = version => Number.isSafeInteger(version) && version > 0 &&
+  version < 1_000_000;
 
 export async function accountAuditSessionBinding(session) {
   const { tenant, subject } = session?.account ?? {};
@@ -27,6 +29,7 @@ export async function accountAuditSessionBinding(session) {
 
 function validRun(run, binding) {
   if (!run || run.version !== 1 || run.binding !== binding || !validTime(run.startedAt) ||
+      (run.scheduledPolicyVersion !== undefined && !validPolicyVersion(run.scheduledPolicyVersion)) ||
       (run.catalogAt !== null && !validTime(run.catalogAt)) ||
       !Array.isArray(run.scopes) || !run.scopes.length || run.scopes.length > 128 ||
       run.scopes.some(scope => !validScope(scope)) ||
@@ -59,8 +62,9 @@ export function readAccountHibpProgress(binding, storage = sessionStorage) {
 }
 
 export function startAccountHibpProgress(binding, scopes, now = new Date().toISOString(),
-  storage = sessionStorage) {
+  storage = sessionStorage, scheduledPolicyVersion) {
   if (typeof binding !== "string" || !/^[0-9a-f]{64}$/.test(binding) || !validTime(now) ||
+      (scheduledPolicyVersion !== undefined && !validPolicyVersion(scheduledPolicyVersion)) ||
       !Array.isArray(scopes) || !scopes.some(scope => scope.kind === "personal") ||
       scopes.filter(scope => scope.kind === "personal").length !== 1 ||
       scopes.length > 128 || scopes.some(scope => !validScope(scope)) ||
@@ -68,9 +72,32 @@ export function startAccountHibpProgress(binding, scopes, now = new Date().toISO
     throw new TypeError("Invalid account audit inventory");
   }
   const run = { version: 1, binding, startedAt: now, catalogAt: null,
-    scopes: scopes.map(({ kind, id }) => ({ kind, id })), checked: [] };
+    scopes: scopes.map(({ kind, id }) => ({ kind, id })), checked: [],
+    ...(scheduledPolicyVersion === undefined ? {} : { scheduledPolicyVersion }) };
   storage.setItem(storageKey, JSON.stringify(run));
   return run;
+}
+
+// Personal may save a newer encrypted policy after the scheduled check. Scoped
+// writes must bind to that saved version, not the version read before its audit.
+export function advanceAccountHibpScheduledPolicy(binding, startedAt, before, after,
+  storage = sessionStorage) {
+  const run = readAccountHibpProgress(binding, storage);
+  if (!run || run.startedAt !== startedAt || run.scheduledPolicyVersion !== before ||
+      !validPolicyVersion(after) || after < before) return null;
+  run.scheduledPolicyVersion = after;
+  try { storage.setItem(storageKey, JSON.stringify(run)); }
+  catch { clearAccountHibpProgress(storage); return null; }
+  return run;
+}
+
+export function pendingScheduledHibpScope(binding, scope, storage = sessionStorage) {
+  const run = readAccountHibpProgress(binding, storage);
+  if (!run || !validPolicyVersion(run.scheduledPolicyVersion) || !validScope(scope) ||
+      !run.scopes.some(entry => scopeKey(entry) === scopeKey(scope)) ||
+      run.checked.some(entry => scopeKey(entry) === scopeKey(scope))) return null;
+  return { version: run.scheduledPolicyVersion,
+    personalId: run.scopes.find(entry => entry.kind === "personal").id };
 }
 
 // The caller has decrypted this scope's receipt while authorized and unlocked.

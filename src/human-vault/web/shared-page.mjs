@@ -8,7 +8,8 @@ import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { readSharedBreachCoverage, runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope } from
+  clearAccountHibpProgress, pendingScheduledHibpScope, readAccountHibpProgress,
+  recordAccountHibpScope } from
   "./account-hibp-progress.mjs";
 
 const byId = id => document.getElementById(id);
@@ -538,6 +539,15 @@ byId("unlock-form").onsubmit = run(async active => {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
   }
+  const scope = { kind: current.family ? "family" : "shared", id: current.id };
+  const scheduled = accountAuditBinding &&
+    pendingScheduledHibpScope(accountAuditBinding, scope);
+  if (scheduled) setTimeout(() => {
+    if (view === current && !byId("unlocked").hidden && !document.hidden) {
+      void run(next => auditSharedScope(next, scheduled),
+        "Scheduled check stopped. Return to Personal, then retry this vault while unlocked.")();
+    }
+  }, 0);
 }, "Could not open this shared vault.");
 
 byId("refresh-items").onclick = run(async active => {
@@ -548,7 +558,7 @@ byId("refresh-items").onclick = run(async active => {
   if (active()) paintItems(items);
 }, "Could not refresh shared logins.");
 
-byId("audit-incidents").onclick = run(async active => {
+async function auditSharedScope(active, scheduled) {
   const current = view;
   if (!current || !canWrite(current)) {
     byId("incident-audit-status").textContent =
@@ -557,10 +567,23 @@ byId("audit-incidents").onclick = run(async active => {
   }
   const controller = new AbortController();
   incidentAuditController = controller;
-  byId("incident-audit-status").textContent = "Checking this vault. No all-clear is available yet.";
+  byId("incident-audit-status").textContent = scheduled
+    ? "Continuing the scheduled check of this vault. No all-clear is available yet."
+    : "Checking this vault. No all-clear is available yet.";
   try {
+    if (scheduled) {
+      const policy = await api("/v1/vault/" + encodeURIComponent(scheduled.personalId) +
+        "/breach-monitoring/head");
+      if (!active() || view !== current) return;
+      if (policy?.version !== scheduled.version) {
+        byId("incident-audit-status").textContent =
+          "Scheduled check stopped because Personal monitoring settings changed. Return to Personal before retrying.";
+        return;
+      }
+    }
     const result = await runManualSharedHibpAudit({ api, current, path: vaultPath(current.id),
-      active: () => active() && view === current, recheck, signal: controller.signal });
+      active: () => active() && view === current, recheck, signal: controller.signal,
+      expectedMonitoringVersion: scheduled?.version });
     if (!active() || view !== current) return;
     if (!result) {
       byId("incident-audit-status").textContent =
@@ -588,6 +611,11 @@ byId("audit-incidents").onclick = run(async active => {
     if (active() && view === current) byId("incident-audit-status").textContent = message;
   } catch (error) {
     if (!active() || view !== current) return;
+    if (scheduled && error instanceof RequestError && error.code === 409) {
+      byId("incident-audit-status").textContent =
+        "Scheduled check stopped because monitoring settings or this vault changed. Return to Personal, then retry while unlocked.";
+      return;
+    }
     if (error instanceof RequestError && [401, 403, 409, 423].includes(error.code)) throw error;
     if (error?.message === "Shared login access changed during audit") throw error;
     byId("incident-audit-status").textContent =
@@ -595,7 +623,10 @@ byId("audit-incidents").onclick = run(async active => {
   } finally {
     if (incidentAuditController === controller) incidentAuditController = undefined;
   }
-}, "Could not check this vault's saved logins.");
+}
+
+byId("audit-incidents").onclick = run(active => auditSharedScope(active),
+  "Could not check this vault's saved logins.");
 
 byId("load-incidents").onclick = run(async active => {
   const current = view;

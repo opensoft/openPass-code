@@ -3718,6 +3718,10 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
         return { version: row.version, sealed: JSON.stringify(row),
           policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
       }, passphrase);
+      const scheduledRun = await page.evaluate(() =>
+        JSON.parse(sessionStorage.getItem("openpass-account-hibp-progress-v1")));
+      assert.equal(scheduledRun.scheduledPolicyVersion, first.version,
+        "scoped continuation must use the saved encrypted policy version");
       assert.equal(first.version, 2);
       assert.equal(first.policy.enabled, true);
       assert.equal(first.policy.auditSchedule, "weekly");

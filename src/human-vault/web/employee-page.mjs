@@ -8,7 +8,8 @@ import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedInc
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope } from
+  clearAccountHibpProgress, pendingScheduledHibpScope, readAccountHibpProgress,
+  recordAccountHibpScope } from
   "./account-hibp-progress.mjs";
 
 const el = id => document.getElementById(id);
@@ -286,7 +287,7 @@ async function refresh(active, message) {
   status(message);
 }
 
-el("audit-incidents").onclick = () => run(async active => {
+async function auditEmployeeScope(active, scheduled) {
   const current = access;
   if (!current || recovery || current.unavailable) {
     el("incident-audit-status").textContent =
@@ -295,10 +296,23 @@ el("audit-incidents").onclick = () => run(async active => {
   }
   const controller = new AbortController();
   incidentAuditController = controller;
-  el("incident-audit-status").textContent = "Checking current company logins. No all-clear is available yet.";
+  el("incident-audit-status").textContent = scheduled
+    ? "Continuing the scheduled company check. No all-clear is available yet."
+    : "Checking current company logins. No all-clear is available yet.";
   try {
+    if (scheduled) {
+      const policy = await api("/v1/vault/" + encodeURIComponent(scheduled.personalId) +
+        "/breach-monitoring/head");
+      if (!active() || access !== current) return;
+      if (policy?.version !== scheduled.version) {
+        el("incident-audit-status").textContent =
+          "Scheduled check stopped because Personal monitoring settings changed. Return to Personal before retrying.";
+        return;
+      }
+    }
     const result = await runManualEmployeeHibpAudit({ call, access: current,
-      active: () => active() && access === current && !recovery, signal: controller.signal });
+      active: () => active() && access === current && !recovery, signal: controller.signal,
+      expectedMonitoringVersion: scheduled?.version });
     if (!active() || access !== current || !result) return;
     let message = scopedHibpAuditStatus(result, "company");
     if (accountAuditBinding && readAccountHibpProgress(accountAuditBinding)) {
@@ -320,6 +334,11 @@ el("audit-incidents").onclick = () => run(async active => {
     if (active() && access === current) el("incident-audit-status").textContent = message;
   } catch (error) {
     if (!active() || access !== current) return;
+    if (scheduled && error?.message === "409") {
+      el("incident-audit-status").textContent =
+        "Scheduled check stopped because monitoring settings or company access changed. Return to Personal, then retry while unlocked.";
+      return;
+    }
     if (error?.message === "401" || error?.message === "403" || error?.message === "409" ||
         error?.message === "Employee login access changed during audit") throw error;
     el("incident-audit-status").textContent =
@@ -327,7 +346,9 @@ el("audit-incidents").onclick = () => run(async active => {
   } finally {
     if (incidentAuditController === controller) incidentAuditController = undefined;
   }
-});
+}
+
+el("audit-incidents").onclick = () => run(active => auditEmployeeScope(active));
 
 el("load-incidents").onclick = () => run(async active => {
   const current = access;
@@ -420,6 +441,13 @@ el("unlock").onclick = () => run(async active => {
         "Previous company audit status unavailable. Employee remains open; retry when connected.";
     }
   }
+  const scheduled = accountAuditBinding &&
+    pendingScheduledHibpScope(accountAuditBinding, { kind: "employee", id: company });
+  if (scheduled) setTimeout(() => {
+    if (access === descriptor && !el("work").hidden && !document.hidden) {
+      void run(active => auditEmployeeScope(active, scheduled));
+    }
+  }, 0);
 });
 el("lock").onclick = () => lock("Employee locked.");
 el("mine").onclick = () => run(async active => {

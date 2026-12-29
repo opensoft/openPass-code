@@ -31,7 +31,8 @@ import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  checkAccountHibpProgress, clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope,
+  advanceAccountHibpScheduledPolicy, checkAccountHibpProgress, clearAccountHibpProgress,
+  readAccountHibpProgress, recordAccountHibpScope,
   startAccountHibpProgress } from "./account-hibp-progress.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
@@ -1290,7 +1291,8 @@ async function runIncidentMonitoringCycle() {
         const directory = await api("/v1/vault-directory");
         if (!active()) return;
         accountRun = startAccountHibpProgress(accountAuditBinding,
-          inventoryHibpAuditScopes(directory, vaultId));
+          inventoryHibpAuditScopes(directory, vaultId), new Date().toISOString(),
+          sessionStorage, current.version);
       } catch {
         clearAccountHibpProgress();
         directoryUnavailable = true;
@@ -1299,6 +1301,10 @@ async function runIncidentMonitoringCycle() {
     const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,
       current, active, recheck: () => readEntries(active), signal: controller.signal });
     if (!active() || !outcome) return;
+    if (accountRun && accountAuditBinding && outcome.current) {
+      accountRun = advanceAccountHibpScheduledPolicy(accountAuditBinding,
+        accountRun.startedAt, current.version, outcome.current.version);
+    }
     if (outcome.current) renderIncidentCoverage(outcome.current.policy);
     if (outcome.result?.changed) {
       const rows = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
@@ -1361,6 +1367,9 @@ const saveIncidentMonitoringSettings = run(async active => {
     byId("incident-monitoring-schedule").value);
   const saved = await saveOwnerBreachMonitoring(api, key, vault.id, current, policy, active);
   if (!active() || !saved) return;
+  // Any policy change invalidates the scheduled version carried by another
+  // same-tab scope. A new due cycle will inventory scopes again.
+  clearAccountHibpProgress();
   showIncidentMonitoringSettings(saved.policy);
   renderIncidentCoverage(saved.policy);
   byId("incident-monitoring-status").textContent = saved.policy.enabled

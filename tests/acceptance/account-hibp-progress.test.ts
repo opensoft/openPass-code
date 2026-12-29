@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { accountAuditSessionBinding, accountHibpProgressMessage, checkAccountHibpProgress,
-  clearAccountHibpProgress, readAccountHibpProgress, reconcileAccountHibpProgress,
+  advanceAccountHibpScheduledPolicy, clearAccountHibpProgress, pendingScheduledHibpScope,
+  readAccountHibpProgress, reconcileAccountHibpProgress,
   recordAccountHibpScope, startAccountHibpProgress } = await import(
   new URL("../../src/human-vault/web/account-hibp-progress.mjs", import.meta.url).href);
 const { parseHibpCatalog } = await import(
@@ -61,6 +62,26 @@ test("incomplete, stale, or unavailable scoped audits stay pending", async () =>
   assert.equal(recordAccountHibpScope(binding, scopes[0], null, head, store).recorded, false);
   assert.equal(readAccountHibpProgress(binding, store).checked.length, 0);
   assert.equal(recordAccountHibpScope(binding, { kind: "shared", id: "outside" }, audit, head, store).recorded, false);
+});
+
+test("scheduled navigation binds pending scopes to the saved Personal policy version", async () => {
+  const store = storage();
+  const binding = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "one" });
+  const run = startAccountHibpProgress(binding, scopes, startedAt, store, 2);
+  assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
+    { version: 2, personalId: "p" });
+  assert.equal(advanceAccountHibpScheduledPolicy(binding, run.startedAt, 2, 3, store)?.scheduledPolicyVersion, 3);
+  assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
+    { version: 3, personalId: "p" });
+  assert.equal(advanceAccountHibpScheduledPolicy(binding, run.startedAt, 2, 4, store), null,
+    "a stale Personal response cannot change the write guard");
+  assert.equal(recordAccountHibpScope(binding, scopes[1], { ...audit, complete: false }, head, store).recorded, false);
+  assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
+    { version: 3, personalId: "p" });
+  assert.equal(recordAccountHibpScope(binding, scopes[1], audit, head, store).recorded, true);
+  assert.equal(pendingScheduledHibpScope(binding, scopes[1], store), null);
+  assert.equal(pendingScheduledHibpScope(binding, { kind: "shared", id: "outside" }, store), null);
+  assert.equal([...store.rows.values()].join("").includes("private.example"), false);
 });
 
 test("a different public catalog invalidates earlier scope progress", async () => {
