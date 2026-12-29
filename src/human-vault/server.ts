@@ -120,6 +120,7 @@ const assetTypes = {
   "/employee/": ["employee.html", "text/html"],
   "/assets/employee-extension.mjs": ["employee-extension.mjs", "text/javascript"],
   "/assets/employee-crypto.mjs": ["employee-crypto.mjs", "text/javascript"],
+  "/assets/employee-hibp-audit.mjs": ["employee-hibp-audit.mjs", "text/javascript"],
   "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
