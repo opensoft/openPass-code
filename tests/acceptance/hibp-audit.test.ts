@@ -65,7 +65,7 @@ test("account-wide reconciliation needs each decrypted receipt and stable curren
   const head = { present: true, current: true, writable: true, version: 2,
     digest: "opaque-inventory" };
   const outcomes = [
-    { kind: "personal", id: "personal", audit, current: true },
+    { kind: "personal", id: "personal", audit, head, finalHead: { ...head } },
     { kind: "family", id: "family", audit, head, finalHead: { ...head } },
     { kind: "shared", id: "independent", audit, head, finalHead: { ...head } },
     { kind: "employee", id: "studio", audit, head, finalHead: { ...head } },
@@ -96,7 +96,7 @@ test("account-wide reconciliation needs each decrypted receipt and stable curren
     outcomes: withHead(4, { finalHead: { ...head, writable: false } }) }).pending,
   [{ kind: "employee", id: "lab", reason: "changed" }]);
   assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
-    outcomes: withHead(0, { current: false }) }).pending,
+    outcomes: withHead(0, { finalHead: { ...head, current: false } }) }).pending,
   [{ kind: "personal", id: "personal", reason: "changed" }]);
   const added = { ...before, shared: [...before.shared, { id: "new-vault" }] };
   assert.deepEqual(reconcileHibpAuditCoverage({ ...input, after: added }), {

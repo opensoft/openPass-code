@@ -3537,6 +3537,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
         .waitFor();
       await page.waitForFunction(() => document.getElementById("incident-coverage-status")
         ?.textContent?.includes("Covered domains in the latest audit: example.test"));
+      await page.getByText(/encrypted receipt matches the current Personal inventory/).waitFor();
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
@@ -3635,6 +3636,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
       await page.getByRole("button", { name: "Archive item", exact: true }).click();
       await page.getByText("Item archived.", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByText(/Current Personal coverage is pending; the earlier audit is historical/).waitFor();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByRole("heading", { name: "example.test — no-current-match" }).waitFor();
       await page.getByText(/No saved login currently matches this report.*Earlier response work remains/)

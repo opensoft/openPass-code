@@ -33,7 +33,8 @@ import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
   setBreachMonitoringChoice } from "./breach-monitoring.mjs";
-import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
+import { readOwnerBreachMonitoring, readOwnerBreachMonitoringHead,
+  saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
 import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 import { readHibpSnapshot } from "./hibp-catalog.mjs";
@@ -1285,7 +1286,13 @@ async function runIncidentMonitoringCycle() {
       incidentRows = rows;
       renderIncidentHistory();
     }
-    if (outcome.state === "incomplete") byId("incident-monitoring-status").textContent =
+    const coverageHead = outcome.state === "complete"
+      ? await readOwnerBreachMonitoringHead(api, vaultId, active) : null;
+    if (!active()) return;
+    if (outcome.state === "complete" && !coverageHead?.current) {
+      byId("incident-monitoring-status").textContent =
+        "Personal scope changed after the scheduled check. Its coverage is pending; retry while unlocked.";
+    } else if (outcome.state === "incomplete") byId("incident-monitoring-status").textContent =
       "Automatic local check incomplete. No all-clear was recorded; retry while unlocked.";
     else if (outcome.state === "complete" || outcome.state === "matched") {
       byId("incident-monitoring-status").textContent = outcome.state === "complete"
@@ -1410,7 +1417,22 @@ byId("incident-notice-off").onclick = async event => {
 function renderIncidentCoverage(policy) {
   const output = byId("incident-coverage-status");
   if (!key || byId("unlocked").hidden) return;
-  output.textContent = describeBreachCoverage(policy);
+  const message = describeBreachCoverage(policy);
+  output.textContent = message + " Checking the current Personal scope…";
+  const shownKey = key;
+  const shownVault = vault.id;
+  const shownEpoch = epoch;
+  const active = () => key === shownKey && vault?.id === shownVault &&
+    epoch === shownEpoch && !byId("unlocked").hidden;
+  void readOwnerBreachMonitoringHead(api, shownVault, active).then(head => {
+    if (!active() || !head) return;
+    output.textContent = message + (head.current
+      ? " The encrypted receipt matches the current Personal inventory."
+      : " Current Personal coverage is pending; the earlier audit is historical. Recheck while unlocked.");
+  }).catch(() => {
+    if (active()) output.textContent = message +
+      " Current Personal coverage could not be checked. Retry when connected.";
+  });
 }
 
 function saveIncidentDecision(id, decision) {
@@ -1452,15 +1474,19 @@ byId("incident-audit").onclick = run(async active => {
     const before = await readOwnerBreachMonitoring(api, key, vault.id, active);
     if (!active() || !before) return;
     latestPolicy = before.policy;
-    const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active,
+    const auditedEntries = entries;
+    const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries: auditedEntries, active,
       recheck: () => readEntries(active), signal: controller.signal,
       queueExternal: before.policy.enabled && before.policy.externalAlerts });
     if (!active() || !result) return;
     const monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
     if (!active() || !monitoring) return;
     const policy = recordBreachAudit(monitoring.policy, result);
-    const savedMonitoring = await saveOwnerBreachMonitoring(api, key, vault.id, monitoring, policy, active);
+    const savedMonitoring = await saveOwnerBreachMonitoring(api, key, vault.id, monitoring, policy,
+      active, auditedEntries);
     if (!active() || !savedMonitoring) return;
+    const coverageHead = await readOwnerBreachMonitoringHead(api, vault.id, active);
+    if (!active() || !coverageHead) return;
     const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
     if (!active() || !rows) return;
     incidentRows = rows;
@@ -1469,7 +1495,8 @@ byId("incident-audit").onclick = run(async active => {
     if (savedMonitoring.policy.enabled && savedMonitoring.policy.externalAlerts) {
       await deliverIncidentNotice(active, key, vault.id);
     }
-    output.textContent = (result.skipped || result.held ? "Personal audit incomplete. " :
+    output.textContent = (!coverageHead.current ? "Personal scope changed after the check. Coverage is pending. " :
+      result.skipped || result.held ? "Personal audit incomplete. " :
       "Full Personal audit complete. ") + result.covered +
       " eligible logins checked, " + result.skipped + " skipped, " + result.changed +
       " case updates. " + result.held + " source notices held for review. Catalog fetched " +

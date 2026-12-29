@@ -38,9 +38,6 @@ export function reconcileHibpAuditCoverage({ before, after, personalId, outcomes
         Date.parse(audit.at) < Math.max(Date.parse(startedAt), Date.parse(catalogAt))) {
       return [{ ...scope, reason: "incomplete" }];
     }
-    if (scope.kind === "personal") {
-      return outcome.current === true ? [] : [{ ...scope, reason: "changed" }];
-    }
     if (!validHead(outcome.head) || !validHead(outcome.finalHead) ||
         outcome.head.version !== outcome.finalHead.version ||
         outcome.head.digest !== outcome.finalHead.digest) {

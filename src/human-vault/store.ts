@@ -130,7 +130,8 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         sealed TEXT NOT NULL, PRIMARY KEY (vault, id, version)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS breach_monitoring (
-        vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL
+        vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL,
+        inventory_digest TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS item_lifecycle (
         vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL,
@@ -152,6 +153,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         subject TEXT NOT NULL, item TEXT, action TEXT NOT NULL, status INTEGER NOT NULL
       ) STRICT;
     `);
+    const monitoringColumns = db.prepare("PRAGMA table_info(breach_monitoring)").all() as Array<{ name: string }>;
+    if (!monitoringColumns.some(column => column.name === "inventory_digest")) {
+      db.exec("ALTER TABLE breach_monitoring ADD COLUMN inventory_digest TEXT");
+    }
     initializeTrash();
     initializeRecoveryRequests(db);
     requests = recoveryRequests(db, clock, policy);
@@ -455,19 +460,58 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     return row ? { version: row.version, sealed: JSON.parse(row.sealed) as Envelope } : null;
   }
 
-  function writeBreachMonitoring(actor: Actor, vault: string, expectedVersion: number,
-    sealed: Envelope, request: string) {
+  function personalCoverageInventory(vault: string) {
+    return latestRows(vault).map(row => ({ id: row.id, version: row.version,
+      archived: Boolean(row.archived) }));
+  }
+
+  function personalCoverageDigest(actor: Actor, vault: string,
+    inventory: ReturnType<typeof personalCoverageInventory>) {
+    const key = ownedVault(actor)?.key;
+    if (!key) throw new Problem(403);
+    return createHash("sha256").update(JSON.stringify([
+      "openpass-personal-coverage-scope-v1", vault, key, inventory,
+    ])).digest("base64url");
+  }
+
+  function readBreachMonitoringHead(actor: Actor, vault: string, request: string) {
+    prepareItems(actor, vault);
     return atomic(() => {
       requireVault(actor, vault);
+      const row = db.prepare("SELECT version, inventory_digest FROM breach_monitoring WHERE vault = ?")
+        .get(vault) as { version: number; inventory_digest: string | null } | undefined;
+      const digest = personalCoverageDigest(actor, vault, personalCoverageInventory(vault));
+      audit(actor, request, "read_breach_monitoring_head", 200, null);
+      return { present: Boolean(row), current: Boolean(row?.inventory_digest && row.inventory_digest === digest),
+        writable: true, version: row?.version ?? 0, digest };
+    });
+  }
+
+  function writeBreachMonitoring(actor: Actor, vault: string, expectedVersion: number,
+    sealed: Envelope, request: string,
+    inventory?: { id: string; version: number; archived: boolean }[]) {
+    if (inventory) prepareItems(actor, vault);
+    return atomic(() => {
+      requireVault(actor, vault);
+      if (inventory) {
+        const rows = personalCoverageInventory(vault);
+        if (rows.length !== inventory.length || rows.some((row, index) =>
+          row.id !== inventory[index]?.id || row.version !== inventory[index]?.version ||
+          row.archived !== inventory[index]?.archived)) throw new Problem(409);
+      }
       const row = db.prepare("SELECT version FROM breach_monitoring WHERE vault = ?")
         .get(vault) as { version: number } | undefined;
       const current = row?.version ?? 0;
       if (current !== expectedVersion) throw new Problem(409);
       const version = current + 1;
+      // Settings-only and legacy writes have no atomic inventory proof. Keep
+      // their encrypted history, but require a new audit before any all-clear.
+      const digest = inventory ? personalCoverageDigest(actor, vault, inventory) : null;
       db.prepare(`
-        INSERT INTO breach_monitoring (vault, version, sealed) VALUES (?, ?, ?)
-        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
-      `).run(vault, version, JSON.stringify(sealed));
+        INSERT INTO breach_monitoring (vault, version, sealed, inventory_digest) VALUES (?, ?, ?, ?)
+        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed,
+          inventory_digest = excluded.inventory_digest
+      `).run(vault, version, JSON.stringify(sealed), digest);
       audit(actor, request, "write_breach_monitoring", 200, null);
       return { version };
     });
@@ -723,7 +767,7 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     devices: trustedDevices(db, clock, atomic, getVault, audit, applyKit),
     getVault, createVault, rotateVaultKey, readCollections, writeCollections, readIncidentHistory,
     readIncidentRevisions, writeIncidentHistory,
-    readBreachMonitoring, writeBreachMonitoring,
+    readBreachMonitoring, readBreachMonitoringHead, writeBreachMonitoring,
     latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,

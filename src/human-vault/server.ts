@@ -172,6 +172,7 @@ const assetTypes = {
   "/assets/incident-delivery.mjs": ["incident-delivery.mjs", "text/javascript"],
   "/assets/hibp-catalog.mjs": ["hibp-catalog.mjs", "text/javascript"],
   "/assets/hibp-audit.mjs": ["hibp-audit.mjs", "text/javascript"],
+  "/assets/account-hibp-audit.mjs": ["account-hibp-audit.mjs", "text/javascript"],
   "/assets/hibp-audit-client.mjs": ["hibp-audit-client.mjs", "text/javascript"],
   "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
@@ -751,11 +752,27 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "PUT") throw new Problem(400);
     audit.action = "write_breach_monitoring";
     // A partial audit can retain the previous complete coverage for all 100 Personal items.
-    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 98_304);
+    const { expectedVersion, sealed, inventory } = await readWrite(request, access,
+      ["expectedVersion", "sealed"], 110_000, ["inventory"]);
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    let checkedInventory: { id: string; version: number; archived: boolean }[] | undefined;
+    if (inventory !== undefined) {
+      if (!Array.isArray(inventory) || inventory.length > maxVaultItems) throw new Problem(400);
+      const rows = inventory.map(row => {
+        if (!row || typeof row !== "object" || Array.isArray(row) ||
+            Object.keys(row).length !== 3 ||
+            typeof row.version !== "number" || !Number.isSafeInteger(row.version) ||
+            row.version < 1 || row.version > maxItemVersion || typeof row.archived !== "boolean") {
+          throw new Problem(400);
+        }
+        return { id: uuid(row.id), version: row.version, archived: row.archived };
+      });
+      if (rows.some((row, index) => index > 0 && rows[index - 1]!.id >= row.id)) throw new Problem(400);
+      checkedInventory = rows;
+    }
     return sendJson(response, 200, db.writeBreachMonitoring(actor, vault,
-      expectedVersion, envelope(sealed, 18, 81_920), audit.requestId));
+      expectedVersion, envelope(sealed, 18, 81_920), audit.requestId, checkedInventory));
   }
 
   async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,
@@ -1263,6 +1280,14 @@ export function createVaultServer(options: VaultServerOptions) {
       incidents[2] ? uuid(incidents[2]) : undefined, access, audit);
     const monitoring = /^\/v1\/vault\/([^/]+)\/breach-monitoring$/.exec(path);
     if (monitoring) return serveBreachMonitoring(request, response, uuid(monitoring[1]), access, audit);
+    const monitoringHead = /^\/v1\/vault\/([^/]+)\/breach-monitoring\/head$/.exec(path);
+    if (monitoringHead) {
+      if (request.method !== "GET") throw new Problem(400);
+      requireTravelAccess(access.session.actor);
+      audit.action = "read_breach_monitoring_head";
+      return sendJson(response, 200, db.readBreachMonitoringHead(access.session.actor,
+        uuid(monitoringHead[1]), audit.requestId));
+    }
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       if (!browserOfflineAccess) {
         audit.action = "offline_access_disabled";

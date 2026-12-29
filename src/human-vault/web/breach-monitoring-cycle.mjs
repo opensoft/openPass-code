@@ -34,7 +34,7 @@ export async function runOptedInBreachCycle({ api, key, vaultId, entries, curren
   if (!auditDue) return { state: result.skipped || result.held ? "incomplete" : "matched",
     result, refreshDue, auditDue };
   const nextPolicy = recordBreachAudit(policy, result, now);
-  const saved = await saveOwnerBreachMonitoring(api, key, vaultId, current, nextPolicy, active);
+  const saved = await saveOwnerBreachMonitoring(api, key, vaultId, current, nextPolicy, active, entries);
   if (!active() || !saved) return;
   return { state: result.skipped || result.held ? "incomplete" : "complete",
     result, refreshDue, auditDue, current: saved };
