@@ -301,6 +301,7 @@ el("audit-incidents").onclick = () => run(async active => {
     if (!active() || access !== current) return;
     if (error?.message === "401" || error?.message === "403" || error?.message === "409" ||
         error?.message === "Employee login access changed during audit") throw error;
+    globalThis.__openPassAuditDiagnostic?.(error?.name, error?.message);
     el("incident-audit-status").textContent =
       "The breach check did not finish. No all-clear is available. Check your connection and retry.";
   } finally {

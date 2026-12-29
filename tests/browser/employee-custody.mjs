@@ -310,6 +310,11 @@ test("Employee manual breach check stays in the selected company in " + engine,
       }]) });
     });
     const page = await context.newPage();
+    await page.addInitScript(() => {
+      globalThis.__openPassAuditDiagnostic = (name, message) => {
+        globalThis.__openPassAuditFailure = { name, message };
+      };
+    });
     page.setDefaultTimeout(6000);
     fixture.claims("alice");
     await page.goto(fixture.origin + "/auth/login");
@@ -334,7 +339,8 @@ test("Employee manual breach check stays in the selected company in " + engine,
       ?.includes("1 encrypted incident updates saved"), undefined, { timeout: 20_000 }).catch(async error => {
         const state = await page.evaluate(() => ({ audit: document.getElementById("incident-audit-status")?.textContent,
           status: document.getElementById("status")?.textContent,
-          locked: document.getElementById("locked")?.hidden === false }));
+          locked: document.getElementById("locked")?.hidden === false,
+          failure: globalThis.__openPassAuditFailure }));
         throw new Error(`Employee audit did not finish: ${JSON.stringify({ ...state, requests })}`, { cause: error });
       });
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
