@@ -4,32 +4,40 @@ import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { employeeFixture } from "../fixtures/employee.ts";
 import { createKey, sealLogin } from "../../src/human-vault/web/crypto.mjs";
+import { sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
+import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
 
 const engine = process.env.OPENPASS_TEST_SHARED_AUDIT_BROWSER ?? "chromium";
 assert.ok(["chromium", "firefox"].includes(engine));
+const eligibleNotice = { Name: "Example", Title: "Example Service", Domain: "example.test",
+  BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+  ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+  IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
+  IsSpamList: false, IsMalware: false, IsStealerLog: false };
+
+async function createSharedLogin(alice, family) {
+  const id = randomUUID();
+  const code = randomUUID();
+  const key = await createKey(id, code);
+  const path = (family ? "/v1/household-vaults/" : "/v1/shared-vaults/") + id;
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped,
+    ...(family && { family: "incident-family", group: "incident-history" }) });
+  const current = await alice.request(path);
+  const item = randomUUID();
+  await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0,
+    ...(family ? { audienceVersion: current.audience.version } : { keyGeneration: 1 }),
+    envelope: await sealLogin(key.key, id, item, 1, { title: "Synthetic login",
+      website: "https://example.test/login", username: "synthetic@example.test",
+      password: "synthetic-secret", attachment: null }) });
+  return { id, code, path };
+}
 
 test("manual Family and shared checks render only the selected vault's incident in " + engine,
   { timeout: 70_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
-    async function create(family) {
-      const id = randomUUID();
-      const code = randomUUID();
-      const key = await createKey(id, code);
-      const path = (family ? "/v1/household-vaults/" : "/v1/shared-vaults/") + id;
-      await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped,
-        ...(family && { family: "incident-family", group: "incident-history" }) });
-      const current = await alice.request(path);
-      const item = randomUUID();
-      await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0,
-        ...(family ? { audienceVersion: current.audience.version } : { keyGeneration: 1 }),
-        envelope: await sealLogin(key.key, id, item, 1, { title: "Synthetic login",
-          website: "https://example.test/login", username: "synthetic@example.test",
-          password: "synthetic-secret", attachment: null }) });
-      return { id, code, path };
-    }
-    const family = await create(true);
-    const shared = await create(false);
+    const family = await createSharedLogin(alice, true);
+    const shared = await createSharedLogin(alice, false);
     const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -37,19 +45,8 @@ test("manual Family and shared checks render only the selected vault's incident 
     await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
       requests.push(route.request().url());
       return route.fulfill({ status: 200, contentType: "application/json",
-        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([{
-          Name: "Example", Title: "Example Service", Domain: "example.test",
-          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
-          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
-          IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
-          IsSpamList: false, IsMalware: false, IsStealerLog: false,
-        }, {
-          Name: "HeldExample", Title: "Unverified Example", Domain: "example.test",
-          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
-          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
-          IsVerified: false, IsFabricated: false, IsSensitive: false, IsRetired: false,
-          IsSpamList: false, IsMalware: false, IsStealerLog: false,
-        }]) });
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice,
+          { ...eligibleNotice, Name: "HeldExample", Title: "Unverified Example", IsVerified: false }]) });
     });
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
@@ -99,4 +96,116 @@ test("manual Family and shared checks render only the selected vault's incident 
     assert.deepEqual(await alice.request(shared.path + "/incidents"), []);
     await audit(shared);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+  });
+
+test("one catalog report stays scoped across Personal, Family, shared and two Employee companies in " + engine,
+  { timeout: 120_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const family = await createSharedLogin(alice, true);
+    const shared = await createSharedLogin(alice, false);
+    const companies = [];
+    for (const company of ["studio", "other"]) {
+      const actor = await fixture.signIn("alice", company);
+      const access = await actor.act("unlock");
+      const item = randomUUID();
+      await actor.act("save", { item, generation: 0,
+        sealed: await sealWork(access, item, 1, { title: company + " synthetic login",
+          website: "https://example.test/login", username: "synthetic@example.test",
+          password: "synthetic-secret", attachment: null }) });
+      companies.push({ id: company, actor });
+    }
+
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const requests = [];
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+      requests.push(route.request().url());
+      return route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin);
+    await page.getByRole("button", { name: "Create personal vault", exact: true }).click();
+    const passphrase = randomUUID() + randomUUID();
+    await page.fill("#passphrase", passphrase);
+    await page.fill("#confirmation", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    const personal = await alice.request("/v1/vault");
+    const directory = await alice.request("/v1/vault-directory");
+    assert.deepEqual(inventoryHibpAuditScopes(directory, personal.id).map(scope => scope.kind).sort(),
+      ["personal", "family", "shared", "employee", "employee"].sort());
+    await page.click("#add");
+    await page.fill("#title", "Personal synthetic login");
+    await page.fill("#item-field-website", "https://example.test/login");
+    await page.fill("#item-field-username", "synthetic@example.test");
+    await page.fill("#item-field-password", "synthetic-secret");
+    await page.getByRole("button", { name: "Save item", exact: true }).click();
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Run full Personal audit" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("Account-wide audit in progress: 1 of 5 scopes checked"), undefined,
+    { timeout: 25_000 });
+    assert.equal((await alice.request("/v1/vault/" + personal.id + "/incidents")).length, 1);
+
+    await page.goto(fixture.origin + "/shared/");
+    await page.locator("#vault").waitFor();
+    for (const [index, vault] of [family, shared].entries()) {
+      await page.selectOption("#vault", vault.id);
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.locator("#unlocked").waitFor();
+      await page.click("#incidents summary");
+      await page.click("#audit-incidents");
+      const checked = index + 2;
+      await page.waitForFunction(expected => document.querySelector("#incident-audit-status")?.textContent
+        ?.includes(`Account-wide audit in progress: ${expected} of 5 scopes checked`), checked,
+      { timeout: 25_000 });
+      assert.match(await page.locator("#incident-audit-status").innerText(), /Full audit complete\./);
+      assert.equal((await alice.request(vault.path + "/incidents")).length, 1);
+      await page.click("#lock");
+    }
+
+    for (const [index, company] of companies.entries()) {
+      await page.goto(fixture.origin + "/employee/#company=" + company.id);
+      await page.locator("#locked").waitFor();
+      await page.click("#unlock");
+      await page.locator("#work").waitFor();
+      await page.click("#incidents summary");
+      await page.click("#audit-incidents");
+      if (index === 0) {
+        await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+          ?.includes("Account-wide audit in progress: 4 of 5 scopes checked"), undefined,
+        { timeout: 25_000 });
+      } else {
+        await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+          ?.includes("All scopes were checked"), undefined, { timeout: 25_000 });
+      }
+      assert.match(await page.locator("#incident-audit-status").innerText(), /Full audit complete\./);
+      assert.equal((await company.actor.act("incidentlist")).cases.length, 1);
+    }
+    const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
+    assert.equal(JSON.parse(progress).checked.length, 5);
+    assert.equal(progress.includes("example.test"), false, "cross-vault progress contains no saved sites");
+    assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"],
+      "all five scopes reuse one credential-free public catalog snapshot");
+
+    await page.goto(fixture.origin);
+    await page.fill("#passphrase", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
+      ?.includes("Current account-wide coverage verified for all authorized scopes"));
+    await createSharedLogin(alice, false);
+    await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
+      ?.includes("Authorized vaults or the public catalog changed"));
   });
