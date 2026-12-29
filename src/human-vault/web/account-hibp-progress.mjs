@@ -16,6 +16,10 @@ const validHead = head => head?.present === true && head.current === true &&
 const validPolicyVersion = version => Number.isSafeInteger(version) && version > 0 &&
   version < 1_000_000;
 
+export function currentScheduledPersonalHead(head, version) {
+  return validPolicyVersion(version) && validHead(head) && head.version === version;
+}
+
 export async function accountAuditSessionBinding(session) {
   const { tenant, subject } = session?.account ?? {};
   if (typeof tenant !== "string" || !tenant || typeof subject !== "string" || !subject ||
@@ -93,7 +97,9 @@ export function advanceAccountHibpScheduledPolicy(binding, startedAt, before, af
 
 export function pendingScheduledHibpScope(binding, scope, storage = sessionStorage) {
   const run = readAccountHibpProgress(binding, storage);
+  const personal = run?.scopes.find(entry => entry.kind === "personal");
   if (!run || !validPolicyVersion(run.scheduledPolicyVersion) || !validScope(scope) ||
+      !run.checked.some(entry => scopeKey(entry) === scopeKey(personal)) ||
       !run.scopes.some(entry => scopeKey(entry) === scopeKey(scope)) ||
       run.checked.some(entry => scopeKey(entry) === scopeKey(scope))) return null;
   return { version: run.scheduledPolicyVersion,

@@ -8,7 +8,7 @@ import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { readSharedBreachCoverage, runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, pendingScheduledHibpScope, readAccountHibpProgress,
+  clearAccountHibpProgress, currentScheduledPersonalHead, pendingScheduledHibpScope, readAccountHibpProgress,
   recordAccountHibpScope } from
   "./account-hibp-progress.mjs";
 
@@ -575,9 +575,9 @@ async function auditSharedScope(active, scheduled) {
       const policy = await api("/v1/vault/" + encodeURIComponent(scheduled.personalId) +
         "/breach-monitoring/head");
       if (!active() || view !== current) return;
-      if (policy?.version !== scheduled.version) {
+      if (!currentScheduledPersonalHead(policy, scheduled.version)) {
         byId("incident-audit-status").textContent =
-          "Scheduled check stopped because Personal monitoring settings changed. Return to Personal before retrying.";
+          "Scheduled check stopped because Personal monitoring settings changed or its saved-login scope is stale. Return to Personal before retrying.";
         return;
       }
     }

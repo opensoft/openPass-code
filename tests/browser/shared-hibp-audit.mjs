@@ -6,7 +6,7 @@ import { employeeFixture } from "../fixtures/employee.ts";
 import { createKey, sealBreachMonitoring, sealLogin } from "../../src/human-vault/web/crypto.mjs";
 import { sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
 import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
-import { defaultBreachMonitoring, setBreachMonitoringChoice } from
+import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
   "../../src/human-vault/web/breach-monitoring.mjs";
 
 const engine = process.env.OPENPASS_TEST_SHARED_AUDIT_BROWSER ?? "chromium";
@@ -112,6 +112,12 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     const policyPath = `/v1/vault/${personalId}/breach-monitoring`;
     await alice.request(policyPath, 200, "PUT", { expectedVersion: 0,
       sealed: await sealBreachMonitoring(personalKey.key, personalId, 1, enabled) });
+    const completed = recordBreachAudit(enabled, { covered: 0, skipped: 0, held: 0,
+      coveredDomains: [], fetchedAt: new Date(Date.now() - 1000).toISOString() });
+    await alice.request(policyPath, 200, "PUT", { expectedVersion: 1, inventory: [],
+      sealed: await sealBreachMonitoring(personalKey.key, personalId, 2, completed) });
+    const personalHead = await alice.request(policyPath + "/head");
+    assert.equal(personalHead.current, true);
     const shared = await createSharedLogin(alice, false);
     const work = await alice.act("unlock");
     const item = randomUUID();
@@ -134,37 +140,50 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     fixture.claims("alice");
     await page.goto(fixture.origin + "/auth/login");
     await page.locator("#account-button").waitFor();
-    const start = () => page.evaluate(async scopes => {
-      const { accountAuditSessionBinding, startAccountHibpProgress } = await import(
+    await page.evaluate(async catalogAt => {
+      const { fetchHibpCatalog, replaceHibpSnapshot } = await import("/assets/hibp-catalog.mjs");
+      await replaceHibpSnapshot(await fetchHibpCatalog(fetch, Date.parse(catalogAt)));
+    }, completed.lastAudit.catalogAt);
+    const start = () => page.evaluate(async ({ scopes, audit, head }) => {
+      const { accountAuditSessionBinding, recordAccountHibpScope,
+        startAccountHibpProgress } = await import(
         "/assets/account-hibp-progress.mjs");
       const session = await (await fetch("/v1/session")).json();
-      startAccountHibpProgress(await accountAuditSessionBinding(session), scopes,
-        new Date().toISOString(), sessionStorage, 1);
-    }, [{ kind: "personal", id: personalId }, { kind: "shared", id: shared.id },
-      { kind: "employee", id: "studio" }]);
+      const binding = await accountAuditSessionBinding(session);
+      startAccountHibpProgress(binding, scopes,
+        new Date(Date.parse(audit.at) - 1000).toISOString(), sessionStorage, head.version);
+      recordAccountHibpScope(binding, scopes[0], audit, head);
+    }, { scopes: [{ kind: "personal", id: personalId }, { kind: "shared", id: shared.id },
+      { kind: "employee", id: "studio" }], audit: completed.lastAudit, head: personalHead });
     await start();
     await page.goto(fixture.origin + "/shared/");
     await page.selectOption("#vault", shared.id);
     await page.fill("#unlock-code", shared.code);
     await page.click("#open");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
-      ?.includes("1 of 3 scopes checked"), undefined, { timeout: 25_000 });
+      ?.includes("2 of 3 scopes checked"), undefined, { timeout: 25_000 });
     assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
     assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
 
     await page.goto(fixture.origin + "/employee/#company=studio");
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
-      ?.includes("2 of 3 scopes checked"), undefined, { timeout: 25_000 });
+      ?.includes("3 of 3 scopes checked"), undefined, { timeout: 25_000 });
     assert.equal((await alice.act("coverage")).version, 1);
     assert.equal((await alice.act("incidentlist")).cases.length, 1);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
 
-    const disabled = setBreachMonitoringChoice(enabled, false, "daily");
-    await alice.request(policyPath, 200, "PUT", { expectedVersion: 1,
-      sealed: await sealBreachMonitoring(personalKey.key, personalId, 2, disabled) });
+    const disabled = setBreachMonitoringChoice(completed, false, "daily");
+    await alice.request(policyPath, 200, "PUT", { expectedVersion: 2,
+      sealed: await sealBreachMonitoring(personalKey.key, personalId, 3, disabled) });
     await page.evaluate(() => caches.delete("openpass-hibp-catalog-v1"));
-    await start();
+    await page.evaluate(async scopes => {
+      const { accountAuditSessionBinding, recordAccountHibpScope } = await import(
+        "/assets/account-hibp-progress.mjs");
+      const session = await (await fetch("/v1/session")).json();
+      const binding = await accountAuditSessionBinding(session);
+      for (const scope of scopes) recordAccountHibpScope(binding, scope, null, null);
+    }, [{ kind: "shared", id: shared.id }, { kind: "employee", id: "studio" }]);
     await page.click("#lock");
     await page.locator("#locked").waitFor();
     await page.click("#unlock");

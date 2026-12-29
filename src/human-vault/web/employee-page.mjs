@@ -8,7 +8,7 @@ import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedInc
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, pendingScheduledHibpScope, readAccountHibpProgress,
+  clearAccountHibpProgress, currentScheduledPersonalHead, pendingScheduledHibpScope, readAccountHibpProgress,
   recordAccountHibpScope } from
   "./account-hibp-progress.mjs";
 
@@ -304,9 +304,9 @@ async function auditEmployeeScope(active, scheduled) {
       const policy = await api("/v1/vault/" + encodeURIComponent(scheduled.personalId) +
         "/breach-monitoring/head");
       if (!active() || access !== current) return;
-      if (policy?.version !== scheduled.version) {
+      if (!currentScheduledPersonalHead(policy, scheduled.version)) {
         el("incident-audit-status").textContent =
-          "Scheduled check stopped because Personal monitoring settings changed. Return to Personal before retrying.";
+          "Scheduled check stopped because Personal monitoring settings changed or its saved-login scope is stale. Return to Personal before retrying.";
         return;
       }
     }

@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 const { accountAuditSessionBinding, accountHibpProgressMessage, checkAccountHibpProgress,
   advanceAccountHibpScheduledPolicy, clearAccountHibpProgress, pendingScheduledHibpScope,
+  currentScheduledPersonalHead,
   readAccountHibpProgress, reconcileAccountHibpProgress,
   recordAccountHibpScope, startAccountHibpProgress } = await import(
   new URL("../../src/human-vault/web/account-hibp-progress.mjs", import.meta.url).href);
@@ -68,9 +69,15 @@ test("scheduled navigation binds pending scopes to the saved Personal policy ver
   const store = storage();
   const binding = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "one" });
   const run = startAccountHibpProgress(binding, scopes, startedAt, store, 2);
-  assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
-    { version: 2, personalId: "p" });
+  assert.equal(pendingScheduledHibpScope(binding, scopes[1], store), null,
+    "a scheduled scope cannot start before Personal has a complete receipt");
   assert.equal(advanceAccountHibpScheduledPolicy(binding, run.startedAt, 2, 3, store)?.scheduledPolicyVersion, 3);
+  assert.equal(pendingScheduledHibpScope(binding, scopes[1], store), null,
+    "saving the policy alone does not credit Personal coverage");
+  assert.equal(recordAccountHibpScope(binding, scopes[0], { ...audit, complete: false }, head, store).recorded, false);
+  assert.equal(pendingScheduledHibpScope(binding, scopes[1], store), null,
+    "an incomplete Personal receipt cannot start another scope");
+  assert.equal(recordAccountHibpScope(binding, scopes[0], audit, head, store).recorded, true);
   assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
     { version: 3, personalId: "p" });
   assert.equal(advanceAccountHibpScheduledPolicy(binding, run.startedAt, 2, 4, store), null,
@@ -81,7 +88,19 @@ test("scheduled navigation binds pending scopes to the saved Personal policy ver
   assert.equal(recordAccountHibpScope(binding, scopes[1], audit, head, store).recorded, true);
   assert.equal(pendingScheduledHibpScope(binding, scopes[1], store), null);
   assert.equal(pendingScheduledHibpScope(binding, { kind: "shared", id: "outside" }, store), null);
+  assert.equal(recordAccountHibpScope(binding, scopes[0], null, head, store).recorded, false);
+  assert.equal(pendingScheduledHibpScope(binding, scopes[2], store), null,
+    "loss of Personal coverage stops later scheduled scopes");
   assert.equal([...store.rows.values()].join("").includes("private.example"), false);
+});
+
+test("a scheduled scope requires the current Personal coverage head", () => {
+  assert.equal(currentScheduledPersonalHead(head, 2), true);
+  for (const stale of [null, { ...head, present: false }, { ...head, current: false },
+    { ...head, writable: false }, { ...head, version: 3 }, { ...head, digest: null }]) {
+    assert.equal(currentScheduledPersonalHead(stale, 2), false);
+  }
+  assert.equal(currentScheduledPersonalHead(head, 0), false);
 });
 
 test("a different public catalog invalidates earlier scope progress", async () => {
