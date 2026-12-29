@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { employeeFixture } from "../fixtures/employee.ts";
-import { createKey, sealBreachMonitoring, sealLogin } from "../../src/human-vault/web/crypto.mjs";
+import { createKey, openBreachMonitoring, sealBreachMonitoring, sealLogin } from
+  "../../src/human-vault/web/crypto.mjs";
 import { sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
 import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
 import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
@@ -521,10 +522,25 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       ?.includes("Authorized vaults or the public catalog changed"));
   });
 
-test("a changed catalog sends the owner back through Personal and pending scopes in " + engine,
+test("a changed catalog recovers a scheduled audit without changing its cadence in " + engine,
   { timeout: 110_000 }, async t => {
     const fixture = await employeeFixture(t);
     const alice = await fixture.signIn("alice", "studio");
+    const personalId = randomUUID();
+    const passphrase = randomUUID() + randomUUID();
+    const personalKey = await createKey(personalId, passphrase);
+    await alice.request("/v1/vault", 201, "PUT", { id: personalId,
+      salt: personalKey.salt, wrapped: personalKey.wrapped });
+    const personalItem = randomUUID();
+    await alice.request(`/v1/vault/${personalId}/items/${personalItem}`, 201, "PUT", {
+      expectedVersion: 0, envelope: await sealLogin(personalKey.key, personalId, personalItem, 1,
+        { title: "Personal synthetic login", website: "https://example.test/login",
+          username: "synthetic@example.test", password: "synthetic-secret", attachment: null }),
+    });
+    const policyPath = `/v1/vault/${personalId}/breach-monitoring`;
+    const enabled = setBreachMonitoringChoice(defaultBreachMonitoring(), true, "weekly");
+    await alice.request(policyPath, 200, "PUT", { expectedVersion: 0,
+      sealed: await sealBreachMonitoring(personalKey.key, personalId, 1, enabled) });
     const shared = await createSharedLogin(alice, false);
     const companies = [];
     for (const company of ["studio", "other"]) {
@@ -552,26 +568,18 @@ test("a changed catalog sends the owner back through Personal and pending scopes
     await page.goto(fixture.origin + "/auth/login");
     await page.locator("#account-button").waitFor();
     await page.goto(fixture.origin);
-    await page.getByRole("button", { name: "Create personal vault", exact: true }).click();
-    const passphrase = randomUUID() + randomUUID();
     await page.fill("#passphrase", passphrase);
-    await page.fill("#confirmation", passphrase);
     await page.click("#unlock");
     await page.locator("#unlocked").waitFor();
-    const personal = await alice.request("/v1/vault");
     const order = (left, right) => left.localeCompare(right);
-    assert.deepEqual(inventoryHibpAuditScopes(await alice.request("/v1/vault-directory"), personal.id)
+    assert.deepEqual(inventoryHibpAuditScopes(await alice.request("/v1/vault-directory"), personalId)
       .map(scope => scope.kind).sort(order), ["personal", "shared", "employee", "employee"].sort(order));
-    await page.click("#add");
-    await page.fill("#title", "Personal synthetic login");
-    await page.fill("#item-field-website", "https://example.test/login");
-    await page.fill("#item-field-username", "synthetic@example.test");
-    await page.fill("#item-field-password", "synthetic-secret");
-    await page.getByRole("button", { name: "Save item", exact: true }).click();
-    await page.getByText("Security incident history", { exact: true }).click();
-    await page.getByRole("button", { name: "Run full Personal audit" }).click();
-    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
-      ?.includes("1 of 4 scopes checked"), undefined, { timeout: 25_000 });
+    await page.waitForFunction(() => document.querySelector("#incident-monitoring-status")?.textContent
+      ?.includes("Scheduled full Personal audit completed locally") &&
+      document.querySelector("#incident-monitoring-status")?.textContent
+        ?.includes("1 of 4 scopes checked"), undefined, { timeout: 30_000 });
+    const scheduledPolicy = await alice.request(policyPath);
+    assert.equal(scheduledPolicy.version, 2);
     const oldCatalog = JSON.parse(await page.evaluate(() =>
       sessionStorage.getItem("openpass-account-hibp-progress-v1"))).catalogAt;
 
@@ -589,7 +597,6 @@ test("a changed catalog sends the owner back through Personal and pending scopes
     await page.click("#open");
     await page.locator("#unlocked").waitFor();
     await page.click("#incidents summary");
-    await page.click("#audit-incidents");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("The public catalog changed"), undefined, { timeout: 25_000 });
     assert.match(await page.locator("#incident-audit-status").innerText(),
@@ -619,6 +626,11 @@ test("a changed catalog sends the owner back through Personal and pending scopes
     assert.equal(progress.catalogAt, newCatalog);
     assert.deepEqual(progress.checked.map(scope => scope.kind), ["personal"],
       "the changed-catalog shared receipt is not silently carried into the new run");
+    const recoveredPolicy = await alice.request(policyPath);
+    const recovered = await openBreachMonitoring(personalKey.key, personalId,
+      recoveredPolicy.version, recoveredPolicy.sealed);
+    assert.equal(recovered.auditSchedule, "weekly");
+    assert.equal(recovered.enabled, true);
 
     await page.goto(fixture.origin + "/shared/");
     await page.selectOption("#vault", shared.id);
