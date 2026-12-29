@@ -173,6 +173,12 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     assert.equal((await alice.act("coverage")).version, 1);
     assert.equal((await alice.act("incidentlist")).cases.length, 1);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+    const currentScopes = inventoryHibpAuditScopes(await alice.request("/v1/vault-directory"), personalId);
+    assert.equal(currentScopes.length, 4, "the new tab must retain the fourth authorized scope as pending");
+    for (const scope of [{ kind: "personal", id: personalId },
+      { kind: "shared", id: shared.id }, { kind: "employee", id: "studio" }]) {
+      assert.ok(currentScopes.some(current => current.kind === scope.kind && current.id === scope.id));
+    }
 
     // A new tab has no prior sessionStorage progress. Personal may recover
     // only its encrypted receipt; each other scope proves its own receipt on
@@ -184,39 +190,18 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     await page.fill("#passphrase", personalPassphrase);
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-coverage-status")?.textContent
-      ?.includes("1 of 3 scopes checked"), undefined, { timeout: 25_000 }).catch(async error => {
-      const detail = await page.evaluate(async vaultId => {
-        const { accountAuditSessionBinding, readAccountHibpProgress } = await import(
-          "/assets/account-hibp-progress.mjs");
-        const { readHibpSnapshot } = await import("/assets/hibp-catalog.mjs");
-        const session = await (await fetch("/v1/session")).json();
-        const directory = await (await fetch("/v1/vault-directory")).json();
-        const { inventoryHibpAuditScopes } = await import("/assets/hibp-audit.mjs");
-        const binding = await accountAuditSessionBinding(session);
-        const run = readAccountHibpProgress(binding);
-        const head = await (await fetch(`/v1/vault/${vaultId}/breach-monitoring/head`)).json();
-        const catalog = await readHibpSnapshot();
-        return { open: !document.querySelector("#unlocked").hidden,
-          coverage: document.querySelector("#incident-coverage-status").textContent,
-          monitoring: document.querySelector("#incident-monitoring-status").textContent,
-          progress: run && { count: run.checked.length, total: run.scopes.length },
-          directoryCount: inventoryHibpAuditScopes(directory, vaultId).length,
-          head: { current: head.current, version: head.version },
-          catalogAt: catalog?.fetchedAt };
-      }, personalId);
-      throw new Error(`Personal recovery did not appear: ${JSON.stringify(detail)}`, { cause: error });
-    });
+      ?.includes("1 of 4 scopes checked"), undefined, { timeout: 25_000 });
     await page.goto(fixture.origin + "/shared/");
     await page.selectOption("#vault", shared.id);
     await page.fill("#unlock-code", shared.code);
     await page.click("#open");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
-      ?.includes("2 of 3 scopes checked"), undefined, { timeout: 25_000 });
+      ?.includes("2 of 4 scopes checked"), undefined, { timeout: 25_000 });
     assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
     await page.goto(fixture.origin + "/employee/#company=studio");
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
-      ?.includes("All scopes were checked"), undefined, { timeout: 25_000 });
+      ?.includes("3 of 4 scopes checked"), undefined, { timeout: 25_000 });
     assert.equal((await alice.act("coverage")).version, 1);
     assert.equal(requests.length, 1, "a new tab reuses current encrypted receipts and one public snapshot");
 
