@@ -2213,6 +2213,8 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), false);
     const oldKey = await unlockKey(shared.id, wrappedKey, shared.code);
     const oldWrite = { ...write, expectedVersion: item.version, keyGeneration: 1 };
+    // Consume the membership epoch change before asserting that an old-key read still works.
+    await activate(editor, editor.getByRole("button", { name: "Refresh shared logins" }));
     await activate(editor, editor.getByRole("button", { name: editedTitle, exact: true }));
     await activate(editor, editor.getByRole("button", { name: "Reveal password", exact: true }));
     await editor.locator("#secret").waitFor();
