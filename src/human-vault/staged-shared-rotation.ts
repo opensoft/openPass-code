@@ -6,7 +6,7 @@ import type { Actor, Envelope, ItemEnvelope, VaultKeyWrap } from "./store.ts";
 
 type Destination = "shared" | "household";
 export type RotationRow = { kind: "item"; id: string; version: number; sealed: ItemEnvelope } |
-  { kind: "case" | "revision"; id: string; version: number; sealed: Envelope };
+  { kind: "case" | "revision" | "coverage"; id: string; version: number; sealed: Envelope };
 type StagedRow = { kind: RotationRow["kind"]; id: string; version: number; old_digest: string; sealed: string };
 type Rotation = { epoch: number; generation: number; key: string };
 
@@ -29,6 +29,12 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
       vault TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
       sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, id, version)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS shared_breach_coverage (
+      destination TEXT NOT NULL CHECK (destination IN ('shared', 'household')),
+      vault TEXT NOT NULL, id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1), sealed TEXT NOT NULL,
+      PRIMARY KEY (destination, vault)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS shared_rotation_stage (
       destination TEXT NOT NULL CHECK (destination IN ('shared', 'household')),
       vault TEXT NOT NULL, epoch INTEGER NOT NULL, generation INTEGER NOT NULL,
@@ -37,7 +43,7 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS shared_rotation_rows (
       destination TEXT NOT NULL CHECK (destination IN ('shared', 'household')),
       vault TEXT NOT NULL, epoch INTEGER NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('item', 'case', 'revision')),
+      kind TEXT NOT NULL CHECK (kind IN ('item', 'case', 'revision', 'coverage')),
       id TEXT NOT NULL, version INTEGER NOT NULL, old_digest TEXT NOT NULL,
       sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, epoch, kind, id, version)
     ) STRICT;
@@ -45,6 +51,24 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
   const columns = db.prepare("PRAGMA table_info(shared_incident_history)").all() as Array<{ name: string }>;
   if (!columns.some(column => column.name === "item")) {
     db.exec("ALTER TABLE shared_incident_history ADD COLUMN item TEXT NOT NULL DEFAULT ''");
+  }
+  const stageSchema = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'shared_rotation_rows'")
+    .get() as { sql: string };
+  if (!stageSchema.sql.includes("'coverage'")) {
+    // Existing installs can have an unfinished stage. Preserve its rows while
+    // allowing the new encrypted coverage row to join the same atomic switch.
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE shared_rotation_rows_next (
+        destination TEXT NOT NULL CHECK (destination IN ('shared', 'household')),
+        vault TEXT NOT NULL, epoch INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('item', 'case', 'revision', 'coverage')),
+        id TEXT NOT NULL, version INTEGER NOT NULL, old_digest TEXT NOT NULL,
+        sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, epoch, kind, id, version)
+      ) STRICT;
+      INSERT INTO shared_rotation_rows_next SELECT * FROM shared_rotation_rows;
+      DROP TABLE shared_rotation_rows;
+      ALTER TABLE shared_rotation_rows_next RENAME TO shared_rotation_rows;
+      COMMIT;`);
   }
 }
 
@@ -59,6 +83,7 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
     { kind: "item", table: itemTable, column: "envelope" },
     { kind: "case", table: "shared_incident_history", column: "sealed" },
     { kind: "revision", table: "shared_incident_revisions", column: "sealed" },
+    { kind: "coverage", table: "shared_breach_coverage", column: "sealed" },
   ] as const;
   const hash = (value: string) => createHash("sha256").update(value).digest("base64url");
   const keyOf = (row: Pick<RotationRow, "kind" | "id" | "version">) =>
@@ -223,8 +248,9 @@ export function stagedSharedRotation(db: DatabaseSync, destination: Destination,
   function hasIncidentHistory(vault: string) {
     return Boolean(db.prepare(`
       SELECT 1 FROM shared_incident_history WHERE destination = ? AND vault = ?
-      UNION ALL SELECT 1 FROM shared_incident_revisions WHERE destination = ? AND vault = ? LIMIT 1
-    `).get(destination, vault, destination, vault));
+      UNION ALL SELECT 1 FROM shared_incident_revisions WHERE destination = ? AND vault = ?
+      UNION ALL SELECT 1 FROM shared_breach_coverage WHERE destination = ? AND vault = ? LIMIT 1
+    `).get(destination, vault, destination, vault, destination, vault));
   }
 
   function discardStage(vault: string) {

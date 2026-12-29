@@ -5,7 +5,7 @@ import { employeeFixture } from "../fixtures/employee.ts";
 // @ts-expect-error Exercise the production browser audit against disposable HTTPS services.
 import { runManualSharedHibpAudit } from "../../src/human-vault/web/shared-hibp-audit.mjs";
 // @ts-expect-error Use the production vault encryption and incident binding.
-import { createKey, openIncidentRecord, sealLogin } from "../../src/human-vault/web/crypto.mjs";
+import { createKey, openBreachMonitoring, openIncidentRecord, sealLogin } from "../../src/human-vault/web/crypto.mjs";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
 const origin = "https://openpass.example.test";
@@ -77,6 +77,13 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   assert.deepEqual(first?.coveredDomains, ["example.test"], "two logins share one audited domain");
   assert.equal((await audit(shared))?.changed, 0);
   assert.equal((await audit(family))?.changed, 1);
+  for (const vault of [shared, family]) {
+    const coverage = await alice.request(vault.path + "/breach-monitoring") as any;
+    assert.equal(coverage.version, vault === shared ? 2 : 1);
+    const policy = await openBreachMonitoring(vault.current.key, vault.id, coverage.version, coverage.sealed);
+    assert.equal(policy.lastAudit.complete, true);
+    assert.deepEqual(policy.lastAudit.coveredDomains, ["example.test"]);
+  }
   assert.equal(requests.length, 1, "one public snapshot can be reused without sending any vault identifier");
   for (const value of [shared.id, family.id, "example.test/a", "synthetic@example.test", "synthetic-work-secret"]) {
     assert.equal(requests.join(" ").includes(value), false);
@@ -121,6 +128,41 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   const stored = JSON.stringify(db.prepare("SELECT * FROM shared_incident_history").all());
   assert.equal(stored.includes("example.test"), false);
   assert.equal(stored.includes("synthetic-work-secret"), false);
+  const coverageStored = JSON.stringify(db.prepare("SELECT * FROM shared_breach_coverage").all());
+  assert.equal(coverageStored.includes("example.test"), false);
+  assert.equal(coverageStored.includes("synthetic-work-secret"), false);
+});
+
+test("shared audit cannot save a complete receipt when a login appears during final persistence", async t => {
+  const { signIn } = await employeeFixture(t);
+  const alice = await signIn("alice");
+  const id = randomUUID();
+  const item = randomUUID();
+  const added = randomUUID();
+  const key = await createKey(id, randomUUID());
+  const path = "/v1/shared-vaults/" + id;
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped });
+  const current = { ...await alice.request(path), key: key.key };
+  await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0,
+    keyGeneration: 1, envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/first")) });
+  let intercepted = false;
+  const api = async (url: string, method = "GET", body?: object) => {
+    if (method === "PUT" && url === path + "/breach-monitoring" && !intercepted) {
+      intercepted = true;
+      await alice.request(path + "/items/" + added, 201, "PUT", { expectedVersion: 0,
+        keyGeneration: 1, envelope: await sealLogin(key.key, id, added, 1, login("https://example.test/new")) });
+      return alice.request(url, 409, method, body);
+    }
+    return alice.request(url, 200, method, body);
+  };
+  await assert.rejects(runManualSharedHibpAudit({ api, current, path,
+    active: () => true, recheck: async () => true, storage: snapshotCache(), origin, now,
+    fetcher: async () => new Response(JSON.stringify([breach]), {
+      headers: { "content-type": "application/json" },
+    }),
+  }));
+  assert.equal(intercepted, true);
+  assert.equal(await alice.request(path + "/breach-monitoring"), null);
 });
 
 test("shared audit stops when an item changes during the public catalog request", async t => {

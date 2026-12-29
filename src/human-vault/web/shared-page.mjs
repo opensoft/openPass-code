@@ -5,7 +5,7 @@ import { installSignOut } from "./vault-sign-out.mjs";
 import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readSharedIncidentHistory,
   readSharedIncidentTimeline } from "./scoped-incident-history.mjs";
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
-import { runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
+import { readSharedBreachCoverage, runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 
 const byId = id => document.getElementById(id);
@@ -517,6 +517,19 @@ byId("unlock-form").onsubmit = run(async active => {
   autoLock.start();
   accessTimer = setInterval(observeAccess, recheckMs);
   byId("vault-title").focus();
+  try {
+    const coverage = await readSharedBreachCoverage(api, current, vaultPath(current.id));
+    if (!active() || view !== current) return;
+    byId("incident-audit-status").textContent = coverage.lastAudit
+      ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ${coverage.lastAudit.at}. ` +
+        `${coverage.lastAudit.covered} eligible logins checked. Covered domains: ` +
+        `${coverage.lastAudit.coveredDomains?.join(", ") || "none"}. ` +
+        "Current scope status is unknown until you run a new check."
+      : "No full audit recorded for this vault.";
+  } catch {
+    if (active() && view === current) byId("incident-audit-status").textContent =
+      "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
+  }
 }, "Could not open this shared vault.");
 
 byId("refresh-items").onclick = run(async active => {

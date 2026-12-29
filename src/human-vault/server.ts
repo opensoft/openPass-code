@@ -1346,6 +1346,34 @@ export function createVaultServer(options: VaultServerOptions) {
       return sendJson(response, 200, db.shared.list(actor));
     }
     const service = audit.household ? db.household : db.shared;
+    const coveragePath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/breach-monitoring$/.exec(path);
+    if (coveragePath) {
+      const vault = uuid(coveragePath[1]);
+      audit.sharedVault = vault;
+      if (request.method === "GET") {
+        audit.action = "read_shared_breach_coverage";
+        return sendJson(response, 200, service.breachCoverage.read(actor, vault, sharedEvent(audit)));
+      }
+      if (request.method !== "PUT") throw new Problem(400);
+      audit.action = "write_shared_breach_coverage";
+      const fields = ["expectedVersion", "keyGeneration", "inventory", "sealed"];
+      if (audit.household) fields.push("audienceVersion");
+      const body = await readWrite(request, access, fields, 49_152);
+      const expectedVersion = body.expectedVersion;
+      if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+          expectedVersion < 0 || expectedVersion >= maxItemVersion ||
+          !Array.isArray(body.inventory) || body.inventory.length > maxSharedItems) throw new Problem(400);
+      const inventory = body.inventory.map(value => {
+        if (!value || typeof value !== "object" || Array.isArray(value) ||
+            Object.keys(value).length !== 2 || !Number.isSafeInteger(value.version) ||
+            value.version < 1 || value.version > maxItemVersion) throw new Problem(400);
+        return { id: uuid(value.id), version: value.version as number };
+      });
+      return sendJson(response, 200, service.breachCoverage.write(actor, vault,
+        expectedVersion as number, keyGeneration(body.keyGeneration),
+        audit.household ? encoded(body.audienceVersion, 32) : undefined,
+        inventory, envelope(body.sealed, 18, 32_768), sharedEvent(audit)));
+    }
     const incidentPath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/incidents(?:\/([^/]+)(?:\/revisions\/(0|[1-9]\d{0,15}))?)?$/.exec(path);
     if (incidentPath) {
       const vault = uuid(incidentPath[1]);
@@ -1480,8 +1508,8 @@ export function createVaultServer(options: VaultServerOptions) {
             if (!content.sealed || content.attachment) throw new Problem(400);
             return { kind: "item" as const, id: uuid(id), version: version as number, sealed: content.sealed };
           }
-          if (kind !== "case" && kind !== "revision") throw new Problem(400);
-          return { kind: kind as "case" | "revision", id: uuid(id), version: version as number,
+          if (kind !== "case" && kind !== "revision" && kind !== "coverage") throw new Problem(400);
+          return { kind: kind as "case" | "revision" | "coverage", id: uuid(id), version: version as number,
             sealed: envelope(sealed, 18, 32_768) };
         });
         return sendJson(response, 200, service.stageRotation(actor, vault, keyGeneration(expectedKeyGeneration),

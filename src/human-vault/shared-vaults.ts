@@ -4,6 +4,7 @@ import type { organizations } from "./organizations.ts";
 import type { Actor, ItemEnvelope, VaultKeyWrap } from "./store.ts";
 import { initializeStagedSharedRotation, stagedSharedRotation } from "./staged-shared-rotation.ts";
 import { sharedIncidents } from "./shared-incidents.ts";
+import { sharedBreachCoverage } from "./shared-breach-coverage.ts";
 
 export type MemberRole = "editor" | "viewer" | "guest";
 export type SharedVaultRole = MemberRole | "owner";
@@ -201,6 +202,7 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
   const table = destination === "household" ? "household_items" : "shared_vault_items";
   const staged = stagedSharedRotation(db, destination, authorized, replaceKey, audit, atomic);
   const incidents = sharedIncidents(db, destination, authorized, audit, atomic);
+  const breachCoverage = sharedBreachCoverage(db, destination, authorized, audit, atomic);
 
   function items(actor: Actor, id: string, event: SharedAudit) {
     return atomic(() => {
@@ -266,7 +268,8 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
     });
   }
 
-  return { items, write, rotate, incidents, rotationStatus: staged.rotationStatus, beginRotation: staged.beginRotation,
+  return { items, write, rotate, incidents, breachCoverage,
+    rotationStatus: staged.rotationStatus, beginRotation: staged.beginRotation,
     stageRotation: staged.stageRotation, resetRotation: staged.resetRotation,
     finishRotation: staged.finishRotation };
 }

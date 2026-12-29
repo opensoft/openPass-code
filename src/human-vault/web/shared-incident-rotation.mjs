@@ -1,4 +1,4 @@
-import { createKey, rekeyIncidentRecord, rekeyItem, unlockKey } from "./crypto.mjs";
+import { createKey, rekeyBreachMonitoring, rekeyIncidentRecord, rekeyItem, unlockKey } from "./crypto.mjs";
 
 const pageSize = 32;
 const validVersion = value => Number.isSafeInteger(value) && value >= 1;
@@ -104,6 +104,17 @@ export async function rotateSharedIncidentVault(api, current, path, code, genera
       }
       if (!page.hasMore) break;
     }
+  }
+  const coverage = await api(path + "/breach-monitoring");
+  if (!active()) return;
+  if (coverage) {
+    if (!validVersion(coverage.version) || !coverage.sealed) {
+      throw new TypeError("Invalid shared breach coverage revision");
+    }
+    const sealed = await rekeyBreachMonitoring(current.key, replacement, current.id,
+      coverage.version, coverage.sealed);
+    if (!active()) return;
+    await stage({ kind: "coverage", id: current.id, version: coverage.version, sealed });
   }
   await flush();
   if (!active()) return;

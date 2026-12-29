@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 // @ts-expect-error Exercise the same browser cryptography used by the rotation form.
-import { createKey, openIncidentRecord, openItemSummary, sealIncidentRecord, sealItem } from "../../src/human-vault/web/crypto.mjs";
+import { createKey, openBreachMonitoring, openIncidentRecord, openItemSummary, sealBreachMonitoring, sealIncidentRecord, sealItem } from "../../src/human-vault/web/crypto.mjs";
+// @ts-expect-error Exercise the encrypted per-vault coverage setting.
+import { defaultBreachMonitoring } from "../../src/human-vault/web/breach-monitoring.mjs";
 // @ts-expect-error Exercise the browser incident schema.
 import { reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 // @ts-expect-error Exercise the browser rotation client.
@@ -27,6 +29,9 @@ test("shared rotation stages current items, current cases and every archived rev
   }
   const current = { id: incident, item, version: 56,
     sealed: await sealIncidentRecord(oldKey, vault, incident, 56, record) };
+  const coveragePolicy = defaultBreachMonitoring();
+  const coverage = { version: 1,
+    sealed: await sealBreachMonitoring(oldKey, vault, 1, coveragePolicy) };
   const state = { generation: 1, held: true, epoch: 2,
     stage: null as null | { key: object; stageKeyDigest: string },
     rows: [] as Array<{ kind: string; id: string; version: number; sealed: unknown }>,
@@ -64,14 +69,15 @@ test("shared rotation stages current items, current cases and every archived rev
     }
     if (url === path + "/rotation/finish" && method === "POST") {
       assert.equal(payload?.stageKeyDigest, stageKeyDigest);
-      assert.equal(state.rows.length, 57);
-      assert.equal(new Set(state.rows.map(row => JSON.stringify([row.kind, row.id, row.version]))).size, 57);
+      assert.equal(state.rows.length, 58);
+      assert.equal(new Set(state.rows.map(row => JSON.stringify([row.kind, row.id, row.version]))).size, 58);
       state.generation = 2;
       state.held = false;
       state.stage = null;
       return { keyGeneration: 2 };
     }
     if (url === path + "/incidents") return [current];
+    if (url === path + "/breach-monitoring") return coverage;
     if (url.startsWith(path + "/incidents/" + incident + "/revisions/")) {
       const after = Number(url.split("/").at(-1));
       const remaining = revisions.filter(row => row.version > after);
@@ -90,12 +96,15 @@ test("shared rotation stages current items, current cases and every archived rev
     async () => items, () => true);
   assert.equal(state.reset, 1);
   assert.equal(state.held, false);
-  assert.deepEqual(state.pages.slice(-2), [32, 25]);
+  assert.deepEqual(state.pages.slice(-2), [32, 26]);
   assert.deepEqual(await openItemSummary(result.key, vault, item, result.items[0]), summary);
   for (const kind of ["case", "revision"]) {
     const row = state.rows.find(candidate => candidate.kind === kind)!;
     assert.deepEqual(await openIncidentRecord(result.key, vault, incident, row.version, row.sealed), record);
   }
+  const rotatedCoverage = state.rows.find(row => row.kind === "coverage")!;
+  assert.deepEqual(await openBreachMonitoring(result.key, vault, 1, rotatedCoverage.sealed), coveragePolicy);
+  await assert.rejects(openBreachMonitoring(oldKey, vault, 1, rotatedCoverage.sealed));
   await assert.rejects(openIncidentRecord(oldKey, vault, incident, 56,
     state.rows.find(row => row.kind === "case")!.sealed));
 });

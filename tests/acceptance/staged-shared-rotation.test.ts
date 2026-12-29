@@ -23,6 +23,8 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
   const newCase = { iv: "new", data: "case" };
   const oldRevision = { iv: "old", data: "revision" };
   const newRevision = { iv: "new", data: "revision" };
+  const oldCoverage = { iv: "old", data: "coverage" };
+  const newCoverage = { iv: "new", data: "coverage" };
   const event: SharedAudit = { requestId: "request", action: "rotate", vault, item: null, target: null, role: null };
 
   function open(failAfterKeyWrite = false) {
@@ -67,6 +69,8 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
     .run(vault, JSON.stringify(oldCase));
   connection.db.prepare("INSERT INTO shared_incident_revisions VALUES ('shared', ?, 'case', 1, ?)")
     .run(vault, JSON.stringify(oldRevision));
+  connection.db.prepare("INSERT INTO shared_breach_coverage VALUES ('shared', ?, ?, 1, ?)")
+    .run(vault, vault, JSON.stringify(oldCoverage));
   const { stageKeyDigest } = connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
   connection.rotation.stageRotation(actor, vault, 1, 2, stageKeyDigest,
     [{ kind: "item", id: "item", version: 1, sealed: newItem }], event);
@@ -91,7 +95,8 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
     [{ kind: "case", id: "case", version: 2, sealed: newCase }], event), Problem);
   connection.rotation.stageRotation(actor, vault, 1, 2, stageKeyDigest,
     [{ kind: "case", id: "case", version: 2, sealed: newCase },
-      { kind: "revision", id: "case", version: 1, sealed: newRevision }], event);
+      { kind: "revision", id: "case", version: 1, sealed: newRevision },
+      { kind: "coverage", id: vault, version: 1, sealed: newCoverage }], event);
   connection.db.close();
 
   connection = open(true);
@@ -105,6 +110,8 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
     .get(vault)?.sealed, JSON.stringify(oldCase));
   assert.equal(connection.db.prepare("SELECT sealed FROM shared_incident_revisions WHERE vault = ?")
     .get(vault)?.sealed, JSON.stringify(oldRevision));
+  assert.equal(connection.db.prepare("SELECT sealed FROM shared_breach_coverage WHERE vault = ?")
+    .get(vault)?.sealed, JSON.stringify(oldCoverage));
   connection.db.close();
 
   connection = open();
@@ -118,7 +125,31 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
     .get(vault)?.sealed, JSON.stringify(newCase));
   assert.equal(connection.db.prepare("SELECT sealed FROM shared_incident_revisions WHERE vault = ?")
     .get(vault)?.sealed, JSON.stringify(newRevision));
+  assert.equal(connection.db.prepare("SELECT sealed FROM shared_breach_coverage WHERE vault = ?")
+    .get(vault)?.sealed, JSON.stringify(newCoverage));
   assert.equal(connection.db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows")
     .get()?.total, 0);
   connection.db.close();
+});
+
+test("an existing staged rotation table upgrades without losing pending rows", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE shared_rotation_rows (
+      destination TEXT NOT NULL, vault TEXT NOT NULL, epoch INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('item', 'case', 'revision')),
+      id TEXT NOT NULL, version INTEGER NOT NULL, old_digest TEXT NOT NULL,
+      sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, epoch, kind, id, version)
+    ) STRICT;
+    INSERT INTO shared_rotation_rows VALUES ('shared', 'vault', 2, 'item', 'item', 1, 'old', 'pending');`);
+    initializeStagedSharedRotation(db);
+    assert.equal(db.prepare("SELECT sealed FROM shared_rotation_rows WHERE id = 'item'").get()?.sealed, "pending");
+    db.prepare("INSERT INTO shared_rotation_rows VALUES ('shared', 'vault', 2, 'coverage', 'vault', 1, 'old', 'pending')")
+      .run();
+    assert.equal(db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows").get()?.total, 2);
+    initializeStagedSharedRotation(db);
+    assert.equal(db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows").get()?.total, 2);
+  } finally {
+    db.close();
+  }
 });
