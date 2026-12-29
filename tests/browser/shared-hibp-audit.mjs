@@ -210,3 +210,68 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
     await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
       ?.includes("Authorized vaults or the public catalog changed"));
   });
+
+test("a reader-only Employee scope cannot complete account-wide coverage in " + engine,
+  { timeout: 90_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const alice = await fixture.signIn("alice", "studio");
+    const access = await alice.act("unlock");
+    const item = randomUUID();
+    await alice.act("save", { item, generation: 0,
+      sealed: await sealWork(access, item, 1, { title: "Reader-only synthetic login",
+        website: "https://example.test/login", username: "synthetic@example.test",
+        password: "synthetic-secret", attachment: null }) });
+    await alice.act("grant", { item, generation: 1, recipient: "user:bob", role: "viewer" });
+    const bob = await fixture.signIn("bob", "studio");
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route =>
+      route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("bob");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin);
+    await page.getByRole("button", { name: "Create personal vault", exact: true }).click();
+    const passphrase = randomUUID() + randomUUID();
+    await page.fill("#passphrase", passphrase);
+    await page.fill("#confirmation", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    const personal = await bob.request("/v1/vault");
+    const directory = await bob.request("/v1/vault-directory");
+    assert.deepEqual(inventoryHibpAuditScopes(directory, personal.id).map(scope => scope.kind),
+      ["personal", "employee"]);
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Run full Personal audit" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("Account-wide audit in progress: 1 of 2 scopes checked"), undefined,
+    { timeout: 25_000 });
+
+    await page.goto(fixture.origin + "/employee/#company=studio");
+    await page.locator("#locked").waitFor();
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#audit-incidents");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("Account-wide audit in progress: 1 of 2 scopes checked"), undefined,
+    { timeout: 25_000 });
+    assert.match(await page.locator("#incident-audit-status").innerText(), /Audit incomplete/);
+    assert.equal((await bob.act("coveragehead")).writable, false);
+    assert.deepEqual((await bob.act("incidentlist")).cases, [],
+      "viewer-only access cannot write an incident for the owner's login");
+
+    await page.goto(fixture.origin);
+    await page.fill("#passphrase", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
+      ?.includes("Account-wide coverage remains pending"));
+    assert.match(await page.locator("#incident-account-status").innerText(), /Employee studio/);
+  });
