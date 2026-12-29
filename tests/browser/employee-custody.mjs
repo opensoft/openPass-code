@@ -290,3 +290,61 @@ test("Employee drops a delayed incident reply after the affected grant is remove
       .waitFor({ timeout: 5000 });
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
   });
+
+test("Employee manual breach check stays in the selected company in " + engine,
+  { timeout: 55_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const requests = [];
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+      requests.push(route.request().url());
+      return route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([{
+        Name: "Example", Title: "Example Service", Domain: "example.test",
+        BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+        ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+        IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
+        IsSpamList: false, IsMalware: false, IsStealerLog: false,
+      }]) });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.click("#account-button");
+    await page.click("#vaults-button");
+    const studio = page.locator("#vault-directory section").filter({ hasText: "Employee · studio" });
+    await studio.getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    await page.click("#new");
+    await page.fill("#title", "Studio audit login");
+    await page.fill("#website", "https://example.test/login");
+    await page.fill("#username", "synthetic@example.test");
+    await page.fill("#password", "synthetic-work-secret");
+    await page.click("#save");
+    await page.click("#accept");
+    await page.click("#incidents summary");
+    await page.click("#audit-incidents");
+    await page.waitForFunction(() => document.getElementById("incident-audit-status")?.textContent
+      ?.includes("1 encrypted incident updates saved"));
+    assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+    assert.equal(JSON.stringify(fixture.db.prepare("SELECT * FROM employee_incidents").all())
+      .includes("example.test"), false);
+    await page.click("#load-incidents");
+    await page.locator("#incident-history").getByText("example.test").waitFor();
+    await page.click("#vaults-button");
+    const other = page.locator("#vault-directory section").filter({ hasText: "Employee · other" });
+    await other.getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=other");
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#load-incidents");
+    await page.locator("#incident-history").getByText("No incident history in this vault.").waitFor();
+    assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
+  });

@@ -5,6 +5,7 @@ import { createVaultPicker } from "./vault-picker.mjs";
 import { openWork, sealWork } from "./employee-crypto.mjs";
 import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
+import { runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
 
 const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
@@ -15,6 +16,7 @@ let epoch = 0;
 let busy = false;
 let recovery = false;
 let listing = "";
+let incidentAuditController;
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     lock("Employee access expired. Unsaved changes were cleared. Sign in again, then choose your company.");
@@ -146,6 +148,8 @@ el("continue-sign-in").onclick = () => {
 
 function lock(message) {
   epoch++;
+  incidentAuditController?.abort();
+  incidentAuditController = undefined;
   directory.clear();
   el("vaults-view").close();
   if (access && session) void call("lock").catch(() => {});
@@ -161,6 +165,7 @@ function lock(message) {
   clearSelection();
   el("records").replaceChildren();
   el("incident-history").replaceChildren();
+  el("incident-audit-status").textContent = "";
   el("incidents").open = false;
   el("work").hidden = el("lock").hidden = true;
   el("locked").hidden = !session;
@@ -273,6 +278,35 @@ async function refresh(active, message) {
   extension.reset(!recovery && !access.unavailable);
   status(message);
 }
+
+el("audit-incidents").onclick = () => run(async active => {
+  const current = access;
+  if (!current || recovery || current.unavailable) {
+    el("incident-audit-status").textContent =
+      "Open your ordinary company access to check editable work logins.";
+    return;
+  }
+  const controller = new AbortController();
+  incidentAuditController = controller;
+  el("incident-audit-status").textContent = "Checking current company logins. No all-clear is available yet.";
+  try {
+    const result = await runManualEmployeeHibpAudit({ call, access: current,
+      active: () => active() && access === current && !recovery, signal: controller.signal });
+    if (!active() || access !== current || !result) return;
+    el("incident-audit-status").textContent = result.fetchedAt
+      ? `Checked ${result.covered} eligible work logins; ${result.skipped} could not be checked. ` +
+        `${result.changed} encrypted incident updates saved. Review this company incident history for details.`
+      : "No editable work logins are available to check in this company.";
+  } catch (error) {
+    if (!active() || access !== current) return;
+    if (error?.message === "401" || error?.message === "403" || error?.message === "409" ||
+        error?.message === "Employee login access changed during audit") throw error;
+    el("incident-audit-status").textContent =
+      "The breach check did not finish. No all-clear is available. Check your connection and retry.";
+  } finally {
+    if (incidentAuditController === controller) incidentAuditController = undefined;
+  }
+});
 
 el("load-incidents").onclick = () => run(async active => {
   const current = access;
