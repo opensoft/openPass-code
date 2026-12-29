@@ -29,9 +29,10 @@ async function serviceIdentity(t: TestContext, ports: number[]) {
   return { tls, identities, issuer };
 }
 
-export async function employeeFixture(t: TestContext, assured = true, fixedPort?: number) {
+export async function employeeFixture(t: TestContext, assured = true, fixedPort?: number,
+  includeFamily = false) {
   const port = fixedPort ?? await reservePort();
-  return startStore(t, port, await serviceIdentity(t, [port]), assured, "super");
+  return startStore(t, port, await serviceIdentity(t, [port]), assured, "super", includeFamily);
 }
 
 // Share the provider and account bindings only. Each service owns its data and recovery keys.
@@ -42,7 +43,7 @@ export async function employeeStores(t: TestContext) {
 }
 
 async function startStore(t: TestContext, port: number, identity: Awaited<ReturnType<typeof serviceIdentity>>,
-  assured: boolean, initialAdmin: string | null) {
+  assured: boolean, initialAdmin: string | null, includeFamily = false) {
   const { tls, identities, issuer } = identity;
   const [key, otherKey] = await Promise.all([keyFile(t), keyFile(t)]);
   const origin = "https://127.0.0.1:" + port;
@@ -58,6 +59,9 @@ async function startStore(t: TestContext, port: number, identity: Awaited<Return
   };
   const accounts = ["alice", "bob", "chris", "admin", "super", "outside", "provisioned"].map(subject => ({
     subject, tenant, ...(subject === "provisioned" && { directory: { connector: "people", externalId: "person" } }),
+    ...(includeFamily && subject === "alice" && { family: {
+      id: "incident-family", sharedGroups: ["incident-history"], bootstrapOrganizer: true,
+    } }),
     organization: { id: subject === "outside" ? "other" : "studio",
       role: subject === "admin" ? "administrator" as const : "member" as const,
       ...(subject === "alice" && { memberOf: ["other"] }) },
