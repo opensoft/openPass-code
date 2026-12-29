@@ -6,6 +6,8 @@ import { employeeFixture } from "../fixtures/employee.ts";
 import { runManualSharedHibpAudit } from "../../src/human-vault/web/shared-hibp-audit.mjs";
 // @ts-expect-error Use the production vault encryption and incident binding.
 import { createKey, openBreachMonitoring, openIncidentRecord, sealLogin } from "../../src/human-vault/web/crypto.mjs";
+// @ts-expect-error Exercise the browser rotation against the disposable protected service.
+import { rotateSharedIncidentVault } from "../../src/human-vault/web/shared-incident-rotation.mjs";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
 const origin = "https://openpass.example.test";
@@ -256,7 +258,7 @@ test("shared audit cannot finish when a login appears during incident persistenc
     "the partial encrypted case remains for retry, without an audit-complete result");
 });
 
-test("shared audit cannot write after member removal starts key rotation during catalog fetch", async t => {
+test("shared audit stops on member removal and resumes only after key rotation", async t => {
   const { signIn } = await employeeFixture(t);
   const alice = await signIn("alice");
   const id = randomUUID();
@@ -293,5 +295,39 @@ test("shared audit cannot write after member removal starts key rotation during 
   assert.deepEqual(await alice.request(path + "/incidents"), []);
   assert.equal(await alice.request(path + "/breach-monitoring"), null);
   const bob = await signIn("bob");
+  await bob.request(path + "/breach-monitoring/head", 403);
+  const held = await alice.request(path);
+  const replacementCode = randomUUID() + randomUUID();
+  const rotated = await rotateSharedIncidentVault(
+    (url: string, method = "GET", body?: object) => alice.request(url, 200, method, body),
+    { id, key: key.key, keyGeneration: held.keyGeneration, rotationEpoch: held.rotationEpoch },
+    path, replacementCode, replacementCode, () => alice.request(path + "/items"), () => true);
+  assert.equal(rotated.keyGeneration, 2);
+  const reopened = { ...await alice.request(path), key: rotated.key } as {
+    key: any; role: string; rotationRequired: boolean;
+    keyGeneration: number; rotationEpoch: number;
+  };
+  assert.equal(reopened.rotationRequired, false);
+  const result = await runManualSharedHibpAudit({
+    api: (url: string, method = "GET", body?: object) => alice.request(url, 200, method, body),
+    current: reopened, path, active: () => true,
+    recheck: async () => {
+      const fresh = await alice.request(path);
+      reopened.role = fresh.role;
+      reopened.rotationRequired = fresh.rotationRequired;
+      reopened.rotationEpoch = fresh.rotationEpoch;
+      return fresh.keyGeneration === reopened.keyGeneration;
+    },
+    storage: snapshotCache(), origin, now,
+    fetcher: async () => new Response(JSON.stringify([breach]),
+      { headers: { "content-type": "application/json" } }),
+  });
+  assert.equal(result?.changed, 1);
+  const cases = await alice.request(path + "/incidents") as any[];
+  assert.equal(cases.length, 1);
+  await assert.rejects(openIncidentRecord(key.key, id, cases[0].id, cases[0].version, cases[0].sealed));
+  assert.deepEqual((await openIncidentRecord(rotated.key, id, cases[0].id,
+    cases[0].version, cases[0].sealed)).matches.map((match: { itemId: string }) => match.itemId), [item]);
+  assert.equal((await alice.request(path + "/breach-monitoring/head")).current, true);
   await bob.request(path + "/breach-monitoring/head", 403);
 });
