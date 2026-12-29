@@ -5,6 +5,8 @@ const { parseHibpCatalog } = await import(
   new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
 const { coveredHibpAuditDomains, inventoryHibpAuditScopes, planHibpAudit, scopedHibpAuditStatus } = await import(
   new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
+const { reconcileHibpAuditCoverage } = await import(
+  new URL("../../src/human-vault/web/account-hibp-audit.mjs", import.meta.url).href);
 const now = Date.parse("2026-12-28T00:00:00Z");
 const vault = "personal-1";
 const breach = (changes: Record<string, unknown> = {}) => ({
@@ -49,6 +51,66 @@ test("full-audit inventory includes every currently authorized scope without log
   assert.throws(() => inventoryHibpAuditScopes({ businesses: [{ id: "studio", employee: "true",
     vaults: [] }], shared: [] }, "personal-vault"));
   assert.equal(JSON.stringify(inventoryHibpAuditScopes(directory, "personal-vault")).includes("example.test"), false);
+});
+
+test("account-wide reconciliation needs each decrypted receipt and stable current head", () => {
+  const before = { household: { vaults: [{ id: "family" }] },
+    businesses: [{ id: "studio", employee: true, vaults: [] },
+      { id: "lab", employee: true, vaults: [] }],
+    shared: [{ id: "independent" }] };
+  const catalogAt = "2026-12-28T00:00:00.000Z";
+  const startedAt = "2026-12-28T01:00:00.000Z";
+  const audit = { complete: true, at: "2026-12-28T01:01:00.000Z", catalogAt,
+    coveredDomains: ["private.example"] };
+  const head = { present: true, current: true, writable: true, version: 2,
+    digest: "opaque-inventory" };
+  const outcomes = [
+    { kind: "personal", id: "personal", audit, current: true },
+    { kind: "family", id: "family", audit, head, finalHead: { ...head } },
+    { kind: "shared", id: "independent", audit, head, finalHead: { ...head } },
+    { kind: "employee", id: "studio", audit, head, finalHead: { ...head } },
+    { kind: "employee", id: "lab", audit, head, finalHead: { ...head } },
+  ];
+  const input = { before, after: before, personalId: "personal", outcomes, catalogAt, startedAt };
+  assert.deepEqual(reconcileHibpAuditCoverage(input),
+    { complete: true, inventoryChanged: false, pending: [] });
+  const refreshedAt = "2026-12-28T01:00:30.000Z";
+  const refreshed = outcomes.map(row => ({ ...row, audit: { ...audit, catalogAt: refreshedAt } }));
+  assert.equal(reconcileHibpAuditCoverage({ ...input, catalogAt: refreshedAt,
+    outcomes: refreshed }).complete, true);
+  assert.equal(JSON.stringify(reconcileHibpAuditCoverage(input)).includes("private.example"), false);
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input, outcomes: outcomes.slice(0, 4) }).pending,
+    [{ kind: "employee", id: "lab", reason: "not-checked" }]);
+  const withHead = (index: number, change: object) => outcomes.map((row, i) =>
+    i === index ? { ...row, ...change } : row);
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
+    outcomes: withHead(1, { finalHead: { ...head, digest: "changed-membership" } }) }).pending,
+  [{ kind: "family", id: "family", reason: "changed" }]);
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
+    outcomes: withHead(2, { finalHead: { ...head, current: false } }) }).pending,
+  [{ kind: "shared", id: "independent", reason: "changed" }]);
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
+    outcomes: withHead(3, { audit: { ...audit, complete: false } }) }).pending,
+  [{ kind: "employee", id: "studio", reason: "incomplete" }]);
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
+    outcomes: withHead(4, { finalHead: { ...head, writable: false } }) }).pending,
+  [{ kind: "employee", id: "lab", reason: "changed" }]);
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
+    outcomes: withHead(0, { current: false }) }).pending,
+  [{ kind: "personal", id: "personal", reason: "changed" }]);
+  const added = { ...before, shared: [...before.shared, { id: "new-vault" }] };
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input, after: added }), {
+    complete: false, inventoryChanged: true,
+    pending: [{ kind: "shared", id: "new-vault", reason: "not-checked" }],
+  });
+  const removed = { ...before, shared: [] };
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input, after: removed }), {
+    complete: false, inventoryChanged: true, pending: [],
+  });
+  assert.deepEqual(reconcileHibpAuditCoverage({ ...input,
+    outcomes: withHead(0, { audit: { ...audit, at: "2026-12-28T00:30:00.000Z" } }) }).pending,
+  [{ kind: "personal", id: "personal", reason: "incomplete" }]);
+  assert.throws(() => reconcileHibpAuditCoverage({ ...input, outcomes: [...outcomes, outcomes[0]] }));
 });
 
 test("scoped audit status distinguishes complete, partial, and unavailable coverage", () => {
