@@ -1261,7 +1261,8 @@ async function runIncidentMonitoringCycle() {
           const scope = await readEntries(active);
           if (!active() || !scope) return;
           await runManualHibpAudit({ api, key: currentKey, vaultId, entries: scope,
-            active, signal: controller.signal, queueExternal: true });
+            active, recheck: () => readEntries(active), signal: controller.signal,
+            queueExternal: true });
           if (!active()) return;
           const rows = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
           if (!active() || !rows) return;
@@ -1275,7 +1276,7 @@ async function runIncidentMonitoringCycle() {
     const scope = await readEntries(active);
     if (!active() || !scope) return;
     const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,
-      current, active, signal: controller.signal });
+      current, active, recheck: () => readEntries(active), signal: controller.signal });
     if (!active() || !outcome) return;
     if (outcome.current) renderIncidentCoverage(outcome.current.policy);
     if (outcome.result?.changed) {
@@ -1303,7 +1304,8 @@ async function runIncidentMonitoringCycle() {
     }
     else byId("incident-monitoring-status").textContent = latestPolicy
       ? describeBreachAuditFailure(latestPolicy,
-        error instanceof RequestError ? "access" : "source")
+        error instanceof RequestError || error?.message === "Personal login scope changed during audit"
+          ? "access" : "source")
       : "Automatic local check could not finish. Refresh history and retry while connected and unlocked.";
   } finally {
     if (incidentMonitoringController === controller) incidentMonitoringController = undefined;
@@ -1451,7 +1453,8 @@ byId("incident-audit").onclick = run(async active => {
     if (!active() || !before) return;
     latestPolicy = before.policy;
     const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active,
-      signal: controller.signal, queueExternal: before.policy.enabled && before.policy.externalAlerts });
+      recheck: () => readEntries(active), signal: controller.signal,
+      queueExternal: before.policy.enabled && before.policy.externalAlerts });
     if (!active() || !result) return;
     const monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
     if (!active() || !monitoring) return;
@@ -1491,7 +1494,8 @@ byId("incident-audit").onclick = run(async active => {
   } catch (error) {
     if (active()) output.textContent = latestPolicy
       ? describeBreachAuditFailure(latestPolicy,
-        error instanceof RequestError ? "access" : "source")
+        error instanceof RequestError || error?.message === "Personal login scope changed during audit"
+          ? "access" : "source")
       : "Audit incomplete. No all-clear was recorded. Retry when connected.";
     throw error;
   } finally {

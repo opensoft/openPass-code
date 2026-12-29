@@ -6,6 +6,18 @@ import { readOwnerIncidentHistory } from "./incident-history-client.mjs";
 
 const incidentPath = (vaultId, id) => "/v1/vault/" + vaultId + "/incidents/" + id;
 
+function samePersonalScope(before, after) {
+  if (!Array.isArray(after) || before.length !== after.length) return false;
+  const latest = new Map(after.map(row => [row.id, row]));
+  return latest.size === after.length && before.every(row => {
+    const current = latest.get(row.id);
+    return current && current.version === row.version &&
+      Boolean(current.archived) === Boolean(row.archived) &&
+      current.summary?.type === row.summary?.type &&
+      current.summary?.website === row.summary?.website;
+  });
+}
+
 function coveredScope(entries) {
   let covered = 0;
   let skipped = 0;
@@ -30,11 +42,21 @@ function coveredScope(entries) {
 // A manual audit is explicit user intent, not an opt-in to background monitoring.
 // Each case is sealed before a caller may offer a notification. A partial write
 // or lost reply is retried by rereading the encrypted history and replanning.
-export async function runManualHibpAudit({ api, key, vaultId, entries, active,
+export async function runManualHibpAudit({ api, key, vaultId, entries, active, recheck,
   fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(), signal,
   newId = () => crypto.randomUUID(), queueExternal = false }) {
   if (!active()) return;
-  if (!Array.isArray(entries) || !vaultId || !key) throw new TypeError("Invalid audit scope");
+  if (!Array.isArray(entries) || !vaultId || !key || typeof recheck !== "function") {
+    throw new TypeError("Invalid audit scope");
+  }
+  const checkScope = async () => {
+    const latest = await recheck();
+    if (!active()) return false;
+    if (!samePersonalScope(entries, latest)) {
+      throw new TypeError("Personal login scope changed during audit");
+    }
+    return true;
+  };
   let snapshot = await readHibpSnapshot(storage, origin);
   if (!active()) return;
   if (!snapshot || !currentHibpSnapshot(snapshot, now)) {
@@ -45,6 +67,7 @@ export async function runManualHibpAudit({ api, key, vaultId, entries, active,
   }
   const history = await readOwnerIncidentHistory(api, key, vaultId, active);
   if (!active() || !history) return;
+  if (!await checkScope()) return;
   const plan = planHibpAudit(snapshot, entries, history.map(row => row.record), vaultId, now,
     { queueExternal });
   const previous = new Map(history.map(row => [row.record.identity, row]));
@@ -63,6 +86,7 @@ export async function runManualHibpAudit({ api, key, vaultId, entries, active,
     if (result?.version !== expectedVersion + 1) throw new TypeError("Incident write changed");
     changed++;
   }
+  if (!await checkScope()) return;
   return { ...coveredScope(entries), changed, held: plan.held.length,
     total: history.length + plan.changes.filter(({ record }) => !previous.has(record.identity)).length,
     fetchedAt: snapshot.fetchedAt, source: snapshot.source };

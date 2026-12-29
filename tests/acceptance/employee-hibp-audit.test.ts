@@ -86,7 +86,7 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   assert.equal(stored.includes("example.test"), false);
 });
 
-test("Employee audit refuses to write after a selected login changes during the public fetch", async t => {
+test("Employee audit cannot complete when inventory changes during fetch or persistence", async t => {
   const { signIn } = await employeeFixture(t);
   const alice = await signIn("alice");
   const access = await alice.act("unlock");
@@ -102,4 +102,34 @@ test("Employee audit refuses to write after a selected login changes during the 
     },
   }), /access changed/);
   assert.deepEqual((await alice.act("incidentlist")).cases, []);
+  const added = randomUUID();
+  await assert.rejects(runManualEmployeeHibpAudit({ call: alice.act, access,
+    active: () => true, storage: snapshotCache(), origin, now,
+    fetcher: async () => {
+      await alice.act("save", { item: added, generation: 0,
+        sealed: await sealWork(access, added, 1, login("https://example.test/new")) });
+      return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+    },
+  }), /access changed/, "a newly added Employee login invalidates a claimed full audit");
+  assert.deepEqual((await alice.act("incidentlist")).cases, []);
+  const late = randomUUID();
+  let addedDuringWrite = false;
+  const call = async (action: string, details: object = {}) => {
+    const result = await alice.act(action, details);
+    if (action === "incidentwrite" && !addedDuringWrite) {
+      addedDuringWrite = true;
+      await alice.act("save", { item: late, generation: 0,
+        sealed: await sealWork(access, late, 1, login("https://example.test/late")) });
+    }
+    return result;
+  };
+  await assert.rejects(runManualEmployeeHibpAudit({ call, access,
+    active: () => true, storage: snapshotCache(), origin, now,
+    fetcher: async () => new Response(JSON.stringify([breach]), {
+      headers: { "content-type": "application/json" },
+    }),
+  }), /access changed/);
+  assert.equal(addedDuringWrite, true);
+  assert.equal((await alice.act("incidentlist")).cases.length, 1,
+    "the partial encrypted case remains for retry, without an audit-complete result");
 });

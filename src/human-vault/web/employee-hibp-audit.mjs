@@ -5,9 +5,14 @@ import { coveredHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from 
 import { readEmployeeIncidentHistory } from "./scoped-incident-history.mjs";
 
 const writable = item => ["editor", "custodian"].includes(item.role);
-const current = (left, right) => left.id === right.id && left.revision === right.revision &&
-  left.generation === right.generation && JSON.stringify(left.audience) === JSON.stringify(right.audience) &&
-  writable(right);
+const sameInventory = (before, after) => Array.isArray(after) &&
+  before.length === after.length && before.every(item => {
+    const latest = after.find(row => row.id === item.id);
+    return latest && item.revision === latest.revision &&
+      item.generation === latest.generation && item.role === latest.role &&
+      item.rotate === latest.rotate &&
+      JSON.stringify(item.audience) === JSON.stringify(latest.audience);
+  });
 
 function covered(entry) {
   return Boolean(eligibleHibpAuditDomain(entry.summary));
@@ -55,8 +60,7 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   if (!active() || !history) return;
   const latest = await call("list");
   if (!active()) return;
-  if (!Array.isArray(latest?.items) || entries.some(({ item }) =>
-    !latest.items.some(row => current(item, row)))) {
+  if (!sameInventory(items, latest?.items)) {
     throw new TypeError("Employee login access changed during audit");
   }
 
@@ -94,6 +98,11 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
       if (result?.version !== expectedVersion + 1) throw new TypeError("Employee incident write changed");
       changed++;
     }
+  }
+  const completed = await call("list");
+  if (!active()) return;
+  if (!sameInventory(items, completed?.items)) {
+    throw new TypeError("Employee login access changed during audit");
   }
   return { covered: entries.filter(({ entry }) => covered(entry)).length,
     skipped: items.length - entries.filter(({ entry }) => covered(entry)).length,

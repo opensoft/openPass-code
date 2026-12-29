@@ -21,6 +21,21 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
       typeof recheck !== "function" || !current?.id || !current?.key ||
       !["/v1/shared-vaults/", "/v1/household-vaults/"].some(prefix => path.startsWith(prefix))) return;
   if (!await recheck(current) || !active() || !writable(current)) return;
+  const access = { role: current.role, keyGeneration: current.keyGeneration,
+    rotationEpoch: current.rotationEpoch, audienceVersion: current.audience?.version };
+  const sameAccess = () => current.role === access.role &&
+    current.keyGeneration === access.keyGeneration &&
+    current.rotationEpoch === access.rotationEpoch &&
+    current.audience?.version === access.audienceVersion;
+  const checkAccess = async () => {
+    if (!active()) return false;
+    const allowed = await recheck(current);
+    if (!active()) return false;
+    if (!allowed || !writable(current) || !sameAccess()) {
+      throw new TypeError("Shared login access changed during audit");
+    }
+    return true;
+  };
   const rows = await api(path + "/items");
   if (!active()) return;
   if (!Array.isArray(rows) || rows.length > 128) throw new TypeError("Invalid shared login scope");
@@ -45,7 +60,7 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
     if (!active()) return;
   }
   const history = await readSharedIncidentHistory(api, current.key, current.id, path, active);
-  if (!active() || !history || !await recheck(current) || !active() || !writable(current)) return;
+  if (!active() || !history || !await checkAccess()) return;
   const latest = await api(path + "/items");
   if (!active()) return;
   if (!Array.isArray(latest) || !sameItems(items, latest)) {
@@ -70,7 +85,7 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
   }
   for (const { item, plan, byIdentity } of plans) {
     for (const { record } of plan.changes) {
-      if (!active() || !await recheck(current) || !active() || !writable(current)) return;
+      if (!await checkAccess()) return;
       const previous = byIdentity.get(record.identity);
       const id = previous?.id ?? newId();
       const expectedVersion = previous?.version ?? 0;
@@ -84,6 +99,12 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
       if (saved?.version !== expectedVersion + 1) throw new TypeError("Shared incident write changed");
       changed++;
     }
+  }
+  if (!await checkAccess()) return;
+  const completed = await api(path + "/items");
+  if (!active()) return;
+  if (!Array.isArray(completed) || !sameItems(items, completed)) {
+    throw new TypeError("Shared login access changed during audit");
   }
   return { covered: items.filter(eligible).length, skipped: items.filter(item => !eligible(item)).length,
     changed, held, total, coveredDomains: coveredHibpAuditDomains(items),

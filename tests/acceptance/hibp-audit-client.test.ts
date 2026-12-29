@@ -48,7 +48,8 @@ test("manual HIBP audit persists encrypted cases, reuses the snapshot and never 
     { id: "skipped", version: 1, summary: { type: "login", website: "http://example.test/" } },
     { id: "lookalike", version: 1, summary: { type: "login", website: "https://example.test.evil.test/" } },
   ];
-  const args = { api, key, vaultId, entries, active: () => true, fetcher, storage, origin, now,
+  const args = { api, key, vaultId, entries, active: () => true, recheck: async () => entries,
+    fetcher, storage, origin, now,
     newId: () => "11111111-1111-4111-8111-111111111111" };
   const first = await runManualHibpAudit(args);
   assert.deepEqual(first && [first.covered, first.skipped, first.changed, first.held], [2, 1, 1, 0]);
@@ -87,12 +88,59 @@ test("manual audit drops a result when vault access is lost before persistence",
     api: async () => { writes++; return []; }, key, vaultId,
     entries: [{ id: "exact", version: 1,
       summary: { type: "login", website: "https://example.test/login" } }],
-    active: () => current,
+    active: () => current, recheck: async () => [],
     fetcher: async () => { current = false; return new Response(JSON.stringify([breach]), {
       headers: { "content-type": "application/json" },
     }); },
-    storage: { open: async () => ({ match: async () => undefined }) }, origin, now,
+    storage: { open: async () => ({ match: async () => undefined, put: async () => {} }) }, origin, now,
   });
   assert.equal(result, undefined);
   assert.equal(writes, 0);
+});
+
+test("Personal audit cannot report completion when a login is added during catalog fetch", async () => {
+  const key = await importVaultKey(randomBytes(32));
+  const entries = [{ id: "first", version: 1,
+    summary: { type: "login", website: "https://example.test/first" } }];
+  let current = entries;
+  let writes = 0;
+  await assert.rejects(runManualHibpAudit({
+    api: async (_path: string, options?: unknown) => {
+      if (options) writes++;
+      return [];
+    }, key, vaultId, entries, active: () => true, recheck: async () => current,
+    fetcher: async () => {
+      current = [...entries, { id: "new", version: 1,
+        summary: { type: "login", website: "https://example.test/new" } }];
+      return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+    },
+    storage: { open: async () => ({ match: async () => undefined, put: async () => {} }) }, origin, now,
+  }), /Personal login scope changed during audit/);
+  assert.equal(writes, 0, "a changed scope cannot write an incident or completed audit");
+});
+
+test("Personal audit cannot report completion when a login appears during incident persistence", async () => {
+  const key = await importVaultKey(randomBytes(32));
+  const entries = [{ id: "first", version: 1,
+    summary: { type: "login", website: "https://example.test/first" } }];
+  let current = entries;
+  const rows = new Map<string, { id: string; version: number; sealed: unknown }>();
+  const api = async (path: string, options?: { method: string;
+    payload: { expectedVersion: number; sealed: unknown } }) => {
+    if (!options) return [...rows.values()];
+    const id = path.split("/").at(-1)!;
+    rows.set(id, { id, version: 1, sealed: options.payload.sealed });
+    current = [...entries, { id: "late", version: 1,
+      summary: { type: "login", website: "https://example.test/late" } }];
+    return { version: 1 };
+  };
+  await assert.rejects(runManualHibpAudit({ api, key, vaultId, entries,
+    active: () => true, recheck: async () => current,
+    fetcher: async () => new Response(JSON.stringify([breach]), {
+      headers: { "content-type": "application/json" },
+    }),
+    storage: { open: async () => ({ match: async () => undefined, put: async () => {} }) },
+    origin, now, newId: () => "11111111-1111-4111-8111-111111111111",
+  }), /Personal login scope changed during audit/);
+  assert.equal(rows.size, 1, "the partial encrypted case remains for retry, without an audit-complete result");
 });

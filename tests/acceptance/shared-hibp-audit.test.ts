@@ -146,3 +146,38 @@ test("shared audit stops when an item changes during the public catalog request"
   }), /access changed/);
   assert.deepEqual(await alice.request(path + "/incidents"), []);
 });
+
+test("shared audit cannot finish when a login appears during incident persistence", async t => {
+  const { signIn } = await employeeFixture(t);
+  const alice = await signIn("alice");
+  const id = randomUUID();
+  const item = randomUUID();
+  const added = randomUUID();
+  const key = await createKey(id, randomUUID());
+  const path = "/v1/shared-vaults/" + id;
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped });
+  const current = { ...await alice.request(path), key: key.key };
+  await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0, keyGeneration: 1,
+    envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/first")) });
+  let addedDuringWrite = false;
+  const api = async (url: string, method = "GET", body?: object) => {
+    const result = await alice.request(url, 200, method, body);
+    if (method === "PUT" && url.includes("/incidents/") && !addedDuringWrite) {
+      addedDuringWrite = true;
+      await alice.request(path + "/items/" + added, 201, "PUT", {
+        expectedVersion: 0, keyGeneration: 1,
+        envelope: await sealLogin(key.key, id, added, 1, login("https://example.test/new")),
+      });
+    }
+    return result;
+  };
+  await assert.rejects(runManualSharedHibpAudit({ api, current, path,
+    active: () => true, recheck: async () => true, storage: snapshotCache(), origin, now,
+    fetcher: async () => new Response(JSON.stringify([breach]), {
+      headers: { "content-type": "application/json" },
+    }),
+  }), /access changed/);
+  assert.equal(addedDuringWrite, true);
+  assert.equal((await alice.request(path + "/incidents") as any[]).length, 1,
+    "the partial encrypted case remains for retry, without an audit-complete result");
+});

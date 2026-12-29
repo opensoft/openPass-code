@@ -67,6 +67,7 @@ test("opted-in cycle refreshes daily but records a weekly full audit independent
   let current = { version: 0, policy: { ...defaultBreachMonitoring(),
     enabled: true, auditSchedule: "weekly" } };
   const args = { api: f.api, key, vaultId, entries, active: () => true,
+    recheck: async () => entries,
     fetcher: f.fetcher, storage: f.storage, origin,
     newId: () => "11111111-1111-4111-8111-111111111111" };
   const first = await runOptedInBreachCycle({ ...args, current, now });
@@ -98,7 +99,8 @@ test("opted-in cycle refreshes daily but records a weekly full audit independent
 test("off policy and lost access cannot fetch or write", async () => {
   const key = await importVaultKey(randomBytes(32));
   const f = fixture();
-  const args = { api: f.api, key, vaultId, entries, fetcher: f.fetcher,
+  const args = { api: f.api, key, vaultId, entries, recheck: async () => entries,
+    fetcher: f.fetcher,
     storage: f.storage, origin, now };
   const off = await runOptedInBreachCycle({ ...args,
     current: { version: 0, policy: defaultBreachMonitoring() }, active: () => true });
@@ -115,6 +117,7 @@ test("failed daily refresh retains the last public snapshot and encrypted audit 
   const key = await importVaultKey(randomBytes(32));
   const f = fixture();
   const args = { api: f.api, key, vaultId, entries, active: () => true,
+    recheck: async () => entries,
     storage: f.storage, origin, newId: () => "11111111-1111-4111-8111-111111111111" };
   const policy = { ...defaultBreachMonitoring(), enabled: true, auditSchedule: "weekly" };
   const first = await runOptedInBreachCycle({ ...args, current: { version: 0, policy },
@@ -131,6 +134,7 @@ test("future-dated public snapshot is replaced before matching", async () => {
   const key = await importVaultKey(randomBytes(32));
   const f = fixture();
   const args = { api: f.api, key, vaultId, entries, active: () => true,
+    recheck: async () => entries,
     storage: f.storage, origin, fetcher: f.fetcher,
     newId: () => "11111111-1111-4111-8111-111111111111" };
   const policy = { ...defaultBreachMonitoring(), enabled: true, auditSchedule: "weekly" };
@@ -150,6 +154,7 @@ test("loss of unlock during the source fetch discards the reply before any write
   const f = fixture();
   let active = true;
   const result = await runOptedInBreachCycle({ api: f.api, key, vaultId, entries,
+    recheck: async () => entries,
     current: { version: 0, policy: { ...defaultBreachMonitoring(), enabled: true } },
     active: () => active, fetcher: async (url: string, options: RequestInit) => {
       const response = await f.fetcher(url, options);
@@ -159,4 +164,21 @@ test("loss of unlock during the source fetch discards the reply before any write
   assert.equal(result, undefined);
   assert.equal(f.cached.size, 0);
   assert.equal(f.writes(), 0);
+});
+
+test("scheduled audit does not record a complete cycle after the login scope grows", async () => {
+  const key = await importVaultKey(randomBytes(32));
+  const f = fixture();
+  let scope = entries;
+  await assert.rejects(runOptedInBreachCycle({ api: f.api, key, vaultId, entries,
+    current: { version: 0, policy: { ...defaultBreachMonitoring(),
+      enabled: true, auditSchedule: "daily" } },
+    active: () => true, recheck: async () => scope,
+    fetcher: async (url: string, options: RequestInit) => {
+      scope = [...entries, { id: "new-site", version: 1,
+        summary: { type: "login", website: "https://example.test/new" } }];
+      return f.fetcher(url, options);
+    }, storage: f.storage, origin, now,
+  }), /Personal login scope changed during audit/);
+  assert.equal(f.writes(), 0, "neither an incident nor a completed policy may be written");
 });
