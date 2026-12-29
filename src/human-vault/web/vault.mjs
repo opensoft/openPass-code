@@ -29,6 +29,7 @@ import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerInciden
   decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
+import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
   setBreachMonitoringChoice } from "./breach-monitoring.mjs";
@@ -1472,6 +1473,21 @@ byId("incident-audit").onclick = run(async active => {
       result.fetchedAt + ". Covered domains: " +
       (result.coveredDomains.join(", ") || "none") +
       ". A site report does not confirm account exposure.";
+    try {
+      const directory = await api("/v1/vault-directory");
+      if (!active()) return;
+      const otherScopes = inventoryHibpAuditScopes(directory, vault.id).length - 1;
+      output.textContent += otherScopes
+        ? ` Account-wide audit pending: ${otherScopes} other authorized ${otherScopes === 1 ? "scope has" : "scopes have"} not been checked here. Open Vaults to review each scope.`
+        : " The current vault directory lists no other authorized audit scopes.";
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof RequestError && error.statusCode === 401) {
+        sessionEnded();
+        return;
+      }
+      output.textContent += " Other vaults could not be checked; account-wide coverage remains unknown.";
+    }
   } catch (error) {
     if (active()) output.textContent = latestPolicy
       ? describeBreachAuditFailure(latestPolicy,

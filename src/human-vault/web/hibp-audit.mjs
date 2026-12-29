@@ -26,6 +26,41 @@ export function coveredHibpAuditDomains(entries) {
   }))].sort(compareHibpAuditDomains);
 }
 
+// Inventory is navigation metadata only. It contains no login, domain or
+// incident details, and it cannot assert that an unopened scope was audited.
+export function inventoryHibpAuditScopes(directory, personalId = null) {
+  if (!directory || typeof directory !== "object" ||
+      !Array.isArray(directory.businesses) || !Array.isArray(directory.shared) ||
+      (directory.household !== undefined &&
+        !Array.isArray(directory.household?.vaults))) {
+    throw new TypeError("Invalid audit scope directory");
+  }
+  const scopes = [];
+  const seen = new Set();
+  const add = (kind, id) => {
+    if (typeof id !== "string" || !id || id.length > 256) {
+      throw new TypeError("Invalid audit scope identifier");
+    }
+    const key = kind === "employee" ? `employee:${id}` : `vault:${id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    scopes.push({ kind, id });
+  };
+  if (personalId !== null) add("personal", personalId);
+  for (const vault of directory.household?.vaults ?? []) add("family", vault?.id);
+  for (const business of directory.businesses) {
+    if (!business || typeof business.id !== "string" || !business.id ||
+        business.id.length > 256 || !Array.isArray(business.vaults) ||
+        (business.employee !== undefined && typeof business.employee !== "boolean")) {
+      throw new TypeError("Invalid business audit directory");
+    }
+    if (business.employee === true) add("employee", business.id);
+    for (const vault of business.vaults) add("shared", vault?.id);
+  }
+  for (const vault of directory.shared) add("shared", vault?.id);
+  return scopes;
+}
+
 // Describe only the selected scope. A partial check never becomes an all-clear,
 // and a zero-update result must not hide cases already in encrypted history.
 export function scopedHibpAuditStatus(result, scope) {

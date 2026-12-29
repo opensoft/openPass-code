@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 const { parseHibpCatalog } = await import(
   new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
-const { coveredHibpAuditDomains, planHibpAudit, scopedHibpAuditStatus } = await import(
+const { coveredHibpAuditDomains, inventoryHibpAuditScopes, planHibpAudit, scopedHibpAuditStatus } = await import(
   new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
 const now = Date.parse("2026-12-28T00:00:00Z");
 const vault = "personal-1";
@@ -20,6 +20,33 @@ const entries = [
   { id: "archived", version: 1, archived: true,
     summary: { type: "login", website: "https://example.test/" } },
 ];
+
+test("full-audit inventory includes every currently authorized scope without login details", () => {
+  const directory = { household: { vaults: [{ id: "family-vault", role: "owner" }] },
+    businesses: [
+      { id: "studio", employee: true, vaults: [{ id: "studio-shared", role: "editor" }] },
+      { id: "other", employee: true, vaults: [{ id: "other-shared", role: "viewer" }] },
+      { id: "unassigned", vaults: [] },
+    ],
+    shared: [{ id: "independent", role: "viewer", website: "https://example.test/private",
+      username: "account@example.test" }, { id: "studio-shared", role: "editor" }] };
+  assert.deepEqual(inventoryHibpAuditScopes(directory, "personal-vault"), [
+    { kind: "personal", id: "personal-vault" },
+    { kind: "family", id: "family-vault" },
+    { kind: "employee", id: "studio" },
+    { kind: "shared", id: "studio-shared" },
+    { kind: "employee", id: "other" },
+    { kind: "shared", id: "other-shared" },
+    { kind: "shared", id: "independent" },
+  ]);
+  assert.deepEqual(inventoryHibpAuditScopes({ businesses: [], shared: [] }, "personal-vault"),
+    [{ kind: "personal", id: "personal-vault" }]);
+  assert.throws(() => inventoryHibpAuditScopes({ businesses: [], shared: [{}] }, "personal-vault"));
+  assert.throws(() => inventoryHibpAuditScopes({ businesses: [] }, "personal-vault"));
+  assert.throws(() => inventoryHibpAuditScopes({ businesses: [{ id: "studio", employee: "true",
+    vaults: [] }], shared: [] }, "personal-vault"));
+  assert.equal(JSON.stringify(inventoryHibpAuditScopes(directory, "personal-vault")).includes("example.test"), false);
+});
 
 test("scoped audit status distinguishes complete, partial, and unavailable coverage", () => {
   assert.deepEqual(coveredHibpAuditDomains([

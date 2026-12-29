@@ -3512,6 +3512,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
         .waitFor();
+      await page.getByText(/The current vault directory lists no other authorized audit scopes/).waitFor();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       await page.getByText("Source update history (open to load)").click();
       await page.getByText("Source update history (1)").waitFor();
