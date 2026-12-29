@@ -2,7 +2,7 @@ import { createKey, unlockKey, sealItem, openItemSummary, openItemSecret } from 
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
-import { paintScopedIncidentHistory, paintScopedIncidentTimeline, readSharedIncidentHistory,
+import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readSharedIncidentHistory,
   readSharedIncidentTimeline } from "./scoped-incident-history.mjs";
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 
@@ -525,9 +525,10 @@ byId("load-incidents").onclick = run(async active => {
   const current = view;
   if (!current || !await recheck(current) || !active()) return;
   byId("incident-history").replaceChildren();
-  const history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
+  let history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
     () => active() && view === current);
-  if (active() && view === current && history) paintScopedIncidentHistory(byId("incident-history"), history,
+  if (!active() || view !== current || !history) return;
+  const render = () => paintScopedIncidentHistory(byId("incident-history"), history,
     (entry, target, button) => void run(async timelineActive => {
       if (!await recheck(current) || !timelineActive() || view !== current) return;
       const timeline = await readSharedIncidentTimeline(api, current.key, current.id, vaultPath(current.id),
@@ -536,7 +537,17 @@ byId("load-incidents").onclick = run(async active => {
         paintScopedIncidentTimeline(target, timeline);
         button.disabled = true;
       }
-    }, "Could not load protected source updates. Check your access and try again.")());
+    }, "Could not load protected source updates. Check your access and try again.")(),
+    canWrite(current) ? (entry, decision) => void run(async decisionActive => {
+      if (!await recheck(current) || !decisionActive() || view !== current) return;
+      const updated = await decideSharedIncidentInbox(api, current, vaultPath(current.id),
+        entry, decision, () => decisionActive() && view === current);
+      if (!decisionActive() || view !== current || !updated) return;
+      history = history.map(row => row.id === updated.id ? updated : row);
+      render();
+      status("Incident decision saved in this vault.");
+    }, "Could not save this incident decision. Refresh and check your access.")() : null);
+  render();
 }, "Could not load incident history. Check your access and try again.");
 
 byId("reveal").onclick = run(async active => {

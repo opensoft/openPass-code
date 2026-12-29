@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { assertFocus, scan } from "../fixtures/browser-accessibility.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
-import { employeeIncidentVault, sealWork, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
+import { employeeIncidentVault, openWorkIncident, sealWork, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
 import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 
 const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
@@ -154,6 +154,14 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await bob.click("#incidents summary");
   await bob.click("#load-incidents");
   await bob.locator("#incident-history").getByText("example.test").waitFor();
+  await bob.getByRole("button", { name: "Dismiss report" }).click();
+  await bob.getByText("Incident decision saved in this company.").waitFor();
+  const bobActor = await fixture.signIn("bob", "studio");
+  const bobAccess = await bobActor.act("unlock");
+  const [dismissedCase] = (await bobActor.act("incidentlist")).cases;
+  assert.equal(dismissedCase.version, 3);
+  assert.equal((await openWorkIncident(bobAccess.scope, workItem.id, incidentId, 3,
+    dismissedCase.sealed, dismissedCase.key)).inbox.dismissed, true);
   await firstButton.click();
   await cancelReview(admin, "#read", "Recover this revision?", /reveals the login.*attachment.*recovery event/);
   assert.deepEqual(custody(fixture.db), transferred);

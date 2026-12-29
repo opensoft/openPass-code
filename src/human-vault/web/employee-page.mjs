@@ -3,7 +3,7 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { openWork, sealWork } from "./employee-crypto.mjs";
-import { paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
+import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 
 const el = id => document.getElementById(id);
@@ -278,9 +278,12 @@ el("load-incidents").onclick = () => run(async active => {
   const current = access;
   if (!current || !current.scope) return;
   el("incident-history").replaceChildren();
-  const history = await readEmployeeIncidentHistory(call, current.scope,
+  let history = await readEmployeeIncidentHistory(call, current.scope,
     () => active() && access === current);
-  if (active() && access === current && history) paintScopedIncidentHistory(el("incident-history"), history,
+  if (!active() || access !== current || !history) return;
+  const writable = new Set(JSON.parse(listing || "[]")
+    .filter(row => ["editor", "custodian"].includes(row.role)).map(row => row.id));
+  const render = () => paintScopedIncidentHistory(el("incident-history"), history,
     (entry, target, button) => void run(async timelineActive => {
       const timeline = await readEmployeeIncidentTimeline(call, current.scope, entry,
         () => timelineActive() && access === current && target.isConnected);
@@ -288,7 +291,17 @@ el("load-incidents").onclick = () => run(async active => {
         paintScopedIncidentTimeline(target, timeline);
         button.disabled = true;
       }
-    }));
+    }),
+    (entry, decision) => void run(async decisionActive => {
+      if (!decisionActive() || access !== current) return;
+      const updated = await decideEmployeeIncidentInbox(call, current, entry, decision,
+        () => decisionActive() && access === current);
+      if (!decisionActive() || access !== current || !updated) return;
+      history = history.map(row => row.id === updated.id ? updated : row);
+      render();
+      status("Incident decision saved in this company.");
+    }), entry => writable.has(entry.item));
+  render();
 });
 
 async function monitor() {

@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { randomUUID, type webcrypto } from "node:crypto";
 import { test } from "node:test";
 // @ts-expect-error Exercise the browser vault key and incident encryption contract.
-import { createKey, sealIncidentRecord } from "../../src/human-vault/web/crypto.mjs";
+import { createKey, openIncidentRecord, sealIncidentRecord } from "../../src/human-vault/web/crypto.mjs";
 // @ts-expect-error Exercise the browser company incident encryption contract.
 import { employeeIncidentVault, sealWork, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
 // @ts-expect-error Exercise the same response reducer as the unlocked browser.
 import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 // @ts-expect-error Exercise the browser history clients without a DOM.
-import { readEmployeeIncidentHistory, readEmployeeIncidentTimeline, readSharedIncidentHistory, readSharedIncidentTimeline } from "../../src/human-vault/web/scoped-incident-history.mjs";
+import { decideEmployeeIncidentInbox, decideSharedIncidentInbox, readEmployeeIncidentHistory, readEmployeeIncidentTimeline, readSharedIncidentHistory, readSharedIncidentTimeline } from "../../src/human-vault/web/scoped-incident-history.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
 
 const report = { source: "synthetic-source", notice: "notice-1", revision: 1,
@@ -76,6 +76,37 @@ test("shared and Family incident readers keep selected-vault ciphertext and item
   const gap = await readSharedIncidentTimeline(paged(archive.filter(row => row.version !== 7)),
     sharedKey, shared, "/v1/shared-vaults/" + shared, newest, () => true);
   assert.equal(gap.complete, false);
+
+  const vault = { id: shared, key: sharedKey, keyGeneration: 1, role: "editor", rotationRequired: false };
+  const selected = (await read(sharedRow, shared, sharedKey))[0];
+  const route = "/v1/shared-vaults/" + shared;
+  let itemVersion = 1;
+  let held = false;
+  const writes: Array<Record<string, any>> = [];
+  const api = async (path: string, method = "GET", payload?: Record<string, any>) => {
+    if (path === route) return { ...vault, rotationRequired: held };
+    if (path === route + "/items") return [{ id: item, version: itemVersion }];
+    if (path === route + "/incidents/" + id && method === "PUT") {
+      writes.push(payload!);
+      return { version: 2 };
+    }
+    throw new Error("Unexpected shared incident route");
+  };
+  const decided = await decideSharedIncidentInbox(api, vault, route, selected,
+    { kind: "dismiss" }, () => true);
+  assert.equal(decided.version, 2);
+  assert.equal(decided.view.inbox.dismissed, true);
+  assert.deepEqual({ ...writes[0], sealed: undefined }, { item, expectedItemVersion: 1,
+    keyGeneration: 1, expectedVersion: 1, sealed: undefined });
+  assert.equal((await openIncidentRecord(sharedKey, shared, id, 2, writes[0]!.sealed)).inbox.dismissed, true);
+  itemVersion = 2;
+  await assert.rejects(decideSharedIncidentInbox(api, vault, route, selected,
+    { kind: "dismiss" }, () => true), /Affected shared login changed/);
+  itemVersion = 1;
+  held = true;
+  await assert.rejects(decideSharedIncidentInbox(api, vault, route, selected,
+    { kind: "dismiss" }, () => true), /access changed/);
+  assert.equal(writes.length, 1);
 });
 
 test("Employee incident reader uses the current company grant and clears a stale response", async t => {
@@ -105,6 +136,21 @@ test("Employee incident reader uses the current company grant and clears a stale
     studio.act(action, details), descriptor.scope, current[0], () => true);
   assert.equal(timeline.complete, true);
   assert.equal(timeline.events.length, 1);
+  const decided = await decideEmployeeIncidentInbox((action: string, details: object) =>
+    studio.act(action, details), descriptor, current[0], { kind: "dismiss" }, () => true);
+  assert.equal(decided.version, 3);
+  assert.equal(decided.view.inbox.dismissed, true);
+  assert.equal((await readEmployeeIncidentHistory((action: string) => studio.act(action),
+    descriptor.scope, () => true))[0].view.inbox.dismissed, true);
+  const bob = await signIn("bob", "studio");
+  await bob.act("unlock");
+  await studio.act("grant", { item, generation: selected.generation,
+    recipient: "user:bob", role: "viewer" });
+  const bobCase = (await readEmployeeIncidentHistory((action: string) => bob.act(action),
+    descriptor.scope, () => true))[0];
+  await assert.rejects(decideEmployeeIncidentInbox((action: string, details: object) =>
+    bob.act(action, details), descriptor, bobCase, { kind: "dismiss" }, () => true),
+  /login or grant changed/);
   assert.deepEqual(await readEmployeeIncidentHistory((action: string) => other.act(action), descriptor.scope, () => true), []);
   let active = true;
   const stale = await readEmployeeIncidentHistory(async (action: string) => {

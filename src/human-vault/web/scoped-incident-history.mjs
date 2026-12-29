@@ -1,6 +1,6 @@
-import { openIncidentRecord } from "./crypto.mjs";
-import { employeeIncidentVault, openWorkIncident } from "./employee-crypto.mjs";
-import { incidentView } from "./incident-response.mjs";
+import { openIncidentRecord, sealIncidentRecord } from "./crypto.mjs";
+import { employeeIncidentVault, openWorkIncident, sealWorkIncident } from "./employee-crypto.mjs";
+import { changeIncidentInbox, incidentView } from "./incident-response.mjs";
 import { readIncidentTimeline } from "./incident-history-client.mjs";
 
 const validRows = rows => Array.isArray(rows) && rows.length <= 128;
@@ -88,9 +88,75 @@ export async function readEmployeeIncidentTimeline(call, scope, current, active)
     });
 }
 
+function currentMatch(record, item) {
+  return record.matches.some(match => match.itemId === item.id &&
+    match.itemVersion === item.version && match.relationship === "affected");
+}
+
+// Recheck membership, key generation and the exact affected item before a
+// versioned write. A stale view or a prior notification cannot authorize it.
+export async function decideSharedIncidentInbox(api, vault, path, current, decision, active) {
+  if (!active()) return;
+  if (!vault || current?.record?.vaultId !== vault.id ||
+      !["owner", "manager", "editor"].includes(vault.role)) {
+    throw new TypeError("Incident writer is no longer in this vault");
+  }
+  const latest = await api(path);
+  if (!active()) return;
+  if (latest.keyGeneration !== vault.keyGeneration || latest.rotationRequired ||
+      !["owner", "manager", "editor"].includes(latest.role) ||
+      latest.audience?.version !== vault.audience?.version) {
+    throw new TypeError("Shared incident access changed");
+  }
+  const items = await api(path + "/items");
+  if (!active()) return;
+  const item = Array.isArray(items) && items.find(row => row.id === current.item);
+  if (!item || !currentMatch(current.record, item)) {
+    throw new TypeError("Affected shared login changed");
+  }
+  const record = changeIncidentInbox(current.record, decision);
+  const version = current.version + 1;
+  const sealed = await sealIncidentRecord(vault.key, vault.id, current.id, version, record);
+  if (!active()) return;
+  const result = await api(path + "/incidents/" + current.id, "PUT", {
+    item: current.item, expectedItemVersion: item.version, keyGeneration: latest.keyGeneration,
+    ...(latest.audience && { audienceVersion: latest.audience.version }),
+    expectedVersion: current.version, sealed,
+  });
+  if (!active()) return;
+  if (result?.version !== version) throw new TypeError("Incident history version changed");
+  return scopedCase({ ...current, version }, record, vault.id);
+}
+
+export async function decideEmployeeIncidentInbox(call, access, current, decision, active) {
+  if (!active()) return;
+  if (!access?.scope || !current?.item) {
+    throw new TypeError("Incident writer is no longer in this company");
+  }
+  const vaultId = employeeIncidentVault(access.scope, current.item);
+  if (current.record?.vaultId !== vaultId) throw new TypeError("Incident writer is no longer in this company");
+  const { items } = await call("list");
+  if (!active()) return;
+  const item = Array.isArray(items) && items.find(row => row.id === current.item);
+  if (!item || !["editor", "custodian"].includes(item.role) ||
+      !currentMatch(current.record, { ...item, version: item.revision })) {
+    throw new TypeError("Affected Employee login or grant changed");
+  }
+  const record = changeIncidentInbox(current.record, decision);
+  const version = current.version + 1;
+  const sealed = await sealWorkIncident(access, current.item, current.id, version, record);
+  if (!active()) return;
+  const result = await call("incidentwrite", { item: current.item, generation: item.generation,
+    case: current.id, expectedVersion: current.version, expectedItemRevision: item.revision,
+    audience: item.audience, sealed });
+  if (!active()) return;
+  if (result?.version !== version) throw new TypeError("Employee incident history version changed");
+  return scopedCase({ ...current, version }, record, vaultId);
+}
+
 // Only the currently unlocked view receives these nodes. Callers clear the
 // container on lock, company/vault switch and any access-check failure.
-export function paintScopedIncidentHistory(container, history, loadTimeline) {
+export function paintScopedIncidentHistory(container, history, loadTimeline, decide, canDecide = () => true) {
   const rows = history.map(entry => {
     const item = document.createElement("li");
     const title = document.createElement("strong");
@@ -107,6 +173,18 @@ export function paintScopedIncidentHistory(container, history, loadTimeline) {
       const timeline = document.createElement("div");
       button.onclick = () => loadTimeline(entry, timeline, button);
       item.append(button, timeline);
+    }
+    if (decide && canDecide(entry)) {
+      const choices = entry.view.inbox.dismissed ? [["Reopen report", "reopen"]] :
+        [["Dismiss report", "dismiss"]];
+      if (!entry.view.inbox.read) choices.unshift(["Mark report read", "read"]);
+      for (const [label, kind] of choices) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.onclick = () => decide(entry, { kind });
+        item.append(button);
+      }
     }
     return item;
   });
