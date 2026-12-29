@@ -1251,8 +1251,11 @@ function scheduleIncidentMonitoring() {
         stopIncidentMonitoring();
         byId("incident-monitoring-status").textContent =
           "Automatic checks are unavailable for this vault. Refresh your access before retrying.";
-      } else byId("incident-monitoring-status").textContent =
-        "Could not check monitoring settings. No automatic audit was run.";
+      } else {
+        byId("incident-monitoring-status").textContent =
+          "Could not check monitoring settings. No automatic audit was run. Retry when connected.";
+        incidentMonitoringStart = setTimeout(initialize, 60_000);
+      }
     }
   };
   incidentMonitoringStart = setTimeout(initialize, 5000);
@@ -1963,6 +1966,9 @@ document.addEventListener("visibilitychange", () => {
   else if (sessionReady) refreshHome();
 });
 window.addEventListener("online", observeTravel);
+window.addEventListener("online", () => {
+  if (key && !byId("unlocked").hidden) scheduleIncidentMonitoring();
+});
 window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
 byId("search").oninput = renderList;
 byId("tag-filter").onchange = renderList;

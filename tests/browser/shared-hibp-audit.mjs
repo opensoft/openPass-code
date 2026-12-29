@@ -100,6 +100,63 @@ test("manual Family and shared checks render only the selected vault's incident 
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
   });
 
+test("an offline monitoring start retries its due Personal audit after reconnect in " + engine,
+  { timeout: 75_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const personalId = randomUUID();
+    const passphrase = randomUUID() + randomUUID();
+    const key = await createKey(personalId, passphrase);
+    await alice.request("/v1/vault", 201, "PUT", { id: personalId,
+      salt: key.salt, wrapped: key.wrapped });
+    const item = randomUUID();
+    await alice.request(`/v1/vault/${personalId}/items/${item}`, 201, "PUT", {
+      expectedVersion: 0, envelope: await sealLogin(key.key, personalId, item, 1,
+        { title: "Synthetic login", website: "https://example.test/login",
+          username: "synthetic@example.test", password: "synthetic-secret", attachment: null }),
+    });
+    const policyPath = `/v1/vault/${personalId}/breach-monitoring`;
+    const enabled = setBreachMonitoringChoice(defaultBreachMonitoring(), true, "daily");
+    await alice.request(policyPath, 200, "PUT", { expectedVersion: 0,
+      sealed: await sealBreachMonitoring(key.key, personalId, 1, enabled) });
+
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const requests = [];
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+      requests.push(route.request().url());
+      return route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin);
+    await page.fill("#passphrase", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    await context.setOffline(true);
+    await page.waitForFunction(() => document.querySelector("#incident-monitoring-status")?.textContent
+      ?.includes("No automatic audit was run"), undefined, { timeout: 20_000 });
+    assert.equal((await alice.request(policyPath)).version, 1,
+      "the interrupted initialization cannot record a complete audit");
+    assert.deepEqual(await alice.request(`/v1/vault/${personalId}/incidents`), []);
+    assert.deepEqual(requests, [], "an offline unlocked page cannot fetch the public source");
+
+    await context.setOffline(false);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForFunction(() => document.querySelector("#incident-monitoring-status")?.textContent
+      ?.includes("Scheduled full Personal audit completed locally"), undefined, { timeout: 35_000 });
+    assert.equal((await alice.request(policyPath)).version, 2);
+    assert.equal((await alice.request(`/v1/vault/${personalId}/incidents`)).length, 1);
+    assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"],
+      "reconnect makes one credential-free catalog request");
+    assert.equal(await page.locator("#unlocked").isVisible(), true);
+  });
+
 test("unlock resumes a pending scheduled shared and Employee audit until Personal opts out in " + engine,
   { timeout: 100_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
