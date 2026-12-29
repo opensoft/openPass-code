@@ -281,6 +281,11 @@ el("load-incidents").onclick = () => run(async active => {
   let history = await readEmployeeIncidentHistory(call, current.scope,
     () => active() && access === current);
   if (!active() || access !== current || !history) return;
+  const latest = await call("incidentlist");
+  if (!active() || access !== current) return;
+  if (!Array.isArray(latest?.cases)) throw new TypeError("Invalid current incident scope");
+  const permitted = new Set(latest.cases.map(row => `${row.id}:${row.item}:${row.version}`));
+  history = history.filter(row => permitted.has(`${row.id}:${row.item}:${row.version}`));
   const writable = new Set(JSON.parse(listing || "[]")
     .filter(row => ["editor", "custodian"].includes(row.role)).map(row => row.id));
   const render = () => paintScopedIncidentHistory(el("incident-history"), history,
@@ -288,8 +293,13 @@ el("load-incidents").onclick = () => run(async active => {
       const timeline = await readEmployeeIncidentTimeline(call, current.scope, entry,
         () => timelineActive() && access === current && target.isConnected);
       if (timelineActive() && access === current && target.isConnected && timeline) {
-        paintScopedIncidentTimeline(target, timeline);
-        button.disabled = true;
+        const after = await call("incidentlist");
+        if (timelineActive() && access === current && target.isConnected &&
+            Array.isArray(after?.cases) && after.cases.some(row => row.id === entry.id &&
+              row.item === entry.item && row.version === entry.version)) {
+          paintScopedIncidentTimeline(target, timeline);
+          button.disabled = true;
+        }
       }
     }),
     (entry, decision) => void run(async decisionActive => {

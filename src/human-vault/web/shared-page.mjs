@@ -527,13 +527,14 @@ byId("load-incidents").onclick = run(async active => {
   byId("incident-history").replaceChildren();
   let history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
     () => active() && view === current);
-  if (!active() || view !== current || !history) return;
+  if (!active() || view !== current || !history || !await recheck(current)) return;
   const render = () => paintScopedIncidentHistory(byId("incident-history"), history,
     (entry, target, button) => void run(async timelineActive => {
       if (!await recheck(current) || !timelineActive() || view !== current) return;
       const timeline = await readSharedIncidentTimeline(api, current.key, current.id, vaultPath(current.id),
         entry, () => timelineActive() && view === current && target.isConnected);
-      if (timelineActive() && view === current && target.isConnected && timeline) {
+      if (timelineActive() && view === current && target.isConnected && timeline &&
+          await recheck(current) && timelineActive() && target.isConnected) {
         paintScopedIncidentTimeline(target, timeline);
         button.disabled = true;
       }

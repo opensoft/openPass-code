@@ -225,3 +225,68 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   assert.equal(fixture.db.prepare("SELECT COUNT(*) AS n FROM vault_wallet_passkeys").get().n, 0);
   assert.deepEqual(errors, []);
 });
+
+test("Employee drops a delayed incident reply after the affected grant is removed in " + engine,
+  { timeout: 45_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const alice = await fixture.signIn("alice", "studio");
+    const access = await alice.act("unlock");
+    const item = randomUUID();
+    const caseId = randomUUID();
+    await alice.act("save", { item, generation: 0, sealed: await sealWork(access, item, 1,
+      { title: "Revoked incident login", website: "https://example.test", username: "sample",
+        password: randomUUID(), attachment: null }) });
+    await alice.act("grant", { item, generation: 1, recipient: "user:bob", role: "viewer" });
+    const [selected] = (await alice.act("list")).items;
+    const record = reconcileValidatedIncident(null, employeeIncidentVault(access.scope, item),
+      { source: "synthetic-source", notice: "revoked-notice", revision: 1,
+        reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+      [{ itemId: item, itemVersion: 1, origin: "https://example.test", relationship: "affected" }]).record;
+    await alice.act("incidentwrite", { item, generation: selected.generation, case: caseId,
+      expectedItemRevision: 1, audience: selected.audience, expectedVersion: 0,
+      sealed: await sealWorkIncident(access, item, caseId, 1, record) });
+
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6000);
+    fixture.claims("bob");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.click("#account-button");
+    await page.click("#vaults-button");
+    const section = page.locator("#vault-directory section").filter({ hasText: "Employee · studio" });
+    await section.getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    await page.click("#incidents summary");
+
+    let captureReply;
+    const captured = new Promise(resolve => { captureReply = resolve; });
+    let releaseReply;
+    const held = new Promise(resolve => { releaseReply = resolve; });
+    let confirmRecheck;
+    const rechecked = new Promise(resolve => { confirmRecheck = resolve; });
+    let first = true;
+    await page.route("**/v1/employee/incidentlist", async route => {
+      const response = await route.fetch();
+      if (first) {
+        first = false;
+        assert.equal(response.status(), 200);
+        captureReply();
+        await held;
+      } else confirmRecheck();
+      await route.fulfill({ response });
+    });
+    await page.click("#load-incidents");
+    await captured;
+    await alice.act("grant", { item, generation: selected.generation,
+      recipient: "user:bob", role: "remove" });
+    releaseReply();
+    await rechecked;
+    await page.locator("#incident-history").getByText("No incident history in this vault.")
+      .waitFor({ timeout: 5000 });
+    assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
+  });

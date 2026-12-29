@@ -2115,6 +2115,20 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await guest.locator("#incident-history").getByText("example.test").waitFor();
     await scan(guest, "shared guest login");
 
+    let capturedReply;
+    const captured = new Promise(resolve => { capturedReply = resolve; });
+    let releaseReply;
+    const heldReply = new Promise(resolve => { releaseReply = resolve; });
+    await guest.route("**" + sharedPath + "/incidents", async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      capturedReply();
+      await heldReply;
+      await route.fulfill({ response });
+    });
+    await guest.getByRole("button", { name: "Load incident history" }).click();
+    await captured;
+
     const foreign = await signIn("shared-foreign");
     assert.deepEqual((await request(foreign, route)).value, []);
     assert.equal((await request(foreign, sharedPath)).status, 403);
@@ -2124,7 +2138,8 @@ async function verifySharedVaults(issuer, now, dbPath) {
     owner.once("dialog", dialog => { void dialog.accept(); });
     await activate(owner, removed);
     await owner.getByText("Member access removed.").waitFor();
-    await guest.getByText("Shared vault locked because access could not be confirmed.").waitFor({ timeout: 22000 });
+    releaseReply();
+    await guest.getByText("Shared vault locked because access could not be confirmed.").waitFor({ timeout: 5000 });
     assert.equal(await guest.locator("#revealed").textContent(), "");
     assert.equal(await guest.locator("#incident-history").innerText(), "");
     assert.deepEqual((await request(guest, route)).value, []);
