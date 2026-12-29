@@ -299,7 +299,17 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
     const options = { timeout: 5000 };
-    const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
+    // X11 can remove a previous popup while xdotool enumerates visible windows.
+    let stdout;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        ({ stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options));
+        break;
+      } catch (error) {
+        if (attempt === 2 || !/BadWindow/.test(error.stderr ?? "")) throw error;
+        await delay(100);
+      }
+    }
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
     const { stdout: activeWindow } = await exec("xdotool", ["getactivewindow"], options);
