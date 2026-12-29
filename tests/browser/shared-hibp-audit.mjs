@@ -60,6 +60,13 @@ test("manual Family and shared checks render only the selected vault's incident 
     await page.locator("#vault").waitFor();
     const header = (await page.request.get(fixture.origin + "/shared/")).headers()["content-security-policy"];
     assert.match(header, /connect-src 'self' https:\/\/haveibeenpwned\.com/);
+    await page.evaluate(async scopes => {
+      const { accountAuditSessionBinding, startAccountHibpProgress } = await import(
+        "/assets/account-hibp-progress.mjs");
+      const session = await (await fetch("/v1/session")).json();
+      startAccountHibpProgress(await accountAuditSessionBinding(session), scopes);
+    }, [{ kind: "personal", id: "synthetic-personal" }, { kind: "family", id: family.id },
+      { kind: "shared", id: shared.id }]);
 
     async function audit(vault) {
       await page.selectOption("#vault", vault.id);
@@ -74,6 +81,8 @@ test("manual Family and shared checks render only the selected vault's incident 
       assert.match(status, /1 source check held/);
       assert.match(status, /Catalog fetched/);
       assert.match(status, /Covered domains: example\.test/);
+      assert.match(status, /Account-wide audit in progress: 0 of 3 scopes checked/,
+        "a held source cannot credit Family or shared progress");
       await page.click("#load-incidents");
       await page.locator("#incident-history").getByText("example.test").waitFor();
       assert.equal((await alice.request(vault.path + "/incidents")).length, 1);

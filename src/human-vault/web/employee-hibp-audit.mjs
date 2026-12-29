@@ -127,12 +127,14 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   const saved = await call("coveragewrite", { expectedVersion, inventoryDigest: scope.digest, sealed });
   if (!active()) return;
   if (saved?.version !== expectedVersion + 1) throw new TypeError("Employee coverage write changed");
-  return result;
+  return { ...result, coverageVersion: saved.version };
 }
 
 export async function readEmployeeBreachCoverage(call, access) {
   const row = await call("coverage");
-  if (!row || row.stale) return { stale: Boolean(row?.stale), coverage: emptyEmployeeCoverage() };
-  return { stale: false, coverage: await openEmployeeCoverage(access.scope, access.principal,
+  if (!row || row.stale) return { stale: Boolean(row?.stale), version: row?.version ?? 0,
+    coverage: emptyEmployeeCoverage() };
+  return { stale: false, version: row.version,
+    coverage: await openEmployeeCoverage(access.scope, access.principal,
     row.version, row.digest, row.sealed, row.key) };
 }

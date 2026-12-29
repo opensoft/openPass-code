@@ -7,6 +7,9 @@ import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncid
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { readSharedBreachCoverage, runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
+import { accountAuditSessionBinding, accountHibpProgressMessage,
+  clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope } from
+  "./account-hibp-progress.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -24,6 +27,7 @@ const canEdit = role => canManage(role) || role === "editor";
 const canWrite = current => canEdit(current.role) && !current.rotationRequired;
 
 let session;
+let accountAuditBinding;
 let view;
 let selected;
 let editing;
@@ -129,6 +133,8 @@ function lockWithMessage(message, restoreFocus = true) {
 }
 
 function signedOut(message) {
+  clearAccountHibpProgress();
+  accountAuditBinding = undefined;
   session = undefined;
   lock();
   choices = [];
@@ -518,7 +524,7 @@ byId("unlock-form").onsubmit = run(async active => {
   accessTimer = setInterval(observeAccess, recheckMs);
   byId("vault-title").focus();
   try {
-    const coverage = await readSharedBreachCoverage(api, current, vaultPath(current.id));
+    const { policy: coverage } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
     if (!active() || view !== current) return;
     byId("incident-audit-status").textContent = coverage.lastAudit
       ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ${coverage.lastAudit.at}. ` +
@@ -526,6 +532,8 @@ byId("unlock-form").onsubmit = run(async active => {
         `${coverage.lastAudit.coveredDomains?.join(", ") || "none"}. ` +
         "Current scope status is unknown until you run a new check."
       : "No full audit recorded for this vault.";
+    byId("incident-audit-status").textContent += accountHibpProgressMessage(
+      accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
   } catch {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
@@ -559,7 +567,25 @@ byId("audit-incidents").onclick = run(async active => {
         "The check stopped because access changed. Reopen this vault and retry.";
       return;
     }
-    byId("incident-audit-status").textContent = scopedHibpAuditStatus(result, "vault");
+    let message = scopedHibpAuditStatus(result, "vault");
+    if (accountAuditBinding && readAccountHibpProgress(accountAuditBinding)) {
+      const scope = { kind: current.family ? "family" : "shared", id: current.id };
+      try {
+        const path = vaultPath(current.id);
+        const { version, policy: coverage } = await readSharedBreachCoverage(api, current, path);
+        const head = await api(path + "/breach-monitoring/head");
+        if (!active() || view !== current) return;
+        const progress = recordAccountHibpScope(accountAuditBinding, scope,
+          version === result.coverageVersion && head.version === version
+            ? coverage.lastAudit : null, head);
+        message += accountHibpProgressMessage(progress.run);
+        if (progress.catalogChanged) message += " The public catalog changed; recheck earlier scopes.";
+      } catch {
+        const progress = recordAccountHibpScope(accountAuditBinding, scope, null, null);
+        message += accountHibpProgressMessage(progress.run);
+      }
+    }
+    if (active() && view === current) byId("incident-audit-status").textContent = message;
   } catch (error) {
     if (!active() || view !== current) return;
     if (error instanceof RequestError && [401, 403, 409, 423].includes(error.code)) throw error;
@@ -751,6 +777,8 @@ if (destination !== null) history.replaceState(null, "", location.pathname);
 await openSession(() => api("/v1/session"), async (active, initial) => {
   if (!active()) return;
   session = initial;
+  accountAuditBinding = await accountAuditSessionBinding(initial).catch(() => undefined);
+  if (!active()) return;
   byId("personal").hidden = Boolean(session.sharedGuest);
   byId("vaults-button").hidden = Boolean(session.sharedGuest);
   byId("creation").hidden = Boolean(session.sharedGuest);

@@ -331,6 +331,14 @@ test("Employee manual breach check stays in the selected company in " + engine,
     await page.fill("#password", "synthetic-work-secret");
     await page.click("#save");
     await page.click("#accept");
+    await page.evaluate(async () => {
+      const { accountAuditSessionBinding, startAccountHibpProgress } = await import(
+        "/assets/account-hibp-progress.mjs");
+      const session = await (await fetch("/v1/session")).json();
+      const binding = await accountAuditSessionBinding(session);
+      startAccountHibpProgress(binding, [{ kind: "personal", id: "synthetic-personal" },
+        { kind: "employee", id: "studio" }]);
+    });
     await page.click("#incidents summary");
     await page.click("#audit-incidents");
     await page.waitForFunction(() => document.getElementById("incident-audit-status")?.textContent
@@ -344,6 +352,10 @@ test("Employee manual breach check stays in the selected company in " + engine,
       /Full audit complete\..*Catalog fetched/s);
     assert.match(await page.locator("#incident-audit-status").innerText(),
       /Covered domains: example\.test/);
+    await page.getByText(/Account-wide audit in progress: 1 of 2 scopes checked/).waitFor();
+    const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
+    assert.equal(JSON.parse(progress).checked[0].id, "studio");
+    assert.equal(progress.includes("example.test"), false, "Employee domains stay out of navigation progress");
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
     assert.equal(JSON.stringify(fixture.db.prepare("SELECT * FROM employee_incidents").all())
       .includes("example.test"), false);
@@ -364,6 +376,9 @@ test("Employee manual breach check stays in the selected company in " + engine,
     const other = page.locator("#vault-directory section").filter({ hasText: "Employee · other" });
     await other.getByRole("button", { name: /Employee/ }).click();
     await page.waitForURL(fixture.origin + "/employee/#company=other");
+    assert.equal(JSON.parse(await page.evaluate(() =>
+      sessionStorage.getItem("openpass-account-hibp-progress-v1"))).checked.length, 1,
+    "a same-tab company switch retains only opaque progress");
     await page.click("#unlock");
     await page.locator("#work").waitFor();
     await page.click("#incidents summary");

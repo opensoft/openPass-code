@@ -55,6 +55,7 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   });
   const initial = await run(alice.act, studio);
   assert.deepEqual(initial && [initial.covered, initial.skipped, initial.changed, initial.total], [2, 1, 2, 2]);
+  assert.equal(initial?.coverageVersion, 1, "foreground progress binds to the saved receipt");
   assert.deepEqual(initial?.coveredDomains, ["example.test"]);
   const firstCoverage = await alice.act("coverage");
   assert.equal(firstCoverage.version, 1);
@@ -98,7 +99,7 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   assert.equal((await bob.act("incidentlist")).cases.length, 1);
   assert.deepEqual(await run(bob.act, await bob.act("unlock")),
     { covered: 0, skipped: 1, changed: 0, held: 0, total: 0, coveredDomains: [],
-      fetchedAt: new Date(now).toISOString(), source: "Have I Been Pwned" });
+      fetchedAt: new Date(now).toISOString(), source: "Have I Been Pwned", coverageVersion: 1 });
   assert.equal((await bob.act("coverage")).stale, undefined);
   assert.equal((await bob.act("coveragehead")).writable, false,
     "reader-only company access cannot complete an account-wide audit");

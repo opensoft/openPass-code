@@ -7,12 +7,16 @@ import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedInc
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
+import { accountAuditSessionBinding, accountHibpProgressMessage,
+  clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope } from
+  "./account-hibp-progress.mjs";
 
 const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
 const status = message => { el("status").textContent = message; };
 const channel = new BroadcastChannel("openpass-offline-vault");
 let session, access, selection, attachment, timer, countdown, pending;
+let accountAuditBinding;
 let epoch = 0;
 let busy = false;
 let recovery = false;
@@ -178,6 +182,8 @@ function lock(message) {
 }
 
 function signedOut() {
+  clearAccountHibpProgress();
+  accountAuditBinding = undefined;
   session = undefined;
   lock("");
   el("vaults-button").hidden = el("sign-out").hidden = true;
@@ -294,7 +300,24 @@ el("audit-incidents").onclick = () => run(async active => {
     const result = await runManualEmployeeHibpAudit({ call, access: current,
       active: () => active() && access === current && !recovery, signal: controller.signal });
     if (!active() || access !== current || !result) return;
-    el("incident-audit-status").textContent = scopedHibpAuditStatus(result, "company");
+    let message = scopedHibpAuditStatus(result, "company");
+    if (accountAuditBinding && readAccountHibpProgress(accountAuditBinding)) {
+      const scope = { kind: "employee", id: company };
+      try {
+        const { stale, version, coverage } = await readEmployeeBreachCoverage(call, current);
+        const head = await call("coveragehead");
+        if (!active() || access !== current) return;
+        const progress = recordAccountHibpScope(accountAuditBinding, scope,
+          !stale && version === result.coverageVersion && head.version === version
+            ? coverage.lastAudit : null, head);
+        message += accountHibpProgressMessage(progress.run);
+        if (progress.catalogChanged) message += " The public catalog changed; recheck earlier scopes.";
+      } catch {
+        const progress = recordAccountHibpScope(accountAuditBinding, scope, null, null);
+        message += accountHibpProgressMessage(progress.run);
+      }
+    }
+    if (active() && access === current) el("incident-audit-status").textContent = message;
   } catch (error) {
     if (!active() || access !== current) return;
     if (error?.message === "401" || error?.message === "403" || error?.message === "409" ||
@@ -390,6 +413,8 @@ el("unlock").onclick = () => run(async active => {
             `Covered domains: ${coverage.lastAudit.coveredDomains.join(", ") || "none"}. ` +
             "Current scope status is unknown until you run a new check."
           : "No full audit recorded for this company access.";
+      el("incident-audit-status").textContent += accountHibpProgressMessage(
+        accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
     } catch {
       if (active() && access === descriptor) el("incident-audit-status").textContent =
         "Previous company audit status unavailable. Employee remains open; retry when connected.";
@@ -551,6 +576,8 @@ const openSession = installSignOut({
 await openSession(() => api("/v1/session"), async (active, initial) => {
   if (!active()) return;
   session = initial;
+  accountAuditBinding = await accountAuditSessionBinding(initial).catch(() => undefined);
+  if (!active()) return;
   const { businesses } = await api("/v1/vault-directory");
   if (!active()) return;
   el("vaults-button").hidden = el("sign-out").hidden = false;

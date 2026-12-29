@@ -30,6 +30,9 @@ import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerInciden
 import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
+import { accountAuditSessionBinding, accountHibpProgressMessage,
+  clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope,
+  startAccountHibpProgress } from "./account-hibp-progress.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
   setBreachMonitoringChoice } from "./breach-monitoring.mjs";
@@ -49,6 +52,7 @@ const status = message => { byId("status").textContent = message; };
 captureIncidentReviewHint();
 
 let csrf;
+let accountAuditBinding;
 let deviceAccess = false;
 const devices = deviceControls({ api, run, status, currentVault: () => vault, currentKey: () => key,
   unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded, travelDenied });
@@ -430,6 +434,8 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
+  clearAccountHibpProgress();
+  accountAuditBinding = undefined;
   kitUpdateUnconfirmed = false;
   discardPendingKit();
   clearInterval(travelPoll);
@@ -1418,7 +1424,9 @@ function renderIncidentCoverage(policy) {
   const output = byId("incident-coverage-status");
   if (!key || byId("unlocked").hidden) return;
   const message = describeBreachCoverage(policy);
-  output.textContent = message + " Checking the current Personal scope…";
+  const progress = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+  output.textContent = message + " Checking the current Personal scope…" +
+    accountHibpProgressMessage(progress);
   const shownKey = key;
   const shownVault = vault.id;
   const shownEpoch = epoch;
@@ -1428,10 +1436,12 @@ function renderIncidentCoverage(policy) {
     if (!active() || !head) return;
     output.textContent = message + (head.current
       ? " The encrypted receipt matches the current Personal inventory."
-      : " Current Personal coverage is pending; the earlier audit is historical. Recheck while unlocked.");
+      : " Current Personal coverage is pending; the earlier audit is historical. Recheck while unlocked.") +
+      accountHibpProgressMessage(accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
   }).catch(() => {
     if (active()) output.textContent = message +
-      " Current Personal coverage could not be checked. Retry when connected.";
+      " Current Personal coverage could not be checked. Retry when connected." +
+      accountHibpProgressMessage(accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
   });
 }
 
@@ -1468,7 +1478,19 @@ byId("incident-audit").onclick = run(async active => {
   const output = byId("incident-audit-status");
   output.textContent = "Checking the current catalog and saved login sites…";
   let latestPolicy;
+  let accountRun;
   try {
+    if (accountAuditBinding) {
+      try {
+        const directory = await api("/v1/vault-directory");
+        if (!active()) return;
+        accountRun = startAccountHibpProgress(accountAuditBinding,
+          inventoryHibpAuditScopes(directory, vault.id));
+      } catch {
+        clearAccountHibpProgress();
+        output.textContent = "Checking Personal. Other authorized vaults could not be inventoried; account-wide coverage is pending.";
+      }
+    }
     await reload(active);
     if (!active()) return;
     const before = await readOwnerBreachMonitoring(api, key, vault.id, active);
@@ -1487,6 +1509,11 @@ byId("incident-audit").onclick = run(async active => {
     if (!active() || !savedMonitoring) return;
     const coverageHead = await readOwnerBreachMonitoringHead(api, vault.id, active);
     if (!active() || !coverageHead) return;
+    if (accountRun && accountAuditBinding) {
+      recordAccountHibpScope(accountAuditBinding, { kind: "personal", id: vault.id },
+        coverageHead.version === savedMonitoring.version ? savedMonitoring.policy.lastAudit : null,
+        coverageHead);
+    }
     const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
     if (!active() || !rows) return;
     incidentRows = rows;
@@ -1506,10 +1533,20 @@ byId("incident-audit").onclick = run(async active => {
     try {
       const directory = await api("/v1/vault-directory");
       if (!active()) return;
-      const otherScopes = inventoryHibpAuditScopes(directory, vault.id).length - 1;
-      output.textContent += otherScopes
-        ? ` Account-wide audit pending: ${otherScopes} other authorized ${otherScopes === 1 ? "scope has" : "scopes have"} not been checked here. Open Vaults to review each scope.`
-        : " The current vault directory lists no other authorized audit scopes.";
+      const currentScopes = inventoryHibpAuditScopes(directory, vault.id);
+      const runState = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+      const original = runState?.scopes.map(scope => `${scope.kind}:${scope.id}`).sort();
+      const current = currentScopes.map(scope => `${scope.kind}:${scope.id}`).sort();
+      if (runState && JSON.stringify(original) !== JSON.stringify(current)) {
+        clearAccountHibpProgress();
+        output.textContent += " Authorized vaults changed during the check. Restart the account-wide audit.";
+      } else if (runState) {
+        output.textContent += accountHibpProgressMessage(runState);
+      } else {
+        output.textContent += currentScopes.length > 1
+          ? " Other authorized vaults could not be included; account-wide coverage is pending."
+          : " The current vault directory lists no other authorized audit scopes.";
+      }
     } catch (error) {
       if (!active()) return;
       if (error instanceof RequestError && error.statusCode === 401) {
@@ -2899,6 +2936,8 @@ await openSession(() => api("/v1/session"), async (active, session) => {
     return;
   }
   csrf = session.csrf;
+  accountAuditBinding = await accountAuditSessionBinding(session).catch(() => undefined);
+  if (!active()) return;
   deviceAccess = session.trustedDevices === true;
   if (session.account) {
     const username = session.account.username || session.account.subject;

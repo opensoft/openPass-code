@@ -125,12 +125,12 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
   });
   if (!active()) return;
   if (saved?.version !== expectedVersion + 1) throw new TypeError("Shared breach coverage write changed");
-  return result;
+  return { ...result, coverageVersion: saved.version };
 }
 
 export async function readSharedBreachCoverage(api, current, path) {
   const coverage = await api(path + "/breach-monitoring");
-  return coverage
+  return { version: coverage?.version ?? 0, policy: coverage
     ? await openBreachMonitoring(current.key, current.id, coverage.version, coverage.sealed)
-    : defaultBreachMonitoring();
+    : defaultBreachMonitoring() };
 }

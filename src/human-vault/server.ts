@@ -173,6 +173,7 @@ const assetTypes = {
   "/assets/hibp-catalog.mjs": ["hibp-catalog.mjs", "text/javascript"],
   "/assets/hibp-audit.mjs": ["hibp-audit.mjs", "text/javascript"],
   "/assets/account-hibp-audit.mjs": ["account-hibp-audit.mjs", "text/javascript"],
+  "/assets/account-hibp-progress.mjs": ["account-hibp-progress.mjs", "text/javascript"],
   "/assets/hibp-audit-client.mjs": ["hibp-audit-client.mjs", "text/javascript"],
   "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
