@@ -331,7 +331,12 @@ test("Employee manual breach check stays in the selected company in " + engine,
     await page.click("#incidents summary");
     await page.click("#audit-incidents");
     await page.waitForFunction(() => document.getElementById("incident-audit-status")?.textContent
-      ?.includes("1 encrypted incident updates saved"));
+      ?.includes("1 encrypted incident updates saved"), undefined, { timeout: 20_000 }).catch(async error => {
+        const state = await page.evaluate(() => ({ audit: document.getElementById("incident-audit-status")?.textContent,
+          status: document.getElementById("status")?.textContent,
+          locked: document.getElementById("locked")?.hidden === false }));
+        throw new Error(`Employee audit did not finish: ${JSON.stringify({ ...state, requests })}`, { cause: error });
+      });
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
     assert.equal(JSON.stringify(fixture.db.prepare("SELECT * FROM employee_incidents").all())
       .includes("example.test"), false);
