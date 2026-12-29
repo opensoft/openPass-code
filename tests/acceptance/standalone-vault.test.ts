@@ -166,6 +166,15 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal((await send("/assets/" + asset)).status, 200,
       "The standalone service must serve the vault's direct import " + asset);
   }
+  for (const entry of ["employee-page.mjs", "employee-hibp-audit.mjs"]) {
+    const response = await send("/assets/" + entry);
+    assert.equal(response.status, 200, "The standalone service must serve " + entry);
+    const script = await response.text();
+    for (const [, asset] of script.matchAll(/from "\.\/([^"/]+\.mjs)"/g)) {
+      assert.equal((await send("/assets/" + asset)).status, 200,
+        "The standalone service must serve " + entry + " import " + asset);
+    }
+  }
   assert.equal((await send("/assets/crypto.mjs")).status, 200);
   assert.equal((await send("/assets/incident-response.mjs")).status, 200);
   assert.equal((await send("/assets/breach-monitoring.mjs")).status, 200);
