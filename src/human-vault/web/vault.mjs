@@ -31,7 +31,7 @@ import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope,
+  checkAccountHibpProgress, clearAccountHibpProgress, readAccountHibpProgress, recordAccountHibpScope,
   startAccountHibpProgress } from "./account-hibp-progress.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
@@ -391,6 +391,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("incident-history-status").textContent = "";
   byId("incident-audit-status").textContent = "";
   byId("incident-coverage-status").textContent = "";
+  byId("incident-account-status").textContent = "";
   byId("incident-monitoring-status").textContent = "";
   byId("incident-monitoring-form").reset();
   incidentNoticePolicy = undefined;
@@ -1566,6 +1567,38 @@ byId("incident-audit").onclick = run(async active => {
     if (incidentAuditController === controller) incidentAuditController = undefined;
   }
 }, "Could not complete the audit. No all-clear was recorded. Check the connection and retry.");
+byId("incident-account-check").onclick = run(async active => {
+  const output = byId("incident-account-status");
+  if (!key || byId("unlocked").hidden || !accountAuditBinding) return;
+  output.textContent = "Checking current memberships and scope inventories…";
+  const result = await checkAccountHibpProgress(accountAuditBinding, {
+    readCatalog: () => readHibpSnapshot(),
+    readDirectory: () => api("/v1/vault-directory"),
+    readHead: async scope => {
+      if (scope.kind === "personal") return readOwnerBreachMonitoringHead(api, scope.id, active);
+      if (scope.kind === "employee") return api("/v1/employee/coveragehead", {
+        method: "POST", payload: { company: scope.id, details: {} },
+      });
+      const prefix = scope.kind === "family" ? "/v1/household-vaults/" : "/v1/shared-vaults/";
+      return api(prefix + encodeURIComponent(scope.id) + "/breach-monitoring/head");
+    },
+    active,
+  });
+  if (!active()) return;
+  if (result.complete) {
+    output.textContent = "Current account-wide coverage verified for all authorized scopes. Review each vault's incident history; coverage does not mean no breach. No cross-vault result was stored.";
+    return;
+  }
+  const pending = result.pending ?? [];
+  const labels = pending.slice(0, 5).map(scope => scope.kind === "employee"
+    ? `Employee ${scope.id}` : `${scope.kind} ${scope.id.slice(-8)}`);
+  const details = labels.length ? ` Pending: ${labels.join(", ")}${pending.length > 5 ? ", and more" : ""}.` : "";
+  output.textContent = result.reason === "not-requested"
+    ? "Start with Run full Personal audit, then open each authorized vault and run its audit."
+    : result.reason === "directory-changed" || result.reason === "catalog-changed"
+      ? "Authorized vaults or the public catalog changed. Restart the account-wide check with a new Personal audit."
+      : `Account-wide coverage remains pending.${details} Open Vaults to check missing or changed scopes, then retry here.`;
+}, "Could not confirm account-wide coverage. No all-clear was recorded.");
 byId("incident-history-panel").addEventListener("toggle", () => {
   if (byId("incident-history-panel").open) void loadIncidentHistory();
 });

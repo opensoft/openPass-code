@@ -3512,11 +3512,14 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
         .waitFor();
-      await page.getByText(/All scopes were checked\. Final directory and inventory reconciliation is still required/).waitFor();
+      await page.waitForFunction(() => /All scopes were checked\. Final directory and inventory reconciliation is still required/
+        .test(document.getElementById("incident-audit-status")?.textContent ?? ""));
       const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
       assert.ok(progress, "the same-tab account audit keeps navigation progress");
       assert.equal(JSON.parse(progress).checked.length, 1);
       assert.equal(progress.includes("example.test"), false, "scope progress contains no saved site");
+      await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+      await page.getByText(/Current account-wide coverage verified for all authorized scopes/).waitFor();
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       await page.getByText("Source update history (open to load)").click();
       await page.getByText("Source update history (1)").waitFor();
@@ -3642,6 +3645,8 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByText("Item archived.", { exact: true }).waitFor();
       await page.getByRole("button", { name: "Refresh history" }).click();
       await page.getByText(/Current Personal coverage is pending; the earlier audit is historical/).waitFor();
+      await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+      await page.getByText(/Account-wide coverage remains pending.*personal/).waitFor();
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByRole("heading", { name: "example.test — no-current-match" }).waitFor();
       await page.getByText(/No saved login currently matches this report.*Earlier response work remains/)
@@ -3653,6 +3658,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-audit-status").innerText(), "");
       assert.equal(await page.locator("#incident-coverage-status").innerText(), "");
+      assert.equal(await page.locator("#incident-account-status").innerText(), "");
       assert.equal(await page.getByText("example.test — new").count(), 0);
       assert.equal(await page.getByText("Source update history (4)").count(), 0);
       await unlock(page);

@@ -1,3 +1,6 @@
+import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
+import { currentHibpSnapshot } from "./hibp-catalog.mjs";
+
 // Same-tab navigation state for an explicit account-wide audit. It contains
 // scope identifiers and opaque inventory heads, never domains, findings,
 // decrypted receipts or item details. Losing this state leaves scopes pending.
@@ -105,4 +108,85 @@ export function accountHibpProgressMessage(run) {
   return remaining
     ? ` Account-wide audit in progress: ${run.checked.length} of ${run.scopes.length} scopes checked; ${remaining} pending. Open Vaults to choose each pending scope and run its audit.`
     : " All scopes were checked. Final directory and inventory reconciliation is still required before account-wide completion.";
+}
+
+function sameScopes(left, right) {
+  const a = left.map(scopeKey).sort();
+  const b = right.map(scopeKey).sort();
+  return a.length === b.length && a.every((key, index) => key === b[index]);
+}
+
+// A completed navigation record proves only that the owning pages decrypted
+// their own receipts. Recheck current authorization and all opaque heads now.
+export function reconcileAccountHibpProgress(run, directory, heads) {
+  if (!validRun(run, run?.binding) || !(heads instanceof Map)) {
+    throw new TypeError("Invalid account audit final check");
+  }
+  const personalId = run.scopes.find(scope => scope.kind === "personal").id;
+  const current = inventoryHibpAuditScopes(directory, personalId);
+  const inventoryChanged = !sameScopes(run.scopes, current);
+  const checked = new Map(run.checked.map(entry => [scopeKey(entry), entry]));
+  const pending = current.flatMap(scope => {
+    const key = scopeKey(scope);
+    const recorded = checked.get(key);
+    if (!recorded) return [{ ...scope, reason: "not-checked" }];
+    const finalHead = heads.get(key);
+    return validHead(finalHead) && recorded.version === finalHead.version &&
+      recorded.digest === finalHead.digest ? [] : [{ ...scope, reason: "changed" }];
+  });
+  return { complete: !inventoryChanged && pending.length === 0,
+    inventoryChanged, pending };
+}
+
+export async function checkAccountHibpProgress(binding, { readDirectory, readHead, readCatalog,
+  active, now = () => Date.now() },
+  storage = sessionStorage) {
+  const run = readAccountHibpProgress(binding, storage);
+  if (!run) return { complete: false, reason: "not-requested", pending: [] };
+  const checked = new Set(run.checked.map(scopeKey));
+  const missing = run.scopes.filter(scope => !checked.has(scopeKey(scope)));
+  if (missing.length) return { complete: false, reason: "not-checked", pending: missing };
+  if (typeof readDirectory !== "function" || typeof readHead !== "function" ||
+      typeof readCatalog !== "function" || typeof active !== "function" || !active()) {
+    return { complete: false, reason: "interrupted", pending: run.scopes };
+  }
+  try {
+    const catalog = await readCatalog();
+    if (!active() || !catalog || catalog.fetchedAt !== run.catalogAt ||
+        !currentHibpSnapshot(catalog, now())) {
+      return { complete: false, reason: "catalog-changed", pending: run.scopes };
+    }
+    const before = await readDirectory();
+    if (!active()) return { complete: false, reason: "interrupted", pending: run.scopes };
+    const personalId = run.scopes.find(scope => scope.kind === "personal").id;
+    if (!sameScopes(run.scopes, inventoryHibpAuditScopes(before, personalId))) {
+      return { complete: false, reason: "directory-changed", pending: run.scopes };
+    }
+    const heads = new Map();
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, run.scopes.length) }, async () => {
+      while (active() && next < run.scopes.length) {
+        const scope = run.scopes[next++];
+        let head = null;
+        try { head = await readHead(scope); }
+        catch { /* An unavailable or unauthorized scope stays pending. */ }
+        heads.set(scopeKey(scope), head);
+      }
+    }));
+    if (!active()) return { complete: false, reason: "interrupted", pending: run.scopes };
+    const after = await readDirectory();
+    const finalCatalog = await readCatalog();
+    if (!active() || !finalCatalog || finalCatalog.fetchedAt !== run.catalogAt ||
+        !currentHibpSnapshot(finalCatalog, now())) {
+      return { complete: false, reason: "catalog-changed", pending: run.scopes };
+    }
+    if (JSON.stringify(readAccountHibpProgress(binding, storage)) !== JSON.stringify(run)) {
+      return { complete: false, reason: "interrupted", pending: run.scopes };
+    }
+    const result = reconcileAccountHibpProgress(run, after, heads);
+    return { ...result, reason: result.inventoryChanged ? "directory-changed" :
+      result.complete ? "complete" : "changed" };
+  } catch {
+    return { complete: false, reason: "unavailable", pending: run.scopes };
+  }
 }

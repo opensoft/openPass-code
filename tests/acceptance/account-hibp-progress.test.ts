@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { accountAuditSessionBinding, accountHibpProgressMessage, clearAccountHibpProgress,
-  readAccountHibpProgress, recordAccountHibpScope, startAccountHibpProgress } = await import(
+const { accountAuditSessionBinding, accountHibpProgressMessage, checkAccountHibpProgress,
+  clearAccountHibpProgress, readAccountHibpProgress, reconcileAccountHibpProgress,
+  recordAccountHibpScope, startAccountHibpProgress } = await import(
   new URL("../../src/human-vault/web/account-hibp-progress.mjs", import.meta.url).href);
+const { parseHibpCatalog } = await import(
+  new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
 
 const storage = () => {
   const rows = new Map<string, string>();
@@ -19,6 +22,13 @@ const head = { present: true, current: true, writable: true, version: 2,
   digest: "a".repeat(43) };
 const audit = { complete: true, at: "2026-12-28T01:01:00.000Z", catalogAt,
   coveredDomains: ["private.example"], findings: ["protected"] };
+const catalog = parseHibpCatalog(JSON.stringify([{ Name: "Example", Title: "Example Service",
+  Domain: "example.test", BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+  ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"], IsVerified: true,
+  IsFabricated: false, IsSensitive: false, IsRetired: false, IsSpamList: false,
+  IsMalware: false, IsStealerLog: false }]), Date.parse(catalogAt));
+const currentCatalog = { readCatalog: async () => catalog,
+  now: () => Date.parse("2026-12-28T01:02:00.000Z") };
 
 test("account audit progress binds to the current account session and stores only navigation metadata", async () => {
   const store = storage();
@@ -89,4 +99,79 @@ test("unavailable browser storage cannot interrupt sign-out or credit a scoped a
   assert.doesNotThrow(() => clearAccountHibpProgress({ removeItem: () => {
     throw new Error("storage disabled");
   } }));
+});
+
+test("final foreground check re-enumerates scopes and rechecks every current head", async () => {
+  const store = storage();
+  const binding = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "one" });
+  const directory = { businesses: [{ id: "studio", employee: true, vaults: [] }],
+    household: { vaults: [{ id: "f" }] }, shared: [] };
+  const run = startAccountHibpProgress(binding, scopes, startedAt, store);
+  assert.equal((await checkAccountHibpProgress(binding, {
+    ...currentCatalog,
+    readDirectory: async () => { throw new Error("should not read yet"); },
+    readHead: async () => head, active: () => true,
+  }, store)).reason, "not-checked");
+  for (const scope of scopes) recordAccountHibpScope(binding, scope, audit, head, store);
+  let directories = 0;
+  const visited: string[] = [];
+  const result = await checkAccountHibpProgress(binding, {
+    ...currentCatalog,
+    readDirectory: async () => { directories++; return directory; },
+    readHead: async (scope: { kind: string; id: string }) => {
+      visited.push(`${scope.kind}:${scope.id}`); return head;
+    }, active: () => true,
+  }, store);
+  assert.deepEqual(result, { complete: true, inventoryChanged: false, pending: [], reason: "complete" });
+  assert.equal(directories, 2);
+  assert.deepEqual(visited.sort(), scopes.map((scope: { kind: string; id: string }) =>
+    `${scope.kind}:${scope.id}`).sort());
+  assert.deepEqual(reconcileAccountHibpProgress(readAccountHibpProgress(binding, store), directory,
+    new Map(scopes.map((scope: { kind: string; id: string }) => [`${scope.kind}:${scope.id}`, head]))),
+  { complete: true, inventoryChanged: false, pending: [] });
+  assert.equal(run.checked.length, 0, "the original navigation snapshot is not mutated");
+});
+
+test("new scope, changed head, or interrupted finalization cannot produce completion", async () => {
+  const store = storage();
+  const binding = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "one" });
+  const directory = { businesses: [{ id: "studio", employee: true, vaults: [] }],
+    household: { vaults: [{ id: "f" }] }, shared: [] };
+  startAccountHibpProgress(binding, scopes, startedAt, store);
+  for (const scope of scopes) recordAccountHibpScope(binding, scope, audit, head, store);
+  const changed = await checkAccountHibpProgress(binding, {
+    ...currentCatalog,
+    readDirectory: async () => directory,
+    readHead: async (scope: { kind: string }) => scope.kind === "family"
+      ? { ...head, digest: "b".repeat(43) } : head,
+    active: () => true,
+  }, store);
+  assert.equal(changed.complete, false);
+  assert.deepEqual(changed.pending, [{ kind: "family", id: "f", reason: "changed" }]);
+  let reads = 0;
+  const added = await checkAccountHibpProgress(binding, {
+    ...currentCatalog,
+    readDirectory: async () => ++reads === 1 ? directory :
+      { ...directory, shared: [{ id: "new" }] },
+    readHead: async () => head, active: () => true,
+  }, store);
+  assert.equal(added.complete, false);
+  assert.equal(added.inventoryChanged, true);
+  assert.deepEqual(added.pending, [{ kind: "shared", id: "new", reason: "not-checked" }]);
+  const interrupted = await checkAccountHibpProgress(binding, {
+    ...currentCatalog,
+    readDirectory: async () => directory,
+    readHead: async () => { clearAccountHibpProgress(store); return head; },
+    active: () => true,
+  }, store);
+  assert.equal(interrupted.reason, "interrupted");
+  assert.equal(interrupted.complete, false);
+  startAccountHibpProgress(binding, scopes, startedAt, store);
+  for (const scope of scopes) recordAccountHibpScope(binding, scope, audit, head, store);
+  const staleCatalog = await checkAccountHibpProgress(binding, {
+    ...currentCatalog, now: () => Date.parse("2026-12-31T00:00:00.000Z"),
+    readDirectory: async () => directory, readHead: async () => head, active: () => true,
+  }, store);
+  assert.equal(staleCatalog.reason, "catalog-changed");
+  assert.equal(staleCatalog.complete, false);
 });
