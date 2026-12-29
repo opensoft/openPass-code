@@ -1176,7 +1176,8 @@ export function createVaultServer(options: VaultServerOptions) {
     const { actor, assuranceUntil } = session;
     const company = employeePolicy(actor, id);
     if (!company) throw new Problem(403);
-    if (action !== "unlock" && (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
+    if (action !== "unlock" && action !== "coveragehead" &&
+        (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
     if (action === "lock") {
       delete session.employee;
       return sendJson(response, 200, {});
@@ -1347,6 +1348,14 @@ export function createVaultServer(options: VaultServerOptions) {
       return sendJson(response, 200, db.shared.list(actor));
     }
     const service = audit.household ? db.household : db.shared;
+    const coverageHeadPath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/breach-monitoring\/head$/.exec(path);
+    if (coverageHeadPath) {
+      if (request.method !== "GET") throw new Problem(400);
+      const vault = uuid(coverageHeadPath[1]);
+      audit.sharedVault = vault;
+      audit.action = "read_shared_breach_coverage_head";
+      return sendJson(response, 200, service.breachCoverage.head(actor, vault, sharedEvent(audit)));
+    }
     const coveragePath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/breach-monitoring$/.exec(path);
     if (coveragePath) {
       const vault = uuid(coveragePath[1]);

@@ -36,7 +36,7 @@ const fields: Record<string, string[]> = {
   incidentwrite: ["item", "generation", "case", "expectedVersion", "expectedItemRevision", "audience", "sealed"],
   incidentpage: ["item", "generation", "case", "after"],
   incidentrecover: ["item", "generation", "case", "version", "reason"],
-  coveragescope: [], coverage: [],
+  coveragescope: [], coverage: [], coveragehead: [],
   coveragewrite: ["expectedVersion", "inventoryDigest", "sealed"],
 };
 
@@ -218,6 +218,20 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       const sealed = envelope(JSON.parse(row.sealed));
       return { version: row.version, digest, sealed,
         key: releaseEmployeeCoverageKey(company, scope, principal, row.version, digest, sealed) };
+    }
+
+    function coverageHead() {
+      const digest = coverageDigest();
+      const row = db.prepare(`SELECT version, inventory_digest FROM employee_breach_coverage
+        WHERE scope=? AND principal=?`).get(scope, principal) as
+        { version: number; inventory_digest: string } | undefined;
+      const writable = all().flatMap(item => {
+        const role = permissions(item);
+        return role ? [role] : [];
+      }).every(role => role === "editor" || role === "custodian");
+      audit("listed");
+      return { present: Boolean(row), current: Boolean(writable && row?.inventory_digest === digest),
+        writable, version: row?.version ?? 0, digest };
     }
 
     function coverageWrite() {
@@ -456,6 +470,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       if (action === "incidentpage" || action === "incidentrecover") return incidentRead(action === "incidentrecover");
       if (action === "coveragescope") return { digest: coverageDigest() };
       if (action === "coverage") return coverageRead();
+      if (action === "coveragehead") return coverageHead();
       if (action === "coveragewrite") return coverageWrite();
       if (action === "depart") return depart(body.subject);
       if (action === "transfer" && alreadyTransferred()) return { transferred: true };

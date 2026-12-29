@@ -69,7 +69,8 @@ test("staged shared rotation survives restart and rolls back an interrupted fina
     .run(vault, JSON.stringify(oldCase));
   connection.db.prepare("INSERT INTO shared_incident_revisions VALUES ('shared', ?, 'case', 1, ?)")
     .run(vault, JSON.stringify(oldRevision));
-  connection.db.prepare("INSERT INTO shared_breach_coverage VALUES ('shared', ?, ?, 1, ?)")
+  connection.db.prepare(`INSERT INTO shared_breach_coverage
+    (destination, vault, id, version, sealed) VALUES ('shared', ?, ?, 1, ?)`)
     .run(vault, vault, JSON.stringify(oldCoverage));
   const { stageKeyDigest } = connection.rotation.beginRotation(actor, vault, 1, 2, nextKey, event);
   connection.rotation.stageRotation(actor, vault, 1, 2, stageKeyDigest,
@@ -141,9 +142,17 @@ test("an existing staged rotation table upgrades without losing pending rows", (
       id TEXT NOT NULL, version INTEGER NOT NULL, old_digest TEXT NOT NULL,
       sealed TEXT NOT NULL, PRIMARY KEY (destination, vault, epoch, kind, id, version)
     ) STRICT;
-    INSERT INTO shared_rotation_rows VALUES ('shared', 'vault', 2, 'item', 'item', 1, 'old', 'pending');`);
+    INSERT INTO shared_rotation_rows VALUES ('shared', 'vault', 2, 'item', 'item', 1, 'old', 'pending');
+    CREATE TABLE shared_breach_coverage (
+      destination TEXT NOT NULL, vault TEXT NOT NULL, id TEXT NOT NULL,
+      version INTEGER NOT NULL, sealed TEXT NOT NULL,
+      PRIMARY KEY (destination, vault)
+    ) STRICT;
+    INSERT INTO shared_breach_coverage VALUES ('shared', 'vault', 'vault', 1, 'old-ciphertext');`);
     initializeStagedSharedRotation(db);
     assert.equal(db.prepare("SELECT sealed FROM shared_rotation_rows WHERE id = 'item'").get()?.sealed, "pending");
+    assert.deepEqual({ ...db.prepare("SELECT version, sealed, inventory_digest FROM shared_breach_coverage").get() },
+      { version: 1, sealed: "old-ciphertext", inventory_digest: null });
     db.prepare("INSERT INTO shared_rotation_rows VALUES ('shared', 'vault', 2, 'coverage', 'vault', 1, 'old', 'pending')")
       .run();
     assert.equal(db.prepare("SELECT COUNT(*) AS total FROM shared_rotation_rows").get()?.total, 2);

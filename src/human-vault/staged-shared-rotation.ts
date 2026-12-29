@@ -33,6 +33,7 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
       destination TEXT NOT NULL CHECK (destination IN ('shared', 'household')),
       vault TEXT NOT NULL, id TEXT NOT NULL,
       version INTEGER NOT NULL CHECK (version >= 1), sealed TEXT NOT NULL,
+      inventory_digest TEXT,
       PRIMARY KEY (destination, vault)
     ) STRICT;
     CREATE TABLE IF NOT EXISTS shared_rotation_stage (
@@ -51,6 +52,12 @@ export function initializeStagedSharedRotation(db: DatabaseSync) {
   const columns = db.prepare("PRAGMA table_info(shared_incident_history)").all() as Array<{ name: string }>;
   if (!columns.some(column => column.name === "item")) {
     db.exec("ALTER TABLE shared_incident_history ADD COLUMN item TEXT NOT NULL DEFAULT ''");
+  }
+  const coverageColumns = db.prepare("PRAGMA table_info(shared_breach_coverage)").all() as Array<{ name: string }>;
+  if (!coverageColumns.some(column => column.name === "inventory_digest")) {
+    // Legacy ciphertext is retained, but cannot be credited to a current
+    // inventory until an authorized writer performs a fresh audit.
+    db.exec("ALTER TABLE shared_breach_coverage ADD COLUMN inventory_digest TEXT");
   }
   const stageSchema = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'shared_rotation_rows'")
     .get() as { sql: string };

@@ -69,6 +69,13 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   };
   const shared = await makeVault(false, ["https://example.test/a", "https://example.test/b"]);
   const family = await makeVault(true, ["https://example.test/family"]);
+  for (const vault of [shared, family]) {
+    const head = await alice.request(vault.path + "/breach-monitoring/head");
+    assert.equal(head.present, false);
+    assert.equal(head.current, false);
+    assert.equal(head.writable, true);
+    assert.match(head.digest, /^[A-Za-z0-9_-]{43}$/);
+  }
   const audit = (vault: Awaited<ReturnType<typeof makeVault>>) => runManualSharedHibpAudit({
     ...vault, active: () => true, storage, origin, now, fetcher,
   });
@@ -83,6 +90,12 @@ test("manual Family and independent shared audits keep encrypted cases in each s
     const policy = await openBreachMonitoring(vault.current.key, vault.id, coverage.version, coverage.sealed);
     assert.equal(policy.lastAudit.complete, true);
     assert.deepEqual(policy.lastAudit.coveredDomains, ["example.test"]);
+    const head = await alice.request(vault.path + "/breach-monitoring/head");
+    assert.equal(head.present, true);
+    assert.equal(head.current, true);
+    assert.equal(head.version, coverage.version);
+    assert.equal("complete" in head, false, "scope metadata cannot claim encrypted audit completion");
+    assert.equal(JSON.stringify(head).includes("example.test"), false);
   }
   assert.equal(requests.length, 1, "one public snapshot can be reused without sending any vault identifier");
   for (const value of [shared.id, family.id, "example.test/a", "synthetic@example.test", "synthetic-work-secret"]) {
@@ -131,6 +144,24 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   const coverageStored = JSON.stringify(db.prepare("SELECT * FROM shared_breach_coverage").all());
   assert.equal(coverageStored.includes("example.test"), false);
   assert.equal(coverageStored.includes("synthetic-work-secret"), false);
+  const added = randomUUID();
+  await alice.request(shared.path + "/items/" + added, 201, "PUT", { expectedVersion: 0,
+    keyGeneration: 1, envelope: await sealLogin(shared.current.key, shared.id, added, 1,
+      login("https://new.example.test/")) });
+  assert.equal((await alice.request(shared.path + "/breach-monitoring/head")).current, false,
+    "a new login makes the previous encrypted receipt historical");
+  await alice.request(shared.path + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
+  assert.equal((await alice.request(shared.path + "/breach-monitoring/head")).current, false,
+    "a key-rotation hold cannot credit the old shared audit");
+  const bob = await signIn("bob", "studio");
+  await bob.request(family.path + "/breach-monitoring/head", 403);
+  const viewer = await bob.request(shared.path + "/breach-monitoring/head");
+  assert.equal(viewer.present, true);
+  assert.equal(viewer.current, false);
+  assert.equal(viewer.writable, false);
+  assert.equal(viewer.digest, null);
+  await alice.request(shared.path + "/members", 200, "PUT", { subject: "bob", role: null });
+  await bob.request(shared.path + "/breach-monitoring/head", 403);
 });
 
 test("shared audit cannot save a complete receipt when a login appears during final persistence", async t => {

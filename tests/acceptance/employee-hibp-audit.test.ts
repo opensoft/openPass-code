@@ -58,6 +58,15 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   assert.deepEqual(initial?.coveredDomains, ["example.test"]);
   const firstCoverage = await alice.act("coverage");
   assert.equal(firstCoverage.version, 1);
+  const statusOnly = await signIn("alice", "studio");
+  const currentHead = await statusOnly.act("coveragehead");
+  assert.equal(currentHead.present, true);
+  assert.equal(currentHead.current, true);
+  assert.equal(currentHead.writable, true);
+  assert.equal(currentHead.version, 1);
+  assert.equal(currentHead.digest, firstCoverage.digest);
+  assert.equal("complete" in currentHead, false, "scope metadata cannot claim encrypted audit completion");
+  assert.equal(JSON.stringify(currentHead).includes("example.test"), false);
   const firstPolicy = await openEmployeeCoverage(studio.scope, studio.principal,
     firstCoverage.version, firstCoverage.digest, firstCoverage.sealed, firstCoverage.key);
   assert.equal(firstPolicy.lastAudit.complete, false, "the non-HTTPS item keeps this company audit incomplete");
@@ -84,11 +93,15 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   assert.notEqual((await other.act("incidentlist")).cases[0].sealed.data, cases[0].sealed.data);
 
   await alice.act("grant", { item: first, generation: 1, recipient: "user:bob", role: "viewer" });
+  assert.equal((await statusOnly.act("coveragehead")).current, false,
+    "a changed effective audience invalidates an unopened company receipt");
   assert.equal((await bob.act("incidentlist")).cases.length, 1);
   assert.deepEqual(await run(bob.act, await bob.act("unlock")),
     { covered: 0, skipped: 1, changed: 0, held: 0, total: 0, coveredDomains: [],
       fetchedAt: new Date(now).toISOString(), source: "Have I Been Pwned" });
   assert.equal((await bob.act("coverage")).stale, undefined);
+  assert.equal((await bob.act("coveragehead")).writable, false,
+    "reader-only company access cannot complete an account-wide audit");
   await alice.act("grant", { item: first, generation: 2, recipient: "user:bob", role: "remove" });
   assert.deepEqual((await bob.act("incidentlist")).cases, []);
   const staleCoverage = await bob.act("coverage");
