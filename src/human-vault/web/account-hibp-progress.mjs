@@ -162,11 +162,12 @@ export function recordAccountHibpScope(binding, scope, audit, head,
 
 // Reopening a scope may credit its existing encrypted receipt. An older
 // catalog is historical evidence, not a new catalog transition for this run.
-export function creditHistoricalScheduledHibpScope(binding, scope, audit, head,
+export function creditHistoricalScheduledHibpScope(binding, scope, audit, head, personalHead,
   storage = sessionStorage) {
   const run = readAccountHibpProgress(binding, storage);
   return recordAccountHibpScope(binding, scope,
-    run?.scheduledPolicyVersion && audit?.catalogAt === run.catalogAt ? audit : null,
+    currentScheduledPersonalHead(personalHead, run?.scheduledPolicyVersion) &&
+      audit?.catalogAt === run.catalogAt ? audit : null,
     head, storage);
 }
 

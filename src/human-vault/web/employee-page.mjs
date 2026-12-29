@@ -432,9 +432,15 @@ el("unlock").onclick = () => run(async active => {
         let head = null;
         try { head = await call("coveragehead"); }
         catch { /* An unavailable company head cannot credit prior coverage. */ }
+        let personalHead = null;
+        try {
+          const personal = run.scopes.find(scope => scope.kind === "personal");
+          personalHead = await api("/v1/vault/" + encodeURIComponent(personal.id) +
+            "/breach-monitoring/head");
+        } catch { /* A changed or unavailable Personal policy cannot credit this company. */ }
         if (!active() || access !== descriptor) return;
         creditHistoricalScheduledHibpScope(accountAuditBinding, { kind: "employee", id: company },
-          stale ? null : coverage.lastAudit, head);
+          stale ? null : coverage.lastAudit, head, personalHead);
       }
       el("incident-audit-status").textContent = stale
         ? "Company access changed since the last audit. Its previous coverage is unavailable; run a new check."

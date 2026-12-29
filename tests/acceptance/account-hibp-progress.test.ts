@@ -146,13 +146,18 @@ test("an older scoped receipt cannot replace the resumed Personal catalog", asyn
   recordAccountHibpScope(binding, scopes[0], audit, head, store);
   const prior = { ...audit, at: "2026-12-28T01:02:00.000Z",
     catalogAt: "2026-12-27T00:00:00.000Z" };
-  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], prior, head, store).recorded, false);
+  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], prior, head, head, store).recorded, false);
   assert.deepEqual(readAccountHibpProgress(binding, store).checked.map((scope: { kind: string }) => scope.kind),
     ["personal"]);
   assert.equal(readAccountHibpProgress(binding, store).catalogAt, catalogAt);
   assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
     { version: 2, personalId: "p" });
-  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], audit, head, store).recorded, true);
+  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], audit, head, head, store).recorded, true);
+  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], audit, head,
+    { ...head, version: 3 }, store).recorded, false,
+  "a changed Personal policy cannot re-credit an existing scoped receipt");
+  assert.deepEqual(readAccountHibpProgress(binding, store).checked.map((scope: { kind: string }) => scope.kind),
+    ["personal"]);
 });
 
 test("a different public catalog invalidates earlier scope progress", async () => {

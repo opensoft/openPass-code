@@ -534,8 +534,15 @@ byId("unlock-form").onsubmit = run(async active => {
       let head = null;
       try { head = await api(vaultPath(current.id) + "/breach-monitoring/head"); }
       catch { /* A scope whose head is unavailable remains pending. */ }
+      let personalHead = null;
+      try {
+        const personal = run.scopes.find(entry => entry.kind === "personal");
+        personalHead = await api("/v1/vault/" + encodeURIComponent(personal.id) +
+          "/breach-monitoring/head");
+      } catch { /* A changed or unavailable Personal policy cannot credit this scope. */ }
       if (!active() || view !== current) return;
-      creditHistoricalScheduledHibpScope(accountAuditBinding, scope, coverage.lastAudit, head);
+      creditHistoricalScheduledHibpScope(accountAuditBinding, scope, coverage.lastAudit,
+        head, personalHead);
     }
     byId("incident-audit-status").textContent = coverage.lastAudit
       ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ${coverage.lastAudit.at}. ` +
