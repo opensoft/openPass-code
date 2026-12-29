@@ -4,6 +4,8 @@ import { rm } from "node:fs/promises";
 import { test } from "node:test";
 import { companyVaults, releaseIncidentKey } from "../../src/human-vault/company-keys.ts";
 import { employeeFixture } from "../fixtures/employee.ts";
+// @ts-expect-error Exercise Personal custody independently of company recovery.
+import { createKey, openIncidentRecord, sealLogin } from "../../src/human-vault/web/crypto.mjs";
 // @ts-expect-error Exercise the browser crypto contract in Node Web Crypto.
 import { employeeIncidentVault, openWorkIncident, sealWork, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
 // @ts-expect-error Use the same incident reducer as the unlocked browser client.
@@ -24,6 +26,17 @@ test("Employee incident custody follows current grants, two companies and Super 
   const other = await outside.act("unlock");
   await bob.act("unlock");
   await owner.act("unlock");
+  const personal = randomUUID();
+  const personalItem = randomUUID();
+  const personalSecret = randomUUID();
+  const { key: personalKey, ...wrapped } = await createKey(personal, randomUUID());
+  await alice.request("/v1/vault", 201, "PUT", { id: personal, ...wrapped });
+  await alice.request("/v1/vault/" + personal + "/items/" + personalItem, 201, "PUT", {
+    expectedVersion: 0,
+    envelope: await sealLogin(personalKey, personal, personalItem, 1,
+      { ...work, password: personalSecret }),
+  });
+  await owner.request("/v1/vault/" + personal + "/items/" + personalItem, 403);
   const item = randomUUID();
   const otherItem = randomUUID();
   const caseId = randomUUID();
@@ -108,6 +121,9 @@ test("Employee incident custody follows current grants, two companies and Super 
     version: 1, reason: "incident" });
   assert.deepEqual(await openWorkIncident(studio.scope, item, caseId, 1,
     recovered.sealed, recovered.key), first);
+  assert.equal(JSON.stringify(recovered).includes(personalSecret), false);
+  await assert.rejects(openIncidentRecord(personalKey, personal, caseId, 1, recovered.sealed));
+  await owner.request("/v1/vault/" + personal + "/items/" + personalItem, 403);
   const current = await owner.act("incidentrecover", { item, generation: 3, case: caseId,
     version: 2, reason: "incident" });
   assert.deepEqual(await openWorkIncident(studio.scope, item, caseId, 2,
