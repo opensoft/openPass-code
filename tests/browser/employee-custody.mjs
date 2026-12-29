@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { assertFocus, scan } from "../fixtures/browser-accessibility.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
-import { employeeIncidentVault, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
+import { employeeIncidentVault, sealWork, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
 import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 
 const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
@@ -151,6 +151,9 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await bob.click("#read");
   await bob.locator("#editor").waitFor();
   assert.ok(await bob.inputValue("#password") === secret);
+  await bob.click("#incidents summary");
+  await bob.click("#load-incidents");
+  await bob.locator("#incident-history").getByText("example.test").waitFor();
   await firstButton.click();
   await cancelReview(admin, "#read", "Recover this revision?", /reveals the login.*attachment.*recovery event/);
   assert.deepEqual(custody(fixture.db), transferred);
@@ -172,6 +175,9 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await alice.locator("#work").waitFor();
   assert.equal(await alice.locator("#records button").count(), 1);
   assert.equal(await alice.locator("#records button").filter({ hasText: first.slice(-8) }).count(), 0);
+  await alice.click("#incidents summary");
+  await alice.click("#load-incidents");
+  await alice.locator("#incident-history").getByText("No incident history in this vault.").waitFor();
   await alice.click("#vaults-button");
   const alternative = alice.locator("#vault-directory section").filter({ hasText: "Employee · other" });
   await alternative.getByRole("button", { name: /Employee/ }).click();
@@ -180,6 +186,31 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   await alice.click("#unlock");
   await alice.locator("#work").waitFor();
   assert.equal(await alice.locator("#records button").count(), 0);
+  const otherActor = await fixture.signIn("alice", "other");
+  const otherDescriptor = await otherActor.act("unlock");
+  const otherItem = randomUUID();
+  await otherActor.act("save", { item: otherItem, generation: 0,
+    sealed: await sealWork(otherDescriptor, otherItem, 1,
+      { title: "Other work record", website: "https://example.test", username: "sample",
+        password: randomUUID(), attachment: null }) });
+  const [otherSelection] = (await otherActor.act("list")).items;
+  const otherIncidentId = randomUUID();
+  const otherRecord = reconcileValidatedIncident(null,
+    employeeIncidentVault(otherDescriptor.scope, otherItem),
+    { source: "synthetic-source", notice: "employee-notice", revision: 1,
+      reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+    [{ itemId: otherItem, itemVersion: 1, origin: "https://example.test", relationship: "affected" }]).record;
+  assert.notEqual(otherRecord.identity, initial.identity);
+  await otherActor.act("incidentwrite", { item: otherItem, generation: otherSelection.generation,
+    case: otherIncidentId, expectedItemRevision: 1, audience: otherSelection.audience,
+    expectedVersion: 0,
+    sealed: await sealWorkIncident(otherDescriptor, otherItem, otherIncidentId, 1, otherRecord) });
+  await alice.click("#incidents summary");
+  await alice.click("#load-incidents");
+  await alice.locator("#incident-history").getByText("example.test").waitFor();
+  assert.equal(await alice.locator("#incident-history > li").count(), 1);
+  assert.equal((await otherActor.act("incidentlist")).cases.length, 1);
+  assert.equal((await incidentActor.act("incidentlist")).cases.length, 0);
   await bob.context().setOffline(true);
   await bob.locator("#locked").waitFor();
   assert.equal(await bob.inputValue("#password"), "");
