@@ -139,8 +139,9 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
     await page.locator("#unlocked").waitFor();
     const personal = await alice.request("/v1/vault");
     const directory = await alice.request("/v1/vault-directory");
-    assert.deepEqual(inventoryHibpAuditScopes(directory, personal.id).map(scope => scope.kind).sort(),
-      ["personal", "family", "shared", "employee", "employee"].sort());
+    const compareKind = (left, right) => left.localeCompare(right);
+    assert.deepEqual(inventoryHibpAuditScopes(directory, personal.id).map(scope => scope.kind)
+      .sort(compareKind), ["personal", "family", "shared", "employee", "employee"].sort(compareKind));
     await page.click("#add");
     await page.fill("#title", "Personal synthetic login");
     await page.fill("#item-field-website", "https://example.test/login");
