@@ -325,7 +325,8 @@ async function auditEmployeeScope(active, scheduled) {
           !stale && version === result.coverageVersion && head.version === version
             ? coverage.lastAudit : null, head);
         message += accountHibpProgressMessage(progress.run);
-        if (progress.catalogChanged) message += " The public catalog changed; recheck earlier scopes.";
+        if (progress.catalogChanged) message +=
+          " The public catalog changed. Return to Personal and run a full audit, then recheck this company and other pending scopes.";
       } catch {
         const progress = recordAccountHibpScope(accountAuditBinding, scope, null, null);
         message += accountHibpProgressMessage(progress.run);

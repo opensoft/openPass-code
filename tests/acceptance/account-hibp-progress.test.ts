@@ -171,6 +171,10 @@ test("a different public catalog invalidates earlier scope progress", async () =
   assert.equal(result.catalogChanged, true);
   assert.deepEqual(result.run.checked.map((row: { kind: string }) => row.kind), ["family"]);
   assert.match(accountHibpProgressMessage(result.run), /1 of 3 scopes checked/);
+  assert.match(accountHibpProgressMessage(result.run),
+    /Personal coverage is pending\. Return to Personal and run a full audit/);
+  assert.equal(pendingScheduledHibpScope(binding, scopes[2], store), null,
+    "a later scheduled scope cannot continue before Personal is rechecked");
 });
 
 test("corrupt or duplicated progress fails closed", async () => {

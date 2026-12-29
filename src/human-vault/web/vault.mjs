@@ -41,7 +41,7 @@ import { readOwnerBreachMonitoring, readOwnerBreachMonitoringHead,
   saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
 import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
-import { readHibpSnapshot } from "./hibp-catalog.mjs";
+import { currentHibpSnapshot, readHibpSnapshot } from "./hibp-catalog.mjs";
 import { androidIncidentTargetId, browserIncidentTargetId, installBrowserIncidentWorker,
   androidIncidentPermissionStatus, requestAndroidIncidentPermission,
   requestBrowserIncidentPermission } from "./incident-notifications.mjs";
@@ -1491,11 +1491,21 @@ function renderIncidentCoverage(policy) {
   const shownEpoch = epoch;
   const active = () => key === shownKey && vault?.id === shownVault &&
     epoch === shownEpoch && !byId("unlocked").hidden;
-  void readOwnerBreachMonitoringHead(api, shownVault, active).then(head => {
+  void Promise.all([readOwnerBreachMonitoringHead(api, shownVault, active),
+    readHibpSnapshot()]).then(([head, snapshot]) => {
     if (!active() || !head) return;
-    output.textContent = message + (head.current
-      ? " The encrypted receipt matches the current Personal inventory."
-      : " Current Personal coverage is pending; the earlier audit is historical. Recheck while unlocked.") +
+    const catalog = snapshot && currentHibpSnapshot(snapshot);
+    let coverage;
+    if (!catalog) coverage =
+      " Current public catalog is unavailable. Personal coverage is pending; run a full audit while connected.";
+    else if (!policy.lastAudit || policy.lastAudit.catalogAt !== catalog.fetchedAt) coverage =
+      " The public catalog changed or Personal has no audit for it. Run a full Personal audit before checking other vaults.";
+    else if (!policy.lastAudit.complete) coverage =
+      " The latest Personal audit is incomplete. Run a full Personal audit before checking other vaults.";
+    else coverage = head.current
+      ? " The encrypted receipt matches the current Personal inventory and public catalog."
+      : " Current Personal coverage is pending; the earlier audit is historical. Recheck while unlocked.";
+    output.textContent = message + coverage +
       accountHibpProgressMessage(accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
   }).catch(() => {
     if (active()) output.textContent = message +

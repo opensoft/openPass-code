@@ -441,6 +441,134 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       ?.includes("Authorized vaults or the public catalog changed"));
   });
 
+test("a changed catalog sends the owner back through Personal and pending scopes in " + engine,
+  { timeout: 110_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const alice = await fixture.signIn("alice", "studio");
+    const shared = await createSharedLogin(alice, false);
+    const companies = [];
+    for (const company of ["studio", "other"]) {
+      const actor = await fixture.signIn("alice", company);
+      const access = await actor.act("unlock");
+      const item = randomUUID();
+      await actor.act("save", { item, generation: 0,
+        sealed: await sealWork(access, item, 1, { title: "Work synthetic login",
+          website: "https://example.test/login", username: "synthetic@example.test",
+          password: "synthetic-secret", attachment: null }) });
+      companies.push(company);
+    }
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    let catalogRequests = 0;
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+      catalogRequests++;
+      return route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin);
+    await page.getByRole("button", { name: "Create personal vault", exact: true }).click();
+    const passphrase = randomUUID() + randomUUID();
+    await page.fill("#passphrase", passphrase);
+    await page.fill("#confirmation", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    const personal = await alice.request("/v1/vault");
+    assert.deepEqual(inventoryHibpAuditScopes(await alice.request("/v1/vault-directory"), personal.id)
+      .map(scope => scope.kind).sort(), ["personal", "shared", "employee", "employee"].sort());
+    await page.click("#add");
+    await page.fill("#title", "Personal synthetic login");
+    await page.fill("#item-field-website", "https://example.test/login");
+    await page.fill("#item-field-username", "synthetic@example.test");
+    await page.fill("#item-field-password", "synthetic-secret");
+    await page.getByRole("button", { name: "Save item", exact: true }).click();
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Run full Personal audit" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("1 of 4 scopes checked"), undefined, { timeout: 25_000 });
+    const oldCatalog = JSON.parse(await page.evaluate(() =>
+      sessionStorage.getItem("openpass-account-hibp-progress-v1"))).catalogAt;
+
+    // A corrected, validated public snapshot arrives before the next vault is audited.
+    const newCatalog = await page.evaluate(async notice => {
+      const { parseHibpCatalog, replaceHibpSnapshot } = await import("/assets/hibp-catalog.mjs");
+      const snapshot = parseHibpCatalog(JSON.stringify([notice]), Date.now());
+      await replaceHibpSnapshot(snapshot);
+      return snapshot.fetchedAt;
+    }, { ...eligibleNotice, ModifiedDate: "2025-04-04T11:22:33Z" });
+    assert.notEqual(newCatalog, oldCatalog);
+    await page.goto(fixture.origin + "/shared/");
+    await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.locator("#unlocked").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#audit-incidents");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("The public catalog changed"), undefined, { timeout: 25_000 });
+    assert.match(await page.locator("#incident-audit-status").innerText(),
+      /Return to Personal and run a full audit/);
+    let progress = JSON.parse(await page.evaluate(() =>
+      sessionStorage.getItem("openpass-account-hibp-progress-v1")));
+    assert.deepEqual(progress.checked.map(scope => scope.kind), ["shared"]);
+
+    await page.goto(fixture.origin);
+    await page.fill("#passphrase", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    await page.waitForFunction(() => document.querySelector("#incident-coverage-status")?.textContent
+      ?.includes("Run a full Personal audit before checking other vaults"), undefined,
+    { timeout: 20_000 });
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
+      ?.includes("Account-wide coverage remains pending"));
+    assert.doesNotMatch(await page.locator("#incident-account-status").innerText(),
+      /Current account-wide coverage verified/);
+    await page.getByRole("button", { name: "Run full Personal audit" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("1 of 4 scopes checked"), undefined, { timeout: 25_000 });
+    progress = JSON.parse(await page.evaluate(() =>
+      sessionStorage.getItem("openpass-account-hibp-progress-v1")));
+    assert.equal(progress.catalogAt, newCatalog);
+    assert.deepEqual(progress.checked.map(scope => scope.kind), ["personal"],
+      "the changed-catalog shared receipt is not silently carried into the new run");
+
+    await page.goto(fixture.origin + "/shared/");
+    await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.locator("#unlocked").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#audit-incidents");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("2 of 4 scopes checked"), undefined, { timeout: 25_000 });
+    for (const [index, company] of companies.entries()) {
+      await page.goto(fixture.origin + "/employee/#company=" + company);
+      await page.click("#unlock");
+      await page.locator("#work").waitFor();
+      await page.click("#incidents summary");
+      await page.click("#audit-incidents");
+      await page.waitForFunction(expected => document.querySelector("#incident-audit-status")?.textContent
+        ?.includes(expected), index === 0 ? "3 of 4 scopes checked" : "All scopes were checked",
+      { timeout: 25_000 });
+    }
+    await page.goto(fixture.origin);
+    await page.fill("#passphrase", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    await page.getByText("Security incident history", { exact: true }).click();
+    await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+    await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
+      ?.includes("Current account-wide coverage verified for all authorized scopes"));
+    assert.equal(catalogRequests, 1, "the changed public snapshot is reused without sending saved sites");
+  });
+
 test("a reader-only Employee scope cannot complete account-wide coverage in " + engine,
   { timeout: 90_000 }, async t => {
     const fixture = await employeeFixture(t);
