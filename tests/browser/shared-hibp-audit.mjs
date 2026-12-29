@@ -168,19 +168,7 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     await page.goto(fixture.origin + "/employee/#company=studio");
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
-      ?.includes("3 of 3 scopes checked"), undefined, { timeout: 25_000 }).catch(async error => {
-      const status = await page.locator("#incident-audit-status").textContent();
-      const progress = await page.evaluate(async () => {
-        const { accountAuditSessionBinding, pendingScheduledHibpScope,
-          readAccountHibpProgress } = await import("/assets/account-hibp-progress.mjs");
-        const session = await (await fetch("/v1/session")).json();
-        const binding = await accountAuditSessionBinding(session);
-        return { run: readAccountHibpProgress(binding),
-          pending: pendingScheduledHibpScope(binding, { kind: "employee", id: "studio" }) };
-      });
-      throw new Error(`Employee continuation did not complete: ${status}; ${JSON.stringify(progress)}`,
-        { cause: error });
-    });
+      ?.includes("All scopes were checked"), undefined, { timeout: 25_000 });
     assert.equal((await alice.act("coverage")).version, 1);
     assert.equal((await alice.act("incidentlist")).cases.length, 1);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
