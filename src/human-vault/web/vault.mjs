@@ -1283,6 +1283,19 @@ async function runIncidentMonitoringCycle() {
     }
     const scope = await readEntries(active);
     if (!active() || !scope) return;
+    let accountRun;
+    let directoryUnavailable = false;
+    if (fullBreachAuditDue(current.policy, now) && accountAuditBinding) {
+      try {
+        const directory = await api("/v1/vault-directory");
+        if (!active()) return;
+        accountRun = startAccountHibpProgress(accountAuditBinding,
+          inventoryHibpAuditScopes(directory, vaultId));
+      } catch {
+        clearAccountHibpProgress();
+        directoryUnavailable = true;
+      }
+    }
     const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,
       current, active, recheck: () => readEntries(active), signal: controller.signal });
     if (!active() || !outcome) return;
@@ -1296,6 +1309,11 @@ async function runIncidentMonitoringCycle() {
     const coverageHead = outcome.state === "complete"
       ? await readOwnerBreachMonitoringHead(api, vaultId, active) : null;
     if (!active()) return;
+    if (accountRun && accountAuditBinding) {
+      recordAccountHibpScope(accountAuditBinding, { kind: "personal", id: vaultId },
+        outcome.current && coverageHead?.version === outcome.current.version
+          ? outcome.current.policy.lastAudit : null, coverageHead);
+    }
     if (outcome.state === "complete" && !coverageHead?.current) {
       byId("incident-monitoring-status").textContent =
         "Personal scope changed after the scheduled check. Its coverage is pending; retry while unlocked.";
@@ -1305,6 +1323,13 @@ async function runIncidentMonitoringCycle() {
       byId("incident-monitoring-status").textContent = outcome.state === "complete"
         ? "Scheduled full Personal audit completed locally."
         : "Public catalog refreshed and saved sites checked locally.";
+    }
+    if (accountRun && accountAuditBinding) {
+      byId("incident-monitoring-status").textContent += accountHibpProgressMessage(
+        readAccountHibpProgress(accountAuditBinding));
+    } else if (directoryUnavailable) {
+      byId("incident-monitoring-status").textContent +=
+        " Other authorized vaults could not be inventoried; account-wide coverage is pending.";
     }
     if (current.policy.externalAlerts) await deliverIncidentNotice(active, currentKey, vaultId);
   } catch (error) {

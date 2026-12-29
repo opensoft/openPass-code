@@ -3703,6 +3703,11 @@ test(chromiumClient + " opts into local breach checks only while unlocked", { ti
       await page.getByRole("button", { name: "Save monitoring settings" }).click();
       await page.getByText("Scheduled full Personal audit completed locally.")
         .waitFor();
+      await page.waitForFunction(() => document.querySelector("#incident-monitoring-status")
+        ?.textContent?.includes("All scopes were checked"));
+      await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+      await page.waitForFunction(() => document.querySelector("#incident-account-status")
+        ?.textContent?.includes("Current account-wide coverage verified for all authorized scopes"));
       await page.getByRole("heading", { name: "example.test — new" }).waitFor();
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
       const first = await page.evaluate(async secret => {
