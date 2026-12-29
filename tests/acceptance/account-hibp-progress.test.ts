@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { accountAuditSessionBinding, accountHibpProgressMessage, checkAccountHibpProgress,
-  advanceAccountHibpScheduledPolicy, clearAccountHibpProgress, pendingScheduledHibpScope,
+  advanceAccountHibpScheduledPolicy, clearAccountHibpProgress,
+  creditHistoricalScheduledHibpScope, pendingScheduledHibpScope,
   currentScheduledPersonalHead,
   readAccountHibpProgress, reconcileAccountHibpProgress,
-  recordAccountHibpScope, startAccountHibpProgress } = await import(
+  recordAccountHibpScope, recoverScheduledAccountHibpProgress,
+  startAccountHibpProgress } = await import(
   new URL("../../src/human-vault/web/account-hibp-progress.mjs", import.meta.url).href);
 const { parseHibpCatalog } = await import(
   new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
@@ -101,6 +103,56 @@ test("a scheduled scope requires the current Personal coverage head", () => {
     assert.equal(currentScheduledPersonalHead(stale, 2), false);
   }
   assert.equal(currentScheduledPersonalHead(head, 0), false);
+});
+
+test("a later sign-in rebuilds only Personal progress from its encrypted receipt", async () => {
+  const store = storage();
+  const first = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "first" });
+  const second = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "second" });
+  const policy = { enabled: true, auditSchedule: "daily", lastAudit: audit };
+  const now = Date.parse("2026-12-28T01:02:00.000Z");
+  assert.equal(recoverScheduledAccountHibpProgress(first, scopes, policy, 2, head,
+    catalog, now, store)?.checked.length, 1);
+  recordAccountHibpScope(first, scopes[1], audit, head, store);
+  assert.equal(readAccountHibpProgress(first, store).checked.length, 2);
+  const resumed = recoverScheduledAccountHibpProgress(second, scopes, policy, 2, head,
+    catalog, now, store);
+  assert.deepEqual(resumed?.checked.map((scope: { kind: string }) => scope.kind), ["personal"],
+    "another sign-in cannot inherit a prior tab's unchecked scope claims");
+  assert.equal(resumed?.startedAt, audit.at);
+  assert.equal(recoverScheduledAccountHibpProgress(second, scopes, policy, 2, head,
+    catalog, now, store)?.checked.length, 1);
+  recordAccountHibpScope(second, scopes[1], audit, head, store);
+  assert.equal(recoverScheduledAccountHibpProgress(second, scopes, policy, 2, head,
+    catalog, now, store)?.checked.length, 2, "a current same-session scope is retained");
+  assert.deepEqual(recoverScheduledAccountHibpProgress(second,
+    [...scopes, { kind: "shared", id: "new" }], policy, 2, head, catalog, now, store)
+    ?.checked.map((scope: { kind: string }) => scope.kind), ["personal"],
+  "a changed directory must re-enumerate every scope");
+  assert.equal([...store.rows.values()].join("").includes("private.example"), false);
+  for (const [invalidPolicy, invalidHead, invalidCatalog] of [
+    [{ ...policy, enabled: false }, head, catalog],
+    [{ ...policy, auditSchedule: "manual" }, head, catalog],
+    [policy, { ...head, current: false }, catalog],
+    [policy, head, { ...catalog, fetchedAt: "2026-12-28T01:00:00.000Z" }],
+  ] as const) assert.equal(recoverScheduledAccountHibpProgress(second, scopes,
+    invalidPolicy, 2, invalidHead, invalidCatalog, now, store), null);
+});
+
+test("an older scoped receipt cannot replace the resumed Personal catalog", async () => {
+  const store = storage();
+  const binding = await accountAuditSessionBinding({ account: { tenant: "t", subject: "s" }, csrf: "new" });
+  startAccountHibpProgress(binding, scopes, audit.at, store, 2);
+  recordAccountHibpScope(binding, scopes[0], audit, head, store);
+  const prior = { ...audit, at: "2026-12-28T01:02:00.000Z",
+    catalogAt: "2026-12-27T00:00:00.000Z" };
+  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], prior, head, store).recorded, false);
+  assert.deepEqual(readAccountHibpProgress(binding, store).checked.map((scope: { kind: string }) => scope.kind),
+    ["personal"]);
+  assert.equal(readAccountHibpProgress(binding, store).catalogAt, catalogAt);
+  assert.deepEqual(pendingScheduledHibpScope(binding, scopes[1], store),
+    { version: 2, personalId: "p" });
+  assert.equal(creditHistoricalScheduledHibpScope(binding, scopes[1], audit, head, store).recorded, true);
 });
 
 test("a different public catalog invalidates earlier scope progress", async () => {

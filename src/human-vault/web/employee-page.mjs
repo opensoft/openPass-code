@@ -8,8 +8,8 @@ import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedInc
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, currentScheduledPersonalHead, pendingScheduledHibpScope, readAccountHibpProgress,
-  recordAccountHibpScope } from
+  clearAccountHibpProgress, creditHistoricalScheduledHibpScope, currentScheduledPersonalHead,
+  pendingScheduledHibpScope, readAccountHibpProgress, recordAccountHibpScope } from
   "./account-hibp-progress.mjs";
 
 const el = id => document.getElementById(id);
@@ -426,6 +426,16 @@ el("unlock").onclick = () => run(async active => {
     try {
       const { stale, coverage } = await readEmployeeBreachCoverage(call, descriptor);
       if (!active() || access !== descriptor) return;
+      const run = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+      if (run?.scheduledPolicyVersion && run.scopes.some(scope =>
+        scope.kind === "employee" && scope.id === company)) {
+        let head = null;
+        try { head = await call("coveragehead"); }
+        catch { /* An unavailable company head cannot credit prior coverage. */ }
+        if (!active() || access !== descriptor) return;
+        creditHistoricalScheduledHibpScope(accountAuditBinding, { kind: "employee", id: company },
+          stale ? null : coverage.lastAudit, head);
+      }
       el("incident-audit-status").textContent = stale
         ? "Company access changed since the last audit. Its previous coverage is unavailable; run a new check."
         : coverage.lastAudit

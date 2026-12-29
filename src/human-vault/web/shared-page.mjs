@@ -8,8 +8,8 @@ import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { readSharedBreachCoverage, runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
-  clearAccountHibpProgress, currentScheduledPersonalHead, pendingScheduledHibpScope, readAccountHibpProgress,
-  recordAccountHibpScope } from
+  clearAccountHibpProgress, creditHistoricalScheduledHibpScope, currentScheduledPersonalHead,
+  pendingScheduledHibpScope, readAccountHibpProgress, recordAccountHibpScope } from
   "./account-hibp-progress.mjs";
 
 const byId = id => document.getElementById(id);
@@ -524,9 +524,19 @@ byId("unlock-form").onsubmit = run(async active => {
   autoLock.start();
   accessTimer = setInterval(observeAccess, recheckMs);
   byId("vault-title").focus();
+  const scope = { kind: current.family ? "family" : "shared", id: current.id };
   try {
     const { policy: coverage } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
     if (!active() || view !== current) return;
+    const run = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+    if (run?.scheduledPolicyVersion && run.scopes.some(entry =>
+      entry.kind === scope.kind && entry.id === scope.id)) {
+      let head = null;
+      try { head = await api(vaultPath(current.id) + "/breach-monitoring/head"); }
+      catch { /* A scope whose head is unavailable remains pending. */ }
+      if (!active() || view !== current) return;
+      creditHistoricalScheduledHibpScope(accountAuditBinding, scope, coverage.lastAudit, head);
+    }
     byId("incident-audit-status").textContent = coverage.lastAudit
       ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ${coverage.lastAudit.at}. ` +
         `${coverage.lastAudit.covered} eligible logins checked. Covered domains: ` +
@@ -539,7 +549,6 @@ byId("unlock-form").onsubmit = run(async active => {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
   }
-  const scope = { kind: current.family ? "family" : "shared", id: current.id };
   const scheduled = accountAuditBinding &&
     pendingScheduledHibpScope(accountAuditBinding, scope);
   if (scheduled) setTimeout(() => {

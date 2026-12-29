@@ -105,7 +105,8 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const personalId = randomUUID();
-    const personalKey = await createKey(personalId, randomUUID() + randomUUID());
+    const personalPassphrase = randomUUID() + randomUUID();
+    const personalKey = await createKey(personalId, personalPassphrase);
     await alice.request("/v1/vault", 201, "PUT", { id: personalId,
       salt: personalKey.salt, wrapped: personalKey.wrapped });
     const enabled = setBreachMonitoringChoice(defaultBreachMonitoring(), true, "daily");
@@ -135,7 +136,7 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
       return route.fulfill({ status: 200, contentType: "application/json",
         headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
     });
-    const page = await context.newPage();
+    let page = await context.newPage();
     page.setDefaultTimeout(10_000);
     fixture.claims("alice");
     await page.goto(fixture.origin + "/auth/login");
@@ -172,6 +173,31 @@ test("unlock resumes a pending scheduled shared and Employee audit until Persona
     assert.equal((await alice.act("coverage")).version, 1);
     assert.equal((await alice.act("incidentlist")).cases.length, 1);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+
+    // A new tab has no prior sessionStorage progress. Personal may recover
+    // only its encrypted receipt; each other scope proves its own receipt on
+    // unlock without another catalog fetch or incident write.
+    await page.close();
+    page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    await page.goto(fixture.origin);
+    await page.fill("#passphrase", personalPassphrase);
+    await page.click("#unlock");
+    await page.waitForFunction(() => document.querySelector("#incident-coverage-status")?.textContent
+      ?.includes("1 of 3 scopes checked"), undefined, { timeout: 25_000 });
+    await page.goto(fixture.origin + "/shared/");
+    await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("2 of 3 scopes checked"), undefined, { timeout: 25_000 });
+    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
+    await page.goto(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
+      ?.includes("All scopes were checked"), undefined, { timeout: 25_000 });
+    assert.equal((await alice.act("coverage")).version, 1);
+    assert.equal(requests.length, 1, "a new tab reuses current encrypted receipts and one public snapshot");
 
     const disabled = setBreachMonitoringChoice(completed, false, "daily");
     await alice.request(policyPath, 200, "PUT", { expectedVersion: 2,

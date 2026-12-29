@@ -82,6 +82,31 @@ export function startAccountHibpProgress(binding, scopes, now = new Date().toISO
   return run;
 }
 
+// Rebuild navigation after the old tab or sign-in is gone. The durable anchor
+// is only Personal's encrypted complete receipt; other scopes must still be
+// opened under their own keys and checked against their current heads.
+export function recoverScheduledAccountHibpProgress(binding, scopes, policy, version,
+  personalHead, catalog, now = Date.now(), storage = sessionStorage) {
+  const audit = policy?.lastAudit;
+  if (policy?.enabled !== true || !["daily", "weekly"].includes(policy.auditSchedule) ||
+      audit?.complete !== true || !validTime(audit.at) || !validTime(audit.catalogAt) ||
+      !currentScheduledPersonalHead(personalHead, version) ||
+      !catalog || catalog.fetchedAt !== audit.catalogAt ||
+      !currentHibpSnapshot(catalog, now)) return null;
+  const existing = readAccountHibpProgress(binding, storage);
+  if (existing && Date.parse(existing.startedAt) > Date.parse(audit.at)) return existing;
+  const personal = scopes?.find(scope => scope.kind === "personal");
+  if (!personal || scopes.filter(scope => scope.kind === "personal").length !== 1) return null;
+  const retained = existing && existing.scheduledPolicyVersion === version &&
+    existing.catalogAt === audit.catalogAt && sameScopes(existing.scopes, scopes) &&
+    existing.checked.some(scope => scope.kind === "personal" && scope.id === personal.id &&
+      scope.version === personalHead.version && scope.digest === personalHead.digest);
+  if (retained) return existing;
+  startAccountHibpProgress(binding, scopes, audit.at, storage, version);
+  const recorded = recordAccountHibpScope(binding, personal, audit, personalHead, storage);
+  return recorded.recorded ? recorded.run : null;
+}
+
 // Personal may save a newer encrypted policy after the scheduled check. Scoped
 // writes must bind to that saved version, not the version read before its audit.
 export function advanceAccountHibpScheduledPolicy(binding, startedAt, before, after,
@@ -133,6 +158,16 @@ export function recordAccountHibpScope(binding, scope, audit, head,
   try { storage.setItem(storageKey, JSON.stringify(run)); }
   catch { clearAccountHibpProgress(storage); return { run: null, recorded: false, reason: "unavailable" }; }
   return { run, recorded: true, catalogChanged };
+}
+
+// Reopening a scope may credit its existing encrypted receipt. An older
+// catalog is historical evidence, not a new catalog transition for this run.
+export function creditHistoricalScheduledHibpScope(binding, scope, audit, head,
+  storage = sessionStorage) {
+  const run = readAccountHibpProgress(binding, storage);
+  return recordAccountHibpScope(binding, scope,
+    run?.scheduledPolicyVersion && audit?.catalogAt === run.catalogAt ? audit : null,
+    head, storage);
 }
 
 export function accountHibpProgressMessage(run) {

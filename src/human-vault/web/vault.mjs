@@ -32,7 +32,7 @@ import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
   advanceAccountHibpScheduledPolicy, checkAccountHibpProgress, clearAccountHibpProgress,
-  readAccountHibpProgress, recordAccountHibpScope,
+  readAccountHibpProgress, recordAccountHibpScope, recoverScheduledAccountHibpProgress,
   startAccountHibpProgress } from "./account-hibp-progress.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
@@ -1196,6 +1196,25 @@ function incidentMonitoringViewAvailable() {
     !document.querySelector("dialog[open]");
 }
 
+async function restoreScheduledAccountProgress(current, vaultId, active) {
+  if (!accountAuditBinding || !["daily", "weekly"].includes(current.policy.auditSchedule) ||
+      !current.policy.lastAudit?.complete || fullBreachAuditDue(current.policy)) return;
+  try {
+    const catalog = await readHibpSnapshot();
+    if (!active() || !catalog) return;
+    const head = await readOwnerBreachMonitoringHead(api, vaultId, active);
+    if (!active() || !head) return;
+    const directory = await api("/v1/vault-directory");
+    if (!active()) return;
+    recoverScheduledAccountHibpProgress(accountAuditBinding,
+      inventoryHibpAuditScopes(directory, vaultId), current.policy, current.version,
+      head, catalog);
+  } catch {
+    if (active()) byId("incident-monitoring-status").textContent =
+      "Account-wide progress could not be restored. Open Personal and run a new full audit when connected.";
+  }
+}
+
 // The owner must be signed in and unlocked for each check. A timer is only a
 // wake-up hint; the latest encrypted policy and fresh item scope are read again
 // before a public catalog request. Nothing runs while the page is hidden.
@@ -1216,6 +1235,8 @@ function scheduleIncidentMonitoring() {
     try {
       const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
       if (!active() || !current) return;
+      if (current.policy.enabled) await restoreScheduledAccountProgress(current, vaultId, active);
+      if (!active()) return;
       renderIncidentCoverage(current.policy);
       if (!current.policy.enabled) return;
       incidentMonitoringTimer = setInterval(() => {
