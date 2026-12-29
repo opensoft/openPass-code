@@ -176,11 +176,12 @@ export function accountHibpProgressMessage(run) {
   const remaining = run.scopes.length - run.checked.length;
   const personalPending = run.checked.length > 0 &&
     !run.checked.some(scope => scope.kind === "personal");
-  return remaining
-    ? ` Account-wide audit in progress: ${run.checked.length} of ${run.scopes.length} scopes checked; ${remaining} pending. ` +
-      (personalPending ? "Personal coverage is pending. Return to Personal and run a full audit before continuing with other vaults."
-        : "Open Vaults to choose each pending scope and run its audit.")
-    : " All scopes were checked. Final directory and inventory reconciliation is still required before account-wide completion.";
+  if (!remaining) return " All scopes were checked. Final directory and inventory reconciliation " +
+    "is still required before account-wide completion.";
+  const next = personalPending
+    ? "Personal coverage is pending. Return to Personal and run a full audit before continuing with other vaults."
+    : "Open Vaults to choose each pending scope and run its audit.";
+  return ` Account-wide audit in progress: ${run.checked.length} of ${run.scopes.length} scopes checked; ${remaining} pending. ` + next;
 }
 
 function sameScopes(left, right) {

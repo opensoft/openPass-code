@@ -479,8 +479,9 @@ test("a changed catalog sends the owner back through Personal and pending scopes
     await page.click("#unlock");
     await page.locator("#unlocked").waitFor();
     const personal = await alice.request("/v1/vault");
+    const order = (left, right) => left.localeCompare(right);
     assert.deepEqual(inventoryHibpAuditScopes(await alice.request("/v1/vault-directory"), personal.id)
-      .map(scope => scope.kind).sort(), ["personal", "shared", "employee", "employee"].sort());
+      .map(scope => scope.kind).sort(order), ["personal", "shared", "employee", "employee"].sort(order));
     await page.click("#add");
     await page.fill("#title", "Personal synthetic login");
     await page.fill("#item-field-website", "https://example.test/login");
