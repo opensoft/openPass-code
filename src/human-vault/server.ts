@@ -749,12 +749,12 @@ export function createVaultServer(options: VaultServerOptions) {
     }
     if (request.method !== "PUT") throw new Problem(400);
     audit.action = "write_breach_monitoring";
-    // One encrypted audit can name every domain in the 100-item Personal vault.
-    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 49_152);
+    // A partial audit can retain the previous complete coverage for all 100 Personal items.
+    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 98_304);
     if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
     return sendJson(response, 200, db.writeBreachMonitoring(actor, vault,
-      expectedVersion, envelope(sealed, 18, 32_768), audit.requestId));
+      expectedVersion, envelope(sealed, 18, 81_920), audit.requestId));
   }
 
   async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,

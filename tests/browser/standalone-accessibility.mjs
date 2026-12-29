@@ -3535,7 +3535,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
         .waitFor();
       await page.waitForFunction(() => document.getElementById("incident-coverage-status")
-        ?.textContent?.includes("Covered domains: example.test"));
+        ?.textContent?.includes("Covered domains in the latest audit: example.test"));
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
@@ -3619,6 +3619,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("list", { name: "Source updates for example.test" })
         .getByText(/held — revision .*categories identity, reason retired/).waitFor();
       await page.getByText(/Latest Personal audit incomplete/).waitFor();
+      await page.getByText(/Last complete covered domains: example\.test/).waitFor();
       catalog[0].IsRetired = false;
       catalog[0].ModifiedDate = "2025-03-07T11:22:33Z";
       await expirePublicSnapshot();

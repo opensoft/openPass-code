@@ -32,6 +32,8 @@ type VaultClient = {
 };
 
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
+const { recordBreachAudit } = await import(new URL(
+  "../../src/human-vault/web/breach-monitoring.mjs", import.meta.url).href);
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
   sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation,
@@ -580,6 +582,23 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
   assert.deepEqual(await openBreachMonitoring(reopened, vault, 1, savedMonitoring.sealed), monitoringPolicy);
   await assert.rejects(openBreachMonitoring(reopened, randomUUID(), 1, savedMonitoring.sealed));
   await assert.rejects(openBreachMonitoring(reopened, vault, 2, savedMonitoring.sealed));
+  const auditAt = Date.parse("2026-12-29T12:00:00.000Z");
+  const auditDomains = Array.from({ length: 100 }, (_, index) =>
+    `d${String(index).padStart(3, "0")}${"a".repeat(56)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.test`);
+  const firstCoverage = recordBreachAudit(monitoringPolicy, { covered: 100, skipped: 0,
+    held: 0, coveredDomains: auditDomains, fetchedAt: "2026-12-29T11:00:00.000Z" }, auditAt);
+  const retainedCoverage = recordBreachAudit(firstCoverage, { covered: 100, skipped: 1,
+    held: 0, coveredDomains: auditDomains.map(domain => "e" + domain.slice(1)),
+    fetchedAt: "2026-12-29T11:00:00.000Z" }, auditAt + 60_000);
+  const largeSealed = await sealBreachMonitoring(reopened, vault, 2, retainedCoverage);
+  const largeWrite = { expectedVersion: 1, sealed: largeSealed };
+  assert.ok(Buffer.byteLength(JSON.stringify(largeWrite)) > 49_152,
+    "the retained complete coverage must exercise the expanded request limit");
+  assert.equal((await signedIn.write(monitoringPath, "PUT", largeWrite)).status, 200);
+  const largeSaved = await (await signedIn.get(monitoringPath)).json() as
+    { version: number; sealed: Envelope };
+  assert.equal(largeSaved.version, 2);
+  assert.deepEqual(await openBreachMonitoring(reopened, vault, 2, largeSaved.sealed), retainedCoverage);
 
   const archivePath = itemPath + "/archive";
   assert.equal((await send(archivePath, { method: "PUT" })).status, 401);
@@ -637,7 +656,7 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal(JSON.stringify(storedIncidents).includes("incident.example.test"), false);
     const storedMonitoring = storage.prepare("SELECT version, sealed FROM breach_monitoring").all();
     assert.equal(storedMonitoring.length, 1);
-    assert.equal(storedMonitoring[0]?.version, 1);
+    assert.equal(storedMonitoring[0]?.version, 2);
     assert.equal(JSON.stringify(storedMonitoring).includes("weekly"), false);
     const rows = storage.prepare("SELECT * FROM revisions").all();
     assert.equal(rows.length, 4 * (2 + typedItems.length) + 1);

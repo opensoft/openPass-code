@@ -29,7 +29,7 @@ import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerInciden
   decideOwnerIncidentInbox } from "./incident-history-client.mjs";
 import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
-import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
+import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
   breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
   setBreachMonitoringChoice } from "./breach-monitoring.mjs";
 import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
@@ -1407,19 +1407,7 @@ byId("incident-notice-off").onclick = async event => {
 function renderIncidentCoverage(policy) {
   const output = byId("incident-coverage-status");
   if (!key || byId("unlocked").hidden) return;
-  const audit = policy.lastAudit;
-  if (!audit) {
-    output.textContent = "No full Personal audit recorded. Automatic monitoring is " +
-      (policy.enabled ? "on." : "off.");
-    return;
-  }
-  output.textContent = "Latest Personal audit " + (audit.complete ? "complete" : "incomplete") +
-    " at " + audit.at + ". " + audit.covered + " eligible logins checked, " + audit.skipped +
-    " skipped, " + audit.held + " source notices held. Catalog fetched " + audit.catalogAt +
-    ". Last complete audit: " + (policy.lastCompleteAt ?? "none") + ". Automatic monitoring is " +
-    (policy.enabled ? "on." : "off.") + " Covered domains: " +
-    (audit.coveredDomains === undefined ? "not recorded by this audit version" :
-      audit.coveredDomains.join(", ") || "none") + ".";
+  output.textContent = describeBreachCoverage(policy);
 }
 
 function saveIncidentDecision(id, decision) {
