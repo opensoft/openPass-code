@@ -1113,6 +1113,19 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
           "current consent, catalog and scope permit post-unlock review");
         assert.equal(sourceRequests.length, 1, "review reuses the current public catalog");
+        await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
+        await page.getByRole("button", { name: "Archive item", exact: true }).click();
+        await page.getByText("Item archived.", { exact: true }).waitFor();
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await page.goto(origin + "/?security=review");
+        assert.equal(new URL(page.url()).search, "");
+        await unlock(page);
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "an old delivered notice cannot reopen history after the matched login is archived");
+        await page.getByText("Security notice could not be opened automatically. Check access and refresh incident history.")
+          .waitFor();
+        assert.equal(sourceRequests.length, 1, "revoked scope cannot trigger a new public fetch");
+        await page.getByText("Security incident history", { exact: true }).click();
         await page.getByRole("button", { name: "Turn off notices on this device" }).click();
         await page.getByText("Device notices are off. Choosing them will request notification permission.")
           .waitFor();
