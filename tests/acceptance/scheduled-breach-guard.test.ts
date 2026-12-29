@@ -29,7 +29,7 @@ function snapshotCache() {
   }) };
 }
 
-test("scheduled shared and Employee writes stop at a changed Personal policy while manual checks remain available", async t => {
+test("scheduled shared and Employee audits abort a pending source and stop at a changed Personal policy", async t => {
   const { signIn } = await employeeFixture(t);
   const alice = await signIn("alice", "studio");
   const personalId = randomUUID();
@@ -111,6 +111,39 @@ test("scheduled shared and Employee writes stop at a changed Personal policy whi
   assert.deepEqual((await alice.act("incidentlist")).cases, []);
   assert.equal((await alice.request(personalPath)).version, 1,
     "an unavailable source cannot claim scheduled completion");
+
+  for (const kind of ["shared", "employee"] as const) {
+    const controller = new AbortController();
+    let active = true;
+    let started!: () => void;
+    const requestStarted = new Promise<void>(resolve => { started = resolve; });
+    let sourceAborted = false;
+    const heldSource = (_url: string, options: RequestInit) => {
+      started();
+      return new Promise<Response>((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => {
+          sourceAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+    };
+    const pending = kind === "shared"
+      ? runManualSharedHibpAudit({ api: sharedApi(), current: shared, path: sharedPath,
+        active: () => active, recheck: async () => true, storage: snapshotCache(), origin, now,
+        fetcher: heldSource, signal: controller.signal, expectedMonitoringVersion: 1 })
+      : runManualEmployeeHibpAudit({ call: employeeCall(), access: work,
+        active: () => active, storage: snapshotCache(), origin, now,
+        fetcher: heldSource, signal: controller.signal, expectedMonitoringVersion: 1 });
+    await requestStarted;
+    active = false;
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.equal(sourceAborted, true, `${kind} public request was cancelled`);
+    assert.equal(await alice.request(`${sharedPath}/breach-monitoring`), null);
+    assert.deepEqual(await alice.request(`${sharedPath}/incidents`), []);
+    assert.equal((await alice.act("coverage"))?.version ?? 0, 0);
+    assert.deepEqual((await alice.act("incidentlist")).cases, []);
+  }
 
   assert.equal((await auditShared(1))?.changed, 1);
   assert.equal((await auditEmployee(1))?.changed, 1);
