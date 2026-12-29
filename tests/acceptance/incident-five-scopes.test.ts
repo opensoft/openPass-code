@@ -155,4 +155,13 @@ test("one report stays in Personal, Family, shared and two separate company scop
   assert.equal((await openWorkIncident(other.scope, items.other, caseId, 1,
     (await aliceOther.act("incidentlist")).cases[0].sealed,
     (await aliceOther.act("incidentlist")).cases[0].key)).inbox.read, false);
+
+  const invitation = await alice.request("/v1/family/invite", 201, "POST", { subject: "bob" });
+  await bob.request("/v1/family/accept", 200, "POST", { id: invitation.id });
+  await alice.request(familyPath + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
+  assert.equal((await bob.request(familyPath + "/incidents") as any[]).length, 1);
+  await alice.request(familyPath + "/members", 200, "PUT", { subject: "bob", role: null });
+  await bob.request(familyPath + "/incidents", 403);
+  assert.equal((await alice.request(familyPath + "/incidents") as any[]).length, 1);
+  assert.equal((await alice.request(familyPath)).rotationRequired, true);
 });

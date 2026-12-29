@@ -59,8 +59,9 @@ async function startStore(t: TestContext, port: number, identity: Awaited<Return
   };
   const accounts = ["alice", "bob", "chris", "admin", "super", "outside", "provisioned"].map(subject => ({
     subject, tenant, ...(subject === "provisioned" && { directory: { connector: "people", externalId: "person" } }),
-    ...(includeFamily && subject === "alice" && { family: {
-      id: "incident-family", sharedGroups: ["incident-history"], bootstrapOrganizer: true,
+    ...(includeFamily && ["alice", "bob"].includes(subject) && { family: {
+      id: "incident-family", sharedGroups: ["incident-history"],
+      ...(subject === "alice" && { bootstrapOrganizer: true }),
     } }),
     organization: { id: subject === "outside" ? "other" : "studio",
       role: subject === "admin" ? "administrator" as const : "member" as const,
