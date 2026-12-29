@@ -100,6 +100,86 @@ test("manual Family and shared checks render only the selected vault's incident 
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
   });
 
+test("locking a scoped vault aborts a pending public catalog fetch in " + engine,
+  { timeout: 100_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const shared = await createSharedLogin(alice, false);
+    const work = await alice.act("unlock");
+    const item = randomUUID();
+    await alice.act("save", { item, generation: 0,
+      sealed: await sealWork(work, item, 1, { title: "Studio synthetic login",
+        website: "https://example.test/login", username: "synthetic@example.test",
+        password: "synthetic-secret", attachment: null }) });
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+
+    for (const kind of ["shared", "employee"]) {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      let releaseSource;
+      let sourceStarted;
+      const sourcePending = new Promise(resolve => { sourceStarted = resolve; });
+      let sourceRequests = 0;
+      await context.route("https://haveibeenpwned.com/api/v3/breaches", async route => {
+        sourceRequests++;
+        sourceStarted();
+        await new Promise(resolve => { releaseSource = resolve; });
+        try {
+          await route.fulfill({ status: 200, contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+        } catch {
+          // The browser may discard this intercepted route when the vault lock aborts fetch.
+        }
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(10_000);
+      fixture.claims("alice");
+      await page.goto(fixture.origin + "/auth/login");
+      await page.locator("#account-button").waitFor();
+      if (kind === "shared") {
+        await page.goto(fixture.origin + "/shared/");
+        await page.selectOption("#vault", shared.id);
+        await page.fill("#unlock-code", shared.code);
+        await page.click("#open");
+        await page.locator("#unlocked").waitFor();
+      } else {
+        await page.goto(fixture.origin + "/employee/#company=studio");
+        await page.click("#unlock");
+        await page.locator("#work").waitFor();
+      }
+      await page.evaluate(() => {
+        const original = window.fetch;
+        window.fetch = (...args) => {
+          const result = original(...args);
+          if (args[0] === "https://haveibeenpwned.com/api/v3/breaches") {
+            window.__auditSourceSignal = args[1]?.signal;
+            return result.finally(() => { window.__auditSourceSettled = true; });
+          }
+          return result;
+        };
+      });
+      await page.click("#incidents summary");
+      await page.click("#audit-incidents");
+      await sourcePending;
+      assert.equal(await page.evaluate(() => window.__auditSourceSignal?.aborted), false);
+      await page.click("#lock");
+      assert.equal(await page.evaluate(() => window.__auditSourceSignal?.aborted), true,
+        kind + " lock must cancel the in-flight catalog request");
+      releaseSource();
+      await page.waitForFunction(() => window.__auditSourceSettled === true);
+      assert.equal(await page.locator("#locked").isVisible(), true);
+      assert.equal(sourceRequests, 1, "one credential-free catalog request is held per scope");
+      if (kind === "shared") {
+        assert.deepEqual(await alice.request(shared.path + "/incidents"), []);
+        assert.equal(await alice.request(shared.path + "/breach-monitoring"), null);
+      } else {
+        assert.deepEqual((await alice.act("incidentlist")).cases, []);
+        assert.equal((await alice.act("coverage"))?.version ?? 0, 0);
+      }
+      await context.close();
+    }
+  });
+
 test("an offline monitoring start retries its due Personal audit after reconnect in " + engine,
   { timeout: 75_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
