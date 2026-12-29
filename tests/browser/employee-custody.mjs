@@ -310,11 +310,6 @@ test("Employee manual breach check stays in the selected company in " + engine,
       }]) });
     });
     const page = await context.newPage();
-    await page.addInitScript(() => {
-      globalThis.__openPassAuditDiagnostic = (name, message) => {
-        globalThis.__openPassAuditFailure = { name, message };
-      };
-    });
     page.setDefaultTimeout(6000);
     fixture.claims("alice");
     await page.goto(fixture.origin + "/auth/login");
@@ -324,6 +319,9 @@ test("Employee manual breach check stays in the selected company in " + engine,
     const studio = page.locator("#vault-directory section").filter({ hasText: "Employee · studio" });
     await studio.getByRole("button", { name: /Employee/ }).click();
     await page.waitForURL(fixture.origin + "/employee/#company=studio");
+    const employeePage = await page.request.get(fixture.origin + "/employee/");
+    assert.match(employeePage.headers()["content-security-policy"],
+      /connect-src 'self' https:\/\/haveibeenpwned\.com/);
     await page.click("#unlock");
     await page.locator("#work").waitFor();
     await page.click("#new");
@@ -339,8 +337,7 @@ test("Employee manual breach check stays in the selected company in " + engine,
       ?.includes("1 encrypted incident updates saved"), undefined, { timeout: 20_000 }).catch(async error => {
         const state = await page.evaluate(() => ({ audit: document.getElementById("incident-audit-status")?.textContent,
           status: document.getElementById("status")?.textContent,
-          locked: document.getElementById("locked")?.hidden === false,
-          failure: globalThis.__openPassAuditFailure }));
+          locked: document.getElementById("locked")?.hidden === false }));
         throw new Error(`Employee audit did not finish: ${JSON.stringify({ ...state, requests })}`, { cause: error });
       });
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
