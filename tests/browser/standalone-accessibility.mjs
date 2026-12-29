@@ -3994,7 +3994,9 @@ test("Family incident history is readable in its vault without granting the orga
     await invited.getByText("Complete source update history for this incident.").waitFor();
     await invited.getByRole("button", { name: "Mark report read" }).click();
     await invited.getByText("Incident decision saved in this vault.").waitFor();
-    const { value: [readCase] } = await request(invited, path + "/incidents");
+    const readResponse = await invited.request.get(familyOrigin + path + "/incidents");
+    assert.equal(readResponse.status(), 200);
+    const [readCase] = await readResponse.json();
     assert.equal(readCase.version, 2);
     assert.equal((await openIncidentRecord(key, id, caseId, 2, readCase.sealed)).inbox.read, true);
     assert.equal((await admin.request.get(familyOrigin + path + "/incidents")).status(), 403);
