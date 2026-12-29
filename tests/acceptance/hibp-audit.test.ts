@@ -78,6 +78,8 @@ test("HIBP audit holds withdrawn or missing source records and refuses stale sna
   const stale = planHibpAudit(catalog([breach()]), entries,
     [retired.changes[0].record], vault, now);
   assert.equal(stale.changes.length, 0, "older source revision cannot reactivate a held case");
+  assert.deepEqual(stale.held, [{ identity: first.identity, reason: "retired" }],
+    "an older revision cannot turn a still-held case into a complete audit");
   const restored = planHibpAudit(catalog([breach({
     ModifiedDate: "2025-03-06T11:22:33Z",
   })]), entries, [retired.changes[0].record], vault, now);

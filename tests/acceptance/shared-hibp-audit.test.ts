@@ -28,11 +28,12 @@ function snapshotCache() {
 test("manual Family and independent shared audits keep encrypted cases in each selected vault", async t => {
   const { signIn, db } = await employeeFixture(t, true, undefined, true);
   const alice = await signIn("alice", "studio");
-  const storage = snapshotCache();
+  let storage = snapshotCache();
+  let sourceRows = [breach];
   const requests: string[] = [];
   const fetcher = async (url: string, options: RequestInit) => {
     requests.push(JSON.stringify([url, options.method, options.credentials]));
-    return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify(sourceRows), { headers: { "content-type": "application/json" } });
   };
   const makeVault = async (family: boolean, websites: string[]) => {
     const id = randomUUID();
@@ -93,6 +94,29 @@ test("manual Family and independent shared audits keep encrypted cases in each s
     }
   }
   assert.notEqual(sharedCases[0].sealed.data, familyCases[0].sealed.data);
+  sourceRows = [{ ...breach, IsRetired: true, ModifiedDate: "2025-03-05T11:22:33Z" }];
+  storage = snapshotCache();
+  const held = await audit(shared);
+  assert.deepEqual(held && [held.changed, held.held], [2, 2]);
+  const heldCases = await alice.request(shared.path + "/incidents") as any[];
+  for (const row of heldCases) {
+    const record = await openIncidentRecord(shared.current.key, shared.id, row.id, row.version, row.sealed);
+    assert.equal(record.sourceHold.reason, "retired");
+    assert.equal(record.report.state, "active");
+  }
+  sourceRows = [breach];
+  storage = snapshotCache();
+  const stale = await audit(shared);
+  assert.deepEqual(stale && [stale.changed, stale.held], [0, 2],
+    "an older source revision must leave both shared cases held");
+  sourceRows = [{ ...breach, ModifiedDate: "2025-03-06T11:22:33Z" }];
+  storage = snapshotCache();
+  const restored = await audit(shared);
+  assert.deepEqual(restored && [restored.changed, restored.held], [2, 0]);
+  for (const row of await alice.request(shared.path + "/incidents") as any[]) {
+    const record = await openIncidentRecord(shared.current.key, shared.id, row.id, row.version, row.sealed);
+    assert.equal(record.sourceHold, null);
+  }
   const stored = JSON.stringify(db.prepare("SELECT * FROM shared_incident_history").all());
   assert.equal(stored.includes("example.test"), false);
   assert.equal(stored.includes("synthetic-work-secret"), false);

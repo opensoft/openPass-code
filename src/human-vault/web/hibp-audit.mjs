@@ -70,6 +70,7 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
     const result = reconcileValidatedIncident(previous, vaultId, report, matches,
       { queueExternal, newToken, observedAt: snapshot.fetchedAt });
     if (result.record !== previous) changes.push(result);
+    if (result.record.sourceHold) held.push({ identity, reason: result.record.sourceHold.reason });
   }
   for (const [identity, previous] of prior) {
     const record = holdIncidentSource(previous, "missing-from-full-catalog", snapshot.fetchedAt);
