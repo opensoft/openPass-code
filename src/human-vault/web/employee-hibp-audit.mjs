@@ -1,4 +1,6 @@
-import { openWork, sealWorkIncident, employeeIncidentVault } from "./employee-crypto.mjs";
+import { openEmployeeCoverage, openWork, sealEmployeeCoverage, sealWorkIncident,
+  employeeIncidentVault } from "./employee-crypto.mjs";
+import { emptyEmployeeCoverage, recordEmployeeCoverage } from "./employee-breach-coverage.mjs";
 import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
   currentHibpSnapshot } from "./hibp-catalog.mjs";
 import { coveredHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
@@ -26,13 +28,14 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   newId = () => crypto.randomUUID() }) {
   if (!active()) return;
   if (typeof call !== "function" || !access?.scope || !access?.kid || !access?.spki ||
-      typeof newId !== "function") throw new TypeError("Invalid Employee audit scope");
+      !access?.principal || typeof newId !== "function") throw new TypeError("Invalid Employee audit scope");
+  const scope = await call("coveragescope");
+  if (!active()) return;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(scope?.digest)) throw new TypeError("Invalid Employee coverage scope");
   const { items } = await call("list");
   if (!active()) return;
   if (!Array.isArray(items) || items.length > 128) throw new TypeError("Invalid Employee item scope");
   const selected = items.filter(writable);
-  if (!selected.length) return { covered: 0, skipped: items.length, changed: 0, held: 0,
-    total: 0, coveredDomains: [] };
 
   const entries = [];
   for (const item of selected) {
@@ -104,8 +107,32 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   if (!sameInventory(items, completed?.items)) {
     throw new TypeError("Employee login access changed during audit");
   }
-  return { covered: entries.filter(({ entry }) => covered(entry)).length,
+  const result = { covered: entries.filter(({ entry }) => covered(entry)).length,
     skipped: items.length - entries.filter(({ entry }) => covered(entry)).length,
     changed, held, total, coveredDomains: coveredHibpAuditDomains(entries.map(({ entry }) => entry)),
     fetchedAt: snapshot.fetchedAt, source: snapshot.source };
+  const freshScope = await call("coveragescope");
+  if (!active()) return;
+  if (freshScope?.digest !== scope.digest) throw new TypeError("Employee login access changed during audit");
+  const coverage = await call("coverage");
+  if (!active()) return;
+  const prior = coverage && !coverage.stale
+    ? await openEmployeeCoverage(access.scope, access.principal, coverage.version,
+      coverage.digest, coverage.sealed, coverage.key)
+    : emptyEmployeeCoverage();
+  const next = recordEmployeeCoverage(prior, result, now);
+  const expectedVersion = coverage?.version ?? 0;
+  const sealed = await sealEmployeeCoverage(access, expectedVersion + 1, scope.digest, next);
+  if (!active()) return;
+  const saved = await call("coveragewrite", { expectedVersion, inventoryDigest: scope.digest, sealed });
+  if (!active()) return;
+  if (saved?.version !== expectedVersion + 1) throw new TypeError("Employee coverage write changed");
+  return result;
+}
+
+export async function readEmployeeBreachCoverage(call, access) {
+  const row = await call("coverage");
+  if (!row || row.stale) return { stale: Boolean(row?.stale), coverage: emptyEmployeeCoverage() };
+  return { stale: false, coverage: await openEmployeeCoverage(access.scope, access.principal,
+    row.version, row.digest, row.sealed, row.key) };
 }

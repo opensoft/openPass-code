@@ -30,6 +30,13 @@ export function initializeEmployees(db: DatabaseSync) {
       key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id,version),
       FOREIGN KEY(scope,id) REFERENCES employee_incidents(scope,id)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_breach_coverage (
+      scope TEXT NOT NULL, principal TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      inventory_digest TEXT NOT NULL, sealed TEXT NOT NULL,
+      key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL,
+      PRIMARY KEY(scope,principal)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS employee_grants (
       scope TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT NULL, role TEXT NOT NULL,
       PRIMARY KEY(scope,id,recipient), FOREIGN KEY(scope,id) REFERENCES employee_items(scope,id)

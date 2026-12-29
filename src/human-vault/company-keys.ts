@@ -3,6 +3,7 @@ import { Problem } from "../api/problems.ts";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { isOrganizationId } from "./organizations.ts";
 import { checkIncidentRecord } from "./web/incident-response.mjs";
+import { checkEmployeeCoverage } from "./web/employee-breach-coverage.mjs";
 
 export interface Company {
   tenant: string;
@@ -172,6 +173,36 @@ export function releaseIncidentKey(company: Company, scope: string, item: string
         steps.some(step => step.itemId && step.itemId !== item)) {
       throw new Problem(400);
     }
+    return dataKey.toString("base64url");
+  } catch {
+    throw new Problem(400);
+  } finally {
+    clear?.fill(0);
+    dataKey?.fill(0);
+  }
+}
+
+// A per-principal company audit receipt is never treated as a login or an
+// incident. Its inventory digest is part of the authenticated address, so a
+// receipt cannot be replayed after the person's effective work scope changes.
+export function releaseEmployeeCoverageKey(company: Company, scope: string, principal: string,
+  version: number, digest: string, sealed: ReturnType<typeof envelope>) {
+  const { key } = custodyKey(company, sealed.kid);
+  const binding = Buffer.from(JSON.stringify([
+    "openpass-employee-coverage-v1", scope, principal, version, digest, sealed.kid,
+  ]));
+  let dataKey: Buffer | undefined;
+  let clear: Buffer | undefined;
+  try {
+    dataKey = privateDecrypt({ key, oaepHash: "sha256", oaepLabel: binding }, bytes(sealed.wrapped, 2048));
+    const data = bytes(sealed.data, 600_000);
+    if (data.length < 16 || data.length > 400_016) throw new Problem(400);
+    const cipher = createDecipheriv("aes-256-gcm", dataKey, bytes(sealed.iv, 16), { authTagLength: 16 });
+    cipher.setAAD(binding);
+    cipher.setAuthTag(data.subarray(-16));
+    clear = cipher.update(data.subarray(0, -16));
+    cipher.final();
+    checkEmployeeCoverage(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(clear)));
     return dataKey.toString("base64url");
   } catch {
     throw new Problem(400);

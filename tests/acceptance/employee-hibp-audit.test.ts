@@ -5,7 +5,7 @@ import { employeeFixture } from "../fixtures/employee.ts";
 // @ts-expect-error Exercise the browser-only Employee audit against a disposable HTTPS service.
 import { runManualEmployeeHibpAudit } from "../../src/human-vault/web/employee-hibp-audit.mjs";
 // @ts-expect-error Exercise the production Employee encryption and scope binding.
-import { employeeIncidentVault, openWorkIncident, sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
+import { employeeIncidentVault, openEmployeeCoverage, openWorkIncident, sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
 const origin = "https://openpass.example.test";
@@ -56,6 +56,14 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   const initial = await run(alice.act, studio);
   assert.deepEqual(initial && [initial.covered, initial.skipped, initial.changed, initial.total], [2, 1, 2, 2]);
   assert.deepEqual(initial?.coveredDomains, ["example.test"]);
+  const firstCoverage = await alice.act("coverage");
+  assert.equal(firstCoverage.version, 1);
+  const firstPolicy = await openEmployeeCoverage(studio.scope, studio.principal,
+    firstCoverage.version, firstCoverage.digest, firstCoverage.sealed, firstCoverage.key);
+  assert.equal(firstPolicy.lastAudit.complete, false, "the non-HTTPS item keeps this company audit incomplete");
+  assert.deepEqual(firstPolicy.lastAudit.coveredDomains, ["example.test"]);
+  await assert.rejects(openEmployeeCoverage(otherAccess.scope, studio.principal,
+    firstCoverage.version, firstCoverage.digest, firstCoverage.sealed, firstCoverage.key));
   assert.equal(calls.length, 1);
   for (const term of ["example.test/a", "synthetic@example.test", "synthetic-work-secret"]) {
     assert.equal(calls.join(" ").includes(term), false);
@@ -78,12 +86,47 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   await alice.act("grant", { item: first, generation: 1, recipient: "user:bob", role: "viewer" });
   assert.equal((await bob.act("incidentlist")).cases.length, 1);
   assert.deepEqual(await run(bob.act, await bob.act("unlock")),
-    { covered: 0, skipped: 1, changed: 0, held: 0, total: 0, coveredDomains: [] });
+    { covered: 0, skipped: 1, changed: 0, held: 0, total: 0, coveredDomains: [],
+      fetchedAt: new Date(now).toISOString(), source: "Have I Been Pwned" });
+  assert.equal((await bob.act("coverage")).stale, undefined);
   await alice.act("grant", { item: first, generation: 2, recipient: "user:bob", role: "remove" });
   assert.deepEqual((await bob.act("incidentlist")).cases, []);
+  const staleCoverage = await bob.act("coverage");
+  assert.equal(staleCoverage.stale, true);
+  assert.equal(staleCoverage.key, undefined, "changed item grants cannot release old covered domains");
   const stored = JSON.stringify(db.prepare("SELECT * FROM employee_incidents").all());
   assert.equal(stored.includes("synthetic-work-secret"), false);
   assert.equal(stored.includes("example.test"), false);
+  const coverageStored = JSON.stringify(db.prepare("SELECT * FROM employee_breach_coverage").all());
+  assert.equal(coverageStored.includes("example.test"), false);
+  assert.equal(coverageStored.includes("synthetic-work-secret"), false);
+});
+
+test("Employee audit refuses a final receipt if a new authorized login arrives during persistence", async t => {
+  const { signIn } = await employeeFixture(t);
+  const alice = await signIn("alice");
+  const access = await alice.act("unlock");
+  const first = randomUUID();
+  await alice.act("save", { item: first, generation: 0,
+    sealed: await sealWork(access, first, 1, login("https://example.test/first")) });
+  const late = randomUUID();
+  let intercepted = false;
+  const call = async (action: string, details: object = {}) => {
+    if (action === "coveragewrite" && !intercepted) {
+      intercepted = true;
+      await alice.act("save", { item: late, generation: 0,
+        sealed: await sealWork(access, late, 1, login("https://example.test/late")) });
+    }
+    return alice.act(action, details);
+  };
+  await assert.rejects(runManualEmployeeHibpAudit({ call, access,
+    active: () => true, storage: snapshotCache(), origin, now,
+    fetcher: async () => new Response(JSON.stringify([breach]), {
+      headers: { "content-type": "application/json" },
+    }),
+  }), /409/);
+  assert.equal(intercepted, true);
+  assert.equal(await alice.act("coverage"), null);
 });
 
 test("Employee audit cannot complete when inventory changes during fetch or persistence", async t => {

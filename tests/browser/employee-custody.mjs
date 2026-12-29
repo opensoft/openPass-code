@@ -292,7 +292,7 @@ test("Employee drops a delayed incident reply after the affected grant is remove
   });
 
 test("Employee manual breach check stays in the selected company in " + engine,
-  { timeout: 55_000 }, async t => {
+  { timeout: 70_000 }, async t => {
     const fixture = await employeeFixture(t);
     const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
@@ -347,8 +347,19 @@ test("Employee manual breach check stays in the selected company in " + engine,
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
     assert.equal(JSON.stringify(fixture.db.prepare("SELECT * FROM employee_incidents").all())
       .includes("example.test"), false);
+    assert.equal(JSON.stringify(fixture.db.prepare("SELECT * FROM employee_breach_coverage").all())
+      .includes("example.test"), false);
     await page.click("#load-incidents");
     await page.locator("#incident-history").getByText("example.test").waitFor();
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/v1/employee/lock")),
+      page.click("#lock"),
+    ]);
+    await page.click("#unlock");
+    await page.waitForFunction(() => /Historical audit completed.*Covered domains: example\.test/s
+      .test(document.getElementById("incident-audit-status")?.textContent ?? ""));
+    assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"],
+      "reading encrypted coverage after unlock does not contact the breach source");
     await page.click("#vaults-button");
     const other = page.locator("#vault-directory section").filter({ hasText: "Employee · other" });
     await other.getByRole("button", { name: /Employee/ }).click();

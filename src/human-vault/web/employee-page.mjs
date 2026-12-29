@@ -5,7 +5,7 @@ import { createVaultPicker } from "./vault-picker.mjs";
 import { openWork, sealWork } from "./employee-crypto.mjs";
 import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
-import { runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
+import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 
 const el = id => document.getElementById(id);
@@ -378,6 +378,23 @@ el("unlock").onclick = () => run(async active => {
   timer = setInterval(monitor, 15_000);
   countdown = setInterval(renderAccessTime, 1000);
   renderAccessTime();
+  if (!access.unavailable) {
+    try {
+      const { stale, coverage } = await readEmployeeBreachCoverage(call, descriptor);
+      if (!active() || access !== descriptor) return;
+      el("incident-audit-status").textContent = stale
+        ? "Company access changed since the last audit. Its previous coverage is unavailable; run a new check."
+        : coverage.lastAudit
+          ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ` +
+            `${coverage.lastAudit.at}. ${coverage.lastAudit.covered} eligible logins checked. ` +
+            `Covered domains: ${coverage.lastAudit.coveredDomains.join(", ") || "none"}. ` +
+            "Current scope status is unknown until you run a new check."
+          : "No full audit recorded for this company access.";
+    } catch {
+      if (active() && access === descriptor) el("incident-audit-status").textContent =
+        "Previous company audit status unavailable. Employee remains open; retry when connected.";
+    }
+  }
 });
 el("lock").onclick = () => lock("Employee locked.");
 el("mine").onclick = () => run(async active => {

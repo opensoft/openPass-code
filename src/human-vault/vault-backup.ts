@@ -41,6 +41,7 @@ function checkStandalone(db: DatabaseSync) {
   // Older backups can be restored before this encrypted owner setting exists.
   tables.delete("breach_monitoring");
   tables.delete("shared_breach_coverage");
+  tables.delete("employee_breach_coverage");
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, employeeIncidentTables,
     organizationTables, directoryTables, reportingTables,

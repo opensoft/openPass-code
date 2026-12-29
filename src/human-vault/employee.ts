@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
 import { envelope, loginSummary, recoveryDescriptor, releaseIncidentKey, releaseKey,
-  requireRetainedKeys } from "./company-keys.ts";
+  releaseEmployeeCoverageKey, requireRetainedKeys } from "./company-keys.ts";
 import type { Company } from "./company-keys.ts";
 import { isOrganizationId } from "./organizations.ts";
 import type { Actor } from "./store.ts";
@@ -36,6 +36,8 @@ const fields: Record<string, string[]> = {
   incidentwrite: ["item", "generation", "case", "expectedVersion", "expectedItemRevision", "audience", "sealed"],
   incidentpage: ["item", "generation", "case", "after"],
   incidentrecover: ["item", "generation", "case", "version", "reason"],
+  coveragescope: [], coverage: [],
+  coveragewrite: ["expectedVersion", "inventoryDigest", "sealed"],
 };
 
 function validate(action: string, body: Body) {
@@ -164,8 +166,9 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
           SELECT kid FROM employee_history WHERE scope=?
           UNION ALL SELECT kid FROM employee_incidents WHERE scope=?
           UNION ALL SELECT kid FROM employee_incident_revisions WHERE scope=?
+          UNION ALL SELECT kid FROM employee_breach_coverage WHERE scope=?
         ) WHERE kid<>?
-      `).all(scope, scope, scope, kid);
+      `).all(scope, scope, scope, scope, kid);
       requireRetainedKeys(company, rows.map(row => String(row.kid)));
     }
 
@@ -188,6 +191,61 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       });
       audit("listed");
       return { cases: visible };
+    }
+
+    // This fingerprint follows only the caller's currently visible company
+    // inventory, including effective group membership. It remains stable
+    // across sign-ins and contains no saved hostname or credential.
+    function coverageDigest() {
+      reconcile();
+      return hash([scope, principal, all().flatMap(item => {
+        const role = permissions(item);
+        if (!role) return [];
+        return [[item.id, item.revision, item.generation, Boolean(item.rotate), role,
+          item.holder, members(item.holder),
+          grants(item.id).map(grant => [grant.recipient, grant.role, members(grant.recipient)])]];
+      })]);
+    }
+
+    function coverageRead() {
+      const digest = coverageDigest();
+      const row = db.prepare(`SELECT version, inventory_digest, sealed FROM employee_breach_coverage
+        WHERE scope=? AND principal=?`).get(scope, principal) as
+        { version: number; inventory_digest: string; sealed: string } | undefined;
+      audit("listed");
+      if (!row) return null;
+      if (row.inventory_digest !== digest) return { version: row.version, stale: true };
+      const sealed = envelope(JSON.parse(row.sealed));
+      return { version: row.version, digest, sealed,
+        key: releaseEmployeeCoverageKey(company, scope, principal, row.version, digest, sealed) };
+    }
+
+    function coverageWrite() {
+      const digest = coverageDigest();
+      if (body.inventoryDigest !== digest || !Number.isSafeInteger(body.expectedVersion) ||
+          (body.expectedVersion as number) < 0 || (body.expectedVersion as number) >= 1_000_000) {
+        throw new Problem(409);
+      }
+      const row = db.prepare(`SELECT version FROM employee_breach_coverage WHERE scope=? AND principal=?`)
+        .get(scope, principal) as { version: number } | undefined;
+      if ((row?.version ?? 0) !== body.expectedVersion) throw new Problem(409);
+      const sealed = envelope(body.sealed);
+      if (sealed.kid !== company.keys[0]!.id) throw new Problem(409);
+      retainedKids(sealed.kid);
+      const version = (body.expectedVersion as number) + 1;
+      const keyId = hash(releaseEmployeeCoverageKey(company, scope, principal, version, digest, sealed));
+      for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
+        "employee_breach_coverage"]) {
+        if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
+      }
+      db.prepare(`INSERT INTO employee_breach_coverage
+        (scope,principal,version,inventory_digest,sealed,key_id,kid) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(scope,principal) DO UPDATE SET version=excluded.version,
+          inventory_digest=excluded.inventory_digest, sealed=excluded.sealed,
+          key_id=excluded.key_id, kid=excluded.kid`)
+        .run(scope, principal, version, digest, JSON.stringify(sealed), keyId, sealed.kid);
+      audit("saved");
+      return { version };
     }
 
     function incidentItem() {
@@ -343,11 +401,11 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
     function unlock() {
       const superAdmin = isSuperAdmin();
       try {
-        return { ...recoveryDescriptor(company, scope), superAdmin };
+        return { ...recoveryDescriptor(company, scope), principal, superAdmin };
       } catch (error) {
         // Removing access must not require the unavailable encryption key.
         if (!superAdmin) throw error;
-        return { scope, superAdmin, unavailable: true };
+        return { scope, principal, superAdmin, unavailable: true };
       }
     }
 
@@ -396,6 +454,9 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       if (action === "incidentlist" || action === "incidentindex") return incidentList(action === "incidentindex");
       if (action === "incidentwrite") return incidentWrite();
       if (action === "incidentpage" || action === "incidentrecover") return incidentRead(action === "incidentrecover");
+      if (action === "coveragescope") return { digest: coverageDigest() };
+      if (action === "coverage") return coverageRead();
+      if (action === "coveragewrite") return coverageWrite();
       if (action === "depart") return depart(body.subject);
       if (action === "transfer" && alreadyTransferred()) return { transferred: true };
       return applyItem();

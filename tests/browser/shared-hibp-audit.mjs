@@ -79,6 +79,11 @@ test("manual Family and shared checks render only the selected vault's incident 
       assert.equal((await alice.request(vault.path + "/incidents")).length, 1);
       await page.click("#lock");
       assert.equal(await page.locator("#incident-history").innerText(), "");
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.waitForFunction(() => /Historical audit incomplete.*Covered domains: example\.test/s
+        .test(document.getElementById("incident-audit-status")?.textContent ?? ""));
+      await page.click("#lock");
     }
     assert.deepEqual(await alice.request(shared.path + "/incidents"), []);
     await audit(family);
