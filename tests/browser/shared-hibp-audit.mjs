@@ -702,7 +702,7 @@ for (const loss of ["tab", "session"]) test("a changed catalog recovers after " 
     await page.getByText("Security incident history", { exact: true }).click();
     await page.getByRole("button", { name: "Check account-wide coverage" }).click();
     await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
-      ?.includes("Account-wide coverage remains pending"));
+      ?.includes("Start with Run full Personal audit"));
     assert.doesNotMatch(await page.locator("#incident-account-status").innerText(),
       /Current account-wide coverage verified/);
     await page.getByRole("button", { name: "Run full Personal audit" }).click();
