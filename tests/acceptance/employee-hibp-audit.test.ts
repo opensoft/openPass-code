@@ -55,6 +55,7 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   });
   const initial = await run(alice.act, studio);
   assert.deepEqual(initial && [initial.covered, initial.skipped, initial.changed, initial.total], [2, 1, 2, 2]);
+  assert.deepEqual(initial?.coveredDomains, ["example.test"]);
   assert.equal(calls.length, 1);
   for (const term of ["example.test/a", "synthetic@example.test", "synthetic-work-secret"]) {
     assert.equal(calls.join(" ").includes(term), false);
@@ -77,7 +78,7 @@ test("manual Employee audit writes separate encrypted company and item cases wit
   await alice.act("grant", { item: first, generation: 1, recipient: "user:bob", role: "viewer" });
   assert.equal((await bob.act("incidentlist")).cases.length, 1);
   assert.deepEqual(await run(bob.act, await bob.act("unlock")),
-    { covered: 0, skipped: 1, changed: 0, held: 0, total: 0 });
+    { covered: 0, skipped: 1, changed: 0, held: 0, total: 0, coveredDomains: [] });
   await alice.act("grant", { item: first, generation: 2, recipient: "user:bob", role: "remove" });
   assert.deepEqual((await bob.act("incidentlist")).cases, []);
   const stored = JSON.stringify(db.prepare("SELECT * FROM employee_incidents").all());

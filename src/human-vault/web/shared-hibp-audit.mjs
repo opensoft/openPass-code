@@ -1,7 +1,7 @@
 import { openItemSummary, sealIncidentRecord } from "./crypto.mjs";
 import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
   currentHibpSnapshot } from "./hibp-catalog.mjs";
-import { planHibpAudit } from "./hibp-audit.mjs";
+import { coveredHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
 import { readSharedIncidentHistory } from "./scoped-incident-history.mjs";
 
 const writable = current => ["owner", "manager", "editor"].includes(current.role) &&
@@ -10,12 +10,7 @@ const sameItems = (before, after) => before.length === after.length && before.ev
   const latest = after.find(row => row.id === item.id);
   return latest?.version === item.version;
 });
-const eligible = item => item.summary.type === "login" && (() => {
-  try {
-    const site = new URL(item.summary.website);
-    return site.protocol === "https:" && !site.username && !site.password && Boolean(site.hostname);
-  } catch { return false; }
-})();
+const eligible = item => Boolean(eligibleHibpAuditDomain(item.summary));
 
 // Only the unlocked, writable vault selected by the user can run this check.
 // The catalog request carries no saved site, account, password or vault ID.
@@ -38,7 +33,8 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
     if (!active()) return;
     items.push({ ...row, summary });
   }
-  if (!items.length) return { covered: 0, skipped: 0, changed: 0, held: 0, total: 0 };
+  if (!items.length) return { covered: 0, skipped: 0, changed: 0, held: 0, total: 0,
+    coveredDomains: [] };
 
   let snapshot = await readHibpSnapshot(storage, origin);
   if (!active()) return;
@@ -90,5 +86,6 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
     }
   }
   return { covered: items.filter(eligible).length, skipped: items.filter(item => !eligible(item)).length,
-    changed, held, total, fetchedAt: snapshot.fetchedAt, source: snapshot.source };
+    changed, held, total, coveredDomains: coveredHibpAuditDomains(items),
+    fetchedAt: snapshot.fetchedAt, source: snapshot.source };
 }

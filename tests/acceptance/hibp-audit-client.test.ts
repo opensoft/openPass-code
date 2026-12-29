@@ -52,6 +52,7 @@ test("manual HIBP audit persists encrypted cases, reuses the snapshot and never 
     newId: () => "11111111-1111-4111-8111-111111111111" };
   const first = await runManualHibpAudit(args);
   assert.deepEqual(first && [first.covered, first.skipped, first.changed, first.held], [2, 1, 1, 0]);
+  assert.deepEqual(first?.coveredDomains, ["example.test", "example.test.evil.test"]);
   assert.equal(rows.size, 1);
   assert.equal(cached.size, 1);
   assert.equal(calls.length, 1);

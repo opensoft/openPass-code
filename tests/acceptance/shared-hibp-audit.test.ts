@@ -74,6 +74,7 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   });
   const first = await audit(shared);
   assert.deepEqual(first && [first.covered, first.changed], [2, 2]);
+  assert.deepEqual(first?.coveredDomains, ["example.test"], "two logins share one audited domain");
   assert.equal((await audit(shared))?.changed, 0);
   assert.equal((await audit(family))?.changed, 1);
   assert.equal(requests.length, 1, "one public snapshot can be reused without sending any vault identifier");

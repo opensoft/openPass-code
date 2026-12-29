@@ -1,7 +1,7 @@
 import { openWork, sealWorkIncident, employeeIncidentVault } from "./employee-crypto.mjs";
 import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
   currentHibpSnapshot } from "./hibp-catalog.mjs";
-import { planHibpAudit } from "./hibp-audit.mjs";
+import { coveredHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
 import { readEmployeeIncidentHistory } from "./scoped-incident-history.mjs";
 
 const writable = item => ["editor", "custodian"].includes(item.role);
@@ -10,10 +10,7 @@ const current = (left, right) => left.id === right.id && left.revision === right
   writable(right);
 
 function covered(entry) {
-  try {
-    const site = new URL(entry.summary.website);
-    return site.protocol === "https:" && !site.username && !site.password && Boolean(site.hostname);
-  } catch { return false; }
+  return Boolean(eligibleHibpAuditDomain(entry.summary));
 }
 
 // This is an explicit, foreground check of one currently unlocked company.
@@ -29,7 +26,8 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   if (!active()) return;
   if (!Array.isArray(items) || items.length > 128) throw new TypeError("Invalid Employee item scope");
   const selected = items.filter(writable);
-  if (!selected.length) return { covered: 0, skipped: items.length, changed: 0, held: 0, total: 0 };
+  if (!selected.length) return { covered: 0, skipped: items.length, changed: 0, held: 0,
+    total: 0, coveredDomains: [] };
 
   const entries = [];
   for (const item of selected) {
@@ -99,5 +97,6 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   }
   return { covered: entries.filter(({ entry }) => covered(entry)).length,
     skipped: items.length - entries.filter(({ entry }) => covered(entry)).length,
-    changed, held, total, fetchedAt: snapshot.fetchedAt, source: snapshot.source };
+    changed, held, total, coveredDomains: coveredHibpAuditDomains(entries.map(({ entry }) => entry)),
+    fetchedAt: snapshot.fetchedAt, source: snapshot.source };
 }

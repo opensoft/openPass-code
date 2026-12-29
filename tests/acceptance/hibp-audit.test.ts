@@ -24,9 +24,10 @@ const entries = [
 test("scoped audit status distinguishes complete, partial, and unavailable coverage", () => {
   const fetchedAt = "2026-12-28T00:00:00.000Z";
   const complete = scopedHibpAuditStatus({ covered: 1, skipped: 0, held: 0,
-    changed: 1, total: 1, fetchedAt }, "company");
+    changed: 1, total: 1, fetchedAt, coveredDomains: ["example.test"] }, "company");
   assert.match(complete, /Full audit complete.*1 eligible login in this company/s);
   assert.match(complete, /1 encrypted incident updates saved.*Catalog fetched 2026-12-28/s);
+  assert.match(complete, /Covered domains: example\.test/);
   const noMatch = scopedHibpAuditStatus({ covered: 1, skipped: 0, held: 0,
     changed: 0, total: 0, fetchedAt }, "vault");
   assert.match(noMatch, /No matching reports in this checked scope/);
@@ -35,6 +36,8 @@ test("scoped audit status distinguishes complete, partial, and unavailable cover
   assert.match(partial, /Audit incomplete\. No all-clear is available/);
   assert.match(partial, /2 skipped and 1 source check held/);
   assert.doesNotMatch(partial, /No matching reports/);
+  assert.throws(() => scopedHibpAuditStatus({ covered: 2, skipped: 0, held: 0,
+    changed: 0, total: 0, fetchedAt, coveredDomains: ["example.test", "example.test"] }, "vault"));
   assert.match(scopedHibpAuditStatus({ covered: 0, skipped: 1, held: 0,
     changed: 0, total: 0 }, "company"), /No eligible writable logins.*1 skipped/s);
   assert.match(scopedHibpAuditStatus({ covered: 0, skipped: 0, held: 0,

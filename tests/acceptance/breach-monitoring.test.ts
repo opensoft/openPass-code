@@ -56,8 +56,12 @@ test("encrypted opt-in binds each browser or Android installation and legacy pol
 test("full audit scheduling retains the last complete result and retries incomplete coverage", () => {
   const policy = { ...monitoring.defaultBreachMonitoring(), enabled: true, auditSchedule: "weekly" };
   assert.equal(monitoring.fullBreachAuditDue(policy, at), true);
-  const completed = monitoring.recordBreachAudit(policy, { covered: 4, skipped: 0, held: 0, fetchedAt }, at);
+  const completed = monitoring.recordBreachAudit(policy, { covered: 4, skipped: 0, held: 0,
+    coveredDomains: ["example.test", "other.test"], fetchedAt }, at);
   assert.equal(completed.lastCompleteAt, new Date(at).toISOString());
+  assert.deepEqual(completed.lastAudit.coveredDomains, ["example.test", "other.test"]);
+  assert.throws(() => monitoring.recordBreachAudit(policy, { covered: 2, skipped: 0, held: 0,
+    coveredDomains: ["example.test", "example.test"], fetchedAt }, at));
   assert.equal(monitoring.fullBreachAuditDue(completed, at + 86_400_000), false);
   assert.equal(monitoring.fullBreachAuditDue(completed, at + 7 * 86_400_000), true);
   const partial = monitoring.recordBreachAudit(completed, {
@@ -105,6 +109,22 @@ test("encrypted monitoring settings bind to their vault and version", async () =
   const rekeyed = await vaultCrypto.rekeyBreachMonitoring(key, otherKey, vault, 1, sealed);
   assert.deepEqual(await vaultCrypto.openBreachMonitoring(otherKey, vault, 1, rekeyed), policy);
   await assert.rejects(vaultCrypto.openBreachMonitoring(key, vault, 1, rekeyed));
+});
+
+test("a complete 100-domain Personal audit fits the bounded encrypted policy", async () => {
+  const vault = randomUUID();
+  const { key } = await vaultCrypto.createKey(vault, "breach-monitoring-100-domains-passphrase");
+  const coveredDomains = Array.from({ length: 100 }, (_, index) =>
+    `d${String(index).padStart(3, "0")}${"a".repeat(56)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.test`);
+  const policy = monitoring.recordBreachAudit(monitoring.defaultBreachMonitoring(), {
+    covered: 100, skipped: 0, held: 0, coveredDomains, fetchedAt,
+  }, at);
+  const sealed = await vaultCrypto.sealBreachMonitoring(key, vault, 1, policy);
+  assert.ok(Buffer.from(sealed.data, "base64url").length < 32_768);
+  assert.ok(Buffer.byteLength(JSON.stringify({ expectedVersion: 0, sealed })) < 49_152);
+  assert.equal(JSON.stringify(sealed).includes(coveredDomains[0]!), false);
+  assert.deepEqual((await vaultCrypto.openBreachMonitoring(key, vault, 1, sealed)).lastAudit.coveredDomains,
+    coveredDomains);
 });
 
 test("owner client persists ciphertext with a compare-and-swap version and honors cancellation", async () => {

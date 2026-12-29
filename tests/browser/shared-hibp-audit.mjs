@@ -73,6 +73,7 @@ test("manual Family and shared checks render only the selected vault's incident 
       assert.match(status, /Audit incomplete\. No all-clear is available/);
       assert.match(status, /1 source check held/);
       assert.match(status, /Catalog fetched/);
+      assert.match(status, /Covered domains: example\.test/);
       await page.click("#load-incidents");
       await page.locator("#incident-history").getByText("example.test").waitFor();
       assert.equal((await alice.request(vault.path + "/incidents")).length, 1);

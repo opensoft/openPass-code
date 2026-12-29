@@ -3529,10 +3529,13 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       assert.equal(savedAudit.policy.enabled, false, "manual audit must not enable monitoring");
       assert.equal(savedAudit.policy.lastAudit.complete, true);
       assert.equal(savedAudit.policy.lastAudit.covered, 1);
+      assert.deepEqual(savedAudit.policy.lastAudit.coveredDomains, ["example.test"]);
       assert.equal(savedAudit.policy.lastCompleteAt, savedAudit.policy.lastAudit.at);
       assert.equal(savedAudit.ciphertext.includes("example.test"), false);
       await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
         .waitFor();
+      await page.waitForFunction(() => document.getElementById("incident-coverage-status")
+        ?.textContent?.includes("Covered domains: example.test"));
       assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
       await page.getByRole("button", { name: "Run full Personal audit" }).click();
       await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)

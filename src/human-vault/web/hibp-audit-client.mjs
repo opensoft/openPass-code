@@ -1,7 +1,7 @@
 import { sealIncidentRecord } from "./crypto.mjs";
 import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
   currentHibpSnapshot } from "./hibp-catalog.mjs";
-import { planHibpAudit } from "./hibp-audit.mjs";
+import { eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
 import { readOwnerIncidentHistory } from "./incident-history-client.mjs";
 
 const incidentPath = (vaultId, id) => "/v1/vault/" + vaultId + "/incidents/" + id;
@@ -9,20 +9,22 @@ const incidentPath = (vaultId, id) => "/v1/vault/" + vaultId + "/incidents/" + i
 function coveredScope(entries) {
   let covered = 0;
   let skipped = 0;
+  const domains = new Set();
   for (const entry of entries) {
     if (entry?.archived || entry?.summary?.type !== "login") continue;
     try {
-      const site = new URL(entry.summary.website);
-      if (site.protocol !== "https:" || site.username || site.password || !site.hostname ||
+      const domain = eligibleHibpAuditDomain(entry.summary);
+      if (!domain ||
           typeof entry.id !== "string" || !entry.id ||
           !Number.isSafeInteger(entry.version) || entry.version < 1) {
         skipped++;
       } else {
         covered++;
+        domains.add(domain);
       }
     } catch { skipped++; }
   }
-  return { covered, skipped };
+  return { covered, skipped, coveredDomains: [...domains].sort() };
 }
 
 // A manual audit is explicit user intent, not an opt-in to background monitoring.

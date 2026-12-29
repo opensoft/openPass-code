@@ -3,7 +3,18 @@ const fields = new Set(["enabled", "auditSchedule", "externalAlerts", "alertTarg
 const targetFields = new Set(["id", "channel"]);
 const targetChannels = new Set(["browser", "android"]);
 const targetPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const auditFields = new Set(["at", "catalogAt", "covered", "skipped", "held", "complete"]);
+const auditFields = new Set(["at", "catalogAt", "covered", "skipped", "held", "complete", "coveredDomains"]);
+
+function validCoveredDomains(domains, covered) {
+  return Array.isArray(domains) && domains.length <= covered && domains.length <= 100 &&
+    domains.every((domain, index) => {
+      if (typeof domain !== "string" || domain.length > 253 ||
+          !/^[a-z0-9.-]+$/.test(domain) ||
+          (index > 0 && domains[index - 1] >= domain)) return false;
+      try { return new URL(`https://${domain}`).hostname === domain; }
+      catch { return false; }
+    });
+}
 
 function timestamp(value) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
@@ -50,11 +61,12 @@ export function checkBreachMonitoring(policy) {
     return policy;
   }
   if (!audit || typeof audit !== "object" || Array.isArray(audit) ||
-      Object.keys(audit).length !== auditFields.size ||
+      ![auditFields.size, auditFields.size - 1].includes(Object.keys(audit).length) ||
       Object.keys(audit).some(field => !auditFields.has(field)) ||
       !timestamp(audit.at) || !timestamp(audit.catalogAt) ||
       Date.parse(audit.catalogAt) > Date.parse(audit.at) ||
       !count(audit.covered) || !count(audit.skipped) || !count(audit.held) ||
+      (audit.coveredDomains !== undefined && !validCoveredDomains(audit.coveredDomains, audit.covered)) ||
       typeof audit.complete !== "boolean" ||
       audit.complete !== (audit.skipped === 0 && audit.held === 0) ||
       (policy.lastCompleteAt !== null && Date.parse(policy.lastCompleteAt) > Date.parse(audit.at)) ||
@@ -100,11 +112,14 @@ export function breachAlertAllowed(policy, target) {
 export function recordBreachAudit(policy, outcome, at = Date.now()) {
   checkBreachMonitoring(policy);
   if (!outcome || !count(outcome.covered) || !count(outcome.skipped) || !count(outcome.held) ||
+      (outcome.coveredDomains !== undefined &&
+        !validCoveredDomains(outcome.coveredDomains, outcome.covered)) ||
       !timestamp(outcome.fetchedAt) || !Number.isSafeInteger(at) || at <= 0 ||
       Date.parse(outcome.fetchedAt) > at) throw new TypeError("Invalid breach audit outcome");
   const complete = outcome.skipped === 0 && outcome.held === 0;
   const audit = { at: new Date(at).toISOString(), catalogAt: outcome.fetchedAt,
-    covered: outcome.covered, skipped: outcome.skipped, held: outcome.held, complete };
+    covered: outcome.covered, skipped: outcome.skipped, held: outcome.held, complete,
+    ...(outcome.coveredDomains === undefined ? {} : { coveredDomains: [...outcome.coveredDomains] }) };
   return checkBreachMonitoring({ ...policy, lastAudit: audit,
     lastCompleteAt: complete ? audit.at : policy.lastCompleteAt });
 }

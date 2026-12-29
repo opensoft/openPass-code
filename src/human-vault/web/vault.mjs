@@ -1417,7 +1417,9 @@ function renderIncidentCoverage(policy) {
     " at " + audit.at + ". " + audit.covered + " eligible logins checked, " + audit.skipped +
     " skipped, " + audit.held + " source notices held. Catalog fetched " + audit.catalogAt +
     ". Last complete audit: " + (policy.lastCompleteAt ?? "none") + ". Automatic monitoring is " +
-    (policy.enabled ? "on." : "off.");
+    (policy.enabled ? "on." : "off.") + " Covered domains: " +
+    (audit.coveredDomains === undefined ? "not recorded by this audit version" :
+      audit.coveredDomains.join(", ") || "none") + ".";
 }
 
 function saveIncidentDecision(id, decision) {
@@ -1479,7 +1481,9 @@ byId("incident-audit").onclick = run(async active => {
       "Full Personal audit complete. ") + result.covered +
       " eligible logins checked, " + result.skipped + " skipped, " + result.changed +
       " case updates. " + result.held + " source notices held for review. Catalog fetched " +
-      result.fetchedAt + ". A site report does not confirm account exposure.";
+      result.fetchedAt + ". Covered domains: " +
+      (result.coveredDomains.join(", ") || "none") +
+      ". A site report does not confirm account exposure.";
   } catch (error) {
     if (active()) output.textContent = latestPolicy
       ? describeBreachAuditFailure(latestPolicy,

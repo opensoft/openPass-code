@@ -342,6 +342,8 @@ test("Employee manual breach check stays in the selected company in " + engine,
       });
     assert.match(await page.locator("#incident-audit-status").innerText(),
       /Full audit complete\..*Catalog fetched/s);
+    assert.match(await page.locator("#incident-audit-status").innerText(),
+      /Covered domains: example\.test/);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
     assert.equal(JSON.stringify(fixture.db.prepare("SELECT * FROM employee_incidents").all())
       .includes("example.test"), false);

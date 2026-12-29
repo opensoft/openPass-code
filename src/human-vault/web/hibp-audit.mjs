@@ -3,6 +3,23 @@ import { checkIncidentRecord, holdIncidentSource, matchActiveIncidentLogins,
   reconcileValidatedIncident } from
   "./incident-response.mjs";
 
+export function eligibleHibpAuditDomain(summary) {
+  if (summary?.type !== "login") return null;
+  try {
+    const site = new URL(summary.website);
+    return site.protocol === "https:" && !site.username && !site.password &&
+      site.hostname.length <= 253 && /^[a-z0-9.-]+$/.test(site.hostname)
+      ? site.hostname : null;
+  } catch { return null; }
+}
+
+export function coveredHibpAuditDomains(entries) {
+  return [...new Set(entries.flatMap(entry => {
+    const domain = !entry?.archived && eligibleHibpAuditDomain(entry?.summary);
+    return domain ? [domain] : [];
+  }))].sort();
+}
+
 // Describe only the selected scope. A partial check never becomes an all-clear,
 // and a zero-update result must not hide cases already in encrypted history.
 export function scopedHibpAuditStatus(result, scope) {
@@ -18,6 +35,13 @@ export function scopedHibpAuditStatus(result, scope) {
   if (typeof result.fetchedAt !== "string" || !Number.isFinite(Date.parse(result.fetchedAt))) {
     throw new TypeError("Invalid scoped catalog time");
   }
+  const domains = result.coveredDomains;
+  if (domains !== undefined && (!Array.isArray(domains) || domains.length > result.covered ||
+      domains.length > 128 || domains.some((domain, index) =>
+        typeof domain !== "string" || eligibleHibpAuditDomain({ type: "login", website: `https://${domain}` }) !== domain ||
+        (index > 0 && domains[index - 1] >= domain)))) {
+    throw new TypeError("Invalid scoped audit domains");
+  }
   const complete = result.skipped === 0 && result.held === 0;
   const opening = complete ? "Full audit complete." : "Audit incomplete. No all-clear is available.";
   const detail = complete && result.total === 0
@@ -25,7 +49,8 @@ export function scopedHibpAuditStatus(result, scope) {
     : `Review this ${scope}'s incident history for details.`;
   return `${opening} Checked ${result.covered} eligible ${result.covered === 1 ? "login" : "logins"} in this ${scope}; ` +
     `${result.skipped} skipped and ${result.held} source check${result.held === 1 ? "" : "s"} held. ` +
-    `${result.changed} encrypted incident updates saved. Catalog fetched ${result.fetchedAt}. ${detail}`;
+    `${result.changed} encrypted incident updates saved. Catalog fetched ${result.fetchedAt}. ` +
+    `Covered domains: ${domains === undefined ? "not recorded" : domains.join(", ") || "none"}. ${detail}`;
 }
 
 // Plan against authorized, unlocked login summaries and an already validated
@@ -45,13 +70,7 @@ export function planHibpAudit(snapshot, entries, history, vaultId, now = Date.no
   }
   const changes = [];
   const held = [];
-  const eligibleHosts = new Set(entries.flatMap(entry => {
-    if (entry?.archived || entry?.summary?.type !== "login") return [];
-    try {
-      const site = new URL(entry.summary.website);
-      return site.protocol === "https:" && !site.username && !site.password ? [site.hostname] : [];
-    } catch { return []; }
-  }));
+  const eligibleHosts = new Set(coveredHibpAuditDomains(entries));
   for (const notice of snapshot.notices) {
     const identity = JSON.stringify([vaultId, snapshot.source, notice.name]);
     const previous = prior.get(identity) ?? null;
