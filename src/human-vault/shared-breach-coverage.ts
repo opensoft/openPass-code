@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { Problem } from "../api/problems.ts";
 import type { Actor, Envelope } from "./store.ts";
 import type { SharedAudit } from "./shared-vaults.ts";
+import { requireScheduledBreachPolicy } from "./scheduled-breach-guard.ts";
 
 type Destination = "shared" | "household";
 type Authority = { keyGeneration: number; rotationRequired: boolean; role?: string;
@@ -53,9 +54,11 @@ export function sharedBreachCoverage(db: DatabaseSync, destination: Destination,
 
   function write(actor: Actor, vault: string, expectedVersion: number,
     expectedKeyGeneration: number, expectedAudience: string | undefined,
-    inventory: Inventory, sealed: Envelope, event: SharedAudit) {
+    inventory: Inventory, sealed: Envelope, event: SharedAudit,
+    expectedMonitoringVersion?: number) {
     return atomic(() => {
       const state = authorized(actor, vault, "editor");
+      requireScheduledBreachPolicy(db, actor, expectedMonitoringVersion);
       if (state.rotationRequired || state.keyGeneration !== expectedKeyGeneration ||
           state.audience?.version !== expectedAudience) throw new Problem(409);
       const rows = currentItems(vault);

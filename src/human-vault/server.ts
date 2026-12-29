@@ -238,6 +238,14 @@ function keyGeneration(value: unknown): number {
   return value;
 }
 
+function scheduledMonitoringVersion(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value >= 1_000_000) {
+    throw new Problem(400);
+  }
+  return value;
+}
+
 function rotationEpoch(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 ||
       value === Number.MAX_SAFE_INTEGER) throw new Problem(400);
@@ -1394,7 +1402,7 @@ export function createVaultServer(options: VaultServerOptions) {
       audit.action = "write_shared_breach_coverage";
       const fields = ["expectedVersion", "keyGeneration", "inventory", "sealed"];
       if (audit.household) fields.push("audienceVersion");
-      const body = await readWrite(request, access, fields, 49_152);
+      const body = await readWrite(request, access, fields, 49_152, ["expectedMonitoringVersion"]);
       const expectedVersion = body.expectedVersion;
       if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
           expectedVersion < 0 || expectedVersion >= maxItemVersion ||
@@ -1408,7 +1416,8 @@ export function createVaultServer(options: VaultServerOptions) {
       return sendJson(response, 200, service.breachCoverage.write(actor, vault,
         expectedVersion as number, keyGeneration(body.keyGeneration),
         audit.household ? encoded(body.audienceVersion, 32) : undefined,
-        inventory, envelope(body.sealed, 18, 32_768), sharedEvent(audit)));
+        inventory, envelope(body.sealed, 18, 32_768), sharedEvent(audit),
+        scheduledMonitoringVersion(body.expectedMonitoringVersion)));
     }
     const incidentPath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/incidents(?:\/([^/]+)(?:\/revisions\/(0|[1-9]\d{0,15}))?)?$/.exec(path);
     if (incidentPath) {
@@ -1428,7 +1437,7 @@ export function createVaultServer(options: VaultServerOptions) {
       audit.action = "write_shared_incident_history";
       const fields = ["item", "expectedVersion", "expectedItemVersion", "keyGeneration", "sealed"];
       if (audit.household) fields.push("audienceVersion");
-      const body = await readWrite(request, access, fields, 49_152);
+      const body = await readWrite(request, access, fields, 49_152, ["expectedMonitoringVersion"]);
       const item = uuid(body.item);
       audit.item = item;
       const { expectedVersion, expectedItemVersion } = body;
@@ -1439,7 +1448,8 @@ export function createVaultServer(options: VaultServerOptions) {
       return sendJson(response, 200, service.incidents.write(actor, vault, incident, item,
         expectedVersion, expectedItemVersion, keyGeneration(body.keyGeneration),
         audit.household ? encoded(body.audienceVersion, 32) : undefined,
-        envelope(body.sealed, 18, 32_768), sharedEvent(audit)));
+        envelope(body.sealed, 18, 32_768), sharedEvent(audit),
+        scheduledMonitoringVersion(body.expectedMonitoringVersion)));
     }
     const match = /^\/v1\/(?:shared|household)-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
     if (!match) throw new Problem(400);

@@ -17,7 +17,10 @@ const eligible = item => Boolean(eligibleHibpAuditDomain(item.summary));
 // The catalog request carries no saved site, account, password or vault ID.
 export async function runManualSharedHibpAudit({ api, current, path, active, recheck,
   fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(), signal,
-  newId = () => crypto.randomUUID() }) {
+  newId = () => crypto.randomUUID(), expectedMonitoringVersion }) {
+  if (expectedMonitoringVersion !== undefined &&
+      (!Number.isSafeInteger(expectedMonitoringVersion) || expectedMonitoringVersion < 1 ||
+        expectedMonitoringVersion >= 1_000_000)) throw new TypeError("Invalid scheduled monitoring policy");
   if (!active() || !writable(current) || typeof api !== "function" ||
       typeof recheck !== "function" || !current?.id || !current?.key ||
       !["/v1/shared-vaults/", "/v1/household-vaults/"].some(prefix => path.startsWith(prefix))) return;
@@ -91,6 +94,7 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
       if (!active()) return;
       const payload = { item: item.id, expectedVersion, expectedItemVersion: item.version,
         keyGeneration: current.keyGeneration, sealed,
+        ...(expectedMonitoringVersion !== undefined && { expectedMonitoringVersion }),
         ...(current.family && { audienceVersion: current.audience.version }) };
       const saved = await api(path + "/incidents/" + id, "PUT", payload);
       if (!active()) return;
@@ -119,6 +123,7 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
   if (!active() || !await checkAccess()) return;
   const saved = await api(path + "/breach-monitoring", "PUT", {
     expectedVersion, keyGeneration: current.keyGeneration,
+    ...(expectedMonitoringVersion !== undefined && { expectedMonitoringVersion }),
     ...(current.family && { audienceVersion: current.audience.version }),
     inventory: items.map(({ id, version }) => ({ id, version })).sort((a, b) => a.id.localeCompare(b.id)),
     sealed,

@@ -25,7 +25,10 @@ function covered(entry) {
 // Each incident stays bound to its affected item and company recovery key.
 export async function runManualEmployeeHibpAudit({ call, access, active,
   fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(), signal,
-  newId = () => crypto.randomUUID() }) {
+  newId = () => crypto.randomUUID(), expectedMonitoringVersion }) {
+  if (expectedMonitoringVersion !== undefined &&
+      (!Number.isSafeInteger(expectedMonitoringVersion) || expectedMonitoringVersion < 1 ||
+        expectedMonitoringVersion >= 1_000_000)) throw new TypeError("Invalid scheduled monitoring policy");
   if (!active()) return;
   if (typeof call !== "function" || !access?.scope || !access?.kid || !access?.spki ||
       !access?.principal || typeof newId !== "function") throw new TypeError("Invalid Employee audit scope");
@@ -96,7 +99,8 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
       if (!active()) return;
       const result = await call("incidentwrite", { item: item.id, generation: item.generation,
         case: id, expectedVersion, expectedItemRevision: item.revision,
-        audience: item.audience, sealed });
+        audience: item.audience, sealed,
+        ...(expectedMonitoringVersion !== undefined && { expectedMonitoringVersion }) });
       if (!active()) return;
       if (result?.version !== expectedVersion + 1) throw new TypeError("Employee incident write changed");
       changed++;
@@ -124,7 +128,8 @@ export async function runManualEmployeeHibpAudit({ call, access, active,
   const expectedVersion = coverage?.version ?? 0;
   const sealed = await sealEmployeeCoverage(access, expectedVersion + 1, scope.digest, next);
   if (!active()) return;
-  const saved = await call("coveragewrite", { expectedVersion, inventoryDigest: scope.digest, sealed });
+  const saved = await call("coveragewrite", { expectedVersion, inventoryDigest: scope.digest, sealed,
+    ...(expectedMonitoringVersion !== undefined && { expectedMonitoringVersion }) });
   if (!active()) return;
   if (saved?.version !== expectedVersion + 1) throw new TypeError("Employee coverage write changed");
   return { ...result, coverageVersion: saved.version };

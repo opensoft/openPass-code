@@ -7,6 +7,7 @@ import { envelope, loginSummary, recoveryDescriptor, releaseIncidentKey, release
 import type { Company } from "./company-keys.ts";
 import { isOrganizationId } from "./organizations.ts";
 import type { Actor } from "./store.ts";
+import { requireScheduledBreachPolicy } from "./scheduled-breach-guard.ts";
 
 type Body = Record<string, unknown>;
 type Item = { id: string; creator: string; holder: string | null; generation: number; revision: number; rotate: number };
@@ -42,8 +43,15 @@ const fields: Record<string, string[]> = {
 
 function validate(action: string, body: Body) {
   const expected = fields[action];
-  if (expected?.length !== Object.keys(body).length ||
+  const guarded = Object.hasOwn(body, "expectedMonitoringVersion");
+  if (guarded && action !== "incidentwrite" && action !== "coveragewrite") throw new Problem(400);
+  if (expected?.length !== Object.keys(body).length - Number(guarded) ||
       !expected.every(key => Object.hasOwn(body, key))) throw new Problem(400);
+  if (guarded && (typeof body.expectedMonitoringVersion !== "number" ||
+      !Number.isSafeInteger(body.expectedMonitoringVersion) ||
+      body.expectedMonitoringVersion < 1 || body.expectedMonitoringVersion >= 1_000_000)) {
+    throw new Problem(400);
+  }
   if (privileged.has(action) && (typeof body.reason !== "string" || !reasons.has(body.reason))) throw new Problem(403);
   if (expected.includes("item") && (!isId(body.item) || !Number.isSafeInteger(body.generation))) throw new Problem(400);
 }
@@ -235,6 +243,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
     }
 
     function coverageWrite() {
+      requireScheduledBreachPolicy(db, actor, body.expectedMonitoringVersion as number | undefined);
       const digest = coverageDigest();
       if (body.inventoryDigest !== digest || !Number.isSafeInteger(body.expectedVersion) ||
           (body.expectedVersion as number) < 0 || (body.expectedVersion as number) >= 1_000_000) {
@@ -273,6 +282,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
     }
 
     function incidentWrite() {
+      requireScheduledBreachPolicy(db, actor, body.expectedMonitoringVersion as number | undefined);
       reconcile();
       const { item, row } = incidentItem();
       if (!["editor", "custodian"].includes(permissions(item) ?? "")) throw new Problem(403);
