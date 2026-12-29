@@ -65,6 +65,11 @@ test("full audit scheduling retains the last complete result and retries incompl
   }, at + 7 * 86_400_000);
   assert.equal(partial.lastAudit.complete, false);
   assert.equal(partial.lastCompleteAt, completed.lastCompleteAt);
+  assert.match(monitoring.describeBreachAuditFailure(partial, "source"),
+    /Audit incomplete\. No new result was saved\. Last complete Personal audit: 2026-12-29T12:00:00\.000Z\. The public catalog could not be refreshed or validated/);
+  assert.match(monitoring.describeBreachAuditFailure(partial, "access"),
+    /Vault access or a saved login changed\. Refresh access and retry/);
+  assert.throws(() => monitoring.describeBreachAuditFailure(partial, "all-clear"));
   assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 + 59 * 60_000), false);
   assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 + 60 * 60_000), true);
   assert.equal(monitoring.fullBreachAuditDue({ ...partial, enabled: false }, at + 8 * 86_400_000), false);

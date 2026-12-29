@@ -3494,8 +3494,10 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
         IsVerified: true, IsFabricated: false, IsSensitive: false,
         IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
       const sourceRequests = [];
+      let sourceUnavailable = false;
       await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
         sourceRequests.push(route.request().url());
+        if (sourceUnavailable) return route.abort("failed");
         return route.fulfill({ status: 200, contentType: "application/json",
           headers: { "access-control-allow-origin": "*" },
           body: JSON.stringify(catalog) });
@@ -3556,6 +3558,27 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
         snapshot.fetchedAt = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
         await cache.put(address.href, new Response(JSON.stringify(snapshot)));
       });
+      await expirePublicSnapshot();
+      sourceUnavailable = true;
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Audit incomplete\. No new result was saved\. Last complete Personal audit: .*The public catalog could not be refreshed or validated/)
+        .waitFor();
+      const failedAudit = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version,
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(failedAudit.version, secondAudit.version, "source failure cannot save a new audit");
+      assert.equal(failedAudit.policy.lastCompleteAt, secondAudit.policy.lastCompleteAt);
+      assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 1);
+      sourceUnavailable = false;
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
+        .waitFor();
+      assert.equal(sourceRequests.length, 3, "retry fetches a current catalog after interruption");
       await page.getByRole("button", {
         name: "Confirm completed: Review account activity for Incident fixture at example.test",
       }).click();
@@ -3603,7 +3626,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByRole("list", { name: "Source updates for example.test" })
         .getByText(/restored — revision .*categories identity/).waitFor();
       await page.getByText(/Latest Personal audit complete/).waitFor();
-      assert.equal(sourceRequests.length, 4, "only stale public snapshots trigger a new fetch");
+      assert.equal(sourceRequests.length, 6, "only stale public snapshots trigger a new fetch");
       await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
       await page.getByRole("button", { name: "Archive item", exact: true }).click();
       await page.getByText("Item archived.", { exact: true }).waitFor();
@@ -3614,7 +3637,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       assert.equal(await page.getByRole("list", {
         name: "Current response steps for example.test",
       }).locator("li").count(), 0);
-      assert.equal(sourceRequests.length, 4, "scope loss reuses the current public snapshot");
+      assert.equal(sourceRequests.length, 6, "scope loss reuses the current public snapshot");
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-audit-status").innerText(), "");
       assert.equal(await page.locator("#incident-coverage-status").innerText(), "");
@@ -3624,7 +3647,7 @@ test(chromiumClient + " runs an explicit private HIBP audit without enabling mon
       await page.getByText("Security incident history", { exact: true }).click();
       await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
         .waitFor();
-      assert.equal(sourceRequests.length, 4, "unlock must not enable monitoring or fetch a catalog");
+      assert.equal(sourceRequests.length, 6, "unlock must not enable monitoring or fetch a catalog");
     } finally {
       await browser.close();
     }

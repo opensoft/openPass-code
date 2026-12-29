@@ -109,6 +109,18 @@ export function recordBreachAudit(policy, outcome, at = Date.now()) {
     lastCompleteAt: complete ? audit.at : policy.lastCompleteAt });
 }
 
+// A failed source refresh or vault recheck is not an audit result. Keep the
+// encrypted last-complete timestamp visible without presenting an all-clear.
+export function describeBreachAuditFailure(policy, reason) {
+  checkBreachMonitoring(policy);
+  if (!["source", "access"].includes(reason)) throw new TypeError("Invalid audit failure reason");
+  const why = reason === "source"
+    ? "The public catalog could not be refreshed or validated. Check the connection and retry while unlocked."
+    : "Vault access or a saved login changed. Refresh access and retry while unlocked.";
+  return `Audit incomplete. No new result was saved. Last complete Personal audit: ` +
+    `${policy.lastCompleteAt ?? "none"}. ${why}`;
+}
+
 // A due result never authorizes a network request by itself. The caller must
 // recheck current owner access and unlock, then opt-in, before scheduling work.
 export function fullBreachAuditDue(policy, now = Date.now()) {

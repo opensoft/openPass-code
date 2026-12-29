@@ -30,7 +30,7 @@ import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerInciden
 import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { breachCatalogRefreshDue, checkBreachMonitoring, fullBreachAuditDue,
-  breachAlertAllowed, recordBreachAudit, setBreachAlertTarget,
+  breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
   setBreachMonitoringChoice } from "./breach-monitoring.mjs";
 import { readOwnerBreachMonitoring, saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
 import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
@@ -1237,9 +1237,11 @@ async function runIncidentMonitoringCycle() {
     !byId("unlocked").hidden && Boolean(csrf) && autoLock.check();
   const controller = new AbortController();
   incidentMonitoringController = controller;
+  let latestPolicy;
   try {
     const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
     if (!active() || !current) return;
+    latestPolicy = current.policy;
     if (!current.policy.enabled) {
       stopIncidentMonitoring();
       showIncidentMonitoringSettings(current.policy);
@@ -1298,8 +1300,10 @@ async function runIncidentMonitoringCycle() {
       byId("incident-monitoring-status").textContent =
         "Automatic checks stopped because this account cannot access monitoring settings.";
     }
-    else byId("incident-monitoring-status").textContent =
-      "Automatic local check could not finish. Refresh history and retry while connected and unlocked.";
+    else byId("incident-monitoring-status").textContent = latestPolicy
+      ? describeBreachAuditFailure(latestPolicy,
+        error instanceof RequestError ? "access" : "source")
+      : "Automatic local check could not finish. Refresh history and retry while connected and unlocked.";
   } finally {
     if (incidentMonitoringController === controller) incidentMonitoringController = undefined;
     busy = false;
@@ -1448,11 +1452,13 @@ byId("incident-audit").onclick = run(async active => {
   incidentAuditController = controller;
   const output = byId("incident-audit-status");
   output.textContent = "Checking the current catalog and saved login sites…";
+  let latestPolicy;
   try {
     await reload(active);
     if (!active()) return;
     const before = await readOwnerBreachMonitoring(api, key, vault.id, active);
     if (!active() || !before) return;
+    latestPolicy = before.policy;
     const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries, active,
       signal: controller.signal, queueExternal: before.policy.enabled && before.policy.externalAlerts });
     if (!active() || !result) return;
@@ -1475,7 +1481,10 @@ byId("incident-audit").onclick = run(async active => {
       " case updates. " + result.held + " source notices held for review. Catalog fetched " +
       result.fetchedAt + ". A site report does not confirm account exposure.";
   } catch (error) {
-    if (active()) output.textContent = "Audit incomplete. No all-clear was recorded. Retry when connected.";
+    if (active()) output.textContent = latestPolicy
+      ? describeBreachAuditFailure(latestPolicy,
+        error instanceof RequestError ? "access" : "source")
+      : "Audit incomplete. No all-clear was recorded. Retry when connected.";
     throw error;
   } finally {
     if (incidentAuditController === controller) incidentAuditController = undefined;
