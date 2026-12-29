@@ -657,7 +657,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
         return await confirmCapture(popup, previousVersion);
       } catch (error) {
         const target = await popupTarget();
-        if (!installedEdge || attempt || !popupConnectionError(error) || target ||
+        const noResponseAfterDismissal = /waitForResponse: Timeout/.test(error.message);
+        if (!installedEdge || attempt || !(popupConnectionError(error) || noResponseAfterDismissal) || target ||
             !allowConfirmedWrite || writes !== 0) throw error;
         await delay(150);
         assert.equal(allowConfirmedWrite, true, "A dismissed confirmation must not reach the vault");
