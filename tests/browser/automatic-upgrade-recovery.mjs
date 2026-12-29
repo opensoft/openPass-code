@@ -103,6 +103,10 @@ test("unqualified Personal logins stay guided with no batch approval or site wri
   assert.equal(await page.locator("#upgrade-guided > li").count(), 1);
   assert.match(await page.locator("#upgrade-guided").innerText(), /Guided fixture — guided@example.test/);
   assert.match(await page.locator("#upgrade-guided").innerText(), /No qualified automatic site flow/);
+  const handoff = page.getByRole("link", { name: "Open saved site for a guided change" });
+  assert.equal(await handoff.getAttribute("href"), "https://example.test");
+  assert.equal(await handoff.getAttribute("target"), "_blank");
+  assert.equal(await handoff.getAttribute("rel"), "noopener noreferrer");
   assert.equal((await page.locator("#upgrade-planner").innerText()).includes(password), false);
   await page.locator("#upgrade-guided button").click();
   assert.equal(await page.locator("#item-title").innerText(), "Guided fixture");

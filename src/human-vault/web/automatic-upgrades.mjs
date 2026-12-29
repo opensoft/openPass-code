@@ -139,6 +139,7 @@ export function reviewUpgradeLogins(entries, findings, adapters) {
       siteFlags.some(flag => flag === "weak" || flag === "reused") ? 1 :
         siteFlags.includes("breach") ? 2 : 3;
     let origin = "";
+    let handoffOrigin = "";
     let reason = "No qualified automatic site flow.";
     try {
       origin = new URL(summary.website).origin;
@@ -146,6 +147,7 @@ export function reviewUpgradeLogins(entries, findings, adapters) {
           typeof summary.username !== "string" || !summary.username.trim()) {
         throw new TypeError("Invalid saved login site or account");
       }
+      handoffOrigin = origin;
       if (accounts.get(JSON.stringify([origin, summary.username])) > 1) {
         reason = "Multiple saved logins for this account need review.";
       } else if (adapters.has(origin)) {
@@ -156,7 +158,7 @@ export function reviewUpgradeLogins(entries, findings, adapters) {
       reason = "The saved site needs an exact HTTPS address.";
     }
     return Object.freeze({ id: entry.id, title: summary.title, account: summary.username,
-      origin, priority, flags: Object.freeze([...siteFlags]), eligible: !reason, reason });
+      origin, handoffOrigin, priority, flags: Object.freeze([...siteFlags]), eligible: !reason, reason });
   });
   rows.sort((a, b) => a.priority - b.priority || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
   return Object.freeze(rows);

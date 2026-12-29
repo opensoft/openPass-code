@@ -116,7 +116,7 @@ test("upgrade review prioritizes evidence and keeps unqualified or ambiguous acc
   const ordinary = login("ordinary", 1, "ordinary@example.test");
   const duplicate = login("duplicate", 1, "ordinary@example.test");
   const invalid = login("invalid", 1, "invalid@example.test", "http://example.test");
-  const rows: Array<{ id: string; eligible: boolean; reason: string }> = reviewUpgradeLogins([
+  const rows: Array<{ id: string; eligible: boolean; reason: string; handoffOrigin: string }> = reviewUpgradeLogins([
     ordinary, advisory, weak, exposed, duplicate, invalid,
     { ...login("archived"), archived: true },
     { ...login("note"), summary: { ...login().summary, type: "secure-note" } }], [
@@ -127,9 +127,18 @@ test("upgrade review prioritizes evidence and keeps unqualified or ambiguous acc
   assert.deepEqual(rows.filter(row => row.eligible).map(row => row.id), ["exposed", "weak", "advisory"]);
   assert.match(rows.find(row => row.id === "ordinary")?.reason ?? "", /Multiple saved logins/);
   assert.match(rows.find(row => row.id === "invalid")?.reason ?? "", /exact HTTPS/);
+  assert.equal(rows.find(row => row.id === "invalid")?.handoffOrigin, "");
+  assert.equal(rows.find(row => row.id === "duplicate")?.handoffOrigin, adapter.origin);
   assert.equal(JSON.stringify(rows).includes("not-in-approval"), false);
-  const guided: Array<{ eligible: boolean }> = reviewUpgradeLogins([weak], [], new Map());
+  const guided: Array<{ eligible: boolean; handoffOrigin: string }> = reviewUpgradeLogins([weak], [], new Map());
   assert.deepEqual(guided.map(row => row.eligible), [false]);
+  assert.equal(guided[0]?.handoffOrigin, adapter.origin);
+  const unsafe: Array<{ handoffOrigin: string }> = reviewUpgradeLogins([
+    login("http", 1, "owner@example.test", "http://example.test"),
+    login("userinfo", 1, "other@example.test", "https://someone@example.test"),
+    login("malformed", 1, "third@example.test", "invalid-url"),
+  ], [], new Map());
+  assert.deepEqual(unsafe.map(row => row.handoffOrigin), ["", "", ""]);
   assert.throws(() => reviewUpgradeLogins([weak], [], {}), TypeError);
 });
 

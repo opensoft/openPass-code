@@ -846,6 +846,14 @@ function renderUpgradePlanner(rows) {
       const detail = document.createElement("span");
       detail.textContent = (row.origin ? row.origin + ". " : "") + row.reason;
       li.append(item, detail);
+      if (row.handoffOrigin) {
+        const handoff = document.createElement("a");
+        handoff.href = row.handoffOrigin;
+        handoff.target = "_blank";
+        handoff.rel = "noopener noreferrer";
+        handoff.textContent = "Open saved site for a guided change";
+        li.append(handoff);
+      }
       guided.push(li);
     }
   }
