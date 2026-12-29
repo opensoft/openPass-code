@@ -3893,12 +3893,12 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
   assert.equal(await locked.locator("#locked").isVisible(), false);
 });
 
-async function familyBrowser(t, outage = {}) {
+async function familyBrowser(t, outage = {}, sharedGroups) {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const familyOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, familyOrigin + "/auth/callback", identities);
   t.after(issuer.close);
-  const family = { id: "browser-family" };
+  const family = { id: "browser-family", ...(sharedGroups && { sharedGroups }) };
   const tenant = "family-fixture";
   const organizer = "test-organizer";
   const member = "test-member";
@@ -3943,6 +3943,58 @@ async function familyBrowser(t, outage = {}) {
 
 testWithWalletUnavailable("standalone " + walletClient + " family invitations and organizer controls",
   "https://family.example.test", { timeout: 60_000 }, verifyFamilyAccess);
+
+test("Family incident history is readable in its vault without granting the organizer custody",
+  { timeout: 60_000 }, async t => {
+    const { origin: familyOrigin, organizer, ...fixture } = await familyBrowser(t, {}, ["utilities"]);
+    const { admin, invited } = await delegateFamilyOrganizer({ ...fixture, organizer });
+    await invited.goto(familyOrigin + "/shared/");
+    await invited.locator("#locked").waitFor({ state: "visible" });
+    await invited.locator("#creation summary").click();
+    await invited.selectOption("#shared-target", "utilities");
+    await invited.click("#generate");
+    const code = await invited.inputValue("#new-code");
+    await invited.click("#create");
+    await invited.getByText("Shared vault created. Enter its unlock code to open it.").waitFor();
+    const { household } = await (await invited.request.get(familyOrigin + "/v1/vault-directory")).json();
+    assert.equal(household.vaults.length, 1);
+    const id = household.vaults[0].id;
+    const path = "/v1/household-vaults/" + id;
+    await invited.selectOption("#vault", id);
+    await invited.fill("#unlock-code", code);
+    await invited.click("#open");
+    await invited.locator("#unlocked").waitFor({ state: "visible" });
+    await invited.click("#new-login");
+    await invited.fill("#title", "Family incident login");
+    await invited.fill("#input-website", "https://example.test");
+    await invited.fill("#password", randomBytes(24).toString("base64url"));
+    await invited.getByRole("button", { name: "Save shared login", exact: true }).click();
+    await invited.getByText("Shared login saved.").waitFor();
+    const [item] = await (await invited.request.get(familyOrigin + path + "/items")).json();
+    assert.equal(item.version, 1);
+    const current = await (await invited.request.get(familyOrigin + path)).json();
+    const key = await unlockKey(id, current.key, code);
+    const caseId = randomUUID();
+    const record = reconcileValidatedIncident(null, id,
+      { source: "synthetic-source", notice: "employee-notice", revision: 1,
+        reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+      [{ itemId: item.id, itemVersion: 1, origin: "https://example.test", relationship: "affected" }]).record;
+    const { csrf } = await (await invited.request.get(familyOrigin + "/v1/session")).json();
+    const write = await invited.request.put(familyOrigin + path + "/incidents/" + caseId, {
+      headers: { Origin: familyOrigin, "X-CSRF-Token": csrf },
+      data: { item: item.id, expectedItemVersion: 1, keyGeneration: current.keyGeneration,
+        audienceVersion: current.audience.version, expectedVersion: 0,
+        sealed: await sealIncidentRecord(key, id, caseId, 1, record) },
+    });
+    assert.equal(write.status(), 200);
+    await invited.click("#incidents summary");
+    await invited.click("#load-incidents");
+    await invited.locator("#incident-history").getByText("example.test").waitFor();
+    await invited.getByRole("button", { name: "Load source updates" }).click();
+    await invited.getByText("Complete source update history for this incident.").waitFor();
+    assert.equal((await admin.request.get(familyOrigin + path + "/incidents")).status(), 403);
+    await scan(invited, "Family incident history");
+  });
 
 async function delegateFamilyOrganizer({ openFamily, organizer, member }) {
   const admin = await openFamily(organizer);
