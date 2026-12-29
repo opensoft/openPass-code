@@ -590,7 +590,7 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       ?.includes("Authorized vaults or the public catalog changed"));
   });
 
-test("a changed catalog recovers a scheduled audit without changing its cadence in " + engine,
+test("a changed catalog recovers a scheduled audit after tab loss without changing cadence in " + engine,
   { timeout: 110_000 }, async t => {
     const fixture = await employeeFixture(t);
     const alice = await fixture.signIn("alice", "studio");
@@ -630,7 +630,7 @@ test("a changed catalog recovers a scheduled audit without changing its cadence 
       return route.fulfill({ status: 200, contentType: "application/json",
         headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
     });
-    const page = await context.newPage();
+    let page = await context.newPage();
     page.setDefaultTimeout(10_000);
     fixture.claims("alice");
     await page.goto(fixture.origin + "/auth/login");
@@ -673,7 +673,14 @@ test("a changed catalog recovers a scheduled audit without changing its cadence 
       sessionStorage.getItem("openpass-account-hibp-progress-v1")));
     assert.deepEqual(progress.checked.map(scope => scope.kind), ["shared"]);
 
+    // Closing the tab discards the navigation record. The cached public
+    // catalog remains, but the next tab must not inherit a completion claim.
+    await page.close();
+    page = await context.newPage();
+    page.setDefaultTimeout(10_000);
     await page.goto(fixture.origin);
+    assert.equal(await page.evaluate(() =>
+      sessionStorage.getItem("openpass-account-hibp-progress-v1")), null);
     await page.fill("#passphrase", passphrase);
     await page.click("#unlock");
     await page.locator("#unlocked").waitFor();
