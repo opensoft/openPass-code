@@ -6,6 +6,7 @@ import { openWork, sealWork } from "./employee-crypto.mjs";
 import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 import { runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
+import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 
 const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
@@ -293,10 +294,7 @@ el("audit-incidents").onclick = () => run(async active => {
     const result = await runManualEmployeeHibpAudit({ call, access: current,
       active: () => active() && access === current && !recovery, signal: controller.signal });
     if (!active() || access !== current || !result) return;
-    el("incident-audit-status").textContent = result.fetchedAt
-      ? `Checked ${result.covered} eligible work logins; ${result.skipped} could not be checked. ` +
-        `${result.changed} encrypted incident updates saved. Review this company incident history for details.`
-      : "No editable work logins are available to check in this company.";
+    el("incident-audit-status").textContent = scopedHibpAuditStatus(result, "company");
   } catch (error) {
     if (!active() || access !== current) return;
     if (error?.message === "401" || error?.message === "403" || error?.message === "409" ||

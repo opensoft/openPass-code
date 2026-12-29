@@ -3,6 +3,31 @@ import { checkIncidentRecord, holdIncidentSource, matchActiveIncidentLogins,
   reconcileValidatedIncident } from
   "./incident-response.mjs";
 
+// Describe only the selected scope. A partial check never becomes an all-clear,
+// and a zero-update result must not hide cases already in encrypted history.
+export function scopedHibpAuditStatus(result, scope) {
+  if (!["company", "vault"].includes(scope) || !result ||
+      !["covered", "skipped", "held", "changed", "total"].every(field =>
+        Number.isSafeInteger(result[field]) && result[field] >= 0)) {
+    throw new TypeError("Invalid scoped audit result");
+  }
+  if (!result.fetchedAt) return result.skipped
+    ? `Audit incomplete. No eligible writable logins were checked in this ${scope}; ` +
+      `${result.skipped} skipped. Review access before retrying.`
+    : `No saved logins are available to check in this ${scope}.`;
+  if (typeof result.fetchedAt !== "string" || !Number.isFinite(Date.parse(result.fetchedAt))) {
+    throw new TypeError("Invalid scoped catalog time");
+  }
+  const complete = result.skipped === 0 && result.held === 0;
+  const opening = complete ? "Full audit complete." : "Audit incomplete. No all-clear is available.";
+  const detail = complete && result.total === 0
+    ? "No matching reports in this checked scope."
+    : `Review this ${scope}'s incident history for details.`;
+  return `${opening} Checked ${result.covered} eligible ${result.covered === 1 ? "login" : "logins"} in this ${scope}; ` +
+    `${result.skipped} skipped and ${result.held} source notice${result.held === 1 ? "" : "s"} held. ` +
+    `${result.changed} encrypted incident updates saved. Catalog fetched ${result.fetchedAt}. ${detail}`;
+}
+
 // Plan against authorized, unlocked login summaries and an already validated
 // local snapshot. The caller persists each encrypted change before sending its
 // generic alert; this function never contacts HIBP or reads a password.

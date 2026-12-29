@@ -43,6 +43,12 @@ test("manual Family and shared checks render only the selected vault's incident 
           ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
           IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
           IsSpamList: false, IsMalware: false, IsStealerLog: false,
+        }, {
+          Name: "HeldExample", Title: "Unverified Example", Domain: "example.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: false, IsFabricated: false, IsSensitive: false, IsRetired: false,
+          IsSpamList: false, IsMalware: false, IsStealerLog: false,
         }]) });
     });
     const page = await context.newPage();
@@ -63,6 +69,10 @@ test("manual Family and shared checks render only the selected vault's incident 
       await page.click("#incidents summary");
       await page.click("#audit-incidents");
       await page.getByText("1 encrypted incident updates saved", { exact: false }).waitFor({ timeout: 20_000 });
+      const status = await page.locator("#incident-audit-status").innerText();
+      assert.match(status, /Audit incomplete\. No all-clear is available/);
+      assert.match(status, /1 source notice held/);
+      assert.match(status, /Catalog fetched/);
       await page.click("#load-incidents");
       await page.locator("#incident-history").getByText("example.test").waitFor();
       assert.equal((await alice.request(vault.path + "/incidents")).length, 1);

@@ -6,6 +6,7 @@ import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncid
   readSharedIncidentTimeline } from "./scoped-incident-history.mjs";
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
+import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -545,10 +546,7 @@ byId("audit-incidents").onclick = run(async active => {
         "The check stopped because access changed. Reopen this vault and retry.";
       return;
     }
-    byId("incident-audit-status").textContent = result.fetchedAt
-      ? `Checked ${result.covered} eligible logins; ${result.skipped} could not be checked. ` +
-        `${result.changed} encrypted incident updates saved. Review this vault's incident history for details.`
-      : "No saved logins are available to check in this vault.";
+    byId("incident-audit-status").textContent = scopedHibpAuditStatus(result, "vault");
   } catch (error) {
     if (!active() || view !== current) return;
     if (error instanceof RequestError && [401, 403, 409, 423].includes(error.code)) throw error;

@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 const { parseHibpCatalog } = await import(
   new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
-const { planHibpAudit } = await import(
+const { planHibpAudit, scopedHibpAuditStatus } = await import(
   new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
 const now = Date.parse("2026-12-28T00:00:00Z");
 const vault = "personal-1";
@@ -20,6 +20,26 @@ const entries = [
   { id: "archived", version: 1, archived: true,
     summary: { type: "login", website: "https://example.test/" } },
 ];
+
+test("scoped audit status distinguishes complete, partial, and unavailable coverage", () => {
+  const fetchedAt = "2026-12-28T00:00:00.000Z";
+  const complete = scopedHibpAuditStatus({ covered: 1, skipped: 0, held: 0,
+    changed: 1, total: 1, fetchedAt }, "company");
+  assert.match(complete, /Full audit complete.*1 eligible login in this company/s);
+  assert.match(complete, /1 encrypted incident updates saved.*Catalog fetched 2026-12-28/s);
+  const noMatch = scopedHibpAuditStatus({ covered: 1, skipped: 0, held: 0,
+    changed: 0, total: 0, fetchedAt }, "vault");
+  assert.match(noMatch, /No matching reports in this checked scope/);
+  const partial = scopedHibpAuditStatus({ covered: 1, skipped: 2, held: 1,
+    changed: 0, total: 1, fetchedAt }, "vault");
+  assert.match(partial, /Audit incomplete\. No all-clear is available/);
+  assert.match(partial, /2 skipped and 1 source notice held/);
+  assert.doesNotMatch(partial, /No matching reports/);
+  assert.match(scopedHibpAuditStatus({ covered: 0, skipped: 1, held: 0,
+    changed: 0, total: 0 }, "company"), /No eligible writable logins.*1 skipped/s);
+  assert.match(scopedHibpAuditStatus({ covered: 0, skipped: 0, held: 0,
+    changed: 0, total: 0 }, "vault"), /No saved logins are available/);
+});
 
 test("HIBP audit plans private exact-site cases once and tracks source corrections", () => {
   const first = planHibpAudit(catalog([breach()]), entries, [], vault, now);
