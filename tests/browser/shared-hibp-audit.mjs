@@ -590,7 +590,8 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       ?.includes("Authorized vaults or the public catalog changed"));
   });
 
-test("a changed catalog recovers a scheduled audit after tab loss without changing cadence in " + engine,
+for (const loss of ["tab", "session"]) test("a changed catalog recovers after " + loss +
+  " loss without changing scheduled cadence in " + engine,
   { timeout: 110_000 }, async t => {
     const fixture = await employeeFixture(t);
     const alice = await fixture.signIn("alice", "studio");
@@ -673,11 +674,22 @@ test("a changed catalog recovers a scheduled audit after tab loss without changi
       sessionStorage.getItem("openpass-account-hibp-progress-v1")));
     assert.deepEqual(progress.checked.map(scope => scope.kind), ["shared"]);
 
+    // A new sign-in must discard the old session's navigation record too.
+    if (loss === "session") {
+      await page.click("#sign-out");
+      await page.locator("#sign-in").waitFor();
+      assert.equal((await page.request.get(fixture.origin + "/v1/session")).status(), 401);
+    }
     // Closing the tab discards the navigation record. The cached public
     // catalog remains, but the next tab must not inherit a completion claim.
     await page.close();
     page = await context.newPage();
     page.setDefaultTimeout(10_000);
+    if (loss === "session") {
+      fixture.claims("alice");
+      await page.goto(fixture.origin + "/auth/login");
+      await page.locator("#account-button").waitFor();
+    }
     await page.goto(fixture.origin);
     assert.equal(await page.evaluate(() =>
       sessionStorage.getItem("openpass-account-hibp-progress-v1")), null);
