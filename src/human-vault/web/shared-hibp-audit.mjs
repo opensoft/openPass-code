@@ -1,0 +1,94 @@
+import { openItemSummary, sealIncidentRecord } from "./crypto.mjs";
+import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
+  currentHibpSnapshot } from "./hibp-catalog.mjs";
+import { planHibpAudit } from "./hibp-audit.mjs";
+import { readSharedIncidentHistory } from "./scoped-incident-history.mjs";
+
+const writable = current => ["owner", "manager", "editor"].includes(current.role) &&
+  !current.rotationRequired;
+const sameItems = (before, after) => before.length === after.length && before.every(item => {
+  const latest = after.find(row => row.id === item.id);
+  return latest?.version === item.version;
+});
+const eligible = item => item.summary.type === "login" && (() => {
+  try {
+    const site = new URL(item.summary.website);
+    return site.protocol === "https:" && !site.username && !site.password && Boolean(site.hostname);
+  } catch { return false; }
+})();
+
+// Only the unlocked, writable vault selected by the user can run this check.
+// The catalog request carries no saved site, account, password or vault ID.
+export async function runManualSharedHibpAudit({ api, current, path, active, recheck,
+  fetcher = fetch, storage = caches, origin = location.origin, now = Date.now(), signal,
+  newId = () => crypto.randomUUID() }) {
+  if (!active() || !writable(current) || typeof api !== "function" ||
+      typeof recheck !== "function" || !current?.id || !current?.key ||
+      !["/v1/shared-vaults/", "/v1/household-vaults/"].some(prefix => path.startsWith(prefix))) return;
+  if (!await recheck(current) || !active() || !writable(current)) return;
+  const rows = await api(path + "/items");
+  if (!active()) return;
+  if (!Array.isArray(rows) || rows.length > 128) throw new TypeError("Invalid shared login scope");
+  const items = [];
+  for (const row of rows) {
+    if (!row || typeof row.id !== "string" || !Number.isSafeInteger(row.version) || row.version < 1) {
+      throw new TypeError("Invalid shared login revision");
+    }
+    const summary = await openItemSummary(current.key, current.id, row.id, row);
+    if (!active()) return;
+    items.push({ ...row, summary });
+  }
+  if (!items.length) return { covered: 0, skipped: 0, changed: 0, held: 0, total: 0 };
+
+  let snapshot = await readHibpSnapshot(storage, origin);
+  if (!active()) return;
+  if (!snapshot || !currentHibpSnapshot(snapshot, now)) {
+    snapshot = await fetchHibpCatalog(fetcher, now, signal);
+    if (!active()) return;
+    await replaceHibpSnapshot(snapshot, storage, origin);
+    if (!active()) return;
+  }
+  const history = await readSharedIncidentHistory(api, current.key, current.id, path, active);
+  if (!active() || !history || !await recheck(current) || !active() || !writable(current)) return;
+  const latest = await api(path + "/items");
+  if (!active()) return;
+  if (!Array.isArray(latest) || !sameItems(items, latest)) {
+    throw new TypeError("Shared login access changed during audit");
+  }
+
+  let changed = 0;
+  let held = 0;
+  let total = 0;
+  const plans = [];
+  for (const item of items) {
+    const prior = history.filter(row => row.item === item.id);
+    const entry = { id: item.id, version: item.version, summary: item.summary };
+    const plan = planHibpAudit(snapshot, [entry], prior.map(row => row.record), current.id, now);
+    const byIdentity = new Map(prior.map(row => [row.record.identity, row]));
+    plans.push({ item, plan, byIdentity });
+    held += plan.held.length;
+    total += prior.length + plan.changes.filter(({ record }) => !byIdentity.has(record.identity)).length;
+  }
+  if (plans.reduce((count, { plan }) => count + plan.changes.length, 0) > 128) {
+    throw new TypeError("Too many shared incident changes");
+  }
+  for (const { item, plan, byIdentity } of plans) {
+    for (const { record } of plan.changes) {
+      if (!active() || !await recheck(current) || !active() || !writable(current)) return;
+      const previous = byIdentity.get(record.identity);
+      const id = previous?.id ?? newId();
+      const expectedVersion = previous?.version ?? 0;
+      const sealed = await sealIncidentRecord(current.key, current.id, id, expectedVersion + 1, record);
+      if (!active()) return;
+      const payload = { item: item.id, expectedVersion, expectedItemVersion: item.version,
+        keyGeneration: current.keyGeneration, sealed,
+        ...(current.family && { audienceVersion: current.audience.version }) };
+      const saved = await api(path + "/incidents/" + id, "PUT", payload);
+      if (!active()) return;
+      if (saved?.version !== expectedVersion + 1) throw new TypeError("Shared incident write changed");
+      changed++;
+    }
+  }
+  return { covered: items.filter(eligible).length, skipped: items.filter(item => !eligible(item)).length,
+    changed, held, total, fetchedAt: snapshot.fetchedAt, source: snapshot.source };
+}

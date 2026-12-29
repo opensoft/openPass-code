@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import { employeeFixture } from "../fixtures/employee.ts";
+// @ts-expect-error Exercise the production browser audit against disposable HTTPS services.
+import { runManualSharedHibpAudit } from "../../src/human-vault/web/shared-hibp-audit.mjs";
+// @ts-expect-error Use the production vault encryption and incident binding.
+import { createKey, openIncidentRecord, sealLogin } from "../../src/human-vault/web/crypto.mjs";
+
+const now = Date.parse("2026-12-29T12:00:00Z");
+const origin = "https://openpass.example.test";
+const breach = { Name: "Example", Title: "Example Service", Domain: "example.test",
+  BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+  ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+  IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
+  IsSpamList: false, IsMalware: false, IsStealerLog: false };
+const login = (website: string) => ({ title: "Synthetic login", website,
+  username: "synthetic@example.test", password: "synthetic-work-secret", attachment: null });
+
+function snapshotCache() {
+  const data = new Map<string, Response>();
+  return { open: async () => ({
+    match: async (url: string) => data.get(url)?.clone(),
+    put: async (url: string, response: Response) => { data.set(url, response.clone()); },
+  }) };
+}
+
+test("manual Family and independent shared audits keep encrypted cases in each selected vault", async t => {
+  const { signIn, db } = await employeeFixture(t, true, undefined, true);
+  const alice = await signIn("alice", "studio");
+  const storage = snapshotCache();
+  const requests: string[] = [];
+  const fetcher = async (url: string, options: RequestInit) => {
+    requests.push(JSON.stringify([url, options.method, options.credentials]));
+    return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+  };
+  const makeVault = async (family: boolean, websites: string[]) => {
+    const id = randomUUID();
+    const code = randomUUID();
+    const key = await createKey(id, code);
+    const path = (family ? "/v1/household-vaults/" : "/v1/shared-vaults/") + id;
+    await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped,
+      ...(family && { family: "incident-family", group: "incident-history" }) });
+    const current = { ...await alice.request(path), key: key.key } as {
+      id: string; key: any; role: string; rotationRequired: boolean;
+      keyGeneration: number; audience: { version: string }; rotationEpoch: number; family?: string;
+    };
+    const items = [];
+    for (const website of websites) {
+      const item = randomUUID();
+      await alice.request(path + "/items/" + item, 201, "PUT", {
+        expectedVersion: 0, ...(!family && { keyGeneration: 1 }),
+        ...(family && { audienceVersion: current.audience.version }),
+        envelope: await sealLogin(key.key, id, item, 1, login(website)),
+      });
+      items.push(item);
+    }
+    const api = (url: string, method = "GET", body?: object) => alice.request(url, 200, method, body);
+    const recheck = async () => {
+      const fresh = await alice.request(path);
+      current.role = fresh.role;
+      current.rotationRequired = fresh.rotationRequired;
+      current.audience = fresh.audience;
+      current.rotationEpoch = fresh.rotationEpoch;
+      return fresh.keyGeneration === current.keyGeneration;
+    };
+    return { id, path, current, items, api, recheck };
+  };
+  const shared = await makeVault(false, ["https://example.test/a", "https://example.test/b"]);
+  const family = await makeVault(true, ["https://example.test/family"]);
+  const audit = (vault: Awaited<ReturnType<typeof makeVault>>) => runManualSharedHibpAudit({
+    ...vault, active: () => true, storage, origin, now, fetcher,
+  });
+  const first = await audit(shared);
+  assert.deepEqual(first && [first.covered, first.changed], [2, 2]);
+  assert.equal((await audit(shared))?.changed, 0);
+  assert.equal((await audit(family))?.changed, 1);
+  assert.equal(requests.length, 1, "one public snapshot can be reused without sending any vault identifier");
+  for (const value of [shared.id, family.id, "example.test/a", "synthetic@example.test", "synthetic-work-secret"]) {
+    assert.equal(requests.join(" ").includes(value), false);
+  }
+  const sharedCases = await alice.request(shared.path + "/incidents") as any[];
+  const familyCases = await alice.request(family.path + "/incidents") as any[];
+  assert.equal(sharedCases.length, 2);
+  assert.equal(familyCases.length, 1);
+  assert.deepEqual(new Set(sharedCases.map(row => row.item)), new Set(shared.items));
+  assert.equal(familyCases[0].item, family.items[0]);
+  for (const [vault, rows] of [[shared, sharedCases], [family, familyCases]] as const) {
+    for (const row of rows) {
+      const record = await openIncidentRecord(vault.current.key, vault.id, row.id, row.version, row.sealed);
+      assert.equal(record.vaultId, vault.id);
+      assert.deepEqual(record.matches.map((match: { itemId: string }) => match.itemId), [row.item]);
+    }
+  }
+  assert.notEqual(sharedCases[0].sealed.data, familyCases[0].sealed.data);
+  const stored = JSON.stringify(db.prepare("SELECT * FROM shared_incident_history").all());
+  assert.equal(stored.includes("example.test"), false);
+  assert.equal(stored.includes("synthetic-work-secret"), false);
+});
+
+test("shared audit stops when an item changes during the public catalog request", async t => {
+  const { signIn } = await employeeFixture(t);
+  const alice = await signIn("alice");
+  const id = randomUUID();
+  const item = randomUUID();
+  const key = await createKey(id, randomUUID());
+  const path = "/v1/shared-vaults/" + id;
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped });
+  const current = { ...await alice.request(path), key: key.key };
+  await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0, keyGeneration: 1,
+    envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/first")) });
+  await assert.rejects(runManualSharedHibpAudit({
+    api: (url: string, method = "GET", body?: object) => alice.request(url, 200, method, body),
+    current, path, active: () => true, recheck: async () => true,
+    storage: snapshotCache(), origin, now,
+    fetcher: async () => {
+      await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 1, keyGeneration: 1,
+        envelope: await sealLogin(key.key, id, item, 2, login("https://changed.test/second")) });
+      return new Response(JSON.stringify([breach]), { headers: { "content-type": "application/json" } });
+    },
+  }), /access changed/);
+  assert.deepEqual(await alice.request(path + "/incidents"), []);
+});

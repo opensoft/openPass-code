@@ -242,6 +242,11 @@ jobs:
           OPENPASS_TEST_EMPLOYEE_BROWSER=chromium node --test tests/browser/employee-custody.mjs
           OPENPASS_TEST_EMPLOYEE_BROWSER=firefox node --test tests/browser/employee-custody.mjs
 
+      - name: Test scoped Family and shared breach audits in Chromium and Firefox
+        run: |
+          OPENPASS_TEST_SHARED_AUDIT_BROWSER=chromium node --test tests/browser/shared-hibp-audit.mjs
+          OPENPASS_TEST_SHARED_AUDIT_BROWSER=firefox node --test tests/browser/shared-hibp-audit.mjs
+
       - name: Test the Linux desktop launcher with the standalone vault
         run: |
           if test -e /usr/local/bin/chromium || test -L /usr/local/bin/chromium; then

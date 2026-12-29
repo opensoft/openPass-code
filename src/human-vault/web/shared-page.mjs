@@ -5,6 +5,7 @@ import { installSignOut } from "./vault-sign-out.mjs";
 import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readSharedIncidentHistory,
   readSharedIncidentTimeline } from "./scoped-incident-history.mjs";
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
+import { runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
 
 const byId = id => document.getElementById(id);
 const status = text => { byId("status").textContent = text; };
@@ -31,6 +32,7 @@ let accessTimer;
 let accessCheck = 0;
 let observedOnline = false;
 let generatedReplacementCode = "";
+let incidentAuditController;
 const disconnected = "Shared vault locked while disconnected.";
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
@@ -83,6 +85,8 @@ function resetRotation() {
 }
 
 function lock() {
+  incidentAuditController?.abort();
+  incidentAuditController = undefined;
   directory.clear();
   byId("vaults-view").close();
   epoch++;
@@ -95,6 +99,7 @@ function lock() {
   redact();
   byId("items").replaceChildren();
   byId("incident-history").replaceChildren();
+  byId("incident-audit-status").textContent = "";
   byId("incidents").open = false;
   byId("members").replaceChildren();
   byId("member-form").reset();
@@ -520,6 +525,40 @@ byId("refresh-items").onclick = run(async active => {
   const items = await loadItems(current, active);
   if (active()) paintItems(items);
 }, "Could not refresh shared logins.");
+
+byId("audit-incidents").onclick = run(async active => {
+  const current = view;
+  if (!current || !canWrite(current)) {
+    byId("incident-audit-status").textContent =
+      "Open a writable vault with current access before checking its logins.";
+    return;
+  }
+  const controller = new AbortController();
+  incidentAuditController = controller;
+  byId("incident-audit-status").textContent = "Checking this vault. No all-clear is available yet.";
+  try {
+    const result = await runManualSharedHibpAudit({ api, current, path: vaultPath(current.id),
+      active: () => active() && view === current, recheck, signal: controller.signal });
+    if (!active() || view !== current) return;
+    if (!result) {
+      byId("incident-audit-status").textContent =
+        "The check stopped because access changed. Reopen this vault and retry.";
+      return;
+    }
+    byId("incident-audit-status").textContent = result.fetchedAt
+      ? `Checked ${result.covered} eligible logins; ${result.skipped} could not be checked. ` +
+        `${result.changed} encrypted incident updates saved. Review this vault's incident history for details.`
+      : "No saved logins are available to check in this vault.";
+  } catch (error) {
+    if (!active() || view !== current) return;
+    if (error instanceof RequestError && [401, 403, 409, 423].includes(error.code)) throw error;
+    if (error?.message === "Shared login access changed during audit") throw error;
+    byId("incident-audit-status").textContent =
+      "The breach check did not finish. No all-clear is available. Check your connection and retry.";
+  } finally {
+    if (incidentAuditController === controller) incidentAuditController = undefined;
+  }
+}, "Could not check this vault's saved logins.");
 
 byId("load-incidents").onclick = run(async active => {
   const current = view;

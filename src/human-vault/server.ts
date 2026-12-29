@@ -121,6 +121,7 @@ const assetTypes = {
   "/assets/employee-extension.mjs": ["employee-extension.mjs", "text/javascript"],
   "/assets/employee-crypto.mjs": ["employee-crypto.mjs", "text/javascript"],
   "/assets/employee-hibp-audit.mjs": ["employee-hibp-audit.mjs", "text/javascript"],
+  "/assets/shared-hibp-audit.mjs": ["shared-hibp-audit.mjs", "text/javascript"],
   "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
@@ -492,7 +493,7 @@ export function createVaultServer(options: VaultServerOptions) {
       default: {
         const asset = assets.get(path);
         if (!asset) return false;
-        baseHeaders(response, path === "/", path === "/" || path === "/employee/");
+        baseHeaders(response, path === "/", ["/", "/employee/", "/shared/"].includes(path));
         const contentType = asset.type.startsWith("image/") ? asset.type : asset.type + "; charset=utf-8";
         response.writeHead(200, { "Content-Type": contentType });
         response.end(path === "/" && registrationHome ? registrationHome : asset.body);

@@ -123,6 +123,10 @@
       <details id="incidents">
         <summary>Incident history for this vault</summary>
         <p>Reported site incidents are potential matches. Open a saved login to review its account separately.</p>
+        <p>Check this vault's saved logins against the full public breach catalog. Saved sites, accounts and passwords stay in openPass.</p>
+        <button id="audit-incidents" type="button">Check this vault now</button>
+        <output id="incident-audit-status" role="status"></output>
+        <p>Source: <a href="https://haveibeenpwned.com/" rel="noreferrer">Have I Been Pwned</a>.</p>
         <button id="load-incidents" type="button">Load incident history</button>
         <ul id="incident-history" aria-label="Incident history for this vault"></ul>
       </details>
