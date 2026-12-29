@@ -223,6 +223,7 @@ test("a reader-only Employee scope cannot complete account-wide coverage in " + 
         password: "synthetic-secret", attachment: null }) });
     await alice.act("grant", { item, generation: 1, recipient: "user:bob", role: "viewer" });
     const bob = await fixture.signIn("bob", "studio");
+    await bob.act("unlock");
     const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
