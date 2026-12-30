@@ -5,6 +5,7 @@ import { isOrganizationId } from "./organizations.ts";
 import { checkIncidentRecord } from "./web/incident-response.mjs";
 import { checkEmployeeCoverage } from "./web/employee-breach-coverage.mjs";
 import { checkEmployeeNoticeChoice } from "./web/employee-notice-choice.mjs";
+import { checkEmployeeDeliveryLedger } from "./web/employee-notice-delivery.mjs";
 
 export interface Company {
   tenant: string;
@@ -223,4 +224,11 @@ export function releaseEmployeeNoticeChoiceKey(company: Company, scope: string, 
   return releaseCompanyRecordKey(company, sealed,
     ["openpass-employee-notice-choice-v1", scope, principal, version, sealed.kid],
     1024, checkEmployeeNoticeChoice);
+}
+
+export function releaseEmployeeNoticeDeliveryKey(company: Company, scope: string, principal: string,
+  version: number, sealed: ReturnType<typeof envelope>) {
+  return releaseCompanyRecordKey(company, sealed,
+    ["openpass-employee-notice-delivery-v1", scope, principal, version, sealed.kid],
+    32 * 1024, checkEmployeeDeliveryLedger);
 }

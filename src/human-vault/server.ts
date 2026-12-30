@@ -123,6 +123,7 @@ const assetTypes = {
   "/assets/employee-hibp-audit.mjs": ["employee-hibp-audit.mjs", "text/javascript"],
   "/assets/employee-breach-coverage.mjs": ["employee-breach-coverage.mjs", "text/javascript"],
   "/assets/employee-notice-choice.mjs": ["employee-notice-choice.mjs", "text/javascript"],
+  "/assets/employee-notice-delivery.mjs": ["employee-notice-delivery.mjs", "text/javascript"],
   "/assets/shared-hibp-audit.mjs": ["shared-hibp-audit.mjs", "text/javascript"],
   "/assets/shared-incident-delivery.mjs": ["shared-incident-delivery.mjs", "text/javascript"],
   "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
@@ -1198,7 +1199,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (request.method !== "POST" || !/^[a-z]{1,16}$/.test(action)) throw new Problem(400);
     const { company: id, handle, details } = await readWrite(request, access,
       ["company", "details"], (action === "save" || action === "confirm") ? 2_010_000 :
-        action === "coveragewrite" ? 600_000 : action === "incidentwrite" ? 49_152 : 8192, ["handle"]);
+        action === "coveragewrite" ? 600_000 :
+        (action === "incidentwrite" || action === "deliverywrite") ? 49_152 : 8192, ["handle"]);
     if (!isOrganizationId(id) || !details || typeof details !== "object" || Array.isArray(details)) throw new Problem(400);
     const { session } = access;
     const { actor, assuranceUntil } = session;

@@ -2,6 +2,7 @@ import { bytes, encoded } from "./crypto.mjs";
 import { checkIncidentRecord } from "./incident-response.mjs";
 import { checkEmployeeCoverage } from "./employee-breach-coverage.mjs";
 import { checkEmployeeNoticeChoice } from "./employee-notice-choice.mjs";
+import { checkEmployeeDeliveryLedger } from "./employee-notice-delivery.mjs";
 
 const text = new TextEncoder();
 const binding = (scope, item, revision, kid) =>
@@ -112,4 +113,24 @@ export async function sealEmployeeNoticeChoice({ scope, principal, kid, spki }, 
 export async function openEmployeeNoticeChoice(scope, principal, version, sealed, material) {
   return checkEmployeeNoticeChoice(await openEmployeeRecord(sealed, material,
     noticeChoiceBinding(scope, principal, version, sealed.kid)));
+}
+
+const noticeDeliveryBinding = (scope, principal, version, kid) =>
+  text.encode(JSON.stringify(["openpass-employee-notice-delivery-v1", scope, principal, version, kid]));
+
+export async function sealEmployeeNoticeDelivery({ scope, principal, kid, spki }, version, ledger) {
+  checkEmployeeDeliveryLedger(ledger);
+  if (typeof principal !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(principal) ||
+      !Number.isSafeInteger(version) || version < 1 || version > 1_000_000) {
+    throw new TypeError("Invalid Employee notice delivery address");
+  }
+  const clear = text.encode(JSON.stringify(ledger));
+  if (clear.length > 32 * 1024) throw new TypeError("Employee notice delivery exceeds 32 KiB");
+  return sealEmployeeRecord({ kid, spki },
+    noticeDeliveryBinding(scope, principal, version, kid), clear);
+}
+
+export async function openEmployeeNoticeDelivery(scope, principal, version, sealed, material) {
+  return checkEmployeeDeliveryLedger(await openEmployeeRecord(sealed, material,
+    noticeDeliveryBinding(scope, principal, version, sealed.kid)));
 }

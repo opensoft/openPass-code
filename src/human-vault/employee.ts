@@ -3,7 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { UUID_PATTERN } from "../api/http.ts";
 import { Problem } from "../api/problems.ts";
 import { envelope, loginSummary, recoveryDescriptor, releaseIncidentKey, releaseKey,
-  releaseEmployeeCoverageKey, releaseEmployeeNoticeChoiceKey, requireRetainedKeys } from "./company-keys.ts";
+  releaseEmployeeCoverageKey, releaseEmployeeNoticeChoiceKey, releaseEmployeeNoticeDeliveryKey,
+  requireRetainedKeys } from "./company-keys.ts";
 import type { Company } from "./company-keys.ts";
 import { isOrganizationId } from "./organizations.ts";
 import type { Actor } from "./store.ts";
@@ -40,13 +41,14 @@ const fields: Record<string, string[]> = {
   coveragescope: [], coverage: [], coveragehead: [],
   coveragewrite: ["expectedVersion", "inventoryDigest", "sealed"],
   noticechoice: [], noticewrite: ["expectedVersion", "sealed"],
+  noticedelivery: [], deliverywrite: ["expectedVersion", "sealed"],
 };
 
 function validate(action: string, body: Body) {
   const expected = fields[action];
   const guarded = Object.hasOwn(body, "expectedMonitoringVersion");
   if (guarded && action !== "incidentwrite" && action !== "coveragewrite" &&
-      action !== "noticewrite") throw new Problem(400);
+      action !== "noticewrite" && action !== "deliverywrite") throw new Problem(400);
   if (expected?.length !== Object.keys(body).length - Number(guarded) ||
       !expected.every(key => Object.hasOwn(body, key))) throw new Problem(400);
   if (guarded && (typeof body.expectedMonitoringVersion !== "number" ||
@@ -178,8 +180,9 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
           UNION ALL SELECT kid FROM employee_incident_revisions WHERE scope=?
           UNION ALL SELECT kid FROM employee_breach_coverage WHERE scope=?
           UNION ALL SELECT kid FROM employee_notice_choices WHERE scope=?
+          UNION ALL SELECT kid FROM employee_notice_deliveries WHERE scope=?
         ) WHERE kid<>?
-      `).all(scope, scope, scope, scope, scope, kid);
+      `).all(scope, scope, scope, scope, scope, scope, kid);
       requireRetainedKeys(company, rows.map(row => String(row.kid)));
     }
 
@@ -261,7 +264,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       const version = (body.expectedVersion as number) + 1;
       const keyId = hash(releaseEmployeeCoverageKey(company, scope, principal, version, digest, sealed));
       for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
-        "employee_breach_coverage", "employee_notice_choices"]) {
+        "employee_breach_coverage", "employee_notice_choices", "employee_notice_deliveries"]) {
         if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
       }
       db.prepare(`INSERT INTO employee_breach_coverage
@@ -305,10 +308,48 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       const version = (body.expectedVersion as number) + 1;
       const keyId = hash(releaseEmployeeNoticeChoiceKey(company, scope, principal, version, sealed));
       for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
-        "employee_breach_coverage", "employee_notice_choices"]) {
+        "employee_breach_coverage", "employee_notice_choices", "employee_notice_deliveries"]) {
         if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
       }
       db.prepare(`INSERT INTO employee_notice_choices
+        (scope,principal,subject,version,sealed,key_id,kid) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(scope,principal) DO UPDATE SET version=excluded.version,
+          sealed=excluded.sealed, key_id=excluded.key_id, kid=excluded.kid`)
+        .run(scope, principal, actor.subject, version, JSON.stringify(sealed), keyId, sealed.kid);
+      audit("saved");
+      return { version };
+    }
+
+    function noticeDeliveryRead() {
+      if (!visibleWork()) throw new Problem(403);
+      const row = db.prepare(`SELECT version, sealed FROM employee_notice_deliveries
+        WHERE scope=? AND principal=?`).get(scope, principal) as
+        { version: number; sealed: string } | undefined;
+      audit("listed");
+      if (!row) return null;
+      const sealed = envelope(JSON.parse(row.sealed));
+      return { version: row.version, sealed,
+        key: releaseEmployeeNoticeDeliveryKey(company, scope, principal, row.version, sealed) };
+    }
+
+    function noticeDeliveryWrite() {
+      requireScheduledBreachPolicy(db, actor, body.expectedMonitoringVersion as number | undefined);
+      if (!visibleWork()) throw new Problem(403);
+      if (!Number.isSafeInteger(body.expectedVersion) || (body.expectedVersion as number) < 0 ||
+          (body.expectedVersion as number) >= 1_000_000) throw new Problem(409);
+      const row = db.prepare(`SELECT version FROM employee_notice_deliveries
+        WHERE scope=? AND principal=?`).get(scope, principal) as { version: number } | undefined;
+      if ((row?.version ?? 0) !== body.expectedVersion) throw new Problem(409);
+      const sealed = envelope(body.sealed);
+      if (sealed.kid !== company.keys[0]!.id) throw new Problem(409);
+      retainedKids(sealed.kid);
+      const version = (body.expectedVersion as number) + 1;
+      const keyId = hash(releaseEmployeeNoticeDeliveryKey(company, scope, principal, version, sealed));
+      for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
+        "employee_breach_coverage", "employee_notice_choices", "employee_notice_deliveries"]) {
+        if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
+      }
+      db.prepare(`INSERT INTO employee_notice_deliveries
         (scope,principal,subject,version,sealed,key_id,kid) VALUES (?,?,?,?,?,?,?)
         ON CONFLICT(scope,principal) DO UPDATE SET version=excluded.version,
           sealed=excluded.sealed, key_id=excluded.key_id, kid=excluded.kid`)
@@ -344,7 +385,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       const keyId = hash(releaseIncidentKey(company, scope, item.id, body.case as string, version,
         sealed, item.revision));
       for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
-        "employee_notice_choices"]) {
+        "employee_notice_choices", "employee_notice_deliveries"]) {
         if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
       }
       if (row) db.prepare(`
@@ -396,7 +437,8 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       retainedKids(sealed.kid);
       const keyId = hash(releaseKey(company, scope, id, revision, sealed));
       if (db.prepare("SELECT 1 FROM employee_history WHERE key_id=?").get(keyId) ||
-          db.prepare("SELECT 1 FROM employee_notice_choices WHERE key_id=?").get(keyId)) throw new Problem(409);
+          db.prepare("SELECT 1 FROM employee_notice_choices WHERE key_id=?").get(keyId) ||
+          db.prepare("SELECT 1 FROM employee_notice_deliveries WHERE key_id=?").get(keyId)) throw new Problem(409);
       if (existing) {
         db.prepare("UPDATE employee_items SET revision=?, generation=generation+1 WHERE scope=? AND id=?")
           .run(revision, scope, id);
@@ -438,6 +480,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
         if (!removed.changes) throw new Problem(409);
         for (const subject of affected) {
           db.prepare("DELETE FROM employee_notice_choices WHERE scope=? AND subject=?").run(scope, subject);
+          db.prepare("DELETE FROM employee_notice_deliveries WHERE scope=? AND subject=?").run(scope, subject);
         }
       } else {
         if (role !== "viewer" && role !== "editor") throw new Problem(400);
@@ -469,6 +512,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       revise(item.id, recipient);
       for (const subject of previous) {
         db.prepare("DELETE FROM employee_notice_choices WHERE scope=? AND subject=?").run(scope, subject);
+        db.prepare("DELETE FROM employee_notice_deliveries WHERE scope=? AND subject=?").run(scope, subject);
       }
       audit("transferred", item, recipient, body.operation, transferReceipt());
       return { transferred: true };
@@ -497,6 +541,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       }
       db.prepare("INSERT INTO employee_departures VALUES (?,?)").run(scope, subject);
       db.prepare("DELETE FROM employee_notice_choices WHERE scope=? AND subject=?").run(scope, subject);
+      db.prepare("DELETE FROM employee_notice_deliveries WHERE scope=? AND subject=?").run(scope, subject);
       db.prepare("DELETE FROM vault_organization_members WHERE issuer=? AND tenant=? AND organization=? AND subject=?")
         .run(actor.issuer, actor.tenant, company.id, subject);
       audienceCache.clear();
@@ -541,6 +586,8 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       if (action === "coveragewrite") return coverageWrite();
       if (action === "noticechoice") return noticeChoiceRead();
       if (action === "noticewrite") return noticeChoiceWrite();
+      if (action === "noticedelivery") return noticeDeliveryRead();
+      if (action === "deliverywrite") return noticeDeliveryWrite();
       if (action === "depart") return depart(body.subject);
       if (action === "transfer" && alreadyTransferred()) return { transferred: true };
       return applyItem();
