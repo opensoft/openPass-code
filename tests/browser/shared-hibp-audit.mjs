@@ -858,20 +858,25 @@ for (const publicCatalog of [false, true]) test(publicCatalog
   { skip: publicCatalog && (process.env.OPENPASS_TEST_HIBP_LIVE !== "1" || engine !== "chromium"),
     timeout: publicCatalog ? 180_000 : 150_000 }, async t => {
     let host = "example.test";
+    let alternateHost = host;
     if (publicCatalog) {
       const { fetchHibpCatalog } = await import("../../src/human-vault/web/hibp-catalog.mjs");
       const catalog = await fetchHibpCatalog();
       const counts = new Map();
       for (const notice of catalog.notices) counts.set(notice.host, (counts.get(notice.host) ?? 0) + 1);
-      const eligible = catalog.notices.find(notice => notice.held === null && counts.get(notice.host) === 1);
-      assert.ok(eligible, "The public catalog has no unambiguous eligible host for scoped qualification");
-      host = eligible.host;
+      const eligibleHosts = catalog.notices
+        .filter(notice => notice.held === null && counts.get(notice.host) === 1)
+        .map(notice => notice.host);
+      assert.ok(eligibleHosts.length >= 2,
+        "The public catalog has fewer than two unambiguous eligible hosts for scoped qualification");
+      [host, alternateHost] = eligibleHosts;
     }
     const site = `https://${host}/login`;
+    const alternateSite = `https://${alternateHost}/login`;
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const family = await createSharedLogin(alice, true, site);
-    const shared = await createSharedLogin(alice, false, site);
+    const shared = await createSharedLogin(alice, false, alternateSite);
     const companies = [];
     for (const company of ["studio", "other"]) {
       const actor = await fixture.signIn("alice", company);
@@ -879,7 +884,7 @@ for (const publicCatalog of [false, true]) test(publicCatalog
       const item = randomUUID();
       await actor.act("save", { item, generation: 0,
         sealed: await sealWork(access, item, 1, { title: company + " synthetic login",
-          website: site, username: "synthetic@example.test",
+          website: company === "other" ? alternateSite : site, username: "synthetic@example.test",
           password: "synthetic-secret", attachment: null }) });
       companies.push({ id: company, actor, access });
     }
@@ -955,7 +960,7 @@ for (const publicCatalog of [false, true]) test(publicCatalog
       caseIds.push(scopedCases[0].id);
       await page.click("#load-incidents");
       const history = page.locator("#incident-history");
-      await history.getByText(host).waitFor();
+      await history.getByText(index === 0 ? host : alternateHost).waitFor();
       assert.equal(await history.locator("li").count(), 1);
       await history.getByRole("button", { name: "Load source updates" }).click();
       await history.getByText("Complete source update history for this incident.").waitFor();
@@ -997,7 +1002,7 @@ for (const publicCatalog of [false, true]) test(publicCatalog
       caseIds.push(companyCases[0].id);
       await page.click("#load-incidents");
       const history = page.locator("#incident-history");
-      await history.getByText(host).waitFor();
+      await history.getByText(index === 0 ? host : alternateHost).waitFor();
       assert.equal(await history.locator("li").count(), 1);
       await history.getByRole("button", { name: "Load source updates" }).click();
       await history.getByText("Complete source update history for this incident.").waitFor();
@@ -1020,6 +1025,7 @@ for (const publicCatalog of [false, true]) test(publicCatalog
     const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
     assert.equal(JSON.parse(progress).checked.length, 5);
     assert.equal(progress.includes(host), false, "cross-vault progress contains no saved sites");
+    assert.equal(progress.includes(alternateHost), false, "cross-vault progress contains no second saved site");
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"],
       "all five scopes reuse one credential-free public catalog snapshot");
     if (publicCatalog) {
