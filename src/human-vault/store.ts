@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { trustedDevices } from "./trusted-devices.ts";
 import { Problem } from "../api/problems.ts";
+import { UUID_PATTERN } from "../api/http.ts";
 import { verifyKitUpdate, verifyRecovery } from "./recovery.ts";
 import type { RecoveryKit } from "./recovery.ts";
 import { initializeRecoveryRequests, recoveryRequests } from "./recovery-requests.ts";
@@ -69,6 +70,7 @@ export const maxAttachmentCiphertext = 1024 * 1024 + 2 + 255 + 16;
 export const maxRetainedAttachments = 16 * 1024 * 1024;
 export const maxVaultItems = 100;
 const maxMigrationReceipts = 1024;
+const maxIncidentRecords = 128;
 
 export interface MigratedItem {
   id: string;
@@ -119,6 +121,18 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
       CREATE TABLE IF NOT EXISTS collections (
         vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS incident_history (
+        vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, version INTEGER NOT NULL,
+        sealed TEXT NOT NULL, PRIMARY KEY (vault, id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS incident_history_revisions (
+        vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, version INTEGER NOT NULL,
+        sealed TEXT NOT NULL, PRIMARY KEY (vault, id, version)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS breach_monitoring (
+        vault TEXT PRIMARY KEY REFERENCES vaults(id), version INTEGER NOT NULL, sealed TEXT NOT NULL,
+        inventory_digest TEXT
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS item_lifecycle (
         vault TEXT NOT NULL REFERENCES vaults(id), item TEXT NOT NULL,
         archived INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, purged INTEGER NOT NULL DEFAULT 0,
@@ -139,6 +153,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         subject TEXT NOT NULL, item TEXT, action TEXT NOT NULL, status INTEGER NOT NULL
       ) STRICT;
     `);
+    const monitoringColumns = db.prepare("PRAGMA table_info(breach_monitoring)").all() as Array<{ name: string }>;
+    if (!monitoringColumns.some(column => column.name === "inventory_digest")) {
+      db.exec("ALTER TABLE breach_monitoring ADD COLUMN inventory_digest TEXT");
+    }
     initializeTrash();
     initializeRecoveryRequests(db);
     requests = recoveryRequests(db, clock, policy);
@@ -378,6 +396,123 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
         ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
       `).run(vault, version, JSON.stringify(sealed));
       audit(actor, request, "write_collections", 200, null);
+      return { version };
+    });
+  }
+
+  function readIncidentHistory(actor: Actor, vault: string, request: string) {
+    requireVault(actor, vault);
+    const rows = db.prepare("SELECT id, version, sealed FROM incident_history WHERE vault = ? ORDER BY id")
+      .all(vault) as { id: string; version: number; sealed: string }[];
+    audit(actor, request, "read_incident_history", 200, null);
+    return rows.map(row => ({ id: row.id, version: row.version, sealed: JSON.parse(row.sealed) as Envelope }));
+  }
+
+  function readIncidentRevisions(actor: Actor, vault: string, id: string, after: number,
+    limit: number, request: string) {
+    if (!UUID_PATTERN.test(id) || id !== id.toLowerCase() ||
+        !Number.isSafeInteger(after) || after < 0 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Problem(400);
+    requireVault(actor, vault);
+    const current = db.prepare("SELECT version FROM incident_history WHERE vault = ? AND id = ?")
+      .get(vault, id) as { version: number } | undefined;
+    if (!current) throw new Problem(400);
+    const rows = db.prepare(`
+      SELECT version, sealed FROM incident_history_revisions
+      WHERE vault = ? AND id = ? AND version > ? ORDER BY version LIMIT ?
+    `).all(vault, id, after, limit + 1) as { version: number; sealed: string }[];
+    audit(actor, request, "read_incident_revisions", 200, null);
+    return { revisions: rows.slice(0, limit).map(row => ({ version: row.version,
+      sealed: JSON.parse(row.sealed) as Envelope })), hasMore: rows.length > limit };
+  }
+
+  function writeIncidentHistory(actor: Actor, vault: string, id: string, expectedVersion: number,
+    sealed: Envelope, request: string) {
+    if (!UUID_PATTERN.test(id) || id !== id.toLowerCase()) throw new Problem(400);
+    return atomic(() => {
+      requireVault(actor, vault);
+      const row = db.prepare("SELECT version, sealed FROM incident_history WHERE vault = ? AND id = ?")
+        .get(vault, id) as { version: number; sealed: string } | undefined;
+      const current = row?.version ?? 0;
+      if (current !== expectedVersion) throw new Problem(409);
+      if (current === 0 && Number(db.prepare("SELECT COUNT(*) AS total FROM incident_history WHERE vault = ?")
+        .get(vault)?.total) >= maxIncidentRecords) throw new Problem(409);
+      const version = current + 1;
+      // Archive the prior ciphertext in the same transaction as its successor.
+      // A failed CAS never creates a partial source-update history.
+      if (row) db.prepare(`
+        INSERT INTO incident_history_revisions (vault, id, version, sealed) VALUES (?, ?, ?, ?)
+      `).run(vault, id, current, row.sealed);
+      db.prepare(`
+        INSERT INTO incident_history (vault, id, version, sealed) VALUES (?, ?, ?, ?)
+        ON CONFLICT(vault, id) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
+      `).run(vault, id, version, JSON.stringify(sealed));
+      audit(actor, request, "write_incident_history", 200, null);
+      return { version };
+    });
+  }
+
+  function readBreachMonitoring(actor: Actor, vault: string, request: string) {
+    requireVault(actor, vault);
+    const row = db.prepare("SELECT version, sealed FROM breach_monitoring WHERE vault = ?")
+      .get(vault) as { version: number; sealed: string } | undefined;
+    audit(actor, request, "read_breach_monitoring", 200, null);
+    return row ? { version: row.version, sealed: JSON.parse(row.sealed) as Envelope } : null;
+  }
+
+  function personalCoverageInventory(vault: string) {
+    return latestRows(vault).map(row => ({ id: row.id, version: row.version,
+      archived: Boolean(row.archived) }));
+  }
+
+  function personalCoverageDigest(actor: Actor, vault: string,
+    inventory: ReturnType<typeof personalCoverageInventory>) {
+    const key = ownedVault(actor)?.key;
+    if (!key) throw new Problem(403);
+    return createHash("sha256").update(JSON.stringify([
+      "openpass-personal-coverage-scope-v1", vault, key, inventory,
+    ])).digest("base64url");
+  }
+
+  function readBreachMonitoringHead(actor: Actor, vault: string, request: string) {
+    prepareItems(actor, vault);
+    return atomic(() => {
+      requireVault(actor, vault);
+      const row = db.prepare("SELECT version, inventory_digest FROM breach_monitoring WHERE vault = ?")
+        .get(vault) as { version: number; inventory_digest: string | null } | undefined;
+      const digest = personalCoverageDigest(actor, vault, personalCoverageInventory(vault));
+      audit(actor, request, "read_breach_monitoring_head", 200, null);
+      return { present: Boolean(row), current: Boolean(row?.inventory_digest && row.inventory_digest === digest),
+        writable: true, version: row?.version ?? 0, digest };
+    });
+  }
+
+  function writeBreachMonitoring(actor: Actor, vault: string, expectedVersion: number,
+    sealed: Envelope, request: string,
+    inventory?: { id: string; version: number; archived: boolean }[]) {
+    if (inventory) prepareItems(actor, vault);
+    return atomic(() => {
+      requireVault(actor, vault);
+      if (inventory) {
+        const rows = personalCoverageInventory(vault);
+        if (rows.length !== inventory.length || rows.some((row, index) =>
+          row.id !== inventory[index]?.id || row.version !== inventory[index]?.version ||
+          row.archived !== inventory[index]?.archived)) throw new Problem(409);
+      }
+      const row = db.prepare("SELECT version FROM breach_monitoring WHERE vault = ?")
+        .get(vault) as { version: number } | undefined;
+      const current = row?.version ?? 0;
+      if (current !== expectedVersion) throw new Problem(409);
+      const version = current + 1;
+      // Settings-only and legacy writes have no atomic inventory proof. Keep
+      // their encrypted history, but require a new audit before any all-clear.
+      const digest = inventory ? personalCoverageDigest(actor, vault, inventory) : null;
+      db.prepare(`
+        INSERT INTO breach_monitoring (vault, version, sealed, inventory_digest) VALUES (?, ?, ?, ?)
+        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed,
+          inventory_digest = excluded.inventory_digest
+      `).run(vault, version, JSON.stringify(sealed), digest);
+      audit(actor, request, "write_breach_monitoring", 200, null);
       return { version };
     });
   }
@@ -630,7 +765,10 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     family, household: householdVaults(db, family.householdMembership, shared.audit, atomic),
     employees: employeeVaults(db, clock, atomic),
     devices: trustedDevices(db, clock, atomic, getVault, audit, applyKit),
-    getVault, createVault, rotateVaultKey, readCollections, writeCollections, latest, history, readAttachment, setArchive, put,
+    getVault, createVault, rotateVaultKey, readCollections, writeCollections, readIncidentHistory,
+    readIncidentRevisions, writeIncidentHistory,
+    readBreachMonitoring, readBreachMonitoringHead, writeBreachMonitoring,
+    latest, history, readAttachment, setArchive, put,
     listOfflineDevices, enrollOfflineDevice, checkOfflineDevice, removeOfflineDevice, retireOfflineDevices,
     updateRecoveryKit, completeRecovery, recoveryStatus, submitRecoveryRequest, approveRecoveryRequest, recoveryMaterial,
     travelRestricted: travel.restricted, travelStatus: travel.status, managedTravelStatus: travel.managedStatus,

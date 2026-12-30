@@ -2,17 +2,35 @@ import { employeeExtension } from "./employee-extension.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
-import { openWork, sealWork } from "./employee-crypto.mjs";
+import { openEmployeeNoticeChoice, openWork, sealEmployeeNoticeChoice, sealWork } from "./employee-crypto.mjs";
+import { emptyEmployeeNoticeChoice, employeeNoticeAllowed, setEmployeeNoticeTarget } from
+  "./employee-notice-choice.mjs";
+import { androidIncidentPermissionStatus, androidIncidentTargetId, browserIncidentTargetId,
+  installBrowserIncidentWorker, requestAndroidIncidentPermission,
+  requestBrowserIncidentPermission } from "./incident-notifications.mjs";
+import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
+  readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
+import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
+import { canOpenEmployeeIncidentReview, deliverEmployeeIncidentNotice } from "./employee-incident-delivery.mjs";
+import { clearIncidentReviewHint, incidentReviewHintPending } from "./incident-review-route.mjs";
+import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
+import { accountAuditSessionBinding, accountHibpProgressMessage,
+  clearAccountHibpProgress, creditHistoricalScheduledHibpScope, currentScheduledPersonalHead,
+  pendingScheduledHibpScope, readAccountHibpProgress, recordAccountHibpScope } from
+  "./account-hibp-progress.mjs";
 
 const el = id => document.getElementById(id);
 const company = new URLSearchParams(location.hash.slice(1)).get("company");
 const status = message => { el("status").textContent = message; };
 const channel = new BroadcastChannel("openpass-offline-vault");
 let session, access, selection, attachment, timer, countdown, pending;
+let accountAuditBinding;
 let epoch = 0;
 let busy = false;
 let recovery = false;
 let listing = "";
+let incidentAuditController;
+const noticeDeliveryRunning = new WeakSet();
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     lock("Employee access expired. Unsaved changes were cleared. Sign in again, then choose your company.");
@@ -144,6 +162,9 @@ el("continue-sign-in").onclick = () => {
 
 function lock(message) {
   epoch++;
+  el("security-review-company").disabled = true;
+  incidentAuditController?.abort();
+  incidentAuditController = undefined;
   directory.clear();
   el("vaults-view").close();
   if (access && session) void call("lock").catch(() => {});
@@ -158,6 +179,11 @@ function lock(message) {
   autoLock.stop();
   clearSelection();
   el("records").replaceChildren();
+  el("incident-history").replaceChildren();
+  el("incident-audit-status").textContent = "";
+  el("employee-notice-status").textContent = "";
+  el("employee-notice-on").hidden = el("employee-notice-off").hidden = true;
+  el("incidents").open = false;
   el("work").hidden = el("lock").hidden = true;
   el("locked").hidden = !session;
   el("admin").hidden = true;
@@ -168,8 +194,11 @@ function lock(message) {
 }
 
 function signedOut() {
+  clearAccountHibpProgress();
+  accountAuditBinding = undefined;
   session = undefined;
   lock("");
+  el("security-review-return").hidden = true;
   el("vaults-button").hidden = el("sign-out").hidden = true;
   el("sign-in").hidden = false;
   el("destination").textContent = el("ownership").textContent = "";
@@ -188,6 +217,7 @@ async function run(operation) {
   const start = epoch;
   const active = () => start === epoch && autoLock.check() && Boolean(session);
   busy = true;
+  el("security-review-company").disabled = true;
   el("work").inert = true;
   try {
     await operation(active);
@@ -196,6 +226,7 @@ async function run(operation) {
   } finally {
     el("work").inert = false;
     busy = false;
+    el("security-review-company").disabled = !currentNoticeAccess(access);
     if (start === epoch && access) extension.reset(!recovery && !access.unavailable);
   }
 }
@@ -247,6 +278,7 @@ function select(row, button) {
 
 function show(items) {
   clearSelection();
+  el("incident-history").replaceChildren();
   listing = JSON.stringify(items);
   el("list-heading").textContent = recovery ? "Company inventory" : "My access";
   el("records").replaceChildren();
@@ -267,7 +299,324 @@ async function refresh(active, message) {
   show(items);
   extension.reset(!recovery && !access.unavailable);
   status(message);
+  if (!el("work").hidden) void showEmployeeNoticeChoice(active);
 }
+
+const currentNoticeAccess = current => access === current && !current?.unavailable &&
+  !recovery && !el("work").hidden && autoLock.check();
+
+async function employeeNoticeTarget(active) {
+  const android = Boolean(globalThis.openPassNotice);
+  const id = android ? await androidIncidentTargetId({ active }) : await browserIncidentTargetId();
+  return active() && id ? { id, channel: android ? "android" : "browser" } : null;
+}
+
+async function readEmployeeNoticeChoice(current, active) {
+  const row = await call("noticechoice");
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (!row) return { version: 0, choice: emptyEmployeeNoticeChoice() };
+  const choice = await openEmployeeNoticeChoice(current.scope, current.principal,
+    row.version, row.sealed, row.key);
+  return active() && currentNoticeAccess(current) ? { version: row.version, choice } : undefined;
+}
+
+// A scoped Employee page cannot decrypt Personal's policy. Its same-session
+// navigation receipt was created while Personal was unlocked and opted in; the
+// current Personal head and the scoped write transaction check that version.
+async function currentEmployeeMonitoringVersion(active) {
+  const run = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+  const personal = run?.scopes.find(scope => scope.kind === "personal");
+  if (!run?.scheduledPolicyVersion || !personal ||
+      !run.checked.some(scope => scope.kind === "personal" && scope.id === personal.id)) return null;
+  const head = await api("/v1/vault/" + encodeURIComponent(personal.id) +
+    "/breach-monitoring/head");
+  if (!active()) return null;
+  return currentScheduledPersonalHead(head, run.scheduledPolicyVersion)
+    ? run.scheduledPolicyVersion : null;
+}
+
+async function deliverCurrentEmployeeNotice(current, active) {
+  if (!currentNoticeAccess(current) || !active() || noticeDeliveryRunning.has(current)) return;
+  noticeDeliveryRunning.add(current);
+  try {
+    const target = await employeeNoticeTarget(active);
+    if (!target || !active() || !currentNoticeAccess(current)) return;
+    const outcome = await deliverEmployeeIncidentNotice({ call, access: current, target,
+      active: () => active() && currentNoticeAccess(current),
+      policyGate: () => currentEmployeeMonitoringVersion(active) });
+    if (active() && currentNoticeAccess(current) && outcome?.state === "unconfirmed") {
+      el("employee-notice-status").textContent =
+        "Device notice delivery could not be confirmed. Review company incident history while Employee is open.";
+    }
+  } catch {
+    if (active() && currentNoticeAccess(current)) {
+      el("employee-notice-status").textContent =
+        "Device notice delivery is unavailable. Review company incident history and retry after a full check.";
+    }
+  } finally {
+    noticeDeliveryRunning.delete(current);
+  }
+}
+
+async function showEmployeeNoticeChoice(active) {
+  const current = access;
+  const output = el("employee-notice-status");
+  const on = el("employee-notice-on");
+  const off = el("employee-notice-off");
+  on.hidden = off.hidden = true;
+  if (!currentNoticeAccess(current)) return;
+  if (!JSON.parse(listing || "[]").length) {
+    output.textContent = "Device notices need at least one currently accessible company login.";
+    return;
+  }
+  output.textContent = "Checking this installation's company notice choice…";
+  try {
+    const target = await employeeNoticeTarget(active);
+    if (!active() || !currentNoticeAccess(current)) return;
+    if (!target) {
+      output.textContent = "Device notices are unavailable on this installation.";
+      return;
+    }
+    const saved = await readEmployeeNoticeChoice(current, active);
+    if (!saved) return;
+    const allowed = employeeNoticeAllowed(saved.choice, target);
+    on.hidden = allowed;
+    off.hidden = !allowed;
+    if (!allowed) {
+      output.textContent = "Device notices are off for this company. Turning them on requests notification permission.";
+      return;
+    }
+    const permission = target.channel === "android"
+      ? await androidIncidentPermissionStatus({ active }) : globalThis.Notification?.permission;
+    if (!active() || !currentNoticeAccess(current)) return;
+    output.textContent = permission === "granted" ?
+      "Generic security notices are enabled for this company on this installation." :
+      "The company choice is on, but device notification permission is unavailable. Turn it off or restore permission in device settings.";
+  } catch (error) {
+    if (!active() || !currentNoticeAccess(current)) return;
+    if (["401", "403", "409"].includes(error?.message)) failed(error);
+    else output.textContent = "Could not check this installation's company notice choice. Retry while Employee is open.";
+  }
+}
+
+el("employee-notice-on").onclick = () => run(async active => {
+  const current = access;
+  if (!currentNoticeAccess(current)) return;
+  // Request permission in the click's user activation, before any service or
+  // target-storage await. The background audit never requests OS permission.
+  const android = Boolean(globalThis.openPassNotice);
+  const permission = android ? requestAndroidIncidentPermission({ active }) :
+    requestBrowserIncidentPermission();
+  let granted;
+  try { granted = await permission; }
+  catch { granted = "unavailable"; }
+  if (!active() || !currentNoticeAccess(current)) return;
+  const output = el("employee-notice-status");
+  if (granted !== "granted") {
+    output.textContent = "Notification permission was not granted. Company device notices remain off.";
+    return;
+  }
+  const target = await employeeNoticeTarget(active);
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (!target) {
+    output.textContent = "Could not identify this installation. Company device notices remain off.";
+    return;
+  }
+  if (!android) {
+    try {
+      if (!(await installBrowserIncidentWorker())) {
+        output.textContent = "Could not prepare browser notifications. Company device notices remain off.";
+        return;
+      }
+    } catch {
+      if (active()) output.textContent = "Could not prepare browser notifications. Company device notices remain off.";
+      return;
+    }
+  }
+  if (!active() || !currentNoticeAccess(current)) return;
+  const before = await readEmployeeNoticeChoice(current, active);
+  if (!before) return;
+  const choice = setEmployeeNoticeTarget(before.choice, target, true);
+  const sealed = await sealEmployeeNoticeChoice(current, before.version + 1, choice);
+  if (!active() || !currentNoticeAccess(current)) return;
+  const saved = await call("noticewrite", { expectedVersion: before.version, sealed });
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (saved?.version !== before.version + 1) throw new TypeError("Company notice choice changed");
+  await showEmployeeNoticeChoice(active);
+  await deliverCurrentEmployeeNotice(current, active);
+});
+
+el("employee-notice-off").onclick = () => run(async active => {
+  const current = access;
+  if (!currentNoticeAccess(current)) return;
+  const target = await employeeNoticeTarget(active);
+  if (!active() || !currentNoticeAccess(current) || !target) return;
+  const before = await readEmployeeNoticeChoice(current, active);
+  if (!before) return;
+  const choice = setEmployeeNoticeTarget(before.choice, target, false);
+  const sealed = await sealEmployeeNoticeChoice(current, before.version + 1, choice);
+  if (!active() || !currentNoticeAccess(current)) return;
+  const saved = await call("noticewrite", { expectedVersion: before.version, sealed });
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (saved?.version !== before.version + 1) throw new TypeError("Company notice choice changed");
+  await showEmployeeNoticeChoice(active);
+});
+
+async function auditEmployeeScope(active, scheduled) {
+  const current = access;
+  if (!current || recovery || current.unavailable) {
+    el("incident-audit-status").textContent =
+      "Open your ordinary company access to check editable work logins.";
+    return;
+  }
+  const controller = new AbortController();
+  incidentAuditController = controller;
+  el("incident-audit-status").textContent = scheduled
+    ? "Continuing the scheduled company check. No all-clear is available yet."
+    : "Checking current company logins. No all-clear is available yet.";
+  try {
+    if (scheduled) {
+      const policy = await api("/v1/vault/" + encodeURIComponent(scheduled.personalId) +
+        "/breach-monitoring/head");
+      if (!active() || access !== current) return;
+      if (!currentScheduledPersonalHead(policy, scheduled.version)) {
+        el("incident-audit-status").textContent =
+          "Scheduled check stopped because Personal monitoring settings changed or its saved-login scope is stale. Return to Personal before retrying.";
+        return;
+      }
+    }
+    const result = await runManualEmployeeHibpAudit({ call, access: current,
+      active: () => active() && access === current && !recovery, signal: controller.signal,
+      expectedMonitoringVersion: scheduled?.version });
+    if (!active() || access !== current || !result) return;
+    let message = scopedHibpAuditStatus(result, "company");
+    if (accountAuditBinding && readAccountHibpProgress(accountAuditBinding)) {
+      const scope = { kind: "employee", id: company };
+      try {
+        const { stale, version, coverage } = await readEmployeeBreachCoverage(call, current);
+        const head = await call("coveragehead");
+        if (!active() || access !== current) return;
+        const progress = recordAccountHibpScope(accountAuditBinding, scope,
+          !stale && version === result.coverageVersion && head.version === version
+            ? coverage.lastAudit : null, head);
+        message += accountHibpProgressMessage(progress.run);
+        if (progress.catalogChanged) message +=
+          " The public catalog changed. Return to Personal and run a full audit, then recheck this company and other pending scopes.";
+      } catch {
+        const progress = recordAccountHibpScope(accountAuditBinding, scope, null, null);
+        message += accountHibpProgressMessage(progress.run);
+      }
+    }
+    if (active() && access === current) el("incident-audit-status").textContent = message;
+    if (active() && access === current) await deliverCurrentEmployeeNotice(current, active);
+  } catch (error) {
+    if (!active() || access !== current) return;
+    if (scheduled && error?.message === "409") {
+      el("incident-audit-status").textContent =
+        "Scheduled check stopped because monitoring settings or company access changed. Return to Personal, then retry while unlocked.";
+      return;
+    }
+    if (error?.message === "401" || error?.message === "403" || error?.message === "409" ||
+        error?.message === "Employee login access changed during audit") throw error;
+    el("incident-audit-status").textContent =
+      "The breach check did not finish. No all-clear is available. Check your connection and retry.";
+  } finally {
+    if (incidentAuditController === controller) incidentAuditController = undefined;
+  }
+}
+
+el("audit-incidents").onclick = () => run(active => auditEmployeeScope(active));
+
+async function loadEmployeeIncidentHistory(active, finalGate) {
+  const current = access;
+  if (!current || !current.scope) return;
+  el("incident-history").replaceChildren();
+  let history = await readEmployeeIncidentHistory(call, current.scope,
+    () => active() && access === current);
+  if (!active() || access !== current || !history) return;
+  const latest = await call("incidentlist");
+  if (!active() || access !== current) return;
+  if (!Array.isArray(latest?.cases)) throw new TypeError("Invalid current incident scope");
+  const permitted = new Set(latest.cases.map(row => `${row.id}:${row.item}:${row.version}`));
+  history = history.filter(row => permitted.has(`${row.id}:${row.item}:${row.version}`));
+  if (finalGate && !await finalGate()) return false;
+  if (!active() || access !== current) return false;
+  const writable = new Set(JSON.parse(listing || "[]")
+    .filter(row => ["editor", "custodian"].includes(row.role)).map(row => row.id));
+  const render = () => paintScopedIncidentHistory(el("incident-history"), history,
+    (entry, target, button) => void run(async timelineActive => {
+      const timeline = await readEmployeeIncidentTimeline(call, current.scope, entry,
+        () => timelineActive() && access === current && target.isConnected);
+      if (timelineActive() && access === current && target.isConnected && timeline) {
+        const after = await call("incidentlist");
+        if (timelineActive() && access === current && target.isConnected &&
+            Array.isArray(after?.cases) && after.cases.some(row => row.id === entry.id &&
+              row.item === entry.item && row.version === entry.version)) {
+          paintScopedIncidentTimeline(target, timeline);
+          button.disabled = true;
+        }
+      }
+    }),
+    (entry, decision) => void run(async decisionActive => {
+      if (!decisionActive() || access !== current) return;
+      const updated = await decideEmployeeIncidentInbox(call, current, entry, decision,
+        () => decisionActive() && access === current);
+      if (!decisionActive() || access !== current || !updated) return;
+      history = history.map(row => row.id === updated.id ? updated : row);
+      render();
+      status("Incident decision saved in this company.");
+    }), entry => writable.has(entry.item));
+  render();
+  return true;
+}
+
+el("load-incidents").onclick = () => run(loadEmployeeIncidentHistory);
+
+el("security-review-dismiss").onclick = () => {
+  clearIncidentReviewHint();
+  el("security-review-return").hidden = true;
+};
+
+el("security-review-company").onclick = () => run(async active => {
+  const current = access;
+  if (el("security-review-return").hidden) return;
+  if (!incidentReviewHintPending()) {
+    el("security-review-return").hidden = true;
+    status("This security notice expired. Run a fresh incident check in this company.");
+    return;
+  }
+  if (!currentNoticeAccess(current)) {
+    status("Unlock Employee, then choose this company to check the security notice.");
+    return;
+  }
+  const unavailable = "This company notice could not be opened. Check current access and run a fresh incident check.";
+  try {
+    const target = await employeeNoticeTarget(active);
+    if (!target || !active() || !currentNoticeAccess(current)) return;
+    const allowed = await canOpenEmployeeIncidentReview({ call, access: current, target,
+      active: () => active() && currentNoticeAccess(current),
+      policyGate: () => currentEmployeeMonitoringVersion(active) });
+    if (!active() || !currentNoticeAccess(current)) return;
+    clearIncidentReviewHint();
+    el("security-review-return").hidden = true;
+    if (!allowed) { status(unavailable); return; }
+    const opened = await loadEmployeeIncidentHistory(active, () =>
+      canOpenEmployeeIncidentReview({ call, access: current, target,
+        active: () => active() && currentNoticeAccess(current),
+        policyGate: () => currentEmployeeMonitoringVersion(active) }));
+    if (opened && active() && currentNoticeAccess(current)) {
+      el("incidents").open = true;
+      el("load-incidents").focus();
+      status("Company incident history opened after checking current access.");
+    } else if (active() && currentNoticeAccess(current)) status(unavailable);
+  } catch (error) {
+    if (!active() || !currentNoticeAccess(current)) return;
+    if (["401", "403", "409"].includes(error?.message)) throw error;
+    clearIncidentReviewHint();
+    el("security-review-return").hidden = true;
+    status(unavailable);
+  }
+});
 
 async function monitor() {
   if (!access || busy || !autoLock.check()) return;
@@ -301,6 +650,54 @@ el("unlock").onclick = () => run(async active => {
   timer = setInterval(monitor, 15_000);
   countdown = setInterval(renderAccessTime, 1000);
   renderAccessTime();
+  if (!access.unavailable) {
+    try {
+      const { stale, coverage } = await readEmployeeBreachCoverage(call, descriptor);
+      if (!active() || access !== descriptor) return;
+      const run = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+      if (run?.scheduledPolicyVersion && run.scopes.some(scope =>
+        scope.kind === "employee" && scope.id === company)) {
+        let head = null;
+        try { head = await call("coveragehead"); }
+        catch { /* An unavailable company head cannot credit prior coverage. */ }
+        let personalHead = null;
+        try {
+          const personal = run.scopes.find(scope => scope.kind === "personal");
+          personalHead = await api("/v1/vault/" + encodeURIComponent(personal.id) +
+            "/breach-monitoring/head");
+        } catch { /* A changed or unavailable Personal policy cannot credit this company. */ }
+        if (!active() || access !== descriptor) return;
+        creditHistoricalScheduledHibpScope(accountAuditBinding, { kind: "employee", id: company },
+          stale ? null : coverage.lastAudit, head, personalHead);
+      }
+      el("incident-audit-status").textContent = stale
+        ? "Company access changed since the last audit. Its previous coverage is unavailable; run a new check."
+        : coverage.lastAudit
+          ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ` +
+            `${coverage.lastAudit.at}. ${coverage.lastAudit.covered} eligible logins checked. ` +
+            `Covered domains: ${coverage.lastAudit.coveredDomains.join(", ") || "none"}. ` +
+            "Current scope status is unknown until you run a new check."
+          : "No full audit recorded for this company access.";
+      el("incident-audit-status").textContent += accountHibpProgressMessage(
+        accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
+    } catch {
+      if (active() && access === descriptor) el("incident-audit-status").textContent =
+        "Previous company audit status unavailable. Employee remains open; retry when connected.";
+    }
+  }
+  const scheduled = accountAuditBinding &&
+    pendingScheduledHibpScope(accountAuditBinding, { kind: "employee", id: company });
+  if (scheduled) setTimeout(() => {
+    if (access === descriptor && !el("work").hidden && !document.hidden) {
+      void run(active => auditEmployeeScope(active, scheduled));
+    }
+  }, 0);
+  void showEmployeeNoticeChoice(active);
+  if (!scheduled) setTimeout(() => {
+    if (access === descriptor && !el("work").hidden && !document.hidden) {
+      void run(deliveryActive => deliverCurrentEmployeeNotice(descriptor, deliveryActive));
+    }
+  }, 0);
 });
 el("lock").onclick = () => lock("Employee locked.");
 el("mine").onclick = () => run(async active => {
@@ -457,6 +854,8 @@ const openSession = installSignOut({
 await openSession(() => api("/v1/session"), async (active, initial) => {
   if (!active()) return;
   session = initial;
+  accountAuditBinding = await accountAuditSessionBinding(initial).catch(() => undefined);
+  if (!active()) return;
   const { businesses } = await api("/v1/vault-directory");
   if (!active()) return;
   el("vaults-button").hidden = el("sign-out").hidden = false;
@@ -468,5 +867,6 @@ await openSession(() => api("/v1/session"), async (active, initial) => {
   el("destination").textContent = "Company · " + company;
   el("ownership").textContent = company + " owns these logins. Its authorized Super Admins can recover and transfer them.";
   el("locked").hidden = false;
+  el("security-review-return").hidden = !incidentReviewHintPending();
   extension.reset();
 }, signedOut);

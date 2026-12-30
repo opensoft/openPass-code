@@ -178,6 +178,15 @@
   </dialog>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
+    <section id="security-review-return" class="security-review-return" aria-labelledby="security-review-title" hidden>
+      <h2 id="security-review-title" tabindex="-1">Security notice</h2>
+      <p>This notification does not identify a vault or incident. Choose a vault, unlock it, then review its current incident history.</p>
+      <div class="actions">
+        <button id="security-review-vaults" type="button">Choose vault</button>
+        <button id="security-review-personal" type="button" disabled>Review Personal history</button>
+        <button id="security-review-dismiss" type="button">Close message</button>
+      </div>
+    </section>
     <output id="wallet-passkey-announcement" aria-live="polite" aria-atomic="true"></output>
     <p id="search-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
     <section id="sign-in" hidden><h1>Open your vault</h1><a id="sign-in-link" class="primary" href="/auth/login">Sign in</a>
@@ -347,6 +356,39 @@
         <p id="health-coverage" hidden></p>
         <p id="health-summary" role="status"></p>
         <ul id="health-findings" aria-label="Credential findings"></ul>
+      </details>
+
+      <details id="incident-history-panel">
+        <summary>Security incident history</summary>
+        <p>Review reported incidents for this unlocked vault. A report about a site does not confirm that your account was exposed.</p>
+        <p>A manual audit downloads the public <a href="https://haveibeenpwned.com/PwnedWebsites" rel="noopener noreferrer">Have I Been Pwned breach catalog</a>. Saved sites, accounts and passwords stay in this vault. Running it does not enable monitoring.</p>
+        <form id="incident-monitoring-form">
+          <p>Automatic local checks run only while Personal is unlocked in this browser. The public catalog refreshes daily when enabled.</p>
+          <label><input id="incident-monitoring-enabled" type="checkbox"> Enable automatic local checks</label>
+          <label>Full audit frequency
+            <select id="incident-monitoring-schedule">
+              <option value="manual">Manual full audits</option>
+              <option value="daily">Daily full audits</option>
+              <option value="weekly">Weekly full audits</option>
+            </select>
+          </label>
+          <button type="submit">Save monitoring settings</button>
+        </form>
+        <p id="incident-monitoring-status" role="status"></p>
+        <div id="incident-notice-choice" hidden>
+          <p>Security notices contain only a generic prompt to review openPass. Choose this device separately after enabling local checks. Its notification permission is requested only when you choose.</p>
+          <button type="button" id="incident-notice-on">Turn on notices on this device</button>
+          <button type="button" id="incident-notice-off" hidden>Turn off notices on this device</button>
+          <p id="incident-notice-status" role="status"></p>
+        </div>
+        <button type="button" id="incident-audit">Run full Personal audit</button>
+        <p id="incident-audit-status" role="status"></p>
+        <p id="incident-coverage-status" role="status"></p>
+        <button type="button" id="incident-account-check">Check account-wide coverage</button>
+        <p id="incident-account-status" role="status"></p>
+        <button type="button" id="incident-refresh">Refresh history</button>
+        <p id="incident-history-status" role="status"></p>
+        <ul id="incident-history-list" aria-label="Security incidents"></ul>
       </details>
 
       <details id="vault-key-settings" hidden>

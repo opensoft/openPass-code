@@ -1,5 +1,6 @@
 package one.opensoft.openpass.vault;
 
+import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -7,6 +8,7 @@ import android.graphics.Insets;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
+import android.os.BadParcelableException;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -21,6 +23,7 @@ import android.webkit.WebViewClient;
 import android.widget.TextView;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.browser.auth.AuthTabIntent;
 import androidx.browser.customtabs.CustomTabsClient;
 import androidx.core.view.WindowCompat;
@@ -48,9 +51,35 @@ public final class VaultActivity extends ComponentActivity {
     private CancellationSignal pending;
     private CompatibilityFlow compatibility;
     private Login login;
+    private Reply noticePermissionReply;
     private final Runnable expireLogin = () -> failLogin("expired");
     private boolean foreground;
     private boolean reloadWhenVisible;
+    private boolean reviewNoticePending;
+    private static boolean reviewRequested(Intent intent) {
+        if (intent == null) return false;
+        try { return intent.getBooleanExtra(IncidentNoticeContract.REVIEW_EXTRA, false); }
+        catch (BadParcelableException | ClassCastException malformed) { return false; }
+    }
+
+    private static boolean vaultEntry(String url) {
+        return IncidentNoticeContract.isVaultEntry(HOME, url);
+    }
+
+    private String nextEntryUrl() {
+        String url = reviewNoticePending ? IncidentNoticeContract.reviewUrl(HOME) : HOME;
+        reviewNoticePending = false;
+        return url;
+    }
+    private final ActivityResultLauncher<String> noticePermission = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), granted -> {
+            Reply reply = noticePermissionReply;
+            noticePermissionReply = null;
+            if (reply == null || !foreground || view == null || !vaultEntry(view.getUrl())) return;
+            try { reply.send(new JSONObject().put("permission",
+                granted && IncidentNotices.enabled(this) ? "granted" : "denied")); }
+            catch (Exception ignored) { reply.send(null); }
+        });
 
     private record Reply(String request, JavaScriptReplyProxy target) {
         void send(JSONObject value) { send(value, null); }
@@ -67,6 +96,7 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        reviewNoticePending = reviewRequested(getIntent());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             TextView unavailable = new TextView(this);
@@ -94,7 +124,7 @@ public final class VaultActivity extends ComponentActivity {
                 Uri uri = request.getUrl();
                 if (PhoneCheckMenu.LINK.equals(uri.toString())) {
                     if (foreground && pending == null && compatibility == null && login == null && !isFinishing() &&
-                            HOME.equals(browser.getUrl()) && request.isForMainFrame() &&
+                            vaultEntry(browser.getUrl()) && request.isForMainFrame() &&
                             request.hasGesture() && !request.isRedirect() && "GET".equals(request.getMethod())) {
                         startActivity(new Intent(VaultActivity.this, one.opensoft.openpass.keycheck.KeyCheck.class));
                     }
@@ -107,6 +137,7 @@ public final class VaultActivity extends ComponentActivity {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             installBridge("openPassDevice", false);
             installBridge("openPassAccount", true);
+            installNoticeBridge();
         }
         setContentView(view);
         // Resize the WebView itself so focused controls can scroll above the keyboard.
@@ -116,7 +147,7 @@ public final class VaultActivity extends ComponentActivity {
             parent.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             return new WindowInsets.Builder(insets).setInsets(types, Insets.NONE).build();
         });
-        view.loadUrl(HOME);
+        view.loadUrl(nextEntryUrl());
     }
 
     // Vault decryption runs in same-origin JS modules. No file access, injected JS
@@ -130,10 +161,59 @@ public final class VaultActivity extends ComponentActivity {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
         WebViewCompat.addWebMessageListener(view, name, Set.of(ORIGIN),
             (browser, message, source, main, target) -> {
-                if (!foreground || !main || !HOME.equals(browser.getUrl())) return;
-                if (!ORIGIN.equals(source.toString()) && !HOME.equals(source.toString())) return;
+                if (!foreground || !main || !vaultEntry(browser.getUrl())) return;
+                if (!ORIGIN.equals(source.toString()) && !vaultEntry(source.toString())) return;
                 handle(message.getData(), target, account);
             });
+    }
+
+    private void installNoticeBridge() {
+        WebViewCompat.addWebMessageListener(view, "openPassNotice", Set.of(ORIGIN),
+            (browser, message, source, main, target) -> {
+                if (!foreground || !main || !vaultEntry(browser.getUrl())) return;
+                if (!ORIGIN.equals(source.toString()) && !vaultEntry(source.toString())) return;
+                handleNotice(message.getData(), target);
+            });
+    }
+
+    private void handleNotice(String input, JavaScriptReplyProxy target) {
+        Reply reply = null;
+        try {
+            if (input == null || input.length() > 256) return;
+            JSONObject request = new JSONObject(input);
+            reply = new Reply(request.getString("request"), target);
+            String action = request.getString("action");
+            if (noticePermissionReply != null) throw new SecurityException();
+            if ("target".equals(action) && request.length() == 2) {
+                reply.send(new JSONObject().put("target", IncidentNotices.targetId(this)));
+                return;
+            }
+            if ("permission".equals(action) && request.length() == 2) {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    noticePermissionReply = reply;
+                    noticePermission.launch(Manifest.permission.POST_NOTIFICATIONS);
+                } else reply.send(new JSONObject().put("permission",
+                    IncidentNotices.enabled(this) ? "granted" : "denied"));
+                return;
+            }
+            if ("status".equals(action) && request.length() == 2) {
+                boolean granted = (Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
+                    IncidentNotices.enabled(this);
+                reply.send(new JSONObject().put("permission", granted ? "granted" : "denied"));
+                return;
+            }
+            if ("show".equals(action) && request.length() == 3 &&
+                    (Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)) {
+                reply.send(IncidentNotices.show(this, request.getString("token")));
+                return;
+            }
+            throw new SecurityException();
+        } catch (Exception unavailable) {
+            if (reply != null) reply.send(null);
+        }
     }
 
     // Only the account registration dialog requests this display suggestion.
@@ -187,10 +267,10 @@ public final class VaultActivity extends ComponentActivity {
                 }
                 CompatibilityKeys compatKeys = new CompatibilityKeys(this, scope);
                 Reply current = reply;
-                compatibility = new CompatibilityFlow(this, () -> foreground && HOME.equals(view.getUrl()),
+                compatibility = new CompatibilityFlow(this, () -> foreground && vaultEntry(view.getUrl()),
                     compatKeys, value -> {
                         compatibility = null;
-                        if (foreground && HOME.equals(view.getUrl())) current.send(value);
+                        if (foreground && vaultEntry(view.getUrl())) current.send(value);
                     });
                 compatibility.start(action, request);
                 return;
@@ -252,7 +332,7 @@ public final class VaultActivity extends ComponentActivity {
                         pending = null;
                         try {
                             if (!foreground || signal.isCanceled() || result.getCryptoObject() == null ||
-                                result.getCryptoObject().getSignature() != operation || !HOME.equals(view.getUrl())) {
+                                result.getCryptoObject().getSignature() != operation || !vaultEntry(view.getUrl())) {
                                 throw new SecurityException();
                             }
                             reply.send(peer == null ? keys.verifyOnly(operation, nonce) :
@@ -318,6 +398,12 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (reviewRequested(intent)) {
+            if (login != null) failLogin("cancelled");
+            reviewNoticePending = true;
+            if (view != null && foreground) view.loadUrl(nextEntryUrl());
+            return;
+        }
         // Only the Custom Tabs fallback can use the existing verified App Link.
         // An unrelated intent must not replace a pending Auth Tab result.
         if (login != null && login.allowAppLink() && Intent.ACTION_VIEW.equals(intent.getAction())) {
@@ -344,7 +430,7 @@ public final class VaultActivity extends ComponentActivity {
         try {
             long now = SystemClock.elapsedRealtime();
             String code = SignInReturn.code(ORIGIN, uri, viaAppLink, attempt.expires(), now);
-            if (code == null || view == null || !HOME.equals(view.getUrl()) || isFinishing()) {
+            if (code == null || view == null || !vaultEntry(view.getUrl()) || isFinishing()) {
                 attempt.reply().send(null, now >= attempt.expires() ? "expired" : "response");
                 return;
             }
@@ -357,7 +443,9 @@ public final class VaultActivity extends ComponentActivity {
         foreground = true;
         if (view != null && reloadWhenVisible) {
             reloadWhenVisible = false;
-            view.loadUrl(HOME);
+            view.loadUrl(nextEntryUrl());
+        } else if (view != null && reviewNoticePending) {
+            view.loadUrl(nextEntryUrl());
         }
     }
 
@@ -368,6 +456,9 @@ public final class VaultActivity extends ComponentActivity {
 
     @Override protected void onStop() {
         foreground = false;
+        Reply interruptedNotice = noticePermissionReply;
+        noticePermissionReply = null;
+        if (interruptedNotice != null) interruptedNotice.send(null);
         if (compatibility != null) compatibility.cancel();
         if (pending != null) pending.cancel();
         pending = null;

@@ -2,6 +2,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { Problem } from "../api/problems.ts";
 import type { organizations } from "./organizations.ts";
 import type { Actor, ItemEnvelope, VaultKeyWrap } from "./store.ts";
+import { initializeStagedSharedRotation, stagedSharedRotation } from "./staged-shared-rotation.ts";
+import { sharedIncidents } from "./shared-incidents.ts";
+import { sharedBreachCoverage } from "./shared-breach-coverage.ts";
 
 export type MemberRole = "editor" | "viewer" | "guest";
 export type SharedVaultRole = MemberRole | "owner";
@@ -9,7 +12,8 @@ export const maxSharedItems = 100;
 export const sharedVaultKeyTables = ["shared_vault_key_state"] as const;
 type GuestPolicy = (actor: Actor) => boolean;
 type VaultRow = {
-  id: string; owner: string; key: string; membership: MemberRole | null; generation: number; rotationRequired: number;
+  id: string; owner: string; key: string; membership: MemberRole | null; generation: number;
+  rotationRequired: number; epoch: number;
 };
 type SharedItem = { id: string; version: number; envelope: ItemEnvelope };
 export type SharedAudit = {
@@ -25,11 +29,26 @@ export function initializeSharedVaultKeyState(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS shared_vault_key_state (
       vault TEXT PRIMARY KEY REFERENCES shared_vaults(id), generation INTEGER NOT NULL CHECK (generation >= 1),
-      rotation_required INTEGER NOT NULL CHECK (rotation_required IN (0, 1))
+      rotation_required INTEGER NOT NULL CHECK (rotation_required IN (0, 1)),
+      epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0)
     ) STRICT;
     CREATE TRIGGER IF NOT EXISTS shared_vault_member_removed AFTER DELETE ON shared_vault_members BEGIN
       INSERT INTO shared_vault_key_state (vault, generation, rotation_required) VALUES (OLD.vault, 1, 1)
       ON CONFLICT (vault) DO UPDATE SET rotation_required = 1;
+    END;
+  `);
+  const columns = db.prepare("PRAGMA table_info(shared_vault_key_state)").all() as Array<{ name: string }>;
+  if (!columns.some(column => column.name === "epoch")) {
+    db.exec("ALTER TABLE shared_vault_key_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0)");
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS shared_rotation_insert AFTER INSERT ON shared_vault_key_state
+    WHEN NEW.rotation_required = 1 BEGIN
+      UPDATE shared_vault_key_state SET epoch = epoch + 1 WHERE vault = NEW.vault;
+    END;
+    CREATE TRIGGER IF NOT EXISTS shared_rotation_repeat AFTER UPDATE OF rotation_required ON shared_vault_key_state
+    WHEN NEW.rotation_required = 1 BEGIN
+      UPDATE shared_vault_key_state SET epoch = epoch + 1 WHERE vault = NEW.vault;
     END;
   `);
 }
@@ -53,6 +72,7 @@ export function initializeSharedVaults(db: DatabaseSync) {
     ) STRICT;
   `);
   initializeSharedVaultKeyState(db);
+  initializeStagedSharedRotation(db);
 }
 
 export function sharedVaults(db: DatabaseSync, clock: () => number, guest: GuestPolicy,
@@ -60,7 +80,7 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
   atomic: <T>(operation: () => T) => T) {
   const readVault = db.prepare(`
     SELECT v.id, v.owner, v.key, m.role AS membership, COALESCE(k.generation, 1) AS generation,
-      COALESCE(k.rotation_required, 0) AS rotationRequired FROM shared_vaults v
+      COALESCE(k.rotation_required, 0) AS rotationRequired, COALESCE(k.epoch, 0) AS epoch FROM shared_vaults v
     LEFT JOIN shared_vault_members m ON m.vault = v.id AND m.subject = ?
     LEFT JOIN shared_vault_key_state k ON k.vault = v.id
     WHERE v.issuer = ? AND v.tenant = ? AND v.id = ?
@@ -83,7 +103,8 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
         (scope === "manage" && role !== "owner") || (scope === "editor" && role !== "owner" && role !== "editor")) {
       throw new Problem(403);
     }
-    return { id, role, key: row.key, keyGeneration: row.generation, rotationRequired: Boolean(row.rotationRequired) };
+    return { id, role, key: row.key, keyGeneration: row.generation,
+      rotationRequired: Boolean(row.rotationRequired), rotationEpoch: row.epoch };
   }
 
   function audit(actor: Actor, event: SharedAudit, status: number) {
@@ -122,10 +143,10 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
 
   function open(actor: Actor, id: string, event?: SharedAudit) {
     return atomic(() => {
-      const { role, key, keyGeneration, rotationRequired } = authorized(actor, id);
+      const { role, key, keyGeneration, rotationRequired, rotationEpoch } = authorized(actor, id);
       const wrap = JSON.parse(key) as VaultKeyWrap;
       if (event) audit(actor, event, 200);
-      return { id, role, key: wrap, keyGeneration, rotationRequired };
+      return { id, role, key: wrap, keyGeneration, rotationRequired, rotationEpoch };
     });
   }
 
@@ -174,10 +195,14 @@ export function sharedVaults(db: DatabaseSync, clock: () => number, guest: Guest
 // The two destinations share the encrypted item and rotation protocol, never their authority or rows.
 export function encryptedVaultContents(db: DatabaseSync, destination: "shared" | "household",
   authorized: (actor: Actor, id: string, scope?: "manage" | "editor") =>
-    { key: string; keyGeneration: number; rotationRequired: boolean; audience?: { version: string } },
+    { key: string; keyGeneration: number; rotationRequired: boolean; rotationEpoch: number;
+      audience?: { version: string } },
   replaceKey: (vault: string, key: VaultKeyWrap, generation: number) => void,
   audit: (actor: Actor, event: SharedAudit, status: number) => void, atomic: <T>(operation: () => T) => T) {
   const table = destination === "household" ? "household_items" : "shared_vault_items";
+  const staged = stagedSharedRotation(db, destination, authorized, replaceKey, audit, atomic);
+  const incidents = sharedIncidents(db, destination, authorized, audit, atomic);
+  const breachCoverage = sharedBreachCoverage(db, destination, authorized, audit, atomic);
 
   function items(actor: Actor, id: string, event: SharedAudit) {
     return atomic(() => {
@@ -214,12 +239,15 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
     });
   }
 
-  function rotate(actor: Actor, vault: string, expectedKeyGeneration: number, key: VaultKeyWrap,
+  function rotate(actor: Actor, vault: string, expectedKeyGeneration: number, expectedRotationEpoch: number,
+    key: VaultKeyWrap,
     replacements: readonly SharedItem[], event: SharedAudit) {
     return atomic(() => {
       const current = authorized(actor, vault, "manage");
       const previous = JSON.parse(current.key) as VaultKeyWrap;
       if (!current.rotationRequired || current.keyGeneration !== expectedKeyGeneration ||
+          current.rotationEpoch !== expectedRotationEpoch ||
+          staged.hasIncidentHistory(vault) ||
           previous.salt === key.salt || previous.wrapped.data === key.wrapped.data) throw new Problem(409);
       const rows = db.prepare(`SELECT id, version, envelope FROM ${table} WHERE vault = ?`).all(vault);
       const updates = new Map(replacements.map(row => [row.id, row]));
@@ -233,11 +261,15 @@ export function encryptedVaultContents(db: DatabaseSync, destination: "shared" |
         replace.run(JSON.stringify(next.envelope), vault, next.id);
       }
       const keyGeneration = current.keyGeneration + 1;
+      staged.discardStage(vault);
       replaceKey(vault, key, keyGeneration);
       audit(actor, event, 200);
       return keyGeneration;
     });
   }
 
-  return { items, write, rotate };
+  return { items, write, rotate, incidents, breachCoverage,
+    rotationStatus: staged.rotationStatus, beginRotation: staged.beginRotation,
+    stageRotation: staged.stageRotation, resetRotation: staged.resetRotation,
+    finishRotation: staged.finishRotation };
 }

@@ -52,7 +52,7 @@ async function waitFor(read, predicate, description) {
 }
 
 function popupConnectionError(error) {
-  return /No session with given id|No target with given id found|Native popup timed out: Runtime\.evaluate/.test(error.message);
+  return /No session with given id|No target with given id found|Native popup timed out: (?:Runtime\.evaluate|Input\.dispatchMouseEvent)/.test(error.message);
 }
 
 class NativePopup {
@@ -299,7 +299,17 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     }
     if (!legacyChrome) return worker.evaluate(() => chrome.action.openPopup());
     const options = { timeout: 5000 };
-    const { stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options);
+    // X11 can remove a previous popup while xdotool enumerates visible windows.
+    let stdout;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        ({ stdout } = await exec("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Autofill fixture"], options));
+        break;
+      } catch (error) {
+        if (attempt === 2 || !/BadWindow/.test(error.stderr ?? "")) throw error;
+        await delay(100);
+      }
+    }
     const windowId = stdout.trim();
     assert.match(windowId, /^\d+$/, "Exactly one fixture browser window must be visible on the test display");
     const { stdout: activeWindow } = await exec("xdotool", ["getactivewindow"], options);
@@ -503,6 +513,21 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
   }
 
+  async function clickConfirmedFill(popup) {
+    try {
+      await popup.click("#fill");
+    } catch (error) {
+      // Edge may dismiss the native popup during the mouse release. Accept
+      // that only after the selected revision filled the exact test form.
+      if (!installedEdge || !popupConnectionError(error) || await popupTarget() ||
+          !await site.evaluate(({ account, password }) =>
+            document.querySelector("#account").value === account &&
+            document.querySelector("#secret").value === password,
+          { account: testAccount, password: diagnostic.currentSecret })) throw error;
+      diagnostic.log("Edge dismissed the native popup after the exact login filled.");
+    }
+  }
+
   async function hear(marker, action) {
     const previous = await countSpeechMarker(marker);
     await action();
@@ -641,6 +666,26 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     return response.url();
   }
 
+  async function confirmCaptureAfterNativeDismissal(popup, previousVersion, password) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await confirmCapture(popup, previousVersion);
+      } catch (error) {
+        const target = await popupTarget();
+        const noResponseAfterDismissal = /waitForResponse: Timeout/.test(error.message);
+        if (!installedEdge || attempt || !(popupConnectionError(error) || noResponseAfterDismissal) || target ||
+            !allowConfirmedWrite || writes !== 0) throw error;
+        await delay(150);
+        assert.equal(allowConfirmedWrite, true, "A dismissed confirmation must not reach the vault");
+        allowConfirmedWrite = false;
+        diagnostic.log("Edge dismissed the confirmation before any vault write; reopening a fresh review.");
+        await site.reload();
+        popup = await openCaptureReview(password, previousVersion === 0 ? "Save login" : "Update login");
+      }
+    }
+    assert.fail("The native confirmation did not finish");
+  }
+
   async function openCaptureReview(password, action, { transientOrigin = false } = {}) {
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (attempt > 1) await site.reload();
@@ -703,11 +748,11 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
 
     await site.reload();
     const save = await openCaptureReview(password, "Save login");
-    const first = await confirmCapture(save, 0);
+    const first = await confirmCaptureAfterNativeDismissal(save, 0, password);
 
     await site.reload();
     const update = await openCaptureReview(diagnostic.currentSecret, "Update login");
-    const second = await confirmCapture(update, 1);
+    const second = await confirmCaptureAfterNativeDismissal(update, 1, diagnostic.currentSecret);
     assert.equal(second, first, "Update must preserve the original vault item");
     const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
     await saved.waitFor();
@@ -750,9 +795,12 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
       assert.equal(response.status(), 401);
       diagnostic.log("The stale " + pending + " click was rejected by its own session check.");
     } else {
-      // Exercise the real periodic check without reloading the original vault.
+      // The periodic travel poll or the unlocked owner's monitoring-policy
+      // check may observe the ended session first, without a reload.
       await Promise.all([
-        vaultPage.waitForResponse(response => response.url() === policy &&
+        vaultPage.waitForResponse(response =>
+          (response.url() === policy ||
+            /^\/v1\/vault\/[^/]+\/breach-monitoring$/.test(new URL(response.url()).pathname)) &&
           response.request().method() === "GET" && response.status() === 401, { timeout: 45_000 }),
         recoverWithKit(replacement, code, next),
       ]);
@@ -1037,13 +1085,8 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await closePopup(popup);
     await site.reload();
     popup = await openNativeFieldPicker();
-    if (installedEdge) {
-      await popup.tabTo("#fill");
-      await popup.press("Enter", 13);
-    } else {
-      await assertUnfilled();
-      await popup.click("#fill");
-    }
+    await assertUnfilled();
+    await clickConfirmedFill(popup);
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
@@ -1051,7 +1094,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     popup = await openNativeFieldPicker(clickInlineSuggestion);
     await assertUnfilled();
-    await popup.click("#fill");
+    await clickConfirmedFill(popup);
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("Inline selection required native confirmation and filled the current revision.");
@@ -1082,7 +1125,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     } else {
       popup = await chooseFromToolbar();
       await assertUnfilled();
-      await popup.click("#fill");
+      await clickConfirmedFill(popup);
     }
     await expectFilled(popup);
     await closePopup(popup);

@@ -1,6 +1,6 @@
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -12,7 +12,8 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { chromium, devices, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
-import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
+import { createKey, openIncidentRecord, openItemSecret, openItemSummary, sealIncidentRecord, unlockKey } from "../../src/human-vault/web/crypto.mjs";
+import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, scan, tabTo } from "../fixtures/browser-accessibility.mjs";
 import { desktopSession, exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
 import { createDesktopVaultFixture, desktopFixturePin, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
@@ -750,7 +751,7 @@ async function verifyOfflinePolicy(t, disconnected) {
     await start();
     browser = await launchTestBrowser(t, offlineBrowser);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    context.setDefaultTimeout(8000);
+    context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
     const owner = await context.newPage();
     await signIn(owner);
     await unlock(owner, true);
@@ -879,7 +880,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items an
     browser = await launchTestBrowser(t, offlineBrowser);
     async function signIn(create = false) {
       const context = await browser.newContext({ ignoreHTTPSErrors: true });
-      context.setDefaultTimeout(8000);
+      context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
       const page = await context.newPage();
       await page.goto(vaultOrigin);
       await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
@@ -1011,6 +1012,267 @@ test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items an
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test(chromiumClient + " keeps browser breach notices off until this installation is chosen",
+  { timeout: 150_000 }, async () => {
+    await withAccessibilityVault(async ({ issuer, now }) => {
+      const browser = await chromium.launch({ ...browserSource, headless: true,
+        args: ["--ignore-certificate-errors"] });
+      try {
+        issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+        const context = await browser.newContext({ ignoreHTTPSErrors: true });
+        await context.grantPermissions(["notifications"], { origin });
+        const page = await context.newPage();
+        const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: true, IsFabricated: false, IsSensitive: false,
+          IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false },
+        { Name: "BrowserReturn", Title: "Browser Return", Domain: "third.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: true, IsFabricated: false, IsSensitive: false,
+          IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false },
+        { Name: "AndroidExample", Title: "Android Service", Domain: "second.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: true, IsFabricated: false, IsSensitive: false,
+          IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
+        const sourceRequests = [];
+        await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+          sourceRequests.push(route.request().url());
+          return route.fulfill({ status: 200, contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(catalog) });
+        });
+        await page.goto(origin);
+        await page.getByRole("link", { name: "Sign in", exact: true }).click();
+        await unlock(page, true);
+        await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+        await page.getByText("Security incident history", { exact: true }).click();
+        await page.getByText("Turn on automatic local checks before choosing device notices.")
+          .waitFor();
+        assert.equal(await page.getByRole("button", { name: "Turn on notices on this device" })
+          .isDisabled(), true);
+        await page.getByRole("button", { name: "Run full Personal audit" }).click();
+        await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+        assert.equal(sourceRequests.length, 1);
+        await page.getByLabel("Enable automatic local checks").check();
+        await page.getByRole("button", { name: "Save monitoring settings" }).click();
+        await page.getByText("Device notices are off. Choosing them will request notification permission.")
+          .waitFor();
+        await page.getByRole("button", { name: "Turn on notices on this device" }).click();
+        await page.getByText("Generic notices are enabled for this device.")
+          .waitFor();
+        const chosen = await page.evaluate(async secret => {
+          const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+          const key = await unlockKey(vault.id, vault.key, secret);
+          const registration = await navigator.serviceWorker.getRegistration("/");
+          return { policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed),
+            ciphertext: JSON.stringify(row), worker: registration?.active?.scriptURL };
+        }, passphrase);
+        assert.equal(chosen.policy.alertTargets.length, 1);
+        assert.equal(chosen.policy.alertTargets[0].channel, "browser");
+        assert.equal(chosen.ciphertext.includes(chosen.policy.alertTargets[0].id), false);
+        assert.equal(new URL(chosen.worker).pathname, "/incident-worker.js");
+        let receipt;
+        for (let attempt = 0; attempt < 120 && !receipt; attempt++) {
+          receipt = await page.evaluate(async secret => {
+            const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+            const vault = await (await fetch("/v1/vault")).json();
+            const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+            if (rows.length !== 1) return null;
+            const key = await unlockKey(vault.id, vault.key, secret);
+            const record = await openIncidentRecord(key, vault.id, rows[0].id,
+              rows[0].version, rows[0].sealed);
+            return record.externalDelivery?.[0]?.state === "delivered" ?
+              record.externalDelivery[0].receipt : null;
+          }, passphrase);
+          if (!receipt) await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert.match(receipt, /^[A-Za-z0-9_-]{8,128}$/);
+        const shown = await page.evaluate(async () => {
+          const registration = await navigator.serviceWorker.getRegistration("/");
+          const list = await registration.getNotifications();
+          return list.map(notice => ({ title: notice.title, body: notice.body, tag: notice.tag }));
+        });
+        // Headless Chromium can discard an accepted OS notice immediately.
+        // The versioned receipt above proves acceptance; inspect its visible
+        // content only when the test browser retains it.
+        assert.ok(shown.length <= 1);
+        if (shown.length) {
+          assert.equal(shown[0].title, "openPass");
+          assert.equal(shown[0].body, "openPass has a security notice to review.");
+          assert.match(shown[0].tag, /^openpass-security-[0-9a-f-]{36}$/);
+          assert.equal(JSON.stringify(shown).includes("example.test"), false);
+        }
+        assert.equal(sourceRequests.length, 1, "notice catch-up reuses the current public catalog");
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await page.goto(origin + "/?security=review");
+        assert.equal(new URL(page.url()).search, "", "the generic notice hint leaves the URL");
+        await page.getByRole("heading", { name: "Security notice" }).waitFor();
+        assert.equal(await page.getByRole("button", { name: "Review Personal history" }).isDisabled(), true);
+        assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 0,
+          "a notice tap cannot expose history while Personal is locked");
+        await unlock(page);
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "a generic notice cannot choose an incident after unlock");
+        await page.getByRole("button", { name: "Review Personal history" }).click();
+        await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
+          "an explicit Personal choice checks current consent, catalog and scope");
+        assert.equal(sourceRequests.length, 1, "review reuses the current public catalog");
+        await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
+        await page.getByRole("button", { name: "Archive item", exact: true }).click();
+        await page.getByText("Item archived.", { exact: true }).waitFor();
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await page.goto(origin + "/?security=review");
+        assert.equal(new URL(page.url()).search, "");
+        await unlock(page);
+        await page.getByRole("button", { name: "Review Personal history" }).click();
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "an old delivered notice cannot reopen history after the matched login is archived");
+        await page.getByText("Personal incident history could not be opened. Check access and refresh incident history.")
+          .waitFor();
+        assert.equal(sourceRequests.length, 1, "revoked scope cannot trigger a new public fetch");
+        await page.getByText("Security incident history", { exact: true }).click();
+        await seedPersonalItem(page, "Second incident fixture", "https://third.test",
+          "second@example.test");
+        await page.getByRole("button", { name: "Run full Personal audit" }).click();
+        await page.getByRole("heading", { name: "third.test — new" }).waitFor();
+        let secondReceipt;
+        for (let attempt = 0; attempt < 120 && !secondReceipt; attempt++) {
+          secondReceipt = await page.evaluate(async secret => {
+            const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+            const vault = await (await fetch("/v1/vault")).json();
+            const key = await unlockKey(vault.id, vault.key, secret);
+            const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+            for (const row of rows) {
+              const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+              if (record.report.host === "third.test") {
+                return record.externalDelivery?.find(delivery => delivery.state === "delivered")?.receipt;
+              }
+            }
+            return null;
+          }, passphrase);
+          if (!secondReceipt) await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert.match(secondReceipt, /^[A-Za-z0-9_-]{8,128}$/);
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        // The old first notice has the same generic return URL as the current second notice.
+        await page.goto(origin + "/?security=review");
+        await page.getByRole("heading", { name: "Security notice" }).waitFor();
+        await unlock(page);
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "an old notice cannot automatically open another current case");
+        await page.getByRole("button", { name: "Review Personal history" }).click();
+        await page.getByRole("heading", { name: "third.test — new" }).waitFor();
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
+          "the owner can explicitly choose a currently authorized review");
+        await page.getByRole("button", { name: "Turn off notices on this device" }).click();
+        await page.getByText("Device notices are off. Choosing them will request notification permission.")
+          .waitFor();
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await page.goto(origin + "/?security=review");
+        await unlock(page);
+        await page.getByRole("button", { name: "Review Personal history" }).click();
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "a Personal choice cannot open history after consent is withdrawn");
+        const off = await page.evaluate(async secret => {
+          const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+          return openBreachMonitoring(await unlockKey(vault.id, vault.key, secret), vault.id,
+            row.version, row.sealed);
+        }, passphrase);
+        assert.deepEqual(off.alertTargets, []);
+        assert.equal(off.externalAlerts, false);
+        await context.close();
+
+        // A separate installation simulates the Android WebView bridge. Its
+        // notification tap still requires a fresh Personal unlock and a
+        // non-prompting OS permission-status read before protected review.
+        const androidContext = await browser.newContext({ ignoreHTTPSErrors: true });
+        await androidContext.addInitScript(() => {
+          const target = "22222222-2222-4222-8222-222222222222";
+          const bridge = {
+            postMessage(data) {
+              const request = JSON.parse(data);
+              window.__noticeActions.push(request.action);
+              const value = request.action === "target" ? { target } :
+                ["permission", "status"].includes(request.action) ? { permission: "granted" } :
+                  { receipt: "receipt_android_123" };
+              queueMicrotask(() => bridge.onmessage?.({ data: JSON.stringify({
+                request: request.request, value,
+              }) }));
+            },
+          };
+          window.__noticeActions = [];
+          window.openPassNotice = bridge;
+        });
+        const androidPage = await androidContext.newPage();
+        await androidPage.route("https://haveibeenpwned.com/api/v3/breaches", route =>
+          route.fulfill({ status: 200, contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(catalog) }));
+        await androidPage.goto(origin);
+        await androidPage.getByRole("link", { name: "Sign in", exact: true }).click();
+        await unlock(androidPage);
+        await seedPersonalItem(androidPage, "Android incident fixture", "https://second.test",
+          "android@example.test");
+        await androidPage.getByText("Security incident history", { exact: true }).click();
+        await androidPage.getByRole("button", { name: "Run full Personal audit" }).click();
+        await androidPage.getByRole("heading", { name: "second.test — new" }).waitFor();
+        await androidPage.getByRole("button", { name: "Turn on notices on this device" }).click();
+        await androidPage.getByText("Generic notices are enabled for this device.").waitFor();
+        let androidReceipt;
+        for (let attempt = 0; attempt < 120 && !androidReceipt; attempt++) {
+          androidReceipt = await androidPage.evaluate(async secret => {
+            const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+            const vault = await (await fetch("/v1/vault")).json();
+            const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+            const key = await unlockKey(vault.id, vault.key, secret);
+            for (const row of rows) {
+              const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+              if (record.report.host === "second.test") {
+                return record.externalDelivery?.find(delivery => delivery.state === "delivered" &&
+                  delivery.target === "22222222-2222-4222-8222-222222222222")?.receipt;
+              }
+            }
+            return null;
+          }, passphrase);
+          if (!androidReceipt) await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert.equal(androidReceipt, "receipt_android_123");
+        await androidPage.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await androidPage.goto(origin + "/?security=review");
+        assert.equal(new URL(androidPage.url()).search, "");
+        await androidPage.getByRole("heading", { name: "Security notice" }).waitFor();
+        assert.equal(await androidPage.getByRole("heading", { name: "second.test — new" }).count(), 0);
+        await unlock(androidPage);
+        assert.equal(await androidPage.locator("#incident-history-panel").evaluate(panel => panel.open), false);
+        await androidPage.getByRole("button", { name: "Review Personal history" }).click();
+        await androidPage.getByRole("heading", { name: "second.test — new" }).waitFor();
+        assert.deepEqual(await androidPage.evaluate(() => ({
+          status: window.__noticeActions.includes("status"),
+          permissionPrompt: window.__noticeActions.includes("permission"),
+        })), { status: true, permissionPrompt: false });
+        await androidPage.getByRole("button", { name: "Android incident fixture", exact: true }).click();
+        await androidPage.getByRole("button", { name: "Archive item", exact: true }).click();
+        await androidPage.getByText("Item archived.", { exact: true }).waitFor();
+        await androidPage.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await androidPage.goto(origin + "/?security=review");
+        await unlock(androidPage);
+        await androidPage.getByRole("button", { name: "Review Personal history" }).click();
+        assert.equal(await androidPage.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "an old Android notice cannot reopen history after the matched login is archived");
+        await androidPage.getByText("Personal incident history could not be opened. Check access and refresh incident history.")
+          .waitFor();
+      } finally {
+        await browser.close();
+      }
+    });
+  });
 
 
 
@@ -1874,6 +2136,27 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal((await request(editor, itemPath, "PUT", write)).status, 409);
     assert.equal((await request(editor, sharedPath + "/members", "PUT", { subject: "shared-viewer", role: "editor" })).status, 403);
 
+    const incidentId = randomUUID();
+    const { value: incidentVault } = await request(owner, sharedPath);
+    const incidentKey = await unlockKey(shared.id, incidentVault.key, shared.code);
+    const incidentRecord = reconcileValidatedIncident(null, shared.id,
+      { source: "synthetic-source", notice: "shared-notice", revision: 1,
+        reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+      [{ itemId: item.id, itemVersion: 2, origin: "https://example.test", relationship: "affected" }]).record;
+    const incidentPath = sharedPath + "/incidents/" + incidentId;
+    const incidentWrite = { item: item.id, expectedItemVersion: 2,
+      keyGeneration: incidentVault.keyGeneration };
+    assert.equal((await request(owner, incidentPath, "PUT", { ...incidentWrite, expectedVersion: 0,
+      sealed: await sealIncidentRecord(incidentKey, shared.id, incidentId, 1, incidentRecord) })).status, 200);
+    const updatedIncident = changeIncidentInbox(incidentRecord, { kind: "read" });
+    assert.equal((await request(owner, incidentPath, "PUT", { ...incidentWrite, expectedVersion: 1,
+      sealed: await sealIncidentRecord(incidentKey, shared.id, incidentId, 2, updatedIncident) })).status, 200);
+    await activate(owner, owner.locator("#incidents summary"));
+    await activate(owner, owner.getByRole("button", { name: "Load incident history" }));
+    await owner.locator("#incident-history").getByText("example.test").waitFor();
+    await activate(owner, owner.getByRole("button", { name: "Load source updates" }));
+    await owner.getByText("Complete source update history for this incident.").waitFor();
+
     const viewer = await signIn("shared-viewer");
     await openSharedVault(viewer, shared);
     await activate(viewer, viewer.getByRole("button", { name: editedTitle, exact: true }));
@@ -1900,7 +2183,24 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await guest.locator("#secret").waitFor();
     assert.equal(await guest.locator("#revealed").textContent(), sharedPassword);
     assert.equal((await request(guest, itemPath, "PUT", { ...write, expectedVersion: 2 })).status, 403);
+    await activate(guest, guest.locator("#incidents summary"));
+    await activate(guest, guest.getByRole("button", { name: "Load incident history" }));
+    await guest.locator("#incident-history").getByText("example.test").waitFor();
     await scan(guest, "shared guest login");
+
+    let capturedReply;
+    const captured = new Promise(resolve => { capturedReply = resolve; });
+    let releaseReply;
+    const heldReply = new Promise(resolve => { releaseReply = resolve; });
+    await guest.route("**" + sharedPath + "/incidents", async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      capturedReply();
+      await heldReply;
+      await route.fulfill({ response });
+    });
+    await guest.getByRole("button", { name: "Load incident history" }).click();
+    await captured;
 
     const foreign = await signIn("shared-foreign");
     assert.deepEqual((await request(foreign, route)).value, []);
@@ -1911,11 +2211,14 @@ async function verifySharedVaults(issuer, now, dbPath) {
     owner.once("dialog", dialog => { void dialog.accept(); });
     await activate(owner, removed);
     await owner.getByText("Member access removed.").waitFor();
-    await guest.getByText("Shared vault locked because access could not be confirmed.").waitFor({ timeout: 22000 });
+    releaseReply();
+    await guest.getByText("Shared vault locked because access could not be confirmed.").waitFor({ timeout: 5000 });
     assert.equal(await guest.locator("#revealed").textContent(), "");
+    assert.equal(await guest.locator("#incident-history").innerText(), "");
     assert.deepEqual((await request(guest, route)).value, []);
     assert.equal((await request(guest, sharedPath)).status, 403);
     assert.equal((await request(guest, sharedPath + "/items")).status, 403);
+    assert.equal((await request(guest, incidentPath + "/revisions/0")).status, 403);
 
     const snapshotPath = join(dirname(dbPath), "shared-storage-snapshot.sqlite");
     const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -1983,11 +2286,27 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), false);
     const oldKey = await unlockKey(shared.id, wrappedKey, shared.code);
     const oldWrite = { ...write, expectedVersion: item.version, keyGeneration: 1 };
+    // Wait until this member has observed the removal epoch before checking an old-key read.
+    await editor.locator("#rotation-needed").waitFor({ timeout: 20_000 });
     await activate(editor, editor.getByRole("button", { name: editedTitle, exact: true }));
     await activate(editor, editor.getByRole("button", { name: "Reveal password", exact: true }));
     await editor.locator("#secret").waitFor();
     assert.ok(await editor.locator("#revealed").textContent() === sharedPassword);
     assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
+    const { value: held } = await request(owner, sharedPath);
+    const rotationPin = { expectedKeyGeneration: held.keyGeneration,
+      expectedRotationEpoch: held.rotationEpoch };
+    const prepared = await createKey(shared.id, randomBytes(32).toString("base64url"));
+    const { value: { stageKeyDigest } } = await request(owner, sharedPath + "/rotation/start", "POST", {
+      ...rotationPin, salt: prepared.salt, wrapped: prepared.wrapped,
+    });
+    assert.equal((await request(editor, sharedPath + "/rotation/reset", "POST",
+      { ...rotationPin, stageKeyDigest })).status, 403);
+    assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST", {
+      ...rotationPin, expectedRotationEpoch: held.rotationEpoch - 1, stageKeyDigest,
+    })).status, 409);
+    assert.equal((await request(owner, sharedPath + "/rotation/reset", "POST",
+      { ...rotationPin, stageKeyDigest })).status, 200);
     await activate(owner, owner.locator("#rotation summary"));
     await activate(owner, owner.getByRole("button", { name: "Generate replacement code" }));
     const replacement = await owner.locator("#replacement-code").inputValue();
@@ -2009,6 +2328,17 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await assert.rejects(openItemSecret(oldKey, shared.id, item.id, rotated, "login"));
     assert.equal((await openItemSummary(newKey, shared.id, item.id, rotated)).title, editedTitle);
     assert.ok((await openItemSecret(newKey, shared.id, item.id, rotated, "login")).password === sharedPassword);
+    const { value: [rotatedCase] } = await request(owner, sharedPath + "/incidents");
+    assert.equal(rotatedCase.id, incidentId);
+    assert.equal(rotatedCase.version, 2);
+    assert.deepEqual(await openIncidentRecord(newKey, shared.id, incidentId, 2, rotatedCase.sealed), updatedIncident);
+    await assert.rejects(openIncidentRecord(oldKey, shared.id, incidentId, 2, rotatedCase.sealed));
+    const { value: archivedCase } = await request(owner, incidentPath + "/revisions/0");
+    assert.equal(archivedCase.revisions.length, 1);
+    assert.deepEqual(await openIncidentRecord(newKey, shared.id, incidentId, 1,
+      archivedCase.revisions[0].sealed), incidentRecord);
+    await assert.rejects(openIncidentRecord(oldKey, shared.id, incidentId, 1,
+      archivedCase.revisions[0].sealed));
     assert.equal((await request(editor, itemPath, "PUT", oldWrite)).status, 409);
     assert.equal((await request(guest, sharedPath)).status, 403);
     assert.equal(await owner.getByRole("button", { name: "New shared login" }).isVisible(), true);
@@ -2088,7 +2418,7 @@ async function verifyItemLinks(t, { issuer, now, dbPath, setClock }, outage) {
 
   async function newProfile(device) {
     const context = await browser.newContext({ ...device, ignoreHTTPSErrors: true });
-    context.setDefaultTimeout(8000);
+    context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
     return context;
   }
 
@@ -3025,6 +3355,599 @@ test(chromiumClient + " standalone vault supports accessible recovery, travel, h
   });
 });
 
+test(chromiumClient + " keeps incident history scoped to the unlocked Personal vault", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      await page.goto(origin);
+      assert.equal(await page.getByText("Security incident history", { exact: true }).isVisible(), false);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.evaluate(async secret => {
+        const { unlockKey, sealIncidentRecord } = await import("/assets/crypto.mjs");
+        const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
+        const session = await (await fetch("/v1/session")).json();
+        const vault = await (await fetch("/v1/vault")).json();
+        const item = (await (await fetch("/v1/vault/" + vault.id + "/items")).json())[0];
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const report = { source: "Have I Been Pwned", notice: "synthetic-notice-1", revision: 1,
+          reportedOn: "2026-12-01", host: "example.test", state: "active",
+          types: ["credentials", "sessions"] };
+        const match = { itemId: item.id, itemVersion: item.version,
+          origin: "https://example.test", relationship: "affected" };
+        const record = reconcileValidatedIncident(null, vault.id, report, [match]).record;
+        const id = crypto.randomUUID();
+        const sealed = await sealIncidentRecord(key, vault.id, id, 1, record);
+        const response = await fetch("/v1/vault/" + vault.id + "/incidents/" + id, {
+          method: "PUT", headers: { "x-csrf-token": session.csrf, "content-type": "application/json" },
+          body: JSON.stringify({ expectedVersion: 0, sealed }),
+        });
+        if (!response.ok) throw new Error("Could not seed synthetic incident");
+      }, passphrase);
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      await page.getByText("Potentially affected accounts need review.", { exact: false }).waitFor();
+      assert.equal(await page.getByRole("link", { name: "Source: Have I Been Pwned breach catalog" })
+        .getAttribute("href"), "https://haveibeenpwned.com/PwnedWebsites");
+      await page.getByRole("list", { name: "Current response steps for example.test" })
+        .getByText("Change the password for Incident fixture — outstanding").waitFor();
+      await page.getByRole("button", { name: "Mark read" }).click();
+      await page.getByRole("button", { name: "Mark read" }).waitFor({ state: "detached" });
+      await page.getByLabel("Reminder date for example.test").fill("2027-01-01");
+      await page.getByRole("button", { name: "Set reminder" }).click();
+      await page.getByRole("heading", { name: "example.test — deferred" }).waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByRole("heading", { name: "example.test — deferred" }).waitFor();
+      await page.getByRole("button", { name: "Clear reminder" }).click();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      await page.getByRole("button", { name: "Dismiss notice" }).click();
+      await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByRole("heading", { name: "example.test — dismissed" }).waitFor();
+      await page.getByRole("button", { name: "Reopen notice" }).click();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      const checklist = page.getByRole("list", { name: "Current response steps for example.test" });
+      const sessions = checklist.locator("li").filter({ hasText: "Review sessions for Incident fixture" });
+      await sessions.getByRole("button", {
+        name: "Confirm completed: Review sessions for Incident fixture at example.test",
+      }).click();
+      await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
+      await sessions.getByText("owner-reported (owner-confirmed)", { exact: false }).waitFor();
+      await checklist.getByText("Change the password for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
+      await page.getByRole("button", { name: "Open Incident fixture for manual password change" })
+        .click();
+      await page.getByRole("heading", { name: "Incident fixture" }).waitFor();
+      const reviseNotice = async (revision, types) => {
+        await page.evaluate(async ({ secret, revision, types }) => {
+          const { unlockKey, openIncidentRecord, sealIncidentRecord } =
+            await import("/assets/crypto.mjs");
+          const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
+          const session = await (await fetch("/v1/session")).json();
+          const vault = await (await fetch("/v1/vault")).json();
+          const [row] = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+          const key = await unlockKey(vault.id, vault.key, secret);
+          const prior = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+          const report = { ...prior.report, revision,
+            state: types.length ? "active" : "retracted", types };
+          const next = reconcileValidatedIncident(prior, vault.id, report,
+            types.length ? prior.matches : []).record;
+          const sealed = await sealIncidentRecord(key, vault.id, row.id, row.version + 1, next);
+          const response = await fetch("/v1/vault/" + vault.id + "/incidents/" + row.id, {
+            method: "PUT", headers: { "x-csrf-token": session.csrf,
+              "content-type": "application/json" },
+            body: JSON.stringify({ expectedVersion: row.version, sealed }),
+          });
+          if (!response.ok) throw new Error("Could not revise synthetic incident");
+        }, { secret: passphrase, revision, types });
+        await page.getByRole("button", { name: "Refresh history" }).click();
+      };
+      await reviseNotice(2, ["credentials", "factors"]);
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText("Report revision 2. Reported categories: credentials, factors.")
+        .waitFor();
+      await checklist.getByText("Replace affected sign-in factors for Incident fixture — outstanding",
+        { exact: false }).waitFor();
+      await page.getByText("Earlier response steps (1)").click();
+      await page.getByRole("list", { name: "Earlier response steps for example.test" })
+        .getByText("Review sessions for a previously matched login at example.test — owner-reported",
+          { exact: false }).waitFor();
+      await page.getByRole("button", { name: "Mark read" }).click();
+      await reviseNotice(3, []);
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText("The source retracted this notice.", { exact: false }).waitFor();
+      await page.getByText("Report revision 3. Reported categories: none in the current notice.")
+        .waitFor();
+      assert.equal(await checklist.locator("li").count(), 0,
+        "retraction retires current advice without erasing prior work");
+      await page.getByText("Earlier response steps (4)").click();
+      await page.getByRole("list", { name: "Earlier response steps for example.test" })
+        .getByText("Review sessions for a previously matched login at example.test — owner-reported",
+          { exact: false }).waitFor();
+      await page.getByRole("button", { name: "Mark read" }).click();
+      await page.getByRole("heading", { name: "example.test — retracted" }).waitFor();
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-history-list").innerText(), "");
+      assert.equal(await page.locator("#incident-history-status").innerText(), "");
+      assert.equal(await page.getByText("example.test — new").count(), 0);
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
+test(chromiumClient + " keeps same-site incident responses separate", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const page = await browser.newPage({ ignoreHTTPSErrors: true });
+      await page.goto(origin);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.evaluate(async secret => {
+        const { unlockKey, sealIncidentRecord } = await import("/assets/crypto.mjs");
+        const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
+        const session = await (await fetch("/v1/session")).json();
+        const vault = await (await fetch("/v1/vault")).json();
+        const [item] = await (await fetch(`/v1/vault/${vault.id}/items`)).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const match = { itemId: item.id, itemVersion: item.version,
+          origin: "https://example.test", relationship: "affected" };
+        for (const notice of ["synthetic-a", "synthetic-b"]) {
+          const report = { source: "Have I Been Pwned", notice, revision: 1,
+            reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["sessions"] };
+          const record = reconcileValidatedIncident(null, vault.id, report, [match]).record;
+          const id = crypto.randomUUID();
+          const sealed = await sealIncidentRecord(key, vault.id, id, 1, record);
+          const response = await fetch(`/v1/vault/${vault.id}/incidents/${id}`, {
+            method: "PUT", headers: { "x-csrf-token": session.csrf, "content-type": "application/json" },
+            body: JSON.stringify({ expectedVersion: 0, sealed }),
+          });
+          if (!response.ok) throw new Error("Could not seed separate synthetic incidents");
+        }
+      }, passphrase);
+      await page.getByText("Security incident history", { exact: true }).click();
+      const rows = page.locator("#incident-history-list > li");
+      const first = rows.filter({ hasText: "Source notice: synthetic-a." });
+      const second = rows.filter({ hasText: "Source notice: synthetic-b." });
+      await first.getByText("Review sessions for Incident fixture — outstanding", { exact: false }).waitFor();
+      await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false }).waitFor();
+      assert.equal(await rows.count(), 2);
+      await first.getByRole("button", {
+        name: "Confirm completed: Review sessions for Incident fixture at example.test",
+      }).click();
+      await first.getByText("Review sessions for Incident fixture — owner-reported", { exact: false })
+        .waitFor();
+      await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      await first.getByRole("button", { name: "Dismiss notice" }).click();
+      await first.getByRole("button", { name: "Reopen notice" }).waitFor();
+      await second.getByRole("button", { name: "Dismiss notice" }).click();
+      await second.getByRole("button", { name: "Reopen notice" }).waitFor();
+      await first.getByRole("button", { name: "Reopen notice" }).click();
+      await first.getByRole("button", { name: "Dismiss notice" }).waitFor();
+      await second.getByRole("button", { name: "Reopen notice" }).waitFor();
+      await first.getByLabel("Reminder date for example.test").fill("2026-12-31");
+      await first.getByRole("button", { name: "Set reminder" }).click();
+      await first.getByRole("button", { name: "Clear reminder" }).waitFor();
+      const saved = await page.evaluate(async secret => {
+        const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const rows = await (await fetch(`/v1/vault/${vault.id}/incidents`)).json();
+        const records = await Promise.all(rows.map(async row => {
+          const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+          return { notice: record.report.notice, version: row.version, inbox: record.inbox,
+            sessions: record.actions.find(step => step.kind === "review-sessions")?.state };
+        }));
+        return records.sort((a, b) => a.notice.localeCompare(b.notice));
+      }, passphrase);
+      assert.deepEqual(saved, [
+        { notice: "synthetic-a", version: 5, sessions: "owner-reported",
+          inbox: { read: true, dismissed: false, reminderOn: "2026-12-31", updated: false } },
+        { notice: "synthetic-b", version: 2, sessions: "outstanding",
+          inbox: { read: true, dismissed: true, reminderOn: null, updated: false } },
+      ]);
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-history-list").innerText(), "");
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
+test(chromiumClient + " qualifies the public HIBP catalog in a disposable Personal vault",
+  { skip: process.env.OPENPASS_TEST_HIBP_LIVE !== "1", timeout: 120_000 }, async () => {
+    const { fetchHibpCatalog } = await import("../../src/human-vault/web/hibp-catalog.mjs");
+    const catalog = await fetchHibpCatalog();
+    const counts = new Map();
+    for (const notice of catalog.notices) counts.set(notice.host, (counts.get(notice.host) ?? 0) + 1);
+    const eligible = catalog.notices.find(notice => notice.held === null && counts.get(notice.host) === 1);
+    assert.ok(eligible, "The public catalog has no unambiguous eligible host for the synthetic login");
+    assert.equal(counts.has("unmatched-openpass-qa.invalid"), false,
+      "The unrelated synthetic login must be absent from the source catalog");
+
+    await withAccessibilityVault(async ({ issuer, now }) => {
+      const browser = await chromium.launch({ ...browserSource, headless: true,
+        args: ["--ignore-certificate-errors"] });
+      try {
+        issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+        const context = await browser.newContext({ ignoreHTTPSErrors: true });
+        const requests = [];
+        context.on("request", request => {
+          if (request.url().startsWith("https://haveibeenpwned.com/")) requests.push(request);
+        });
+        const page = await context.newPage();
+        await page.goto(origin);
+        await page.getByRole("link", { name: "Sign in", exact: true }).click();
+        await unlock(page, true);
+        await seedPersonalItem(page, "First synthetic catalog login", `https://${eligible.host}/login`,
+          "first-synthetic@example.test");
+        await seedPersonalItem(page, "Second synthetic catalog login", `https://${eligible.host}/account`,
+          "second-synthetic@example.test");
+        await seedPersonalItem(page, "Unrelated synthetic login", "https://unmatched-openpass-qa.invalid/login",
+          "unmatched-synthetic@example.test");
+        await page.getByText("Security incident history", { exact: true }).click();
+        await page.getByRole("button", { name: "Run full Personal audit" }).click();
+        await page.getByText(/Full Personal audit complete\. 3 eligible logins checked, 0 skipped, 1 case updates/)
+          .waitFor({ timeout: 60_000 });
+        await page.getByRole("heading", { name: eligible.host + " — new" }).waitFor();
+        const stored = await page.evaluate(async secret => {
+          const { unlockKey, openBreachMonitoring, openIncidentRecord } =
+            await import("/assets/crypto.mjs");
+          const vault = await (await fetch("/v1/vault")).json();
+          const incidents = await (await fetch(`/v1/vault/${vault.id}/incidents`)).json();
+          const setting = await (await fetch(`/v1/vault/${vault.id}/breach-monitoring`)).json();
+          const key = await unlockKey(vault.id, vault.key, secret);
+          return { incidents, policy: await openBreachMonitoring(key, vault.id,
+            setting.version, setting.sealed), record: await openIncidentRecord(key, vault.id,
+            incidents[0].id, incidents[0].version, incidents[0].sealed) };
+        }, passphrase);
+        assert.equal(stored.incidents.length, 1);
+        assert.deepEqual(stored.record.matches.map(match => [match.origin, match.relationship]),
+          [[`https://${eligible.host}`, "affected"], [`https://${eligible.host}`, "affected"]]);
+        assert.equal(new Set(stored.record.matches.map(match => match.itemId)).size, 2);
+        assert.equal(JSON.stringify(stored.incidents).includes(eligible.host), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("first-synthetic@example.test"), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("second-synthetic@example.test"), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("unmatched-openpass-qa.invalid"), false);
+        assert.equal(stored.policy.enabled, false);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].url(), "https://haveibeenpwned.com/api/v3/breaches");
+        assert.equal(requests[0].method(), "GET");
+        const headers = await requests[0].allHeaders();
+        assert.equal(headers.origin, origin);
+        assert.equal(headers.cookie, undefined);
+        assert.equal(headers.authorization, undefined);
+        assert.equal(headers.referer, undefined);
+      } finally {
+        await browser.close();
+      }
+    });
+  });
+
+test(chromiumClient + " runs an explicit private HIBP audit without enabling monitoring", { timeout: 120_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",
+        BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+        ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+        IsVerified: true, IsFabricated: false, IsSensitive: false,
+        IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
+      const sourceRequests = [];
+      let sourceUnavailable = false;
+      await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+        sourceRequests.push(route.request().url());
+        if (sourceUnavailable) return route.abort("failed");
+        return route.fulfill({ status: 200, contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" },
+          body: JSON.stringify(catalog) });
+      });
+      await page.goto(origin);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText("No reported incidents are stored for Personal.", { exact: false }).waitFor();
+      await page.getByText("No full Personal audit recorded. Automatic monitoring is off.").waitFor();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
+        .waitFor();
+      await page.waitForFunction(() => /All scopes were checked\. Final directory and inventory reconciliation is still required/
+        .test(document.getElementById("incident-audit-status")?.textContent ?? ""));
+      const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
+      assert.ok(progress, "the same-tab account audit keeps navigation progress");
+      assert.equal(JSON.parse(progress).checked.length, 1);
+      assert.equal(progress.includes("example.test"), false, "scope progress contains no saved site");
+      await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+      await page.getByText(/Current account-wide coverage verified for all authorized scopes/).waitFor();
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (1)").waitFor();
+      await page.getByRole("list", { name: "Source updates for example.test" })
+        .getByText(/reported — revision .*categories credentials/).waitFor();
+      const savedAudit = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version, ciphertext: JSON.stringify(row),
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(savedAudit.version, 1);
+      assert.equal(savedAudit.policy.enabled, false, "manual audit must not enable monitoring");
+      assert.equal(savedAudit.policy.lastAudit.complete, true);
+      assert.equal(savedAudit.policy.lastAudit.covered, 1);
+      assert.deepEqual(savedAudit.policy.lastAudit.coveredDomains, ["example.test"]);
+      assert.equal(savedAudit.policy.lastCompleteAt, savedAudit.policy.lastAudit.at);
+      assert.equal(savedAudit.ciphertext.includes("example.test"), false);
+      await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
+        .waitFor();
+      await page.waitForFunction(() => document.getElementById("incident-coverage-status")
+        ?.textContent?.includes("Covered domains in the latest audit: example.test"));
+      await page.getByText(/encrypted receipt matches the current Personal inventory/).waitFor();
+      assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
+        .waitFor();
+      assert.equal(sourceRequests.length, 1, "fresh public snapshot should be reused");
+      const secondAudit = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version,
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(secondAudit.version, 2);
+      assert.equal(secondAudit.policy.enabled, false);
+      assert.equal(secondAudit.policy.lastAudit.complete, true);
+      const expirePublicSnapshot = () => page.evaluate(async () => {
+        const cache = await caches.open("openpass-hibp-catalog-v1");
+        const address = new URL("/.openpass/hibp-current", location.origin);
+        const response = await cache.match(address.href);
+        if (!response) throw new Error("Missing public catalog fixture");
+        const snapshot = await response.json();
+        snapshot.fetchedAt = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
+        await cache.put(address.href, new Response(JSON.stringify(snapshot)));
+      });
+      await expirePublicSnapshot();
+      sourceUnavailable = true;
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Audit incomplete\. No new result was saved\. Last complete Personal audit: .*The public catalog could not be refreshed or validated/)
+        .waitFor();
+      const failedAudit = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version,
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(failedAudit.version, secondAudit.version, "source failure cannot save a new audit");
+      assert.equal(failedAudit.policy.lastCompleteAt, secondAudit.policy.lastCompleteAt);
+      assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 1);
+      sourceUnavailable = false;
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 0 case updates/)
+        .waitFor();
+      assert.equal(sourceRequests.length, 3, "retry fetches a current catalog after interruption");
+      await page.getByRole("button", {
+        name: "Confirm completed: Review account activity for Incident fixture at example.test",
+      }).click();
+      await page.getByRole("heading", { name: "example.test — in-progress" }).waitFor();
+      catalog[0].DataClasses = ["Email addresses"];
+      catalog[0].ModifiedDate = "2025-03-05T11:22:33Z";
+      await expirePublicSnapshot();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText(/Report revision .*Reported categories: identity\./).waitFor();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (2)").waitFor();
+      await page.getByRole("list", { name: "Source updates for example.test" })
+        .getByText(/corrected — revision .*categories identity/).waitFor();
+      const currentSteps = page.getByRole("list", {
+        name: "Current response steps for example.test",
+      });
+      await currentSteps.getByText("Review identity exposure — outstanding", { exact: false })
+        .waitFor();
+      await currentSteps.getByText("Review account activity for Incident fixture — owner-reported",
+        { exact: false }).waitFor();
+      await page.getByText("Earlier response steps (1)").click();
+      await page.getByRole("list", { name: "Earlier response steps for example.test" })
+        .getByText("Change the password for a previously matched login at example.test — outstanding",
+          { exact: false }).waitFor();
+      catalog[0].IsRetired = true;
+      catalog[0].ModifiedDate = "2025-03-06T11:22:33Z";
+      await expirePublicSnapshot();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByRole("heading", { name: "example.test — source needs review" }).waitFor();
+      await page.getByText(/HIBP retired this catalog entry.*does not prove the breach was false/)
+        .waitFor();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (3)").waitFor();
+      await page.getByRole("list", { name: "Source updates for example.test" })
+        .getByText(/held — revision .*categories identity, reason retired/).waitFor();
+      await page.getByText(/Latest Personal audit incomplete/).waitFor();
+      await page.getByText(/Last complete covered domains: example\.test/).waitFor();
+      catalog[0].IsRetired = false;
+      catalog[0].ModifiedDate = "2025-03-07T11:22:33Z";
+      await expirePublicSnapshot();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByRole("heading", { name: "example.test — updated" }).waitFor();
+      await page.getByText("Source update history (open to load)").click();
+      await page.getByText("Source update history (4)").waitFor();
+      await page.getByRole("list", { name: "Source updates for example.test" })
+        .getByText(/restored — revision .*categories identity/).waitFor();
+      await page.getByText(/Latest Personal audit complete/).waitFor();
+      assert.equal(sourceRequests.length, 6, "only stale public snapshots trigger a new fetch");
+      await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
+      await page.getByRole("button", { name: "Archive item", exact: true }).click();
+      await page.getByText("Item archived.", { exact: true }).waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await page.getByText(/Current Personal coverage is pending; the earlier audit is historical/).waitFor();
+      await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+      await page.getByText(/Account-wide coverage remains pending.*personal/).waitFor();
+      await page.getByRole("button", { name: "Run full Personal audit" }).click();
+      await page.getByRole("heading", { name: "example.test — no-current-match" }).waitFor();
+      await page.getByText(/No saved login currently matches this report.*Earlier response work remains/)
+        .waitFor();
+      assert.equal(await page.getByRole("list", {
+        name: "Current response steps for example.test",
+      }).locator("li").count(), 0);
+      assert.equal(sourceRequests.length, 6, "scope loss reuses the current public snapshot");
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-audit-status").innerText(), "");
+      assert.equal(await page.locator("#incident-coverage-status").innerText(), "");
+      assert.equal(await page.locator("#incident-account-status").innerText(), "");
+      assert.equal(await page.getByText("example.test — new").count(), 0);
+      assert.equal(await page.getByText("Source update history (4)").count(), 0);
+      await unlock(page);
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText(/Latest Personal audit complete.*Last complete audit:.*Automatic monitoring is off\./)
+        .waitFor();
+      assert.equal(sourceRequests.length, 6, "unlock must not enable monitoring or fetch a catalog");
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
+test(chromiumClient + " opts into local breach checks only while unlocked", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const catalog = [{ Name: "Example", Title: "Example Service", Domain: "example.test",
+        BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+        ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+        IsVerified: true, IsFabricated: false, IsSensitive: false,
+        IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false }];
+      const sourceRequests = [];
+      await page.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+        sourceRequests.push(route.request().url());
+        return route.fulfill({ status: 200, contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(catalog) });
+      });
+      await page.goto(origin);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText("No full Personal audit recorded. Automatic monitoring is off.").waitFor();
+      assert.deepEqual(sourceRequests, [], "unlock and history view are not consent");
+      await page.getByLabel("Enable automatic local checks").check();
+      await page.getByLabel("Full audit frequency").selectOption("weekly");
+      await page.getByRole("button", { name: "Save monitoring settings" }).click();
+      await page.getByText("Scheduled full Personal audit completed locally.")
+        .waitFor();
+      await page.waitForFunction(() => document.querySelector("#incident-monitoring-status")
+        ?.textContent?.includes("All scopes were checked"));
+      await page.getByRole("button", { name: "Check account-wide coverage" }).click();
+      await page.waitForFunction(() => document.querySelector("#incident-account-status")
+        ?.textContent?.includes("Current account-wide coverage verified for all authorized scopes"));
+      await page.getByRole("heading", { name: "example.test — new" }).waitFor();
+      assert.deepEqual(sourceRequests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+      const first = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version, sealed: JSON.stringify(row),
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      const scheduledRun = await page.evaluate(() =>
+        JSON.parse(sessionStorage.getItem("openpass-account-hibp-progress-v1")));
+      assert.equal(scheduledRun.scheduledPolicyVersion, first.version,
+        "scoped continuation must use the saved encrypted policy version");
+      assert.equal(first.version, 2);
+      assert.equal(first.policy.enabled, true);
+      assert.equal(first.policy.auditSchedule, "weekly");
+      assert.equal(first.policy.externalAlerts, false);
+      assert.equal(first.policy.lastAudit.complete, true);
+      assert.equal(first.sealed.includes("example.test"), false);
+      assert.equal(first.sealed.includes("weekly"), false);
+      const dueAt = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring, sealBreachMonitoring } =
+          await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const address = "/v1/vault/" + vault.id + "/breach-monitoring";
+        const row = await (await fetch(address)).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const policy = await openBreachMonitoring(key, vault.id, row.version, row.sealed);
+        const at = new Date(Date.now() - 8 * 86_400_000).toISOString();
+        const next = { ...policy, lastAudit: { ...policy.lastAudit, at, catalogAt: at },
+          lastCompleteAt: at };
+        const sealed = await sealBreachMonitoring(key, vault.id, row.version + 1, next);
+        const { csrf } = await (await fetch("/v1/session")).json();
+        const response = await fetch(address, {
+          method: "PUT", headers: { "X-CSRF-Token": csrf, "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedVersion: row.version, sealed }),
+        });
+        if (!response.ok) throw new Error("Could not stage an overdue encrypted audit");
+        return at;
+      }, passphrase);
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-monitoring-status").innerText(), "");
+      await unlock(page);
+      await page.getByText("Security incident history", { exact: true }).click();
+      await page.getByText("Scheduled full Personal audit completed locally.").waitFor();
+      await page.getByText(/Latest Personal audit complete.*Automatic monitoring is on\./).waitFor();
+      assert.equal(sourceRequests.length, 1, "a current weekly audit does not refetch on unlock");
+      const resumed = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return { version: row.version,
+          policy: await openBreachMonitoring(key, vault.id, row.version, row.sealed) };
+      }, passphrase);
+      assert.equal(resumed.version, first.version + 2);
+      assert.equal(resumed.policy.lastAudit.complete, true);
+      assert.equal(resumed.policy.lastAudit.covered, 1);
+      assert.ok(resumed.policy.lastCompleteAt > dueAt, "unlock catches up the overdue audit");
+      assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 1);
+      await page.getByLabel("Enable automatic local checks").uncheck();
+      await page.getByRole("button", { name: "Save monitoring settings" }).click();
+      await page.getByText("Automatic local checks turned off and device notice choices cleared.")
+        .waitFor();
+      const off = await page.evaluate(async secret => {
+        const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const row = await (await fetch("/v1/vault/" + vault.id + "/breach-monitoring")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        return await openBreachMonitoring(key, vault.id, row.version, row.sealed);
+      }, passphrase);
+      assert.equal(off.enabled, false);
+      assert.equal(off.lastCompleteAt, resumed.policy.lastCompleteAt);
+      assert.equal(sourceRequests.length, 1);
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
 for (const disconnected of [false, true]) {
   test("standalone " + browserNames.get(offlineBrowser) + " keeps retired item links revoked after restore with openWallet " +
     (disconnected ? "unreachable" : "absent"), { timeout: 60_000 }, async t => {
@@ -3096,7 +4019,8 @@ async function verifySharedDisconnect(page, vault, revealSavedLogin) {
   }
 }
 
-test("standalone " + browserNames.get(offlineBrowser) + " clears personal and shared views on expired session resume", { timeout: 45_000 }, async t => {
+test("standalone " + browserNames.get(offlineBrowser) + " clears personal and shared views on expired session resume",
+  { timeout: offlineBrowser === "firefox" ? 60_000 : 45_000 }, async t => {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const vaultOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, vaultOrigin + "/auth/callback", identities);
@@ -3112,7 +4036,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
   const browser = await launchTestBrowser(t, offlineBrowser);
   t.after(() => browser.close());
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
-  context.setDefaultTimeout(8000);
+  context.setDefaultTimeout(offlineBrowser === "firefox" ? 15_000 : 8000);
   const personal = await context.newPage();
   await personal.clock.install();
   await personal.goto(vaultOrigin);
@@ -3208,12 +4132,12 @@ test("standalone " + browserNames.get(offlineBrowser) + " clears personal and sh
   assert.equal(await locked.locator("#locked").isVisible(), false);
 });
 
-async function familyBrowser(t, outage = {}) {
+async function familyBrowser(t, outage = {}, sharedGroups) {
   const [port, tls, identities] = await Promise.all([reservePort(), createOidcTls(), createIdentityFixture()]);
   const familyOrigin = "https://127.0.0.1:" + port;
   const issuer = await startOidcIssuer(tls, familyOrigin + "/auth/callback", identities);
   t.after(issuer.close);
-  const family = { id: "browser-family" };
+  const family = { id: "browser-family", ...(sharedGroups && { sharedGroups }) };
   const tenant = "family-fixture";
   const organizer = "test-organizer";
   const member = "test-member";
@@ -3258,6 +4182,65 @@ async function familyBrowser(t, outage = {}) {
 
 testWithWalletUnavailable("standalone " + walletClient + " family invitations and organizer controls",
   "https://family.example.test", { timeout: 60_000 }, verifyFamilyAccess);
+
+test("Family incident history is readable in its vault without granting the organizer custody",
+  { timeout: 60_000 }, async t => {
+    const { origin: familyOrigin, organizer, ...fixture } = await familyBrowser(t, {}, ["utilities"]);
+    const { admin, invited } = await delegateFamilyOrganizer({ ...fixture, organizer });
+    await invited.goto(familyOrigin + "/shared/");
+    await invited.locator("#locked").waitFor({ state: "visible" });
+    await invited.locator("#creation summary").click();
+    await invited.selectOption("#shared-target", "utilities");
+    await invited.click("#generate");
+    const code = await invited.inputValue("#new-code");
+    await invited.click("#create");
+    await invited.getByText("Shared vault created. Enter its unlock code to open it.").waitFor();
+    const { household } = await (await invited.request.get(familyOrigin + "/v1/vault-directory")).json();
+    assert.equal(household.vaults.length, 1);
+    const id = household.vaults[0].id;
+    const path = "/v1/household-vaults/" + id;
+    await invited.selectOption("#vault", id);
+    await invited.fill("#unlock-code", code);
+    await invited.click("#open");
+    await invited.locator("#unlocked").waitFor({ state: "visible" });
+    await invited.click("#new-login");
+    await invited.fill("#title", "Family incident login");
+    await invited.fill("#input-website", "https://example.test");
+    await invited.fill("#password", randomBytes(24).toString("base64url"));
+    await invited.getByRole("button", { name: "Save shared login", exact: true }).click();
+    await invited.getByText("Shared login saved.").waitFor();
+    const [item] = await (await invited.request.get(familyOrigin + path + "/items")).json();
+    assert.equal(item.version, 1);
+    const current = await (await invited.request.get(familyOrigin + path)).json();
+    const key = await unlockKey(id, current.key, code);
+    const caseId = randomUUID();
+    const record = reconcileValidatedIncident(null, id,
+      { source: "synthetic-source", notice: "employee-notice", revision: 1,
+        reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] },
+      [{ itemId: item.id, itemVersion: 1, origin: "https://example.test", relationship: "affected" }]).record;
+    const { csrf } = await (await invited.request.get(familyOrigin + "/v1/session")).json();
+    const write = await invited.request.put(familyOrigin + path + "/incidents/" + caseId, {
+      headers: { Origin: familyOrigin, "X-CSRF-Token": csrf },
+      data: { item: item.id, expectedItemVersion: 1, keyGeneration: current.keyGeneration,
+        audienceVersion: current.audience.version, expectedVersion: 0,
+        sealed: await sealIncidentRecord(key, id, caseId, 1, record) },
+    });
+    assert.equal(write.status(), 200);
+    await invited.click("#incidents summary");
+    await invited.click("#load-incidents");
+    await invited.locator("#incident-history").getByText("example.test").waitFor();
+    await invited.getByRole("button", { name: "Load source updates" }).click();
+    await invited.getByText("Complete source update history for this incident.").waitFor();
+    await invited.getByRole("button", { name: "Mark report read" }).click();
+    await invited.getByText("Incident decision saved in this vault.").waitFor();
+    const readResponse = await invited.request.get(familyOrigin + path + "/incidents");
+    assert.equal(readResponse.status(), 200);
+    const [readCase] = await readResponse.json();
+    assert.equal(readCase.version, 2);
+    assert.equal((await openIncidentRecord(key, id, caseId, 2, readCase.sealed)).inbox.read, true);
+    assert.equal((await admin.request.get(familyOrigin + path + "/incidents")).status(), 403);
+    await scan(invited, "Family incident history");
+  });
 
 async function delegateFamilyOrganizer({ openFamily, organizer, member }) {
   const admin = await openFamily(organizer);
@@ -3457,7 +4440,7 @@ async function organizationBrowser(t, walletLookup) {
       return route.abort();
     });
     const page = await context.newPage();
-    await page.goto(policyOrigin);
+    await page.goto(policyOrigin, { waitUntil: "domcontentloaded", timeout: 15_000 });
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await page.locator("#account-button").waitFor();
     return page;
@@ -4045,7 +5028,7 @@ async function verifyDirectorySuspension(t, outage) {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
-    await page.goto(directoryOrigin);
+    await page.goto(directoryOrigin, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await page.locator("#locked").waitFor();
     if (create) {

@@ -26,7 +26,7 @@ async function signOutFixture(t, memberships) {
 
 async function openPersonal(context, origin) {
   const personal = await context.newPage();
-  await personal.goto(origin);
+  await personal.goto(origin, { waitUntil: "domcontentloaded", timeout: 20_000 });
   // Hosted Firefox and Edge can take longer to finish the initial session read under load.
   await personal.locator("#sign-in-link").click({ timeout: 20_000 });
   const value = randomBytes(24).toString("base64url");
@@ -408,7 +408,7 @@ test(engine + " retires open Personal and Shared views after a fresh sign-in in 
   assert.equal(await replacement.isVisible("#locked"), true);
 });
 
-test(engine + " detects a replaced session on both vault polls without a tab notice", {
+test(engine + " detects a replaced session on both vault checks without a tab notice", {
   timeout: 45_000,
 }, async t => {
   const { context, origin } = await signOutFixture(t);
@@ -419,7 +419,10 @@ test(engine + " detects a replaced session on both vault polls without a tab not
   assert.equal((await context.request.get(origin + "/auth/login")).status(), 200);
   const after = await (await context.request.get(origin + "/v1/session")).json();
   assert.ok(after.csrf !== before.csrf);
-  const polls = [personal.waitForResponse("**/v1/travel"), shared.waitForResponse("**/v1/shared-vaults/*")];
+  const polls = [personal.waitForResponse(response => response.status() === 401 &&
+    (response.url().endsWith("/v1/travel") ||
+      /^\/v1\/vault\/[^/]+\/breach-monitoring$/.test(new URL(response.url()).pathname))),
+  shared.waitForResponse("**/v1/shared-vaults/*")];
   await context.clock.fastForward(31_000);
   assert.deepEqual((await Promise.all(polls)).map(reply => reply.status()), [401, 401]);
   for (const page of [personal, shared]) {

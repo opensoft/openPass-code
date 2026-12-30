@@ -128,8 +128,10 @@ export async function openPickerBeforeRecovery(page, passphrase, title, password
 
 export async function checkRecoveryWhileOpen(page) {
   const endpoint = new URL("/v1/travel", page.url()).href;
+  const monitoring = /\/v1\/vault\/[^/]+\/breach-monitoring$/;
   const [check] = await Promise.all([
-    page.waitForResponse(r => r.url() === endpoint && r.request().method() === "GET"),
+    page.waitForResponse(r => r.request().method() === "GET" && r.status() === 401 &&
+      (r.url() === endpoint || monitoring.test(r.url()))),
     page.clock.fastForward(30_001),
   ]);
   assert.equal(check.status(), 401);

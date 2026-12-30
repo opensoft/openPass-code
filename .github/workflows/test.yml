@@ -10,11 +10,51 @@ on:
         description: Also test macOS, Safari, VoiceOver and iPhone (including mobile exports)
         type: boolean
         default: false
+      qualify_hibp_live:
+        description: Run one public HIBP catalog audit with a disposable Personal vault
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  hibp-live:
+    name: openPass one-shot HIBP browser audit
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_hibp_live }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install disposable Chromium
+        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
+
+      - name: Verify an explicit audit against the public catalog
+        env:
+          OPENPASS_TEST_HIBP_LIVE: '1'
+        run: >-
+          node --test --test-name-pattern="qualifies the public HIBP catalog"
+          tests/browser/standalone-accessibility.mjs
+
+      - name: Verify one public catalog across five disposable vault scopes
+        env:
+          OPENPASS_TEST_HIBP_LIVE: '1'
+          OPENPASS_TEST_SHARED_AUDIT_BROWSER: chromium
+        run: >-
+          node --test --test-name-pattern="qualifies the public HIBP catalog across"
+          tests/browser/shared-hibp-audit.mjs
+
   brave-extension:
     name: openPass Brave extension and vault
     if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -140,7 +180,7 @@ jobs:
   core-tests:
     name: openPass core tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,6 +237,9 @@ jobs:
       - name: Install Chromium and Firefox for browser tests
         run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium firefox
 
+      - name: Verify browser notification target storage in Chromium and Firefox
+        run: node --test tests/browser/incident-notification-targets.mjs
+
       - name: Test operator credential and grant changes in Chromium and Firefox
         run: |
           OPENPASS_TEST_OPERATOR_BROWSER=chromium node --test tests/browser/operator-lifecycle.mjs
@@ -206,6 +249,11 @@ jobs:
         run: |
           OPENPASS_TEST_EMPLOYEE_BROWSER=chromium node --test tests/browser/employee-custody.mjs
           OPENPASS_TEST_EMPLOYEE_BROWSER=firefox node --test tests/browser/employee-custody.mjs
+
+      - name: Test scoped Family and shared breach audits in Chromium and Firefox
+        run: |
+          OPENPASS_TEST_SHARED_AUDIT_BROWSER=chromium node --test tests/browser/shared-hibp-audit.mjs
+          OPENPASS_TEST_SHARED_AUDIT_BROWSER=firefox node --test tests/browser/shared-hibp-audit.mjs
 
       - name: Test the Linux desktop launcher with the standalone vault
         run: |

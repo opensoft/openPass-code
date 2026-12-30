@@ -28,8 +28,11 @@ assert.equal(dirname(temp), tempRoot);
 let driver, issuer, vault, site, neighboringSite, session;
 
 async function command(method, path, body) {
+  // GeckoDriver can spend more than one ordinary command deadline starting a
+  // fresh browser on a shared Windows runner. Keep later commands bounded.
+  const timeout = method === "POST" && path === "/session" ? 45_000 : 18_000;
   const response = await fetch(driverOrigin + path, {
-    method, signal: AbortSignal.timeout(18_000),
+    method, signal: AbortSignal.timeout(timeout),
     ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
   });
   const { value } = await response.json();
@@ -159,7 +162,7 @@ async function popupSemantics(selector, role, label) {
 }
 
 async function popupKeyboardFocus(selector) {
-  for (let count = 0; count < 15; count++) {
+  for (let count = 0; count < 30; count++) {
     const focused = await popupEvaluate(
       "return document.activeElement?.matches(arguments[0]) && document.activeElement.matches(':focus-visible');",
       selector,
@@ -167,7 +170,8 @@ async function popupKeyboardFocus(selector) {
     if (focused) return;
     await popupKey(String.fromCodePoint(0xe004));
   }
-  assert.fail("Tab did not give " + selector + " visible keyboard focus inside the Firefox popup");
+  const active = await popupEvaluate("return document.activeElement?.id || document.activeElement?.tagName;");
+  assert.fail("Tab did not give " + selector + " visible keyboard focus inside the Firefox popup; active=" + active);
 }
 
 async function popupKeyboardActivate(selector) {

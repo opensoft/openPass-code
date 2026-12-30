@@ -36,6 +36,7 @@ import type { VaultAccount } from "./recovery-scope.ts";
 import { managedTravelMembership } from "./travel.ts";
 import { rotationPublicKey } from "./rotation.ts";
 import { isMemberRole, maxSharedItems } from "./shared-vaults.ts";
+import { rotationPageLimit } from "./staged-shared-rotation.ts";
 import type { MemberRole } from "./shared-vaults.ts";
 import { itemLinkDurations, maxItemLinkCiphertext } from "./item-links.ts";
 
@@ -119,6 +120,13 @@ const assetTypes = {
   "/employee/": ["employee.html", "text/html"],
   "/assets/employee-extension.mjs": ["employee-extension.mjs", "text/javascript"],
   "/assets/employee-crypto.mjs": ["employee-crypto.mjs", "text/javascript"],
+  "/assets/employee-hibp-audit.mjs": ["employee-hibp-audit.mjs", "text/javascript"],
+  "/assets/employee-breach-coverage.mjs": ["employee-breach-coverage.mjs", "text/javascript"],
+  "/assets/employee-notice-choice.mjs": ["employee-notice-choice.mjs", "text/javascript"],
+  "/assets/employee-notice-delivery.mjs": ["employee-notice-delivery.mjs", "text/javascript"],
+  "/assets/employee-incident-delivery.mjs": ["employee-incident-delivery.mjs", "text/javascript"],
+  "/assets/shared-hibp-audit.mjs": ["shared-hibp-audit.mjs", "text/javascript"],
+  "/assets/shared-incident-delivery.mjs": ["shared-incident-delivery.mjs", "text/javascript"],
   "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],
@@ -141,6 +149,7 @@ const assetTypes = {
   "/assets/vault-picker.mjs": ["vault-picker.mjs", "text/javascript"],
   "/assets/shared-page.mjs": ["shared-page.mjs", "text/javascript"],
   "/offline-worker.js": ["offline-worker.js", "text/javascript"],
+  "/incident-worker.js": ["incident-worker.js", "text/javascript"],
   "/assets/offline-page.mjs": ["offline-page.mjs", "text/javascript"],
   "/assets/offline-cache.mjs": ["offline-cache.mjs", "text/javascript"],
   "/assets/offline-sync.mjs": ["offline-sync.mjs", "text/javascript"],
@@ -155,6 +164,21 @@ const assetTypes = {
   "/assets/vault-lock.mjs": ["vault-lock.mjs", "text/javascript"],
   "/assets/vault-sign-out.mjs": ["vault-sign-out.mjs", "text/javascript"],
   "/assets/crypto.mjs": ["crypto.mjs", "text/javascript"],
+  "/assets/incident-response.mjs": ["incident-response.mjs", "text/javascript"],
+  "/assets/breach-monitoring.mjs": ["breach-monitoring.mjs", "text/javascript"],
+  "/assets/breach-monitoring-client.mjs": ["breach-monitoring-client.mjs", "text/javascript"],
+  "/assets/breach-monitoring-cycle.mjs": ["breach-monitoring-cycle.mjs", "text/javascript"],
+  "/assets/incident-history-client.mjs": ["incident-history-client.mjs", "text/javascript"],
+  "/assets/scoped-incident-history.mjs": ["scoped-incident-history.mjs", "text/javascript"],
+  "/assets/shared-incident-rotation.mjs": ["shared-incident-rotation.mjs", "text/javascript"],
+  "/assets/incident-notifications.mjs": ["incident-notifications.mjs", "text/javascript"],
+  "/assets/incident-review-route.mjs": ["incident-review-route.mjs", "text/javascript"],
+  "/assets/incident-delivery.mjs": ["incident-delivery.mjs", "text/javascript"],
+  "/assets/hibp-catalog.mjs": ["hibp-catalog.mjs", "text/javascript"],
+  "/assets/hibp-audit.mjs": ["hibp-audit.mjs", "text/javascript"],
+  "/assets/account-hibp-audit.mjs": ["account-hibp-audit.mjs", "text/javascript"],
+  "/assets/account-hibp-progress.mjs": ["account-hibp-progress.mjs", "text/javascript"],
+  "/assets/hibp-audit-client.mjs": ["hibp-audit-client.mjs", "text/javascript"],
   "/assets/migration.mjs": ["migration.mjs", "text/javascript"],
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
@@ -215,6 +239,20 @@ function keyGeneration(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value === Number.MAX_SAFE_INTEGER) {
     throw new Problem(400);
   }
+  return value;
+}
+
+function scheduledMonitoringVersion(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value >= 1_000_000) {
+    throw new Problem(400);
+  }
+  return value;
+}
+
+function rotationEpoch(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 ||
+      value === Number.MAX_SAFE_INTEGER) throw new Problem(400);
   return value;
 }
 
@@ -470,7 +508,7 @@ export function createVaultServer(options: VaultServerOptions) {
       default: {
         const asset = assets.get(path);
         if (!asset) return false;
-        baseHeaders(response, path === "/");
+        baseHeaders(response, path === "/", ["/", "/employee/", "/shared/"].includes(path));
         const contentType = asset.type.startsWith("image/") ? asset.type : asset.type + "; charset=utf-8";
         response.writeHead(200, { "Content-Type": contentType });
         response.end(path === "/" && registrationHome ? registrationHome : asset.body);
@@ -691,6 +729,63 @@ export function createVaultServer(options: VaultServerOptions) {
         expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
     const result = db.writeCollections(actor, vault, expectedVersion, envelope(sealed, 18, 32_768), audit.requestId);
     return sendJson(response, 200, result);
+  }
+
+  async function serveIncidentHistory(request: IncomingMessage, response: ServerResponse, vault: string,
+    incident: string | undefined, access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    if (request.method === "GET" && !incident) {
+      audit.action = "read_incident_history";
+      return sendJson(response, 200, db.readIncidentHistory(actor, vault, audit.requestId));
+    }
+    if (request.method !== "PUT" || !incident) throw new Problem(400);
+    audit.action = "write_incident_history";
+    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 49_152);
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    return sendJson(response, 200, db.writeIncidentHistory(actor, vault, incident,
+      expectedVersion, envelope(sealed, 18, 32_768), audit.requestId));
+  }
+
+  function serveIncidentRevisions(request: IncomingMessage, response: ServerResponse, vault: string,
+    incident: string, after: number, access: AuthorizedSession, audit: RequestAudit) {
+    if (request.method !== "GET" || !Number.isSafeInteger(after)) throw new Problem(400);
+    audit.action = "read_incident_revisions";
+    return sendJson(response, 200, db.readIncidentRevisions(access.session.actor, vault, incident,
+      after, 50, audit.requestId));
+  }
+
+  async function serveBreachMonitoring(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    if (request.method === "GET") {
+      audit.action = "read_breach_monitoring";
+      return sendJson(response, 200, db.readBreachMonitoring(actor, vault, audit.requestId));
+    }
+    if (request.method !== "PUT") throw new Problem(400);
+    audit.action = "write_breach_monitoring";
+    // A partial audit can retain the previous complete coverage for all 100 Personal items.
+    const { expectedVersion, sealed, inventory } = await readWrite(request, access,
+      ["expectedVersion", "sealed"], 110_000, ["inventory"]);
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    let checkedInventory: { id: string; version: number; archived: boolean }[] | undefined;
+    if (inventory !== undefined) {
+      if (!Array.isArray(inventory) || inventory.length > maxVaultItems) throw new Problem(400);
+      const rows = inventory.map(row => {
+        if (!row || typeof row !== "object" || Array.isArray(row) ||
+            Object.keys(row).length !== 3 ||
+            typeof row.version !== "number" || !Number.isSafeInteger(row.version) ||
+            row.version < 1 || row.version > maxItemVersion || typeof row.archived !== "boolean") {
+          throw new Problem(400);
+        }
+        return { id: uuid(row.id), version: row.version, archived: row.archived };
+      });
+      if (rows.some((row, index) => index > 0 && rows[index - 1]!.id >= row.id)) throw new Problem(400);
+      checkedInventory = rows;
+    }
+    return sendJson(response, 200, db.writeBreachMonitoring(actor, vault,
+      expectedVersion, envelope(sealed, 18, 81_920), audit.requestId, checkedInventory));
   }
 
   async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,
@@ -1104,13 +1199,16 @@ export function createVaultServer(options: VaultServerOptions) {
     action: string) {
     if (request.method !== "POST" || !/^[a-z]{1,16}$/.test(action)) throw new Problem(400);
     const { company: id, handle, details } = await readWrite(request, access,
-      ["company", "details"], (action === "save" || action === "confirm") ? 2_010_000 : 8192, ["handle"]);
+      ["company", "details"], (action === "save" || action === "confirm") ? 2_010_000 :
+        action === "coveragewrite" ? 600_000 :
+        (action === "incidentwrite" || action === "deliverywrite") ? 49_152 : 8192, ["handle"]);
     if (!isOrganizationId(id) || !details || typeof details !== "object" || Array.isArray(details)) throw new Problem(400);
     const { session } = access;
     const { actor, assuranceUntil } = session;
     const company = employeePolicy(actor, id);
     if (!company) throw new Problem(403);
-    if (action !== "unlock" && (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
+    if (action !== "unlock" && action !== "coveragehead" &&
+        (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
     if (action === "lock") {
       delete session.employee;
       return sendJson(response, 200, {});
@@ -1188,6 +1286,22 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    const incidentRevisions = /^\/v1\/vault\/([^/]+)\/incidents\/([^/]+)\/revisions\/(0|[1-9]\d{0,15})$/.exec(path);
+    if (incidentRevisions) return serveIncidentRevisions(request, response,
+      uuid(incidentRevisions[1]), uuid(incidentRevisions[2]), Number(incidentRevisions[3]), access, audit);
+    const incidents = /^\/v1\/vault\/([^/]+)\/incidents(?:\/([^/]+))?$/.exec(path);
+    if (incidents) return serveIncidentHistory(request, response, uuid(incidents[1]),
+      incidents[2] ? uuid(incidents[2]) : undefined, access, audit);
+    const monitoring = /^\/v1\/vault\/([^/]+)\/breach-monitoring$/.exec(path);
+    if (monitoring) return serveBreachMonitoring(request, response, uuid(monitoring[1]), access, audit);
+    const monitoringHead = /^\/v1\/vault\/([^/]+)\/breach-monitoring\/head$/.exec(path);
+    if (monitoringHead) {
+      if (request.method !== "GET") throw new Problem(400);
+      requireTravelAccess(access.session.actor);
+      audit.action = "read_breach_monitoring_head";
+      return sendJson(response, 200, db.readBreachMonitoringHead(access.session.actor,
+        uuid(monitoringHead[1]), audit.requestId));
+    }
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       if (!browserOfflineAccess) {
         audit.action = "offline_access_disabled";
@@ -1273,12 +1387,85 @@ export function createVaultServer(options: VaultServerOptions) {
       return sendJson(response, 200, db.shared.list(actor));
     }
     const service = audit.household ? db.household : db.shared;
+    const coverageHeadPath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/breach-monitoring\/head$/.exec(path);
+    if (coverageHeadPath) {
+      if (request.method !== "GET") throw new Problem(400);
+      const vault = uuid(coverageHeadPath[1]);
+      audit.sharedVault = vault;
+      audit.action = "read_shared_breach_coverage_head";
+      return sendJson(response, 200, service.breachCoverage.head(actor, vault, sharedEvent(audit)));
+    }
+    const coveragePath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/breach-monitoring$/.exec(path);
+    if (coveragePath) {
+      const vault = uuid(coveragePath[1]);
+      audit.sharedVault = vault;
+      if (request.method === "GET") {
+        audit.action = "read_shared_breach_coverage";
+        return sendJson(response, 200, service.breachCoverage.read(actor, vault, sharedEvent(audit)));
+      }
+      if (request.method !== "PUT") throw new Problem(400);
+      audit.action = "write_shared_breach_coverage";
+      const fields = ["expectedVersion", "keyGeneration", "sealed"];
+      if (audit.household) fields.push("audienceVersion");
+      const body = await readWrite(request, access, fields, 49_152,
+        ["expectedMonitoringVersion", "inventory"]);
+      const expectedVersion = body.expectedVersion;
+      if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+          expectedVersion < 0 || expectedVersion >= maxItemVersion ||
+          (body.inventory !== undefined &&
+            (!Array.isArray(body.inventory) || body.inventory.length > maxSharedItems))) throw new Problem(400);
+      const inventory = body.inventory?.map(value => {
+        if (!value || typeof value !== "object" || Array.isArray(value) ||
+            Object.keys(value).length !== 2 || !Number.isSafeInteger(value.version) ||
+            value.version < 1 || value.version > maxItemVersion) throw new Problem(400);
+        return { id: uuid(value.id), version: value.version as number };
+      });
+      return sendJson(response, 200, service.breachCoverage.write(actor, vault,
+        expectedVersion as number, keyGeneration(body.keyGeneration),
+        audit.household ? encoded(body.audienceVersion, 32) : undefined,
+        inventory, envelope(body.sealed, 18, 32_768), sharedEvent(audit),
+        scheduledMonitoringVersion(body.expectedMonitoringVersion)));
+    }
+    const incidentPath = /^\/v1\/(?:shared|household)-vaults\/([^/]+)\/incidents(?:\/([^/]+)(?:\/revisions\/(0|[1-9]\d{0,15}))?)?$/.exec(path);
+    if (incidentPath) {
+      const vault = uuid(incidentPath[1]);
+      const incident = incidentPath[2] ? uuid(incidentPath[2]) : null;
+      audit.sharedVault = vault;
+      if (request.method === "GET" && !incident) {
+        audit.action = "read_shared_incident_history";
+        return sendJson(response, 200, service.incidents.list(actor, vault, sharedEvent(audit)));
+      }
+      if (request.method === "GET" && incident && incidentPath[3] !== undefined) {
+        audit.action = "read_shared_incident_revisions";
+        return sendJson(response, 200, service.incidents.revisions(actor, vault, incident,
+          Number(incidentPath[3]), sharedEvent(audit)));
+      }
+      if (request.method !== "PUT" || !incident || incidentPath[3] !== undefined) throw new Problem(400);
+      audit.action = "write_shared_incident_history";
+      const fields = ["item", "expectedVersion", "expectedItemVersion", "keyGeneration", "sealed"];
+      if (audit.household) fields.push("audienceVersion");
+      const body = await readWrite(request, access, fields, 49_152, ["expectedMonitoringVersion"]);
+      const item = uuid(body.item);
+      audit.item = item;
+      const { expectedVersion, expectedItemVersion } = body;
+      if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+          expectedVersion < 0 || expectedVersion >= maxItemVersion ||
+          typeof expectedItemVersion !== "number" || !Number.isSafeInteger(expectedItemVersion) ||
+          expectedItemVersion < 1 || expectedItemVersion > maxItemVersion) throw new Problem(400);
+      return sendJson(response, 200, service.incidents.write(actor, vault, incident, item,
+        expectedVersion, expectedItemVersion, keyGeneration(body.keyGeneration),
+        audit.household ? encoded(body.audienceVersion, 32) : undefined,
+        envelope(body.sealed, 18, 32_768), sharedEvent(audit),
+        scheduledMonitoringVersion(body.expectedMonitoringVersion)));
+    }
     const match = /^\/v1\/(?:shared|household)-vaults\/([^/]+)(?:\/(members|items|rotation)(?:\/([^/]+))?)?$/.exec(path);
     if (!match) throw new Problem(400);
     const vault = uuid(match[1]);
     audit.sharedVault = vault;
-    const section = match[2] ?? "vault";
-    if (match[3] && section !== "items") throw new Problem(400);
+    let section = match[2] ?? "vault";
+    if (match[3] && section === "rotation" && ["start", "reset", "page", "finish"].includes(match[3])) {
+      section += "-" + match[3];
+    } else if (match[3] && section !== "items") throw new Problem(400);
     switch (request.method + " " + section) {
       case "GET vault":
         audit.action = "open_shared_vault";
@@ -1338,11 +1525,63 @@ export function createVaultServer(options: VaultServerOptions) {
           generation === undefined ? 1 : keyGeneration(generation), audit.household ? encoded(audienceVersion, 32) : undefined);
         return sendJson(response, 201, { version });
       }
+      case "GET rotation":
+        audit.action = "read_shared_rotation";
+        return sendJson(response, 200, service.rotationStatus(actor, vault, sharedEvent(audit)));
+      case "POST rotation-start": {
+        audit.action = "start_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch, salt, wrapped } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "salt", "wrapped"], 1024);
+        const key = { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) };
+        return sendJson(response, 200, service.beginRotation(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch), key, sharedEvent(audit)));
+      }
+      case "POST rotation-reset": {
+        audit.action = "reset_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch, stageKeyDigest } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "stageKeyDigest"], 256);
+        return sendJson(response, 200, service.resetRotation(actor, vault,
+          keyGeneration(expectedKeyGeneration), rotationEpoch(expectedRotationEpoch),
+          encoded(stageKeyDigest, 32), sharedEvent(audit)));
+      }
+      case "PUT rotation-page": {
+        audit.action = "stage_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch, stageKeyDigest, rows } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "stageKeyDigest", "rows"],
+          rotationPageLimit * 49_152 + 1024);
+        if (!Array.isArray(rows) || rows.length < 1 || rows.length > rotationPageLimit) throw new Problem(400);
+        const replacements = rows.map(value => {
+          if (!value || typeof value !== "object" || Object.keys(value).length !== 4) throw new Problem(400);
+          const { kind, id, version, sealed } = value as Record<string, unknown>;
+          if (!Number.isSafeInteger(version) || (version as number) < 1 || (version as number) > maxItemVersion) {
+            throw new Problem(400);
+          }
+          if (kind === "item") {
+            const content = itemContent(sealed);
+            if (!content.sealed || content.attachment) throw new Problem(400);
+            return { kind: "item" as const, id: uuid(id), version: version as number, sealed: content.sealed };
+          }
+          if (kind !== "case" && kind !== "revision" && kind !== "coverage") throw new Problem(400);
+          return { kind: kind as "case" | "revision" | "coverage", id: uuid(id), version: version as number,
+            sealed: envelope(sealed, 18, 32_768) };
+        });
+        return sendJson(response, 200, service.stageRotation(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch), encoded(stageKeyDigest, 32), replacements, sharedEvent(audit)));
+      }
+      case "POST rotation-finish": {
+        audit.action = "finish_shared_rotation";
+        const { expectedKeyGeneration, expectedRotationEpoch, stageKeyDigest } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "stageKeyDigest"], 256);
+        const generation = service.finishRotation(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch), encoded(stageKeyDigest, 32), sharedEvent(audit));
+        return sendJson(response, 200, { keyGeneration: generation });
+      }
       case "PUT rotation": {
         audit.action = "rotate_shared_vault_key";
         if (service.open(actor, vault).role !== (audit.household ? "manager" : "owner")) throw new Problem(403);
-        const { expectedKeyGeneration, salt, wrapped, items } = await readWrite(request, access,
-          ["expectedKeyGeneration", "salt", "wrapped", "items"], maxSharedItems * 49_152 + 1024);
+        const { expectedKeyGeneration, expectedRotationEpoch, salt, wrapped, items } = await readWrite(request, access,
+          ["expectedKeyGeneration", "expectedRotationEpoch", "salt", "wrapped", "items"],
+          maxSharedItems * 49_152 + 1024);
         if (!Array.isArray(items) || items.length > maxSharedItems) throw new Problem(400);
         const replacements = items.map(value => {
           if (!value || typeof value !== "object" || Object.keys(value).length !== 3) throw new Problem(400);
@@ -1355,6 +1594,7 @@ export function createVaultServer(options: VaultServerOptions) {
           return { id: uuid(id), version, envelope: sealed };
         });
         const generation = service.rotate(actor, vault, keyGeneration(expectedKeyGeneration),
+          rotationEpoch(expectedRotationEpoch),
           { salt: encoded(salt, 16), wrapped: envelope(wrapped, 48) }, replacements, sharedEvent(audit));
         return sendJson(response, 200, { keyGeneration: generation });
       }

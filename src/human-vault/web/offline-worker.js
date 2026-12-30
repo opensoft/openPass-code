@@ -1,11 +1,13 @@
 
-const cacheName = "openpass-offline-shell-v15";
+const cacheName = "openpass-offline-shell-v16";
 const shell = new Set([
   "/offline/",
   "/assets/offline-page.mjs",
   "/assets/offline-cache.mjs",
   "/assets/offline-sync.mjs",
   "/assets/crypto.mjs",
+  "/assets/incident-response.mjs",
+  "/assets/breach-monitoring.mjs",
   "/assets/vault-lock.mjs",
   "/assets/item-types.mjs",
   "/assets/item-controls.mjs",
@@ -40,5 +42,18 @@ self.addEventListener("fetch", event => {
   event.respondWith((async () => {
     const cache = await caches.open(cacheName);
     return await cache.match(url.pathname) ?? fetch(event.request);
+  })());
+});
+
+self.addEventListener("notificationclick", event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const pages = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const home = pages.find(page => {
+      const url = new URL(page.url);
+      return url.origin === self.location.origin && url.pathname === "/";
+    });
+    if (home) await home.focus();
+    else await self.clients.openWindow("/");
   })());
 });

@@ -23,6 +23,8 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
     rekeyAttachment(key: Key, next: Key, vault: string, item: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyCollections(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyMigrationReceipt(key: Key, next: Key, vault: string, item: string, sealed: Envelope): Promise<Envelope>;
+    rekeyIncidentRecord(key: Key, next: Key, vault: string, id: string, version: number, sealed: Envelope): Promise<Envelope>;
+    rekeyBreachMonitoring(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
   };
 
   db.exec("BEGIN IMMEDIATE");
@@ -73,13 +75,59 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
       writeReceipt.run(JSON.stringify(next), vault, item);
     }
 
+    const incidentTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'incident_history'")
+      .get();
+    const incidents = incidentTable ? db.prepare("SELECT id, version FROM incident_history WHERE vault = ?")
+      .all(vault) as { id: string; version: number }[] : [];
+    if (incidentTable) {
+      const readIncident = db.prepare("SELECT sealed FROM incident_history WHERE vault = ? AND id = ?");
+      const writeIncident = db.prepare("UPDATE incident_history SET sealed = ? WHERE vault = ? AND id = ?");
+      for (const { id, version } of incidents) {
+        const { sealed } = readIncident.get(vault, id)!;
+        const next = await crypto.rekeyIncidentRecord(previous, replacement, vault, id, version,
+          JSON.parse(String(sealed)));
+        writeIncident.run(JSON.stringify(next), vault, id);
+      }
+    }
+
+    const archivedIncidentTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'incident_history_revisions'")
+      .get();
+    const archivedIncidents = archivedIncidentTable ? db.prepare(
+      "SELECT id, version FROM incident_history_revisions WHERE vault = ? ORDER BY id, version",
+    ).all(vault) as { id: string; version: number }[] : [];
+    if (archivedIncidentTable) {
+      const readArchived = db.prepare(
+        "SELECT sealed FROM incident_history_revisions WHERE vault = ? AND id = ? AND version = ?",
+      );
+      const writeArchived = db.prepare(
+        "UPDATE incident_history_revisions SET sealed = ? WHERE vault = ? AND id = ? AND version = ?",
+      );
+      for (const { id, version } of archivedIncidents) {
+        const { sealed } = readArchived.get(vault, id, version)!;
+        const next = await crypto.rekeyIncidentRecord(previous, replacement, vault, id, version,
+          JSON.parse(String(sealed)));
+        writeArchived.run(JSON.stringify(next), vault, id, version);
+      }
+    }
+
+    const monitoringTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'breach_monitoring'")
+      .get();
+    const monitoring = monitoringTable ? db.prepare("SELECT version, sealed FROM breach_monitoring WHERE vault = ?")
+      .get(vault) as { version: number; sealed: string } | undefined : undefined;
+    if (monitoring) {
+      const sealed = await crypto.rekeyBreachMonitoring(previous, replacement, vault, monitoring.version,
+        JSON.parse(monitoring.sealed));
+      db.prepare("UPDATE breach_monitoring SET sealed = ? WHERE vault = ?").run(JSON.stringify(sealed), vault);
+    }
+
     const nextKey: VaultKey = { ...wrap, rotation: { ...rotation, generation: randomInt(2 ** 47, 2 ** 48) } };
     db.prepare("UPDATE vaults SET key = ? WHERE id = ?").run(JSON.stringify(nextKey), vault);
     db.prepare("INSERT INTO vault_audit VALUES (?, ?, ?, ?, ?, NULL, 'incident_rekey_vault', 200)")
       .run(randomUUID(), new Date(now).toISOString(), row.issuer, row.tenant, row.subject);
     db.exec("COMMIT");
     return { vault, revisions: revisions.length, attachments: attachments.length, collections: collections ? 1 : 0,
-      migrationReceipts: receipts.length };
+      migrationReceipts: receipts.length, incidents: incidents.length,
+      incidentRevisions: archivedIncidents.length };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

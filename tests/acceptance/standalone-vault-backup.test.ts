@@ -44,6 +44,10 @@ const cryptoClient = await import(cryptoModule.href) as {
   sealCollections(key: BrowserKey, vault: string, version: number, collections: SavedCollection[]): Promise<Envelope>;
   openCollections(key: BrowserKey, vault: string,
     stored: { version: number; sealed: Envelope }): Promise<SavedCollection[]>;
+  sealIncidentRecord(key: BrowserKey, vault: string, id: string, version: number, record: object): Promise<Envelope>;
+  openIncidentRecord(key: BrowserKey, vault: string, id: string, version: number, sealed: Envelope): Promise<object>;
+  sealBreachMonitoring(key: BrowserKey, vault: string, version: number, policy: object): Promise<Envelope>;
+  openBreachMonitoring(key: BrowserKey, vault: string, version: number, sealed: Envelope): Promise<object>;
   sealMigrationReceipt(key: BrowserKey, vault: string, item: string, fingerprint: string): Promise<Envelope>;
   openMigrationReceipt(key: BrowserKey, vault: string, receipt: { id: string; sealed: Envelope }): Promise<string>;
   prepareRecoveryKit(vault: string, stored: VaultKey, passphrase: string): Promise<{
@@ -384,7 +388,8 @@ test("operator backup recovers a live standalone vault without restoring prior a
   const sharedState = async () => {
     const response = await client.get(sharedPath);
     assert.equal(response.status, 200);
-    return await response.json() as { key: VaultKey; role: string; keyGeneration: number; rotationRequired: boolean };
+    return await response.json() as { key: VaultKey; role: string; keyGeneration: number;
+      rotationRequired: boolean; rotationEpoch: number };
   };
   const readSharedItem = async () => {
     const response = await client.get(sharedPath + "/items");
@@ -419,7 +424,7 @@ test("operator backup recovers a live standalone vault without restoring prior a
     const replacementCode = randomBytes(32).toString("base64url");
     const { key: freshKey, salt, wrapped } = await cryptoClient.createKey(sharedId, replacementCode);
     const rotation = {
-      expectedKeyGeneration: shared.keyGeneration, salt, wrapped,
+      expectedKeyGeneration: shared.keyGeneration, expectedRotationEpoch: shared.rotationEpoch, salt, wrapped,
       items: [{ id: sharedItem, version: 1, envelope: await cryptoClient.sealLogin(freshKey, sharedId, sharedItem, 1, contents) }],
     };
     const rotatePath = sharedPath + "/rotation";
@@ -482,6 +487,7 @@ test("incident restore replaces the data key and can be backed up and restored a
   const recoveryCodes = randomUUID();
   const apiCredential = randomUUID();
   const migration = randomUUID();
+  const incidentId = randomUUID();
   const peerVault = randomUUID();
   const previousPassphrase = randomBytes(24).toString("base64url");
   const replacementPassphrase = randomBytes(24).toString("base64url").padEnd(256, "x");
@@ -490,6 +496,16 @@ test("incident restore replaces the data key and can be backed up and restored a
   const { key: _peerKey, ...peerWrap } = await cryptoClient.createKey(peerVault, previousPassphrase);
   const contents = { title: "Incident login", username: "fixture", website: "https://service.example.test",
     password: randomBytes(24).toString("base64url") };
+  const { reconcileValidatedIncident } = await import(
+    new URL("../../src/human-vault/web/incident-response.mjs", import.meta.url).href);
+  const incidentRecord = reconcileValidatedIncident(null, vault, {
+    source: "synthetic", notice: "restore-case", revision: 1, reportedOn: "2026-12-01",
+    host: "service.example.test", state: "active", types: ["credentials"],
+  }, [{ itemId: migration, itemVersion: 1, origin: contents.website, relationship: "affected" }]).record;
+  const correctedIncident = reconcileValidatedIncident(incidentRecord, vault, {
+    source: "synthetic", notice: "restore-case", revision: 2, reportedOn: "2026-12-01",
+    host: "service.example.test", state: "active", types: ["credentials", "identity"],
+  }, [{ itemId: migration, itemVersion: 1, origin: contents.website, relationship: "affected" }]).record;
   const secondPassword = randomBytes(24).toString("base64url");
   const noteContents = { note: "Retained encrypted note" };
   const retiredCodes = [randomUUID(), randomUUID()];
@@ -555,6 +571,8 @@ test("incident restore replaces the data key and can be backed up and restored a
   assert.equal((await relyingRequest("/recover", retiredCodes[0]!)).status, 204);
   const file = { name: "incident-fixture.txt", data: Uint8Array.from(randomBytes(27)) };
   const collections = [{ name: "Incident collection", query: "incident", tag: "", mode: "items" }];
+  const monitoringPolicy = { enabled: true, auditSchedule: "daily", externalAlerts: false,
+    lastAudit: null, lastCompleteAt: null };
   const fingerprint = randomBytes(32).toString("hex");
 
   const source = openHumanVault(sourcePath);
@@ -586,6 +604,12 @@ test("incident restore replaces the data key and can be backed up and restored a
       receipt: await cryptoClient.sealMigrationReceipt(retiredKey, vault, migration, fingerprint),
     }], randomUUID());
     source.writeCollections(owner, vault, 0, await cryptoClient.sealCollections(retiredKey, vault, 1, collections), randomUUID());
+    source.writeIncidentHistory(owner, vault, incidentId, 0,
+      await cryptoClient.sealIncidentRecord(retiredKey, vault, incidentId, 1, incidentRecord), randomUUID());
+    source.writeIncidentHistory(owner, vault, incidentId, 1,
+      await cryptoClient.sealIncidentRecord(retiredKey, vault, incidentId, 2, correctedIncident), randomUUID());
+    source.writeBreachMonitoring(owner, vault, 0,
+      await cryptoClient.sealBreachMonitoring(retiredKey, vault, 1, monitoringPolicy), randomUUID());
     oldProof = source.enrollOfflineDevice(owner, vault, randomUUID()).proof;
     const oldKit = await cryptoClient.prepareRecoveryKit(vault, source.getVault(owner)!.key, previousPassphrase);
     previousKitCode = oldKit.code;
@@ -613,7 +637,10 @@ test("incident restore replaces the data key and can be backed up and restored a
   assert.equal(sha256(await readFile(archive)), digest);
   const receipt = await restoreVaultBackup(archive, heldPath, privateKey, digest, incident);
   assert.equal(receipt.hold, "pending");
-  assert.deepEqual(receipt.rekey, { vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1 });
+  assert.deepEqual(receipt.rekey, {
+    vault, revisions: 6, attachments: 1, collections: 1, migrationReceipts: 1, incidents: 1,
+    incidentRevisions: 1,
+  });
   assert.equal(receipt.retired.emergencyKits, 1);
   assert.equal(receipt.retired.offlineEnrollments, 1);
   assert.throws(() => openHumanVault(heldPath), RestoreHoldError);
@@ -664,6 +691,26 @@ test("incident restore replaces the data key and can be backed up and restored a
     const savedCollections = restored.readCollections(owner, vault, randomUUID()) as { version: number; sealed: Envelope };
     assert.deepEqual(await cryptoClient.openCollections(replacementKey, vault, savedCollections), collections);
     await assert.rejects(cryptoClient.openCollections(retiredKey, vault, savedCollections));
+    const [savedIncident] = restored.readIncidentHistory(owner, vault, randomUUID());
+    assert.ok(savedIncident);
+    assert.deepEqual(await cryptoClient.openIncidentRecord(replacementKey, vault, incidentId,
+      savedIncident.version, savedIncident.sealed), correctedIncident);
+    await assert.rejects(cryptoClient.openIncidentRecord(retiredKey, vault, incidentId,
+      savedIncident.version, savedIncident.sealed));
+    const archivedIncidents = restored.readIncidentRevisions(owner, vault, incidentId, 0, 50, randomUUID());
+    assert.equal(archivedIncidents.hasMore, false);
+    assert.deepEqual(archivedIncidents.revisions.map(row => row.version), [1]);
+    assert.deepEqual(await cryptoClient.openIncidentRecord(replacementKey, vault, incidentId,
+      1, archivedIncidents.revisions[0]!.sealed), incidentRecord);
+    await assert.rejects(cryptoClient.openIncidentRecord(retiredKey, vault, incidentId,
+      1, archivedIncidents.revisions[0]!.sealed));
+    assert.throws(() => restored.readIncidentRevisions(peer, vault, incidentId, 0, 50, randomUUID()));
+    const savedMonitoring = restored.readBreachMonitoring(owner, vault, randomUUID());
+    assert.ok(savedMonitoring);
+    assert.deepEqual(await cryptoClient.openBreachMonitoring(replacementKey, vault,
+      savedMonitoring.version, savedMonitoring.sealed), monitoringPolicy);
+    await assert.rejects(cryptoClient.openBreachMonitoring(retiredKey, vault,
+      savedMonitoring.version, savedMonitoring.sealed));
     const [migrationReceipt] = restored.readMigration(owner, vault, randomUUID()).receipts;
     assert.ok(await cryptoClient.openMigrationReceipt(replacementKey, vault, migrationReceipt!) === fingerprint);
     await assert.rejects(cryptoClient.openMigrationReceipt(retiredKey, vault, migrationReceipt!));

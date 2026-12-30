@@ -2,6 +2,10 @@ import { createDecipheriv, createHash, createPrivateKey, createPublicKey, privat
 import { Problem } from "../api/problems.ts";
 import { configuredPath, exact, readBounded, record, string } from "../config/protected-file.ts";
 import { isOrganizationId } from "./organizations.ts";
+import { checkIncidentRecord } from "./web/incident-response.mjs";
+import { checkEmployeeCoverage } from "./web/employee-breach-coverage.mjs";
+import { checkEmployeeNoticeChoice } from "./web/employee-notice-choice.mjs";
+import { checkEmployeeDeliveryLedger } from "./web/employee-notice-delivery.mjs";
 
 export interface Company {
   tenant: string;
@@ -137,4 +141,94 @@ export function releaseKey(company: Company, scope: string, item: string, revisi
 export function loginSummary(company: Company, scope: string, item: string, revision: number,
   sealed: ReturnType<typeof envelope>) {
   return verifiedLogin(company, scope, item, revision, sealed, metadata => metadata);
+}
+
+export function employeeIncidentVault(scope: string, item: string) {
+  return JSON.stringify(["employee", scope, item]);
+}
+
+// A company incident has its own data key. The authenticated address includes
+// the company, affected item, case and version; it cannot be replayed as a
+// login, another case or another company's history.
+export function releaseIncidentKey(company: Company, scope: string, item: string, id: string,
+  version: number, sealed: ReturnType<typeof envelope>, expectedItemRevision?: number) {
+  const { key } = custodyKey(company, sealed.kid);
+  const binding = Buffer.from(JSON.stringify(["openpass-employee-incident-v1", scope, item, id, version, sealed.kid]));
+  let dataKey: Buffer | undefined;
+  let clear: Buffer | undefined;
+  try {
+    dataKey = privateDecrypt({ key, oaepHash: "sha256", oaepLabel: binding }, bytes(sealed.wrapped, 2048));
+    const data = bytes(sealed.data, 33_000);
+    if (data.length < 16 || data.length > 24 * 1024 + 16) throw new Problem(400);
+    const cipher = createDecipheriv("aes-256-gcm", dataKey, bytes(sealed.iv, 16), { authTagLength: 16 });
+    cipher.setAAD(binding);
+    cipher.setAuthTag(data.subarray(-16));
+    clear = cipher.update(data.subarray(0, -16));
+    cipher.final();
+    const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(clear)) as Record<string, unknown>;
+    if (payload.format !== 1 || Object.keys(payload).length !== 2) throw new Problem(400);
+    const record = checkIncidentRecord(payload.record, employeeIncidentVault(scope, item));
+    const matches = record.matches as Array<{ itemId?: string; itemVersion?: number }>;
+    const steps = [...record.actions as Array<{ itemId?: string }>, ...record.history as Array<{ itemId?: string }>];
+    if (matches.some(match => match.itemId !== item ||
+        expectedItemRevision !== undefined && match.itemVersion !== expectedItemRevision) ||
+        steps.some(step => step.itemId && step.itemId !== item)) {
+      throw new Problem(400);
+    }
+    return dataKey.toString("base64url");
+  } catch {
+    throw new Problem(400);
+  } finally {
+    clear?.fill(0);
+    dataKey?.fill(0);
+  }
+}
+
+// A per-principal company audit receipt is never treated as a login or an
+// incident. Its inventory digest is part of the authenticated address, so a
+// receipt cannot be replayed after the person's effective work scope changes.
+function releaseCompanyRecordKey(company: Company, sealed: ReturnType<typeof envelope>,
+  address: unknown[], maximum: number, check: (value: unknown) => unknown) {
+  const { key } = custodyKey(company, sealed.kid);
+  const binding = Buffer.from(JSON.stringify(address));
+  let dataKey: Buffer | undefined;
+  let clear: Buffer | undefined;
+  try {
+    dataKey = privateDecrypt({ key, oaepHash: "sha256", oaepLabel: binding }, bytes(sealed.wrapped, 2048));
+    const data = bytes(sealed.data, 600_000);
+    if (data.length < 16 || data.length > maximum + 16) throw new Problem(400);
+    const cipher = createDecipheriv("aes-256-gcm", dataKey, bytes(sealed.iv, 16), { authTagLength: 16 });
+    cipher.setAAD(binding);
+    cipher.setAuthTag(data.subarray(-16));
+    clear = cipher.update(data.subarray(0, -16));
+    cipher.final();
+    check(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(clear)));
+    return dataKey.toString("base64url");
+  } catch {
+    throw new Problem(400);
+  } finally {
+    clear?.fill(0);
+    dataKey?.fill(0);
+  }
+}
+
+export function releaseEmployeeCoverageKey(company: Company, scope: string, principal: string,
+  version: number, digest: string, sealed: ReturnType<typeof envelope>) {
+  return releaseCompanyRecordKey(company, sealed,
+    ["openpass-employee-coverage-v1", scope, principal, version, digest, sealed.kid],
+    400_000, checkEmployeeCoverage);
+}
+
+export function releaseEmployeeNoticeChoiceKey(company: Company, scope: string, principal: string,
+  version: number, sealed: ReturnType<typeof envelope>) {
+  return releaseCompanyRecordKey(company, sealed,
+    ["openpass-employee-notice-choice-v1", scope, principal, version, sealed.kid],
+    1024, checkEmployeeNoticeChoice);
+}
+
+export function releaseEmployeeNoticeDeliveryKey(company: Company, scope: string, principal: string,
+  version: number, sealed: ReturnType<typeof envelope>) {
+  return releaseCompanyRecordKey(company, sealed,
+    ["openpass-employee-notice-delivery-v1", scope, principal, version, sealed.kid],
+    32 * 1024, checkEmployeeDeliveryLedger);
 }

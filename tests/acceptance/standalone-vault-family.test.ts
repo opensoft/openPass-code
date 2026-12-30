@@ -73,6 +73,7 @@ async function familyFixture(t: TestContext, sharedGroups?: string[]) {
       available: session.familyAvailable,
       read: (path: string) => request(path, cookie),
       mutate: (action: string, payload: object) => request("/v1/family/" + action, cookie, payload, session.csrf),
+      post: (path: string, payload: object) => request(path, cookie, payload, session.csrf),
       put: (path: string, payload: object) => request(path, cookie, payload, session.csrf, "PUT"),
       createVault: (payload: object) => request("/v1/vault", cookie, payload, session.csrf, "PUT"),
       withoutCsrf: (payload: object) => request("/v1/family/invite", cookie, payload),
@@ -278,18 +279,40 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   const second = { expectedVersion: 1, envelope: envelope(7), audienceVersion: (await recipients(remaining)).version };
   await expectStatus(remaining.put(write, second), 409);
   await expectStatus(remaining.put(path + "/members", { subject: "member", role: "editor" }), 409);
-  const replacement = { expectedKeyGeneration: 1, ...key(4), items: [{ ...rows[0], envelope: envelope(5) }] };
+  const held = await expectStatus(remaining.read(path), 200) as { rotationEpoch: number };
+  assert.ok(held.rotationEpoch > 0);
+  const replacement = { expectedKeyGeneration: 1, expectedRotationEpoch: held.rotationEpoch,
+    ...key(4), items: [{ ...rows[0], envelope: envelope(5) }] };
   await expectStatus(viewer.put(path + "/rotation", replacement), 403);
   await expectStatus(remaining.put(path + "/rotation", { ...replacement, items: [] }), 409);
   assert.deepEqual(await expectStatus(remaining.put(path + "/rotation", replacement), 200), { keyGeneration: 2 });
   await expectStatus(remaining.put(write, second), 409);
   assert.deepEqual(await expectStatus(remaining.put(write, { ...second, keyGeneration: 2 }), 201), { version: 2 });
   await expectStatus(remaining.put(write, { ...second, keyGeneration: 2 }), 409);
+  const incident = randomUUID();
+  const incidentPath = path + "/incidents/" + incident;
+  const prior = sealed(11);
+  const current = sealed(12);
+  const incidentWrite = { item, expectedItemVersion: 2, keyGeneration: 2,
+    audienceVersion: (await recipients(remaining)).version, expectedVersion: 0, sealed: prior };
+  await expectStatus(remaining.put(incidentPath, { ...incidentWrite, expectedItemVersion: 1 }), 409);
+  assert.deepEqual(await expectStatus(remaining.put(incidentPath, incidentWrite), 200), { version: 1 });
+  await expectStatus(viewer.put(incidentPath, incidentWrite), 403);
+  assert.deepEqual(await expectStatus(remaining.put(incidentPath, {
+    ...incidentWrite, expectedVersion: 1, sealed: current,
+  }), 200), { version: 2 });
+  assert.deepEqual(await expectStatus(viewer.read(path + "/incidents"), 200),
+    [{ id: incident, item, version: 2, sealed: current }]);
+  assert.deepEqual(await expectStatus(viewer.read(incidentPath + "/revisions/0"), 200),
+    { revisions: [{ version: 1, sealed: prior }], hasMore: false });
   await expectStatus(creator.read(path), 403);
   await expectStatus(admin.read(path), 403);
   assert.deepEqual(await expectStatus(viewer.read(path + "/items"), 200), [{ id: item, version: 2, envelope: second.envelope }]);
   await expectStatus(remaining.put(path + "/members", { subject: "other", role: null }), 200);
+  const removed = await expectStatus(remaining.read(path), 200) as { rotationEpoch: number };
+  assert.ok(removed.rotationEpoch > held.rotationEpoch);
   await expectStatus(viewer.read(path), 403);
+  await expectStatus(viewer.read(path + "/incidents"), 403);
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const row = db.prepare(`SELECT v.family, v.group_id, i.creator, i.version, v.held
@@ -302,4 +325,32 @@ test("Family-owned items need explicit grants and survive the creator leaving wi
   } finally {
     db.close();
   }
+  await expectStatus(remaining.put(incidentPath, { ...incidentWrite, expectedVersion: 2, sealed: current }), 409);
+  const generation = 2;
+  const epoch = removed.rotationEpoch;
+  const rotationPath = path + "/rotation";
+  await expectStatus(remaining.put(rotationPath, { expectedKeyGeneration: generation,
+    expectedRotationEpoch: epoch, ...key(8), items: [{ id: item, version: 2, envelope: envelope(9) }] }), 409);
+  const stage = await expectStatus(remaining.post(rotationPath + "/start", {
+    expectedKeyGeneration: generation, expectedRotationEpoch: epoch, ...key(8),
+  }), 200) as { stageKeyDigest: string };
+  const scoped = { expectedKeyGeneration: generation, expectedRotationEpoch: epoch,
+    stageKeyDigest: stage.stageKeyDigest };
+  await expectStatus(remaining.put(rotationPath + "/page", { ...scoped, rows: [
+    { kind: "item", id: item, version: 2, sealed: envelope(9) },
+    { kind: "case", id: incident, version: 2, sealed: sealed(13) },
+  ] }), 200);
+  await expectStatus(remaining.post(rotationPath + "/finish", scoped), 409);
+  await expectStatus(remaining.put(rotationPath + "/page", { ...scoped, rows: [
+    { kind: "revision", id: incident, version: 1, sealed: sealed(14) },
+  ] }), 200);
+  assert.deepEqual(await expectStatus(remaining.post(rotationPath + "/finish", scoped), 200),
+    { keyGeneration: 3 });
+  const finished = await expectStatus(remaining.read(path), 200) as
+    { rotationRequired: boolean; rotationEpoch: number };
+  assert.equal(finished.rotationRequired, false);
+  assert.equal(finished.rotationEpoch, epoch);
+  assert.deepEqual(await expectStatus(remaining.read(path + "/items"), 200),
+    [{ id: item, version: 2, envelope: envelope(9) }]);
+  await expectStatus(viewer.read(path), 403);
 });

@@ -11,6 +11,8 @@ h1, h2 { margin: 0 0 .5rem; line-height: 1.25; overflow-wrap: anywhere; }
 p { line-height: 1.55; }
 #status { display: block; margin: 0; }
 #status:not(:empty) { padding: .7rem .9rem; margin-bottom: 1rem; border-radius: .4rem; background: #dfede8; }
+.security-review-return { padding: 1rem; margin-bottom: 1rem; border: 1px solid #8ca6a0; border-radius: .5rem; background: #e7f0eb; }
+.security-review-return p { margin: .4rem 0 1rem; }
 input, select, textarea, button, .primary { font: inherit; }
 button, .primary { padding: .5rem .85rem; background: #fff; color: #22413d; border: 1px solid #8ca6a0; border-radius: .4rem; cursor: pointer; }
 .primary { display: inline-block; background: #18574d; color: #fff; text-decoration: none; border-color: #18574d; }

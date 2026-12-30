@@ -19,6 +19,12 @@
   </header>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
+    <section id="security-review-return" hidden aria-labelledby="security-review-title">
+      <h1 id="security-review-title" tabindex="-1">Security notice</h1>
+      <p>Choose and unlock a vault to check its current incident history. The notice contains no account or site details.</p>
+      <button id="security-review-vault" type="button" disabled>Review this vault</button>
+      <button id="security-review-dismiss" type="button">Dismiss notice</button>
+    </section>
     <section id="sign-in" hidden>
       <h1>Open shared vaults</h1>
       <a id="sign-in-link" class="primary" href="/auth/login">Sign in</a>
@@ -86,8 +92,8 @@
       <details id="rotation" hidden>
         <summary>Rotate shared vault key</summary>
         <form id="rotation-form">
-          <p>Save the replacement code before rotating. Share it separately with current members after rotation succeeds.</p>
-          <label>Replacement unlock code<input id="replacement-code" type="text" readonly autocomplete="off"></label>
+          <p>Save the replacement code before rotating. If an earlier attempt stopped, enter that saved code to restart staging. Share it separately with current members after rotation succeeds.</p>
+          <label>Replacement unlock code<input id="replacement-code" type="text" autocomplete="off" maxlength="64"></label>
           <label><input id="replacement-saved" type="checkbox" required> I saved the replacement code</label>
           <div class="actions">
             <button id="generate-replacement" type="button">Generate replacement code</button>
@@ -120,6 +126,22 @@
           </form>
         </div>
       </div>
+      <details id="incidents">
+        <summary>Incident history for this vault</summary>
+        <p>Reported site incidents are potential matches. Open a saved login to review its account separately.</p>
+        <p>Check this vault's saved logins against the full public breach catalog. Saved sites, accounts and passwords stay in openPass.</p>
+        <button id="audit-incidents" type="button">Check this vault now</button>
+        <output id="incident-audit-status" role="status"></output>
+        <div id="incident-notice-choice" hidden>
+          <p>Choose generic security notices for this installation. A full current check of this vault is required before notices can be sent. Permission is requested only when you choose.</p>
+          <button id="incident-notice-on" type="button">Turn on notices on this device</button>
+          <button id="incident-notice-off" type="button" hidden>Turn off notices on this device</button>
+          <output id="incident-notice-status" role="status"></output>
+        </div>
+        <p>Source: <a href="https://haveibeenpwned.com/" rel="noreferrer">Have I Been Pwned</a>.</p>
+        <button id="load-incidents" type="button">Load incident history</button>
+        <ul id="incident-history" aria-label="Incident history for this vault"></ul>
+      </details>
     </section>
   </main>
 </body>

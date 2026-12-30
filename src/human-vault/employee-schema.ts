@@ -18,6 +18,37 @@ export function initializeEmployees(db: DatabaseSync) {
       key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id,revision),
       FOREIGN KEY(scope,id) REFERENCES employee_items(scope,id)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_incidents (
+      scope TEXT NOT NULL, item TEXT NOT NULL, id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1), sealed TEXT NOT NULL,
+      key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id),
+      FOREIGN KEY(scope,item) REFERENCES employee_items(scope,id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_incident_revisions (
+      scope TEXT NOT NULL, item TEXT NOT NULL, id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1), sealed TEXT NOT NULL,
+      key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL, PRIMARY KEY(scope,id,version),
+      FOREIGN KEY(scope,id) REFERENCES employee_incidents(scope,id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_breach_coverage (
+      scope TEXT NOT NULL, principal TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      inventory_digest TEXT NOT NULL, sealed TEXT NOT NULL,
+      key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL,
+      PRIMARY KEY(scope,principal)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_notice_choices (
+      scope TEXT NOT NULL REFERENCES employee_scopes(scope), principal TEXT NOT NULL,
+      subject TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+      sealed TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL,
+      PRIMARY KEY(scope,principal)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS employee_notice_deliveries (
+      scope TEXT NOT NULL REFERENCES employee_scopes(scope), principal TEXT NOT NULL,
+      subject TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+      sealed TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, kid TEXT NOT NULL,
+      PRIMARY KEY(scope,principal)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS employee_grants (
       scope TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT NULL, role TEXT NOT NULL,
       PRIMARY KEY(scope,id,recipient), FOREIGN KEY(scope,id) REFERENCES employee_items(scope,id)
@@ -32,6 +63,10 @@ export function initializeEmployees(db: DatabaseSync) {
     ) STRICT;
     CREATE TRIGGER IF NOT EXISTS employee_directory_exit AFTER UPDATE OF active ON vault_directory_users
     WHEN NEW.active=0 AND OLD.active=1 BEGIN
+      DELETE FROM employee_notice_choices WHERE subject=OLD.subject AND scope IN
+        (SELECT scope FROM employee_scopes WHERE issuer=OLD.issuer AND tenant=OLD.tenant);
+      DELETE FROM employee_notice_deliveries WHERE subject=OLD.subject AND scope IN
+        (SELECT scope FROM employee_scopes WHERE issuer=OLD.issuer AND tenant=OLD.tenant);
       UPDATE employee_items SET generation=generation+1, rotate=1,
         holder=CASE WHEN holder='user:'||OLD.subject THEN NULL ELSE holder END
         WHERE scope IN (SELECT scope FROM employee_scopes WHERE issuer=OLD.issuer AND tenant=OLD.tenant)
@@ -58,8 +93,18 @@ export function initializeEmployees(db: DatabaseSync) {
       END;
     `);
   }
+  db.exec(`CREATE TRIGGER IF NOT EXISTS employee_notice_membership_exit
+    AFTER DELETE ON vault_organization_members BEGIN
+      DELETE FROM employee_notice_choices WHERE subject=OLD.subject AND scope IN
+        (SELECT scope FROM employee_scopes WHERE issuer=OLD.issuer AND tenant=OLD.tenant
+          AND company=OLD.organization);
+      DELETE FROM employee_notice_deliveries WHERE subject=OLD.subject AND scope IN
+        (SELECT scope FROM employee_scopes WHERE issuer=OLD.issuer AND tenant=OLD.tenant
+          AND company=OLD.organization);
+    END;`);
 }
 
 export const employeeTables = [
   "employee_scopes", "employee_items", "employee_history", "employee_grants", "employee_departures", "employee_events",
 ];
+export const employeeIncidentTables = ["employee_incidents", "employee_incident_revisions"];

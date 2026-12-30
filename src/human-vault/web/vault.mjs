@@ -25,17 +25,49 @@ import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
+import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerIncidentAction,
+  decideOwnerIncidentInbox } from "./incident-history-client.mjs";
+import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
+import { runManualHibpAudit } from "./hibp-audit-client.mjs";
+import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
+import { accountAuditSessionBinding, accountHibpProgressMessage,
+  advanceAccountHibpScheduledPolicy, checkAccountHibpProgress, clearAccountHibpProgress,
+  readAccountHibpProgress, recordAccountHibpScope, recoverScheduledAccountHibpProgress,
+  startAccountHibpProgress } from "./account-hibp-progress.mjs";
+import { breachCatalogRefreshDue, checkBreachMonitoring, describeBreachCoverage, fullBreachAuditDue,
+  breachAlertAllowed, describeBreachAuditFailure, recordBreachAudit, setBreachAlertTarget,
+  setBreachMonitoringChoice } from "./breach-monitoring.mjs";
+import { readOwnerBreachMonitoring, readOwnerBreachMonitoringHead,
+  saveOwnerBreachMonitoring } from "./breach-monitoring-client.mjs";
+import { runOptedInBreachCycle } from "./breach-monitoring-cycle.mjs";
+import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
+import { currentHibpSnapshot, readHibpSnapshot } from "./hibp-catalog.mjs";
+import { androidIncidentTargetId, browserIncidentTargetId, installBrowserIncidentWorker,
+  androidIncidentPermissionStatus, requestAndroidIncidentPermission,
+  requestBrowserIncidentPermission } from "./incident-notifications.mjs";
+import { captureIncidentReviewHint, incidentReviewHintPending, clearIncidentReviewHint,
+  canOpenIncidentReview } from "./incident-review-route.mjs";
 
 const byId = id => document.getElementById(id);
 const status = message => { byId("status").textContent = message; };
+captureIncidentReviewHint();
 
 let csrf;
+let accountAuditBinding;
 let deviceAccess = false;
 const devices = deviceControls({ api, run, status, currentVault: () => vault, currentKey: () => key,
   unlocked: showUnlocked, lock: lockWithMessage, signedOut: sessionEnded, travelDenied });
 let vault;
 let key;
 let entries = [];
+let incidentRows = [];
+let incidentAuditController;
+let incidentMonitoringController;
+let incidentMonitoringTask;
+let incidentMonitoringTimer;
+let incidentMonitoringStart;
+let incidentNoticePolicy;
+let incidentNoticeRender = 0;
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -319,6 +351,7 @@ function showCurrentVault(unlocked) {
   byId("current-state").textContent = unlocked ? "Unlocked" : "Locked";
   byId("unlock-current").hidden = unlocked;
   byId("lock").hidden = !unlocked;
+  byId("security-review-personal").disabled = !unlocked;
 }
 
 byId("unlock-current").onclick = () => {
@@ -333,7 +366,16 @@ byId("unlock-current").onclick = () => {
 };
 
 function lock({ deviceFailure, keepVerification = false, leaving = false } = {}) {
+  incidentAuditController?.abort();
+  incidentAuditController = undefined;
+  incidentMonitoringController?.abort();
+  incidentMonitoringController = undefined;
+  clearInterval(incidentMonitoringTimer);
+  clearTimeout(incidentMonitoringStart);
+  incidentMonitoringTimer = undefined;
+  incidentMonitoringStart = undefined;
   showAccount(false);
+  byId("security-review-return").hidden = true;
   byId("add-vault-view").close();
   picker.clear();
   byId("vaults-view").close();
@@ -347,6 +389,19 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
   entries = [];
+  incidentRows = [];
+  byId("incident-history-panel").open = false;
+  byId("incident-history-status").textContent = "";
+  byId("incident-audit-status").textContent = "";
+  byId("incident-coverage-status").textContent = "";
+  byId("incident-account-status").textContent = "";
+  byId("incident-monitoring-status").textContent = "";
+  byId("incident-monitoring-form").reset();
+  incidentNoticePolicy = undefined;
+  incidentNoticeRender++;
+  byId("incident-notice-choice").hidden = true;
+  byId("incident-notice-status").textContent = "";
+  byId("incident-history-list").replaceChildren();
   selected = undefined;
   byId("items").replaceChildren();
   clearHealthReport();
@@ -375,7 +430,10 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("unlocked").hidden = true;
   showCurrentVault(false);
   byId("locked").hidden = byId("vault-navigation").hidden || (directoryFirst && Boolean(vault));
-  if (!leaving && sessionReady) refreshHome();
+  if (!leaving && sessionReady) {
+    refreshHome();
+    showIncidentReturnHint();
+  }
   byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
   byId("sign-in").hidden = Boolean(csrf);
@@ -383,6 +441,8 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
 }
 
 function signedOut({ preserveCheckout = false } = {}) {
+  clearAccountHibpProgress();
+  accountAuditBinding = undefined;
   kitUpdateUnconfirmed = false;
   discardPendingKit();
   clearInterval(travelPoll);
@@ -794,6 +854,857 @@ byId("health-form").onsubmit = run(async active => {
     : "No findings in the checks run.";
 }, "Could not scan these logins.");
 
+function incidentButton(label, click) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = click;
+  return button;
+}
+
+const incidentActionNames = {
+  "change-password": "Change the password",
+  "review-sessions": "Review sessions",
+  "replace-factors": "Replace affected sign-in factors",
+  "replace-recovery-codes": "Replace recovery codes",
+  "review-activity": "Review account activity",
+  "contact-payment-provider": "Contact the payment provider",
+  "review-identity": "Review identity exposure",
+  "rotate-api-access": "Rotate API access",
+  "review-agent-grants": "Review agent grants",
+};
+
+const incidentActionHelp = {
+  "change-password": "Change this login at its saved HTTPS site. Confirm that the site accepted the new password, then update the saved login separately. This step stays open until both are verified.",
+  "review-sessions": "Review active sessions at the provider and end unfamiliar sessions. Record what you did; a report does not prove that a session was accessed.",
+  "replace-factors": "Review the affected account's sign-in factors at its provider. Replace a factor only when the provider confirms it is affected.",
+  "replace-recovery-codes": "Review recovery codes at the provider. Replace affected codes and store the new codes through the normal vault flow.",
+  "review-activity": "Review this account's activity at its provider. Record suspicious activity through the provider's own process.",
+  "contact-payment-provider": "Contact the payment provider through a verified channel and follow its guidance for the affected payment data.",
+  "review-identity": "Review the reported identity data and use the relevant identity provider or authority's recovery process.",
+  "rotate-api-access": "Review affected API credentials with their custodian. Rotate and revoke them through the provider's authorized workflow.",
+  "review-agent-grants": "Review affected agent grants with their custodian. Revoke or replace only grants in the reported scope.",
+};
+
+function renderIncidentHistory() {
+  if (!key || byId("unlocked").hidden) return;
+  const list = incidentRows.map(row => {
+    const li = document.createElement("li");
+    const heading = document.createElement("h3");
+    heading.textContent = row.view.report.host + " — " +
+      (row.view.status === "source-on-hold" ? "source needs review" : row.view.status);
+    const evidence = document.createElement("p");
+    evidence.textContent = "Reported " + row.view.report.reportedOn + " by " +
+      row.view.report.source + ". " + (row.view.sourceHold ?
+        "The earlier report remains in history while its source is checked. " :
+        row.view.status === "no-current-match" ?
+          "No saved login currently matches this report. Earlier response work remains in history; no new alert is based on this case. " :
+        row.view.report.state === "retracted" ?
+          "The source retracted this notice. Earlier response work is preserved; a retraction does not undo changes already made. " :
+          "Potentially affected accounts need review. ") +
+      row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
+    li.append(heading, evidence);
+    const notice = document.createElement("p");
+    notice.textContent = "Source notice: " + row.view.report.notice + ".";
+    li.append(notice);
+    const reportDetails = document.createElement("p");
+    reportDetails.textContent = "Report revision " + row.view.report.revision +
+      ". Reported categories: " + (row.view.report.types.length ?
+        row.view.report.types.join(", ") : "none in the current notice") + ".";
+    li.append(reportDetails);
+    const timeline = document.createElement("details");
+    const timelineSummary = document.createElement("summary");
+    timelineSummary.textContent = "Source update history (open to load)";
+    const timelineList = document.createElement("ol");
+    timelineList.setAttribute("aria-label", "Source updates for " + row.view.report.host);
+    const timelineStatus = document.createElement("p");
+    timelineStatus.setAttribute("role", "status");
+    timeline.append(timelineSummary, timelineList, timelineStatus);
+    const loadTimeline = run(async active => {
+      if (!key || !timeline.isConnected) return;
+      timelineStatus.textContent = "Loading protected source updates.";
+      const result = await readOwnerIncidentTimeline(api, key, vault.id, row, active);
+      if (!active() || !timeline.isConnected || !timeline.open || !result) return;
+      const updates = result.events.map(event => {
+        const update = document.createElement("li");
+        update.textContent = event.observedAt.slice(0, 10) + ": " + event.kind +
+          " — revision " + (event.revision ?? "unknown") +
+          ", categories " + (event.types.length ? event.types.join(", ") : "none") +
+          (event.reason ? ", reason " + event.reason.replaceAll("-", " ") : "") + ".";
+        return update;
+      });
+      timelineList.replaceChildren(...updates);
+      timelineSummary.textContent = "Source update history (" + updates.length + ")";
+      timelineStatus.textContent = result.complete ?
+        "Complete source update history for this incident." :
+        "Earlier source updates are unavailable in this record. The current report and response work remain available.";
+      timeline.dataset.loaded = "true";
+    }, "Could not load source update history. Check your connection and try again.");
+    timeline.addEventListener("toggle", event => {
+      if (timeline.open && !timeline.dataset.loaded) void loadTimeline(event);
+    });
+    li.append(timeline);
+    if (row.view.inbox.updated && !row.view.sourceHold) {
+      const update = document.createElement("p");
+      update.textContent = "This notice changed. Review the current categories and response steps. Earlier completed work remains in history.";
+      li.append(update);
+    }
+    if (row.view.sourceHold) {
+      const sourceStatus = document.createElement("p");
+      sourceStatus.textContent = row.view.sourceHold.reason === "retired" ?
+        "Source review needed: HIBP retired this catalog entry. This does not prove the breach was false. Previous response work is preserved; no new alert is based on this entry." :
+        "Source review needed: the latest catalog no longer qualifies this entry (" +
+          row.view.sourceHold.reason.replaceAll("-", " ") +
+          "). Previous response work is preserved; no new alert is based on it.";
+      li.append(sourceStatus);
+    }
+    if (row.view.report.source === "Have I Been Pwned") {
+      const attribution = document.createElement("a");
+      attribution.href = "https://haveibeenpwned.com/PwnedWebsites";
+      attribution.textContent = "Source: Have I Been Pwned breach catalog";
+      attribution.rel = "noopener noreferrer";
+      li.append(attribution);
+    }
+    const checklist = document.createElement("ul");
+    checklist.setAttribute("aria-label", "Current response steps for " + row.view.report.host);
+    for (const step of row.view.actions) {
+      const item = step.itemId && entries.find(entry => entry.id === step.itemId &&
+        entry.version === step.itemVersion && !entry.archived && entry.summary?.type === "login");
+      const detail = document.createElement("li");
+      const actionLabel = incidentActionNames[step.kind] +
+        (step.itemId ? item ? " for " + item.summary.title : " for a login that needs rechecking" : "");
+      detail.textContent = actionLabel +
+        " — " + step.state + (step.evidence ? " (" + step.evidence + ")" : "");
+      const help = document.createElement("p");
+      help.textContent = incidentActionHelp[step.kind];
+      detail.append(help);
+      if (step.reason) {
+        const reason = document.createElement("p");
+        reason.textContent = "Reason marked inapplicable: " + step.reason;
+        detail.append(reason);
+      }
+      if (!row.view.sourceHold && row.view.report.state === "active" &&
+          ["outstanding", "pending"].includes(step.state)) {
+        if (step.kind === "change-password" && item) {
+          const open = incidentButton("Open saved login for manual change", () => {
+            select(item, { focus: true });
+            status("Review the saved login and its site. A password change is not credited until the site and saved item are verified.");
+          });
+          open.setAttribute("aria-label", "Open " + item.summary.title + " for manual password change");
+          detail.append(open);
+        } else if (step.kind !== "change-password") {
+          const confirm = incidentButton("Confirm external step completed", saveIncidentAction(row.id,
+            step.id, { state: "owner-reported", evidence: "owner-confirmed" }));
+          confirm.setAttribute("aria-label", "Confirm completed: " + actionLabel +
+            " at " + row.view.report.host);
+          detail.append(confirm);
+        }
+        const reason = document.createElement("input");
+        reason.type = "text";
+        reason.maxLength = 300;
+        reason.minLength = 8;
+        reason.required = true;
+        reason.setAttribute("aria-label", "Reason " + actionLabel +
+          " is inapplicable at " + row.view.report.host);
+        const mark = incidentButton("Mark step inapplicable", event => {
+          if (!reason.reportValidity()) return;
+          void saveIncidentAction(row.id, step.id, { state: "inapplicable",
+            reason: reason.value })(event);
+        });
+        mark.setAttribute("aria-label", "Mark inapplicable: " + actionLabel +
+          " at " + row.view.report.host);
+        detail.append(reason, mark);
+      }
+      checklist.append(detail);
+    }
+    li.append(checklist);
+    if (row.view.retiredActions.length) {
+      const prior = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Earlier response steps (" + row.view.retiredActions.length + ")";
+      const priorList = document.createElement("ul");
+      priorList.setAttribute("aria-label", "Earlier response steps for " + row.view.report.host);
+      for (const step of row.view.retiredActions) {
+        const previous = document.createElement("li");
+        previous.textContent = incidentActionNames[step.kind] +
+          (step.origin ? " for a previously matched login at " + new URL(step.origin).hostname : "") +
+          " — " + step.state + (step.evidence ? " (" + step.evidence + ")" : "");
+        priorList.append(previous);
+      }
+      prior.append(summary, priorList);
+      li.append(prior);
+    }
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    if (!row.view.inbox.read || row.view.inbox.updated) {
+      actions.append(incidentButton("Mark read", saveIncidentDecision(row.id, { kind: "read" })));
+    }
+    actions.append(incidentButton(row.view.inbox.dismissed ? "Reopen notice" : "Dismiss notice",
+      saveIncidentDecision(row.id, { kind: row.view.inbox.dismissed ? "reopen" : "dismiss" })));
+    const reminder = document.createElement("input");
+    reminder.type = "date";
+    reminder.value = row.view.inbox.reminderOn ?? "";
+    reminder.setAttribute("aria-label", "Reminder date for " + row.view.report.host);
+    actions.append(reminder, incidentButton("Set reminder", event => {
+      if (!reminder.value) return;
+      void saveIncidentDecision(row.id, { kind: "remind", on: reminder.value })(event);
+    }));
+    if (row.view.inbox.reminderOn) {
+      actions.append(incidentButton("Clear reminder", saveIncidentDecision(row.id, { kind: "clear-reminder" })));
+    }
+    li.append(actions);
+    return li;
+  });
+  byId("incident-history-list").replaceChildren(...list);
+  byId("incident-history-status").textContent = incidentRows.length
+    ? incidentRows.length + " reported incident" + (incidentRows.length === 1 ? "" : "s") + " in Personal."
+    : "No reported incidents are stored for Personal. This is not an audit result.";
+}
+
+const loadIncidentHistory = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
+  if (!active() || !rows) return;
+  let monitoring;
+  try {
+    monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+  }
+  if (!active()) return;
+  incidentRows = rows;
+  renderIncidentHistory();
+  if (monitoring) {
+    renderIncidentCoverage(monitoring.policy);
+    showIncidentMonitoringSettings(monitoring.policy);
+  }
+  else byId("incident-coverage-status").textContent =
+    "Audit coverage unavailable. No all-clear can be shown; refresh after checking your connection.";
+}, "Could not load incident history. Check your connection and try again.");
+
+function showIncidentReturnHint() {
+  if (!csrf || travelClosed || !sessionReady || !incidentReviewHintPending()) return;
+  const landing = byId("security-review-return");
+  if (!landing.hidden) return;
+  landing.hidden = false;
+  byId("security-review-title").focus();
+}
+
+byId("security-review-vaults").onclick = () => openAccountView("vaults-view");
+byId("security-review-dismiss").onclick = () => {
+  clearIncidentReviewHint();
+  byId("security-review-return").hidden = true;
+};
+
+byId("security-review-personal").onclick = run(async active => {
+  if (!key || byId("unlocked").hidden || byId("security-review-return").hidden) return;
+  clearIncidentReviewHint();
+  byId("security-review-return").hidden = true;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const unavailable = "Personal incident history could not be opened. Check access and refresh incident history.";
+  try {
+    const target = await incidentNoticeTarget(active);
+    if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+    if (!target) { status(unavailable); return; }
+    const permission = target.channel === "android" ?
+      await androidIncidentPermissionStatus({ active }) : globalThis.Notification?.permission;
+    if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+    const [monitoring, snapshot, rows] = await Promise.all([
+      readOwnerBreachMonitoring(api, currentKey, vaultId, active),
+      readHibpSnapshot(),
+      readOwnerIncidentHistory(api, currentKey, vaultId, active),
+    ]);
+    if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+    if (!monitoring || !rows || !canOpenIncidentReview({ policy: monitoring.policy,
+      target, permission, snapshot, entries,
+      history: rows, vaultId })) {
+      status(unavailable);
+      return;
+    }
+    incidentRows = rows;
+    renderIncidentHistory();
+    showIncidentMonitoringSettings(monitoring.policy);
+    const panel = byId("incident-history-panel");
+    panel.open = true;
+    panel.querySelector("summary")?.focus();
+    status("Security incident history opened after checking current access.");
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
+    status(unavailable);
+  }
+}, "Could not check the security notice. Try again from the current vault.");
+
+function showIncidentMonitoringSettings(policy) {
+  checkBreachMonitoring(policy);
+  byId("incident-monitoring-enabled").checked = policy.enabled;
+  byId("incident-monitoring-schedule").value = policy.auditSchedule;
+  void showIncidentNoticeChoice(policy);
+}
+
+async function incidentNoticeTarget(active) {
+  const android = Boolean(globalThis.openPassNotice);
+  const id = android ? await androidIncidentTargetId({ active }) :
+    await browserIncidentTargetId();
+  return active() && id ? { id, channel: android ? "android" : "browser" } : null;
+}
+
+async function deliverIncidentNotice(active, currentKey, vaultId) {
+  const target = await incidentNoticeTarget(active);
+  if (!active() || !target) return;
+  return deliverOwnerIncidentNotice({ api, key: currentKey, vaultId, target, active,
+    readScope: readEntries });
+}
+
+async function showIncidentNoticeChoice(policy) {
+  incidentNoticePolicy = policy;
+  const render = ++incidentNoticeRender;
+  const started = epoch;
+  const currentKey = key;
+  const vaultId = vault?.id;
+  const active = () => render === incidentNoticeRender && epoch === started &&
+    key === currentKey && vault?.id === vaultId &&
+    !byId("unlocked").hidden && Boolean(csrf);
+  if (!active()) return;
+  const panel = byId("incident-notice-choice");
+  panel.hidden = false;
+  const enable = byId("incident-notice-on");
+  const disable = byId("incident-notice-off");
+  enable.disabled = !policy.enabled;
+  enable.hidden = false;
+  disable.hidden = true;
+  const output = byId("incident-notice-status");
+  output.textContent = policy.enabled ? "Checking this device's notice choice…" :
+    "Turn on automatic local checks before choosing device notices.";
+  if (!policy.enabled) return;
+  try {
+    const target = await incidentNoticeTarget(active);
+    if (!active()) return;
+    if (!target) {
+      enable.disabled = true;
+      output.textContent = "Device notices are unavailable here. Private history is still available.";
+      return;
+    }
+    const allowed = breachAlertAllowed(policy, target);
+    enable.hidden = allowed;
+    disable.hidden = !allowed;
+    output.textContent = allowed ? "Generic notices are enabled for this device." :
+      "Device notices are off. Choosing them will request notification permission.";
+  } catch {
+    if (active()) {
+      enable.disabled = true;
+      output.textContent = "Could not read this device's notice setting. Refresh history to retry.";
+    }
+  }
+}
+
+function stopIncidentMonitoring() {
+  clearInterval(incidentMonitoringTimer);
+  clearTimeout(incidentMonitoringStart);
+  incidentMonitoringTimer = undefined;
+  incidentMonitoringStart = undefined;
+}
+
+function queueIncidentMonitoringCycle() {
+  if (incidentMonitoringTask) return;
+  incidentMonitoringTask = runIncidentMonitoringCycle().finally(() => {
+    incidentMonitoringTask = undefined;
+  });
+}
+
+function incidentMonitoringViewAvailable() {
+  return !document.hidden && !busy && !editing && !byId("device-settings").open &&
+    !document.querySelector("dialog[open]");
+}
+
+async function restoreScheduledAccountProgress(current, vaultId, active) {
+  if (!accountAuditBinding || !["daily", "weekly"].includes(current.policy.auditSchedule) ||
+      !current.policy.lastAudit?.complete || fullBreachAuditDue(current.policy)) return;
+  try {
+    const catalog = await readHibpSnapshot();
+    if (!active() || !catalog) return;
+    const head = await readOwnerBreachMonitoringHead(api, vaultId, active);
+    if (!active() || !head) return;
+    const directory = await api("/v1/vault-directory");
+    if (!active()) return;
+    recoverScheduledAccountHibpProgress(accountAuditBinding,
+      inventoryHibpAuditScopes(directory, vaultId), current.policy, current.version,
+      head, catalog);
+  } catch {
+    if (active()) byId("incident-monitoring-status").textContent =
+      "Account-wide progress could not be restored. Open Personal and run a new full audit when connected.";
+  }
+}
+
+// The owner must be signed in and unlocked for each check. A timer is only a
+// wake-up hint; the latest encrypted policy and fresh item scope are read again
+// before a public catalog request. Nothing runs while the page is hidden.
+function scheduleIncidentMonitoring() {
+  stopIncidentMonitoring();
+  if (!key || byId("unlocked").hidden) return;
+  const started = epoch;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const active = () => epoch === started && key === currentKey && vault?.id === vaultId &&
+    !byId("unlocked").hidden && Boolean(csrf);
+  const initialize = async () => {
+    if (!active()) return;
+    if (!incidentMonitoringViewAvailable()) {
+      incidentMonitoringStart = setTimeout(initialize, 60_000);
+      return;
+    }
+    try {
+      const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+      if (!active() || !current) return;
+      if (current.policy.enabled) await restoreScheduledAccountProgress(current, vaultId, active);
+      if (!active()) return;
+      renderIncidentCoverage(current.policy);
+      if (!current.policy.enabled) return;
+      incidentMonitoringTimer = setInterval(() => {
+        if (incidentMonitoringViewAvailable()) queueIncidentMonitoringCycle();
+      }, 60_000);
+      if (incidentMonitoringViewAvailable()) queueIncidentMonitoringCycle();
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
+      else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
+      else if (error instanceof RequestError && error.statusCode === 403) {
+        stopIncidentMonitoring();
+        byId("incident-monitoring-status").textContent =
+          "Automatic checks are unavailable for this vault. Refresh your access before retrying.";
+      } else {
+        byId("incident-monitoring-status").textContent =
+          "Could not check monitoring settings. No automatic audit was run. Retry when connected.";
+        incidentMonitoringStart = setTimeout(initialize, 60_000);
+      }
+    }
+  };
+  incidentMonitoringStart = setTimeout(initialize, 5000);
+}
+
+async function runIncidentMonitoringCycle() {
+  if (!incidentMonitoringViewAvailable() || !key || byId("unlocked").hidden || !autoLock.check()) return;
+  busy = true;
+  const started = epoch;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const active = () => epoch === started && key === currentKey && vault?.id === vaultId &&
+    !byId("unlocked").hidden && Boolean(csrf) && autoLock.check();
+  const controller = new AbortController();
+  incidentMonitoringController = controller;
+  let latestPolicy;
+  try {
+    const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+    if (!active() || !current) return;
+    latestPolicy = current.policy;
+    if (!current.policy.enabled) {
+      stopIncidentMonitoring();
+      showIncidentMonitoringSettings(current.policy);
+      renderIncidentCoverage(current.policy);
+      return;
+    }
+    const snapshot = await readHibpSnapshot();
+    if (!active()) return;
+    const now = Date.now();
+    if (!breachCatalogRefreshDue(current.policy, snapshot?.fetchedAt ?? null, now) &&
+        !fullBreachAuditDue(current.policy, now)) {
+      if (current.policy.externalAlerts) {
+        const history = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
+        if (!active() || !history) return;
+        if (history.some(row => hasUnqueuedExternalAlerts(row.record))) {
+          const scope = await readEntries(active);
+          if (!active() || !scope) return;
+          await runManualHibpAudit({ api, key: currentKey, vaultId, entries: scope,
+            active, recheck: () => readEntries(active), signal: controller.signal,
+            queueExternal: true });
+          if (!active()) return;
+          const rows = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
+          if (!active() || !rows) return;
+          incidentRows = rows;
+          renderIncidentHistory();
+        }
+        await deliverIncidentNotice(active, currentKey, vaultId);
+      }
+      return;
+    }
+    const scope = await readEntries(active);
+    if (!active() || !scope) return;
+    let accountRun;
+    let directoryUnavailable = false;
+    if (fullBreachAuditDue(current.policy, now) && accountAuditBinding) {
+      try {
+        const directory = await api("/v1/vault-directory");
+        if (!active()) return;
+        accountRun = startAccountHibpProgress(accountAuditBinding,
+          inventoryHibpAuditScopes(directory, vaultId), new Date().toISOString(),
+          sessionStorage, current.version);
+      } catch {
+        clearAccountHibpProgress();
+        directoryUnavailable = true;
+      }
+    }
+    const outcome = await runOptedInBreachCycle({ api, key: currentKey, vaultId, entries: scope,
+      current, active, recheck: () => readEntries(active), signal: controller.signal });
+    if (!active() || !outcome) return;
+    if (accountRun && accountAuditBinding && outcome.current) {
+      accountRun = advanceAccountHibpScheduledPolicy(accountAuditBinding,
+        accountRun.startedAt, current.version, outcome.current.version);
+    }
+    if (outcome.current) renderIncidentCoverage(outcome.current.policy);
+    if (outcome.result?.changed) {
+      const rows = await readOwnerIncidentHistory(api, currentKey, vaultId, active);
+      if (!active() || !rows) return;
+      incidentRows = rows;
+      renderIncidentHistory();
+    }
+    const coverageHead = outcome.state === "complete"
+      ? await readOwnerBreachMonitoringHead(api, vaultId, active) : null;
+    if (!active()) return;
+    if (accountRun && accountAuditBinding) {
+      recordAccountHibpScope(accountAuditBinding, { kind: "personal", id: vaultId },
+        outcome.current && coverageHead?.version === outcome.current.version
+          ? outcome.current.policy.lastAudit : null, coverageHead);
+    }
+    if (outcome.state === "complete" && !coverageHead?.current) {
+      byId("incident-monitoring-status").textContent =
+        "Personal scope changed after the scheduled check. Its coverage is pending; retry while unlocked.";
+    } else if (outcome.state === "incomplete") byId("incident-monitoring-status").textContent =
+      "Automatic local check incomplete. No all-clear was recorded; retry while unlocked.";
+    else if (outcome.state === "complete" || outcome.state === "matched") {
+      byId("incident-monitoring-status").textContent = outcome.state === "complete"
+        ? "Scheduled full Personal audit completed locally."
+        : "Public catalog refreshed and saved sites checked locally.";
+    }
+    if (accountRun && accountAuditBinding) {
+      byId("incident-monitoring-status").textContent += accountHibpProgressMessage(
+        readAccountHibpProgress(accountAuditBinding));
+    } else if (directoryUnavailable) {
+      byId("incident-monitoring-status").textContent +=
+        " Other authorized vaults could not be inventoried; account-wide coverage is pending.";
+    }
+    if (current.policy.externalAlerts) await deliverIncidentNotice(active, currentKey, vaultId);
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && error.statusCode === 401) sessionEnded();
+    else if (error instanceof RequestError && error.statusCode === 423) await travelDenied(error);
+    else if (error instanceof RequestError && error.statusCode === 403) {
+      stopIncidentMonitoring();
+      byId("incident-monitoring-status").textContent =
+        "Automatic checks stopped because this account cannot access monitoring settings.";
+    }
+    else byId("incident-monitoring-status").textContent = latestPolicy
+      ? describeBreachAuditFailure(latestPolicy,
+        error instanceof RequestError || error?.message === "Personal login scope changed during audit"
+          ? "access" : "source")
+      : "Automatic local check could not finish. Refresh history and retry while connected and unlocked.";
+  } finally {
+    if (incidentMonitoringController === controller) incidentMonitoringController = undefined;
+    busy = false;
+  }
+}
+
+const saveIncidentMonitoringSettings = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const current = await readOwnerBreachMonitoring(api, key, vault.id, active);
+  if (!active() || !current) return;
+  const policy = setBreachMonitoringChoice(current.policy,
+    byId("incident-monitoring-enabled").checked,
+    byId("incident-monitoring-schedule").value);
+  const saved = await saveOwnerBreachMonitoring(api, key, vault.id, current, policy, active);
+  if (!active() || !saved) return;
+  // Any policy change invalidates the scheduled version carried by another
+  // same-tab scope. A new due cycle will inventory scopes again.
+  clearAccountHibpProgress();
+  showIncidentMonitoringSettings(saved.policy);
+  renderIncidentCoverage(saved.policy);
+  byId("incident-monitoring-status").textContent = saved.policy.enabled
+    ? "Automatic local checks enabled while Personal is unlocked. Choose device notices separately."
+    : "Automatic local checks turned off and device notice choices cleared.";
+  scheduleIncidentMonitoring();
+}, "Could not save monitoring settings. Refresh them before trying again.");
+byId("incident-monitoring-form").onsubmit = async event => {
+  event.preventDefault();
+  // Turning checks off takes priority over a pending public fetch. Wait for
+  // the aborted cycle before writing the encrypted opt-out policy.
+  if (!byId("incident-monitoring-enabled").checked && incidentMonitoringTask) {
+    incidentMonitoringController?.abort();
+    await incidentMonitoringTask;
+  }
+  await saveIncidentMonitoringSettings(event);
+};
+
+const enableIncidentNotices = run(async active => {
+  if (!key || byId("unlocked").hidden || !incidentNoticePolicy?.enabled) return;
+  const currentKey = key;
+  const vaultId = vault.id;
+  // Browser permission must be requested in the click's user activation,
+  // before awaiting target storage or a service-worker installation.
+  const android = Boolean(globalThis.openPassNotice);
+  const permission = android ? requestAndroidIncidentPermission({ active }) :
+    requestBrowserIncidentPermission();
+  const granted = await permission;
+  if (!active() || key !== currentKey || vault?.id !== vaultId) return;
+  const output = byId("incident-notice-status");
+  if (granted !== "granted") {
+    output.textContent = "Notification permission was not granted. Device notices remain off.";
+    return;
+  }
+  const target = await incidentNoticeTarget(active);
+  if (!active() || !target) {
+    output.textContent = "Could not identify this device. Device notices remain off.";
+    return;
+  }
+  if (!android) {
+    try {
+      if (!(await installBrowserIncidentWorker())) {
+        output.textContent = "Could not prepare browser notifications. Device notices remain off.";
+        return;
+      }
+    } catch {
+      if (active()) output.textContent = "Could not prepare browser notifications. Device notices remain off.";
+      return;
+    }
+  }
+  if (!active()) return;
+  const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+  if (!active() || !current) return;
+  if (!current.policy.enabled) {
+    showIncidentMonitoringSettings(current.policy);
+    output.textContent = "Monitoring was turned off on another device. Enable it before choosing notices.";
+    return;
+  }
+  const policy = setBreachAlertTarget(current.policy, target, true);
+  const saved = await saveOwnerBreachMonitoring(api, currentKey, vaultId, current, policy, active);
+  if (!active() || !saved) return;
+  showIncidentMonitoringSettings(saved.policy);
+  scheduleIncidentMonitoring();
+}, "Could not save this device's notice choice. Check the connection and try again.");
+byId("incident-notice-on").onclick = enableIncidentNotices;
+
+const disableIncidentNotices = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const currentKey = key;
+  const vaultId = vault.id;
+  const target = await incidentNoticeTarget(active);
+  if (!active() || !target) return;
+  const current = await readOwnerBreachMonitoring(api, currentKey, vaultId, active);
+  if (!active() || !current) return;
+  const policy = setBreachAlertTarget(current.policy, target, false);
+  const saved = await saveOwnerBreachMonitoring(api, currentKey, vaultId, current, policy, active);
+  if (!active() || !saved) return;
+  showIncidentMonitoringSettings(saved.policy);
+}, "Could not turn off this device's notices. Refresh history and try again.");
+byId("incident-notice-off").onclick = async event => {
+  incidentMonitoringController?.abort();
+  if (incidentMonitoringTask) await incidentMonitoringTask;
+  await disableIncidentNotices(event);
+};
+
+function renderIncidentCoverage(policy) {
+  const output = byId("incident-coverage-status");
+  if (!key || byId("unlocked").hidden) return;
+  const message = describeBreachCoverage(policy);
+  const progress = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+  output.textContent = message + " Checking the current Personal scope…" +
+    accountHibpProgressMessage(progress);
+  const shownKey = key;
+  const shownVault = vault.id;
+  const shownEpoch = epoch;
+  const active = () => key === shownKey && vault?.id === shownVault &&
+    epoch === shownEpoch && !byId("unlocked").hidden;
+  const catalogRead = policy.lastAudit ? readHibpSnapshot() : Promise.resolve(null);
+  void Promise.all([readOwnerBreachMonitoringHead(api, shownVault, active),
+    catalogRead]).then(([head, snapshot]) => {
+    if (!active() || !head) return;
+    const catalog = snapshot && currentHibpSnapshot(snapshot);
+    let coverage;
+    if (!policy.lastAudit) coverage =
+      " No current Personal audit exists. Run a full Personal audit to check current coverage.";
+    else if (!catalog) coverage =
+      " Current public catalog is unavailable. Personal coverage is pending; run a full audit while connected.";
+    else if (policy.lastAudit.catalogAt !== catalog.fetchedAt) coverage =
+      " The public catalog changed. Run a full Personal audit before checking other vaults.";
+    else if (!policy.lastAudit.complete) coverage =
+      " The latest Personal audit is incomplete. Run a full Personal audit before checking other vaults.";
+    else coverage = head.current
+      ? " The encrypted receipt matches the current Personal inventory and public catalog."
+      : " Current Personal coverage is pending; the earlier audit is historical. Recheck while unlocked.";
+    output.textContent = message + coverage +
+      accountHibpProgressMessage(accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
+  }).catch(() => {
+    if (active()) output.textContent = message +
+      " Current Personal coverage could not be checked. Retry when connected." +
+      accountHibpProgressMessage(accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
+  });
+}
+
+function saveIncidentDecision(id, decision) {
+  return run(async active => {
+    if (!key || byId("unlocked").hidden) return;
+    const index = incidentRows.findIndex(row => row.id === id);
+    if (index < 0) return;
+    const updated = await decideOwnerIncidentInbox(api, key, vault.id, incidentRows[index], decision, active);
+    if (!active() || !updated) return;
+    incidentRows[index] = updated;
+    renderIncidentHistory();
+  }, "Could not update the notice. Refresh history and try again.");
+}
+
+function saveIncidentAction(id, stepId, update) {
+  return run(async active => {
+    if (!key || byId("unlocked").hidden) return;
+    const index = incidentRows.findIndex(row => row.id === id);
+    if (index < 0) return;
+    const updated = await decideOwnerIncidentAction(api, key, vault.id, incidentRows[index],
+      stepId, update, readEntries, active);
+    if (!active() || !updated) return;
+    incidentRows[index] = updated;
+    renderIncidentHistory();
+  }, "Could not update the response step. Refresh history and check the saved login before retrying.");
+}
+
+byId("incident-refresh").onclick = loadIncidentHistory;
+byId("incident-audit").onclick = run(async active => {
+  if (!key || byId("unlocked").hidden) return;
+  const controller = new AbortController();
+  incidentAuditController = controller;
+  const output = byId("incident-audit-status");
+  output.textContent = "Checking the current catalog and saved login sites…";
+  let latestPolicy;
+  let accountRun;
+  try {
+    await reload(active);
+    if (!active()) return;
+    const before = await readOwnerBreachMonitoring(api, key, vault.id, active);
+    if (!active() || !before) return;
+    latestPolicy = before.policy;
+    if (accountAuditBinding) {
+      try {
+        const directory = await api("/v1/vault-directory");
+        if (!active()) return;
+        accountRun = startAccountHibpProgress(accountAuditBinding,
+          inventoryHibpAuditScopes(directory, vault.id), new Date().toISOString(),
+          sessionStorage, before.policy.enabled ? before.version : undefined);
+      } catch {
+        clearAccountHibpProgress();
+        output.textContent = "Checking Personal. Other authorized vaults could not be inventoried; account-wide coverage is pending.";
+      }
+    }
+    const auditedEntries = entries;
+    const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries: auditedEntries, active,
+      recheck: () => readEntries(active), signal: controller.signal,
+      queueExternal: before.policy.enabled && before.policy.externalAlerts });
+    if (!active() || !result) return;
+    const monitoring = await readOwnerBreachMonitoring(api, key, vault.id, active);
+    if (!active() || !monitoring) return;
+    const policy = recordBreachAudit(monitoring.policy, result);
+    const savedMonitoring = await saveOwnerBreachMonitoring(api, key, vault.id, monitoring, policy,
+      active, auditedEntries);
+    if (!active() || !savedMonitoring) return;
+    if (accountRun?.scheduledPolicyVersion && accountAuditBinding) {
+      accountRun = advanceAccountHibpScheduledPolicy(accountAuditBinding,
+        accountRun.startedAt, before.version, savedMonitoring.version);
+    }
+    const coverageHead = await readOwnerBreachMonitoringHead(api, vault.id, active);
+    if (!active() || !coverageHead) return;
+    if (accountRun && accountAuditBinding) {
+      recordAccountHibpScope(accountAuditBinding, { kind: "personal", id: vault.id },
+        coverageHead.version === savedMonitoring.version ? savedMonitoring.policy.lastAudit : null,
+        coverageHead);
+    }
+    const rows = await readOwnerIncidentHistory(api, key, vault.id, active);
+    if (!active() || !rows) return;
+    incidentRows = rows;
+    renderIncidentHistory();
+    renderIncidentCoverage(savedMonitoring.policy);
+    if (savedMonitoring.policy.enabled && savedMonitoring.policy.externalAlerts) {
+      await deliverIncidentNotice(active, key, vault.id);
+    }
+    output.textContent = (!coverageHead.current ? "Personal scope changed after the check. Coverage is pending. " :
+      result.skipped || result.held ? "Personal audit incomplete. " :
+      "Full Personal audit complete. ") + result.covered +
+      " eligible logins checked, " + result.skipped + " skipped, " + result.changed +
+      " case updates. " + result.held + " source notices held for review. Catalog fetched " +
+      result.fetchedAt + ". Covered domains: " +
+      (result.coveredDomains.join(", ") || "none") +
+      ". A site report does not confirm account exposure.";
+    try {
+      const directory = await api("/v1/vault-directory");
+      if (!active()) return;
+      const currentScopes = inventoryHibpAuditScopes(directory, vault.id);
+      const runState = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+      const original = runState?.scopes.map(scope => `${scope.kind}:${scope.id}`).sort();
+      const current = currentScopes.map(scope => `${scope.kind}:${scope.id}`).sort();
+      if (runState && JSON.stringify(original) !== JSON.stringify(current)) {
+        clearAccountHibpProgress();
+        output.textContent += " Authorized vaults changed during the check. Restart the account-wide audit.";
+      } else if (runState) {
+        output.textContent += accountHibpProgressMessage(runState);
+      } else {
+        output.textContent += currentScopes.length > 1
+          ? " Other authorized vaults could not be included; account-wide coverage is pending."
+          : " The current vault directory lists no other authorized audit scopes.";
+      }
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof RequestError && error.statusCode === 401) {
+        sessionEnded();
+        return;
+      }
+      output.textContent += " Other vaults could not be checked; account-wide coverage remains unknown.";
+    }
+  } catch (error) {
+    if (active()) output.textContent = latestPolicy
+      ? describeBreachAuditFailure(latestPolicy,
+        error instanceof RequestError || error?.message === "Personal login scope changed during audit"
+          ? "access" : "source")
+      : "Audit incomplete. No all-clear was recorded. Retry when connected.";
+    throw error;
+  } finally {
+    if (incidentAuditController === controller) incidentAuditController = undefined;
+  }
+}, "Could not complete the audit. No all-clear was recorded. Check the connection and retry.");
+byId("incident-account-check").onclick = run(async active => {
+  const output = byId("incident-account-status");
+  if (!key || byId("unlocked").hidden || !accountAuditBinding) return;
+  output.textContent = "Checking current memberships and scope inventories…";
+  const result = await checkAccountHibpProgress(accountAuditBinding, {
+    readCatalog: () => readHibpSnapshot(),
+    readDirectory: () => api("/v1/vault-directory"),
+    readHead: async scope => {
+      if (scope.kind === "personal") return readOwnerBreachMonitoringHead(api, scope.id, active);
+      if (scope.kind === "employee") return api("/v1/employee/coveragehead", {
+        method: "POST", payload: { company: scope.id, details: {} },
+      });
+      const prefix = scope.kind === "family" ? "/v1/household-vaults/" : "/v1/shared-vaults/";
+      return api(prefix + encodeURIComponent(scope.id) + "/breach-monitoring/head");
+    },
+    active,
+  });
+  if (!active()) return;
+  if (result.complete) {
+    output.textContent = "Current account-wide coverage verified for all authorized scopes. Review each vault's incident history; coverage does not mean no breach. No cross-vault result was stored.";
+    return;
+  }
+  const pending = result.pending ?? [];
+  const labels = pending.slice(0, 5).map(scope => scope.kind === "employee"
+    ? `Employee ${scope.id}` : `${scope.kind} ${scope.id.slice(-8)}`);
+  const details = labels.length ? ` Pending: ${labels.join(", ")}${pending.length > 5 ? ", and more" : ""}.` : "";
+  output.textContent = result.reason === "not-requested"
+    ? "Start with Run full Personal audit, then open each authorized vault and run its audit."
+    : result.reason === "directory-changed" || result.reason === "catalog-changed"
+      ? "Authorized vaults or the public catalog changed. Restart the account-wide check with a new Personal audit."
+      : `Account-wide coverage remains pending.${details} Open Vaults to check missing or changed scopes, then retry here.`;
+}, "Could not confirm account-wide coverage. No all-clear was recorded.");
+byId("incident-history-panel").addEventListener("toggle", () => {
+  if (byId("incident-history-panel").open) {
+    clearIncidentReviewHint();
+    byId("security-review-return").hidden = true;
+    void loadIncidentHistory();
+  }
+});
+
 function describe(fields) {
   return fields.flatMap(([label, value]) => {
     if (!value) return [];
@@ -1099,6 +2010,9 @@ document.addEventListener("visibilitychange", () => {
   else if (sessionReady) refreshHome();
 });
 window.addEventListener("online", observeTravel);
+window.addEventListener("online", () => {
+  if (key && !byId("unlocked").hidden) scheduleIncidentMonitoring();
+});
 window.addEventListener("pageshow", event => { if (event.persisted) observeTravel(); });
 byId("search").oninput = renderList;
 byId("tag-filter").onchange = renderList;
@@ -1282,6 +2196,7 @@ async function showUnlocked(active, unlocked, device) {
       ? "Check the active kit ID against your saved copies. Keep both until you find a match."
       : "No emergency kit is active. Generate a new kit to set up recovery.");
   }
+  if (active()) scheduleIncidentMonitoring();
 }
 
 
@@ -2158,6 +3073,8 @@ await openSession(() => api("/v1/session"), async (active, session) => {
     return;
   }
   csrf = session.csrf;
+  accountAuditBinding = await accountAuditSessionBinding(session).catch(() => undefined);
+  if (!active()) return;
   deviceAccess = session.trustedDevices === true;
   if (session.account) {
     const username = session.account.username || session.account.subject;
@@ -2197,6 +3114,7 @@ await openSession(() => api("/v1/session"), async (active, session) => {
     // The initial lock invalidates pending work, including a managed member lookup.
     sessionReady = true;
     refreshHome();
+    showIncidentReturnHint();
     travelControls.render(travel);
     travelPoll = setInterval(observeTravel, 30_000);
   }
