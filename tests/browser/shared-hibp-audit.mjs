@@ -37,12 +37,13 @@ async function createSharedLogin(alice, family, website = "https://example.test/
   return { id, item, code, path, key: key.key };
 }
 
-test("an old generic notice cannot reopen shared or Employee history after access loss in " + engine,
-  { timeout: 90_000 }, async t => {
-    const fixture = await employeeFixture(t);
+test("an old generic notice cannot reopen Family, shared or Employee history after access loss in " + engine,
+  { timeout: 120_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const bob = await fixture.signIn("bob", "studio");
     const shared = await createSharedLogin(alice, false);
+    const family = await createSharedLogin(alice, true);
     const caseId = randomUUID();
     const report = { source: "synthetic-source", notice: "old-notice", revision: 1,
       reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] };
@@ -54,6 +55,16 @@ test("an old generic notice cannot reopen shared or Employee history after acces
       sealed: await sealIncidentRecord(shared.key, shared.id, caseId, 1, sharedRecord),
     });
     await alice.request(shared.path + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
+    const familyRecord = record(family.id, family.item);
+    const familyAudience = (await alice.request(family.path)).audience.version;
+    await alice.request(family.path + "/incidents/" + caseId, 200, "PUT", {
+      item: family.item, expectedItemVersion: 1, keyGeneration: 1,
+      audienceVersion: familyAudience, expectedVersion: 0,
+      sealed: await sealIncidentRecord(family.key, family.id, caseId, 1, familyRecord),
+    });
+    const invitation = await alice.request("/v1/family/invite", 201, "POST", { subject: "bob" });
+    await bob.request("/v1/family/accept", 200, "POST", { id: invitation.id });
+    await alice.request(family.path + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
 
     const access = await alice.act("unlock");
     await bob.act("unlock");
@@ -91,6 +102,28 @@ test("an old generic notice cannot reopen shared or Employee history after acces
     await page.locator("#locked").waitFor();
     assert.equal(await page.locator("#incident-history").innerText(), "");
     await bob.request(shared.path + "/incidents", 403);
+
+    await page.goto(fixture.origin + "/shared/");
+    await page.selectOption("#vault", family.id);
+    await page.fill("#unlock-code", family.code);
+    await page.click("#open");
+    await page.locator("#unlocked").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#load-incidents");
+    await page.locator("#incident-history").getByText("example.test").waitFor();
+    await alice.request(family.path + "/members", 200, "PUT", { subject: "bob", role: null });
+    if (await page.locator("#load-incidents").isVisible()) await page.click("#load-incidents");
+    await page.locator("#locked").waitFor({ timeout: 25_000 });
+    assert.equal(await page.locator("#incident-history").innerText(), "");
+    await bob.request(family.path + "/incidents", 403);
+    assert.equal((await alice.request(family.path + "/incidents")).length, 1);
+    assert.equal((await alice.request(family.path)).rotationRequired, true);
+    await page.goto(fixture.origin + "/shared/#vault=" + family.id);
+    await page.locator("#security-review-return").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#vault option[value='" + family.id + "']").count(), 0);
+    assert.equal(await page.locator("#security-review-vault").isDisabled(), true);
+    assert.equal((await page.locator("body").innerText()).includes("example.test"), false,
+      "the old return cannot expose a revoked Family vault");
 
     await page.goto(fixture.origin + "/employee/#company=studio");
     await page.click("#unlock");
