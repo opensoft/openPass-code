@@ -133,20 +133,23 @@ test("two item-bound cases share one scoped claim after complete inventory cover
     inventory: [state.item, secondItem].sort().map(id => ({ id, version: 1 })),
     sealed: await sealBreachMonitoring(state.key, state.id, 2, policy),
   });
-  const first = await deliverSharedIncidentNotice({ api: state.api(state.alice),
+  const firstRequest = { api: state.api(state.alice),
     current: state.current, path: state.path, itemId: state.item, target: state.target,
     active: () => true, recheck: async () => true,
     readSnapshot: async () => state.snapshot, now: () => state.now,
     registration: async () => ({}),
     browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; },
-  });
-  const second = await deliverSharedIncidentNotice({ api: state.api(state.alice),
+  };
+  const secondRequest = { api: state.api(state.alice),
     current: state.current, path: state.path, itemId: secondItem, target: state.target,
     active: () => true, recheck: async () => true,
     readSnapshot: async () => state.snapshot, now: () => state.now,
     registration: async () => ({}),
     browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; },
-  });
+  };
+  const [first, second] = await Promise.all([
+    deliverSharedIncidentNotice(firstRequest), deliverSharedIncidentNotice(secondRequest),
+  ]);
   assert.deepEqual([first.state, second.state].sort(), ["current", "delivered"]);
   assert.equal(sends, 1);
   const updated = await state.alice.request(state.path + "/incidents");
@@ -159,6 +162,58 @@ test("two item-bound cases share one scoped claim after complete inventory cover
     browser: async () => { sends++; return { state: "accepted", receipt: "unexpected" }; },
   }), { state: "current" });
   assert.equal(sends, 1, "repeated scans of the second item cannot send again");
+});
+
+test("two installations competing for one shared case produce one OS send", async t => {
+  const state = await preparedVault(t, false);
+  const otherTarget = { id: randomUUID(), channel: "browser" };
+  const coverage = await state.alice.request(state.path + "/breach-monitoring");
+  const policy = await openBreachMonitoring(state.key, state.id,
+    coverage.version, coverage.sealed);
+  const vault = await state.alice.request(state.path);
+  await state.alice.request(state.path + "/breach-monitoring", 200, "PUT", {
+    expectedVersion: coverage.version, keyGeneration: vault.keyGeneration,
+    inventory: [{ id: state.item, version: 1 }],
+    sealed: await sealBreachMonitoring(state.key, state.id, coverage.version + 1,
+      setBreachAlertTarget(policy, otherTarget, true)),
+  });
+  let sends = 0;
+  const api = async (url: string, method = "GET", payload?: object) => {
+    try {
+      return await state.alice.request(url, 200, method, payload);
+    } catch (error) {
+      if (method === "PUT" && url === state.path + "/incidents/" + state.caseId &&
+          (error as { actual?: number }).actual === 409) {
+        throw Object.assign(new Error("Claim conflict"), { code: 409 });
+      }
+      throw error;
+    }
+  };
+  const request = (target: typeof state.target) => ({
+    api, current: state.current, path: state.path,
+    itemId: state.item, target, active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; },
+  });
+  const results = await Promise.all([
+    deliverSharedIncidentNotice(request(state.target)),
+    deliverSharedIncidentNotice(request(otherTarget)),
+  ]);
+  assert.deepEqual(results.map(result => result.state).sort(),
+    ["delivered", "inactive"], "the losing claim is a safe no-send result");
+  assert.equal(sends, 1, "a losing installation cannot call its OS adapter");
+  const row = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(row.version, 3, "one claim and one receipt were committed");
+  const record = await openIncidentRecord(state.key, state.id,
+    state.caseId, row.version, row.sealed);
+  assert.equal(record.externalDelivery.length, 1);
+  assert.equal(record.externalDelivery[0].state, "delivered");
+  assert.ok([state.target.id, otherTarget.id].includes(record.externalDelivery[0].target));
+  assert.deepEqual(await deliverSharedIncidentNotice(request(
+    record.externalDelivery[0].target === state.target.id ? otherTarget : state.target)),
+  { state: "current" });
+  assert.equal(sends, 1);
 });
 
 test("an interrupted scoped audit hold prevents delivery until a full receipt replaces it", async t => {

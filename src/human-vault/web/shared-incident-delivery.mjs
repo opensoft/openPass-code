@@ -108,11 +108,19 @@ export async function deliverSharedIncidentNotice({ api, current, path, itemId, 
     const version = row.version + 1;
     const sealed = await sealIncidentRecord(current.key, current.id, row.id, version, record);
     if (!active() || !await currentVault()) return;
-    const result = await api(path + "/incidents/" + row.id, "PUT", {
-      item: itemId, expectedItemVersion: item.version, keyGeneration: latest.keyGeneration,
-      ...(current.family && { audienceVersion: latest.audience.version }),
-      expectedVersion: row.version, sealed,
-    });
+    let result;
+    try {
+      result = await api(path + "/incidents/" + row.id, "PUT", {
+        item: itemId, expectedItemVersion: item.version, keyGeneration: latest.keyGeneration,
+        ...(current.family && { audienceVersion: latest.audience.version }),
+        expectedVersion: row.version, sealed,
+      });
+    } catch (error) {
+      // Another installation won the versioned claim. It may retry only after
+      // reading the committed claim; this attempt must never call its OS adapter.
+      if (error?.code === 409 || error?.status === 409 || error?.statusCode === 409) return;
+      throw error;
+    }
     if (!active() || result?.version !== version) return;
     return { ...row, version, record };
   }
