@@ -363,6 +363,17 @@ test("a selected Family or shared installation sends one generic notice after a 
       await page.click("#open");
       await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
       await page.click("#security-review-vault");
+      await page.waitForFunction(() => /history opened|could not be opened|denied/.test(
+        document.getElementById("status")?.textContent ?? ""), undefined,
+      { timeout: 8000 }).catch(() => {});
+      const returnState = await page.evaluate(() => ({
+        status: document.getElementById("status")?.textContent ?? "",
+        unlocked: !document.getElementById("unlocked")?.hidden,
+        hintHidden: document.getElementById("security-review-return")?.hidden,
+        historyOpen: document.getElementById("incidents")?.open,
+      }));
+      assert.match(returnState.status, /history opened/,
+        `Scoped return ${index}: ${JSON.stringify(returnState)}`);
       await page.locator("#incident-history").getByText("example.test").waitFor();
       await page.click("#lock");
     }
