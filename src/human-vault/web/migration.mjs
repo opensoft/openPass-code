@@ -8,6 +8,7 @@ export const migrationFileLimit = 4 * 1024 * 1024;
 const maxRows = 1000;
 const maxColumns = 64;
 const knownSchema = type => typeof type === "string" && Object.hasOwn(itemTypes, type) && type !== "document";
+const otpLinkNames = new Set(["linkedLoginId", "linkedAccount", "linkedOrigin"]);
 
 const fieldsByHeader = new Map([
   ["title", "title"], ["name", "title"], ["website", "website"], ["url", "website"],
@@ -90,7 +91,9 @@ function portableRecord(record) {
   if (tags?.length) summary.tags = tags;
   if (favorite) summary.favorite = true;
   const secret = Object.fromEntries(itemTypes[type].protected
-    .filter(({ name }) => Object.hasOwn(record.secret, name))
+    // Portable import assigns new item IDs. Its code-to-login link must be
+    // selected again in the destination vault, never carried across by ID.
+    .filter(({ name }) => !otpLinkNames.has(name) && Object.hasOwn(record.secret, name))
     .map(({ name }) => [name, record.secret[name]]));
   return { record: { summary, secret } };
 }

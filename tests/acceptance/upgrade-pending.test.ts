@@ -17,7 +17,7 @@ const { createKey, importVaultKey, openAttachment, openItemSecret, openPassword,
 const { bindApprovedUpgradeBatch, executeApprovedUpgradeAttempt, linkedUpgradeCode, prepareApprovedUpgradeAttempt,
   reviewPendingUpgrade } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
-const { prepareImport, readMigrationFile } = await import(
+const { prepareExport, prepareImport, readMigrationFile } = await import(
   new URL("../../src/human-vault/web/migration.mjs", import.meta.url).href);
 
 const target = { id: "login-1", version: 3, account: "owner@example.test",
@@ -429,7 +429,7 @@ test("one-time-code link is encrypted, exact, and old unlinked items remain vali
   } finally { store.close(); }
 });
 
-test("migration keeps old unlinked codes valid and preserves only explicit optional link fields", async () => {
+test("migration keeps old codes valid and requires an explicit relink after item IDs change", async () => {
   const key = await newKey();
   const vault = randomUUID();
   const link = { linkedLoginId: randomUUID(), linkedAccount: "owner@example.test",
@@ -445,12 +445,15 @@ test("migration keeps old unlinked codes valid and preserves only explicit optio
   for (let index = 0; index < 2; index++) {
     const item = prepared!.items[index];
     assert.ok(item);
-    const expected = records[index];
-    assert.ok(expected);
     const opened = await openItemSecret(key, vault, item.id,
       { version: 1, envelope: item.envelope }, "one-time-code");
-    assert.deepEqual(opened, expected.secret);
+    assert.deepEqual(opened, otpSetup);
   }
+  const linkedId = randomUUID();
+  const linkedEnvelope = await sealItem(key, vault, linkedId, 1, records[1]!);
+  const exported = await prepareExport(key, vault,
+    [{ id: linkedId, version: 1, envelope: linkedEnvelope, archived: false }], () => true);
+  assert.deepEqual(exported!.file.items[0].secret, otpSetup);
 });
 
 test("linked code resolves only for the current exact login, account, origin and vault", async t => {
