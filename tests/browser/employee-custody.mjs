@@ -330,7 +330,19 @@ test("Employee installation notice choice is explicit and company-scoped in " + 
     assert.equal(await actor.act("noticechoice"), null,
       "permission alone never opts in a company installation");
     await page.click("#employee-notice-on");
-    await page.getByText("Generic security notices are enabled for this company on this installation.").waitFor();
+    await page.getByText("Generic security notices are enabled for this company on this installation.")
+      .waitFor().catch(async error => {
+        const state = await page.evaluate(() => ({
+          notice: document.getElementById("employee-notice-status")?.textContent,
+          status: document.getElementById("status")?.textContent,
+          locked: document.getElementById("locked")?.hidden === false,
+          permission: globalThis.Notification?.permission,
+        }));
+        const choice = await actor.act("noticechoice").catch(failure => ({ error: failure.message }));
+        throw new Error(`Employee notice opt-in failed: ${JSON.stringify({ state,
+          choiceVersion: choice?.version, choiceError: choice?.error, errors })}`,
+          { cause: error });
+      });
     const enabled = await actor.act("noticechoice");
     const choice = await openEmployeeNoticeChoice(access.scope, access.principal,
       enabled.version, enabled.sealed, enabled.key);
