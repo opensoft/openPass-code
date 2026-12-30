@@ -799,6 +799,34 @@ function healthResult({ id, title, flags }) {
   return row;
 }
 
+function handleHealthScanError(error, active) {
+  if (!active()) return;
+  if (error instanceof RequestError && [403, 404].includes(error.statusCode)) {
+    lockWithMessage("Vault access changed. Unlock a permitted vault to continue.");
+    return;
+  }
+  if (!(error instanceof RequestError && [401, 423].includes(error.statusCode))) {
+    healthCheckIncomplete("the latest scan did not finish");
+  }
+  throw error;
+}
+
+function publishHealthScan(snapshots, findings, catalog) {
+  entries = snapshots;
+  clearHealthReport();
+  renderTags();
+  renderList();
+  lastHealthCheckAt = new Date();
+  const coverage = byId("health-coverage");
+  coverage.textContent = "Last completed scan: " + healthCheckTime(lastHealthCheckAt) + ". " +
+    (catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
+      : "Site checks require a catalog.");
+  coverage.hidden = false;
+  byId("health-findings").replaceChildren(...findings.map(healthResult));
+  const eligible = entries.filter(entry => !entry.archived && entry.summary?.type === "login").length;
+  byId("health-summary").textContent = healthSummary(findings.length, eligible, Boolean(catalog));
+}
+
 byId("health-form").onsubmit = run(async active => {
   if (!key) return;
   holdEarlierHealthFindings();
@@ -827,30 +855,11 @@ byId("health-form").onsubmit = run(async active => {
     findings = await inspectCredentialHealth(snapshots, catalog,
       entry => openItemSecret(key, vault.id, entry.id, entry, "login"), active);
   } catch (error) {
-    if (!active()) return;
-    if (error instanceof RequestError && [403, 404].includes(error.statusCode)) {
-      lockWithMessage("Vault access changed. Unlock a permitted vault to continue.");
-      return;
-    }
-    if (!(error instanceof RequestError && [401, 423].includes(error.statusCode))) {
-      healthCheckIncomplete("the latest scan did not finish");
-    }
-    throw error;
+    handleHealthScanError(error, active);
+    return;
   }
   if (!active()) return;
-  entries = snapshots;
-  clearHealthReport();
-  renderTags();
-  renderList();
-  lastHealthCheckAt = new Date();
-  const coverage = byId("health-coverage");
-  coverage.textContent = "Last completed scan: " + healthCheckTime(lastHealthCheckAt) + ". " +
-    (catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
-      : "Site checks require a catalog.");
-  coverage.hidden = false;
-  byId("health-findings").replaceChildren(...findings.map(healthResult));
-  const eligible = entries.filter(entry => !entry.archived && entry.summary?.type === "login").length;
-  byId("health-summary").textContent = healthSummary(findings.length, eligible, Boolean(catalog));
+  publishHealthScan(snapshots, findings, catalog);
 }, "Could not scan these logins.");
 
 function describe(fields) {
