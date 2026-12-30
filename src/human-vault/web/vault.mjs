@@ -232,6 +232,7 @@ const directoryOptions = {
   switchVault(id) {
     if (busy || !csrf || !autoLock.check()) return;
     if (id === null) return selectPersonal();
+    clearIncidentReviewHint();
     lock({ leaving: true });
     if (id.startsWith("employee:")) location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
     else location.assign("/shared/#vault=" + encodeURIComponent(id));
@@ -351,6 +352,7 @@ function showCurrentVault(unlocked) {
   byId("current-state").textContent = unlocked ? "Unlocked" : "Locked";
   byId("unlock-current").hidden = unlocked;
   byId("lock").hidden = !unlocked;
+  byId("security-review-personal").disabled = !unlocked;
 }
 
 byId("unlock-current").onclick = () => {
@@ -374,6 +376,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   incidentMonitoringTimer = undefined;
   incidentMonitoringStart = undefined;
   showAccount(false);
+  byId("security-review-return").hidden = true;
   byId("add-vault-view").close();
   picker.clear();
   byId("vaults-view").close();
@@ -428,7 +431,10 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("unlocked").hidden = true;
   showCurrentVault(false);
   byId("locked").hidden = byId("vault-navigation").hidden || (directoryFirst && Boolean(vault));
-  if (!leaving && sessionReady) refreshHome();
+  if (!leaving && sessionReady) {
+    refreshHome();
+    showIncidentReturnHint();
+  }
   byId("travel-blocked").hidden = !csrf || !travelClosed;
   byId("session-actions").hidden = !csrf;
   byId("sign-in").hidden = Boolean(csrf);
@@ -1077,13 +1083,27 @@ const loadIncidentHistory = run(async active => {
     "Audit coverage unavailable. No all-clear can be shown; refresh after checking your connection.";
 }, "Could not load incident history. Check your connection and try again.");
 
-async function openIncidentReviewFromHint(active) {
-  if (!incidentReviewHintPending()) return;
+function showIncidentReturnHint() {
+  if (!csrf || travelClosed || !sessionReady || !incidentReviewHintPending()) return;
+  const landing = byId("security-review-return");
+  if (!landing.hidden) return;
+  landing.hidden = false;
+  byId("security-review-title").focus();
+}
+
+byId("security-review-vaults").onclick = () => openAccountView("vaults-view");
+byId("security-review-dismiss").onclick = () => {
   clearIncidentReviewHint();
-  if (!key || byId("unlocked").hidden) return;
+  byId("security-review-return").hidden = true;
+};
+
+byId("security-review-personal").onclick = run(async active => {
+  if (!key || byId("unlocked").hidden || byId("security-review-return").hidden) return;
+  clearIncidentReviewHint();
+  byId("security-review-return").hidden = true;
   const currentKey = key;
   const vaultId = vault.id;
-  const unavailable = "Security notice could not be opened automatically. Check access and refresh incident history.";
+  const unavailable = "Personal incident history could not be opened. Check access and refresh incident history.";
   try {
     const target = await incidentNoticeTarget(active);
     if (!active() || key !== currentKey || vault?.id !== vaultId) return;
@@ -1115,7 +1135,7 @@ async function openIncidentReviewFromHint(active) {
     if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
     status(unavailable);
   }
-}
+}, "Could not check the security notice. Try again from the current vault.");
 
 function showIncidentMonitoringSettings(policy) {
   checkBreachMonitoring(policy);
@@ -1674,7 +1694,11 @@ byId("incident-account-check").onclick = run(async active => {
       : `Account-wide coverage remains pending.${details} Open Vaults to check missing or changed scopes, then retry here.`;
 }, "Could not confirm account-wide coverage. No all-clear was recorded.");
 byId("incident-history-panel").addEventListener("toggle", () => {
-  if (byId("incident-history-panel").open) void loadIncidentHistory();
+  if (byId("incident-history-panel").open) {
+    clearIncidentReviewHint();
+    byId("security-review-return").hidden = true;
+    void loadIncidentHistory();
+  }
 });
 
 function describe(fields) {
@@ -2168,7 +2192,6 @@ async function showUnlocked(active, unlocked, device) {
       ? "Check the active kit ID against your saved copies. Keep both until you find a match."
       : "No emergency kit is active. Generate a new kit to set up recovery.");
   }
-  if (active()) await openIncidentReviewFromHint(active);
   if (active()) scheduleIncidentMonitoring();
 }
 
@@ -3087,6 +3110,7 @@ await openSession(() => api("/v1/session"), async (active, session) => {
     // The initial lock invalidates pending work, including a managed member lookup.
     sessionReady = true;
     refreshHome();
+    showIncidentReturnHint();
     travelControls.render(travel);
     travelPoll = setInterval(observeTravel, 30_000);
   }

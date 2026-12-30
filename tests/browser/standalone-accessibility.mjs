@@ -1014,7 +1014,7 @@ test("standalone " + browserNames.get(offlineBrowser) + " syncs offline items an
 });
 
 test(chromiumClient + " keeps browser breach notices off until this installation is chosen",
-  { timeout: 90_000 }, async () => {
+  { timeout: 150_000 }, async () => {
     await withAccessibilityVault(async ({ issuer, now }) => {
       const browser = await chromium.launch({ ...browserSource, headless: true,
         args: ["--ignore-certificate-errors"] });
@@ -1106,12 +1106,17 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         await page.getByRole("button", { name: "Lock vault", exact: true }).click();
         await page.goto(origin + "/?security=review");
         assert.equal(new URL(page.url()).search, "", "the generic notice hint leaves the URL");
+        await page.getByRole("heading", { name: "Security notice" }).waitFor();
+        assert.equal(await page.getByRole("button", { name: "Review Personal history" }).isDisabled(), true);
         assert.equal(await page.getByRole("heading", { name: "example.test — new" }).count(), 0,
           "a notice tap cannot expose history while Personal is locked");
         await unlock(page);
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "a generic notice cannot choose an incident after unlock");
+        await page.getByRole("button", { name: "Review Personal history" }).click();
         await page.getByRole("heading", { name: "example.test — new" }).waitFor();
         assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
-          "current consent, catalog and scope permit post-unlock review");
+          "an explicit Personal choice checks current consent, catalog and scope");
         assert.equal(sourceRequests.length, 1, "review reuses the current public catalog");
         await page.getByRole("button", { name: "Incident fixture", exact: true }).click();
         await page.getByRole("button", { name: "Archive item", exact: true }).click();
@@ -1120,20 +1125,55 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         await page.goto(origin + "/?security=review");
         assert.equal(new URL(page.url()).search, "");
         await unlock(page);
+        await page.getByRole("button", { name: "Review Personal history" }).click();
         assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
           "an old delivered notice cannot reopen history after the matched login is archived");
-        await page.getByText("Security notice could not be opened automatically. Check access and refresh incident history.")
+        await page.getByText("Personal incident history could not be opened. Check access and refresh incident history.")
           .waitFor();
         assert.equal(sourceRequests.length, 1, "revoked scope cannot trigger a new public fetch");
         await page.getByText("Security incident history", { exact: true }).click();
+        await seedPersonalItem(page, "Second incident fixture", "https://second.test",
+          "second@example.test");
+        await page.getByRole("button", { name: "Run full Personal audit" }).click();
+        await page.getByRole("heading", { name: "second.test — new" }).waitFor();
+        let secondReceipt;
+        for (let attempt = 0; attempt < 120 && !secondReceipt; attempt++) {
+          secondReceipt = await page.evaluate(async secret => {
+            const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+            const vault = await (await fetch("/v1/vault")).json();
+            const key = await unlockKey(vault.id, vault.key, secret);
+            const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
+            for (const row of rows) {
+              const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+              if (record.report.host === "second.test") {
+                return record.externalDelivery?.find(delivery => delivery.state === "delivered")?.receipt;
+              }
+            }
+            return null;
+          }, passphrase);
+          if (!secondReceipt) await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        assert.match(secondReceipt, /^[A-Za-z0-9_-]{8,128}$/);
+        await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+        // The old first notice has the same generic return URL as the current second notice.
+        await page.goto(origin + "/?security=review");
+        await page.getByRole("heading", { name: "Security notice" }).waitFor();
+        await unlock(page);
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "an old notice cannot automatically open another current case");
+        await page.getByRole("button", { name: "Review Personal history" }).click();
+        await page.getByRole("heading", { name: "second.test — new" }).waitFor();
+        assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
+          "the owner can explicitly choose a currently authorized review");
         await page.getByRole("button", { name: "Turn off notices on this device" }).click();
         await page.getByText("Device notices are off. Choosing them will request notification permission.")
           .waitFor();
         await page.getByRole("button", { name: "Lock vault", exact: true }).click();
         await page.goto(origin + "/?security=review");
         await unlock(page);
+        await page.getByRole("button", { name: "Review Personal history" }).click();
         assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
-          "a stale tap cannot automatically open history after consent is withdrawn");
+          "a Personal choice cannot open history after consent is withdrawn");
         const off = await page.evaluate(async secret => {
           const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
           const vault = await (await fetch("/v1/vault")).json();
@@ -1201,8 +1241,11 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         await androidPage.getByRole("button", { name: "Lock vault", exact: true }).click();
         await androidPage.goto(origin + "/?security=review");
         assert.equal(new URL(androidPage.url()).search, "");
+        await androidPage.getByRole("heading", { name: "Security notice" }).waitFor();
         assert.equal(await androidPage.getByRole("heading", { name: "second.test — new" }).count(), 0);
         await unlock(androidPage);
+        assert.equal(await androidPage.locator("#incident-history-panel").evaluate(panel => panel.open), false);
+        await androidPage.getByRole("button", { name: "Review Personal history" }).click();
         await androidPage.getByRole("heading", { name: "second.test — new" }).waitFor();
         assert.deepEqual(await androidPage.evaluate(() => ({
           status: window.__noticeActions.includes("status"),
@@ -1214,9 +1257,10 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         await androidPage.getByRole("button", { name: "Lock vault", exact: true }).click();
         await androidPage.goto(origin + "/?security=review");
         await unlock(androidPage);
+        await androidPage.getByRole("button", { name: "Review Personal history" }).click();
         assert.equal(await androidPage.locator("#incident-history-panel").evaluate(panel => panel.open), false,
           "an old Android notice cannot reopen history after the matched login is archived");
-        await androidPage.getByText("Security notice could not be opened automatically. Check access and refresh incident history.")
+        await androidPage.getByText("Personal incident history could not be opened. Check access and refresh incident history.")
           .waitFor();
       } finally {
         await browser.close();
