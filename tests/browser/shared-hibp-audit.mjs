@@ -373,8 +373,33 @@ test("a selected Family or shared installation sends one generic notice after a 
         hintHidden: document.getElementById("security-review-return")?.hidden,
         historyOpen: document.getElementById("incidents")?.open,
       }));
+      let diagnosis = "";
+      if (!/history opened/.test(returnState.status)) {
+        const head = await alice.request(vault.path + "/breach-monitoring/head");
+        const coverage = await alice.request(vault.path + "/breach-monitoring");
+        const policy = await openBreachMonitoring(vault.key, vault.id,
+          coverage.version, coverage.sealed);
+        const cases = await alice.request(vault.path + "/incidents");
+        const stored = await openIncidentRecord(vault.key, vault.id,
+          cases[0].id, cases[0].version, cases[0].sealed);
+        const browserState = await page.evaluate(async () => {
+          try {
+            const { readHibpSnapshot, currentHibpSnapshot } =
+              await import("/assets/hibp-catalog.mjs");
+            const snapshot = await readHibpSnapshot();
+            return { permission: Notification.permission, fetchedAt: snapshot?.fetchedAt,
+              source: snapshot?.source, current: Boolean(snapshot && currentHibpSnapshot(snapshot)) };
+          } catch (error) { return { error: String(error) }; }
+        });
+        diagnosis = JSON.stringify({ head: { current: head.current, version: head.version },
+          coverageVersion: coverage.version, lastAudit: policy.lastAudit,
+          auditInProgress: policy.auditInProgress, targets: policy.alertTargets,
+          itemVersions: (await alice.request(vault.path + "/items")).map(item => item.version),
+          deliveries: stored.externalDelivery?.map(entry => ({ state: entry.state,
+            target: entry.target })), browserState, pageErrors });
+      }
       assert.match(returnState.status, /history opened/,
-        `Scoped return ${vault === family ? "Family" : "shared"}: ${JSON.stringify(returnState)}`);
+        `Scoped return ${vault === family ? "Family" : "shared"}: ${JSON.stringify(returnState)} ${diagnosis}`);
       await page.locator("#incident-history").getByText("example.test").waitFor();
       await page.click("#lock");
     }
