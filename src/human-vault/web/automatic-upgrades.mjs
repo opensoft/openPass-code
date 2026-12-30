@@ -135,7 +135,8 @@ export async function prepareApprovedUpgradeAttempt({ batch, id, entry, vaultId,
 // protocol; an adapter's submit reply is never sufficient to change the vault.
 // No production adapter is registered yet.
 export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId, adapter,
-  currentOrigin, key, active, readEntry, readPending, readAttachment, begin, replace, promote, site }) {
+  currentOrigin, key, active, readEntry, readPending, readAttachment, begin, replace, promote,
+  provideCode, site }) {
   if (typeof readEntry !== "function" || typeof readPending !== "function" ||
       typeof replace !== "function" ||
       typeof promote !== "function" || !site ||
@@ -149,7 +150,8 @@ export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId,
     currentOrigin, key, active, begin, proceed: async ({ target, attempt, stateVersion,
       previousPassword, candidatePassword }) => {
       let currentStateVersion = stateVersion;
-      const checkedStep = async kind => {
+      const consumedChallenges = new Set();
+      const checkedStep = async (kind, challenge) => {
         if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
         const pending = await readPending();
         if (pending?.attempt !== attempt || pending.item !== id ||
@@ -160,8 +162,48 @@ export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId,
         const current = await readEntry(id);
         const observed = await site.observe();
         checkUpgradeSiteScope(batch, id, current, vaultId, adapter,
-          { kind, documentUrl: observed?.documentUrl, account: observed?.account });
+          { kind, documentUrl: observed?.documentUrl, account: observed?.account,
+            ...(challenge ? { challengeId: challenge.id, activeChallenge: challenge } : {}) });
         return current;
+      };
+      const replaceStage = async stage => {
+        if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
+        const sealed = await sealUpgradePending(key, vaultId, target,
+          { previousPassword, candidatePassword, stage });
+        const updated = await replace({ attempt, expectedStateVersion: currentStateVersion, sealed });
+        if (!Number.isSafeInteger(updated?.stateVersion) ||
+            updated.stateVersion <= currentStateVersion) {
+          throw new TypeError("Upgrade pending state was not confirmed");
+        }
+        currentStateVersion = updated.stateVersion;
+      };
+      const continueChallenge = async (reply, phase, resumeStage) => {
+        if (!reply?.challenge || reply.account !== target.account) return false;
+        const offered = reply.challenge;
+        if (offered.method !== "code" || typeof offered.id !== "string" || !offered.id ||
+            consumedChallenges.has(offered.id) ||
+            typeof offered.documentUrl !== "string" || !Number.isSafeInteger(offered.expiresAt)) {
+          return false;
+        }
+        const challenge = { id: offered.id, origin: target.origin, account: target.account,
+          vaultId, itemId: id, itemVersion: target.version, adapterId: target.adapterId,
+          adapterVersion: target.adapterVersion, documentUrl: offered.documentUrl,
+          consumed: false, expiresAt: offered.expiresAt };
+        await replaceStage("challenge-pending");
+        await checkedStep("mfa-response", challenge);
+        if (typeof provideCode !== "function" || typeof site.respondToMfa !== "function") return false;
+        const code = await provideCode({ account: target.account, origin: target.origin,
+          challengeId: challenge.id, expiresAt: challenge.expiresAt, phase });
+        if (typeof code !== "string" || !/^[A-Za-z0-9-]{4,64}$/.test(code)) return false;
+        await checkedStep("mfa-response", challenge);
+        challenge.consumed = true;
+        consumedChallenges.add(challenge.id);
+        const response = await site.respondToMfa({ account: target.account,
+          challengeId: challenge.id, code, phase });
+        if (response?.accepted !== true || response.account !== target.account ||
+            response.challengeId !== challenge.id) return false;
+        await replaceStage(resumeStage);
+        return true;
       };
       // Prepare the complete replacement before touching the site. A missing
       // attachment or an unreadable item cannot strand a changed site password.
@@ -183,43 +225,40 @@ export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId,
       }
       await checkedStep("account-check");
       const account = await site.checkAccount({ account: target.account, password: previousPassword });
-      if (account?.verified !== true || account.account !== target.account) {
+      if (!(account?.verified === true && account.account === target.account) &&
+          !await continueChallenge(account, "account-check", "prepared")) {
         outcome = Object.freeze({ status: "needs-attention", item: id, attempt });
         return;
       }
       await checkedStep("submit-change");
-      const uncertain = await sealUpgradePending(key, vaultId, target,
-        { previousPassword, candidatePassword, stage: "submitted-unverified" });
-      const updated = await replace({ attempt, expectedStateVersion: stateVersion, sealed: uncertain });
-      if (!Number.isSafeInteger(updated?.stateVersion) || updated.stateVersion <= stateVersion) {
-        throw new TypeError("Upgrade pending state was not confirmed");
-      }
-      currentStateVersion = updated.stateVersion;
+      await replaceStage("submitted-unverified");
       await checkedStep("submit-change");
       const submitted = await site.submitChange({ account: target.account,
         previousPassword, candidatePassword });
-      if (submitted?.accepted !== true || submitted.account !== target.account) {
+      if (!(submitted?.accepted === true && submitted.account === target.account) &&
+          !await continueChallenge(submitted, "submit-change", "submitted-unverified")) {
         outcome = Object.freeze({ status: "pending-verification", item: id, attempt });
         return;
       }
       await checkedStep("verify-outcome");
-      const verified = await site.verifyOutcome({ account: target.account,
+      let verified = await site.verifyOutcome({ account: target.account,
         candidatePassword });
+      if (verified?.challenge) {
+        if (!await continueChallenge(verified, "verify-outcome", "submitted-unverified")) {
+          outcome = Object.freeze({ status: "pending-verification", item: id, attempt });
+          return;
+        }
+        await checkedStep("verify-outcome");
+        verified = await site.verifyOutcome({ account: target.account, candidatePassword });
+      }
       if (verified?.accepted !== true || verified.account !== target.account) {
         outcome = Object.freeze({ status: "pending-verification", item: id, attempt });
         return;
       }
       await checkedStep("verify-outcome");
-      const confirmed = await sealUpgradePending(key, vaultId, target,
-        { previousPassword, candidatePassword, stage: "verified" });
-      const finalState = await replace({ attempt, expectedStateVersion: updated.stateVersion,
-        sealed: confirmed });
-      if (!Number.isSafeInteger(finalState?.stateVersion) ||
-          finalState.stateVersion <= updated.stateVersion) {
-        throw new TypeError("Verified upgrade state was not confirmed");
-      }
+      await replaceStage("verified");
       if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
-      const result = await promote({ attempt, expectedStateVersion: finalState.stateVersion,
+      const result = await promote({ attempt, expectedStateVersion: currentStateVersion,
         item: id, expectedVersion: target.version,
         envelope, ...(attachment ? { attachment } : {}) });
       if (result?.version !== target.version + 1) {

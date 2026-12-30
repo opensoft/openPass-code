@@ -506,3 +506,164 @@ test("a changed site, login or pending attempt after account check cannot submit
     } finally { store.close(); }
   }
 });
+
+test("a supplied current MFA code continues only the approved challenge before separate verification", async t => {
+  const { store, vault, key, item, account, origin, oldPassword, operations } =
+    await executionFixture(t);
+  let documentUrl = `${origin}/settings/password`;
+  let sitePassword = oldPassword;
+  let candidate = "";
+  let codeCalls = 0;
+  let responseCalls = 0;
+  const challengeId = "synthetic-challenge-1";
+  const site = {
+    observe: async () => ({ documentUrl, account }),
+    checkAccount: async () => ({ verified: true, account }),
+    submitChange: async ({ candidatePassword }: any) => {
+      candidate = candidatePassword;
+      documentUrl = `${origin}/mfa`;
+      return { account, challenge: { id: challengeId, method: "code",
+        documentUrl, expiresAt: Date.now() + 60_000 } };
+    },
+    respondToMfa: async ({ account: selected, challengeId: received, code, phase }: any) => {
+      responseCalls++;
+      assert.deepEqual({ selected, received, code, phase },
+        { selected: account, received: challengeId, code: "123456", phase: "submit-change" });
+      sitePassword = candidate;
+      documentUrl = `${origin}/login`;
+      return { accepted: true, account, challengeId };
+    },
+    verifyOutcome: async ({ candidatePassword }: any) =>
+      ({ accepted: candidatePassword === sitePassword, account }),
+  };
+  try {
+    const result = await executeApprovedUpgradeAttempt({ ...operations, site,
+      provideCode: async ({ account: selected, origin: destination, challengeId: received,
+        expiresAt, phase }: any) => {
+        codeCalls++;
+        assert.deepEqual({ selected, destination, received, phase },
+          { selected: account, destination: origin, received: challengeId, phase: "submit-change" });
+        assert.ok(expiresAt > Date.now());
+        const pending = store.pendingUpgrade(actor, vault, randomUUID())!;
+        assert.equal((await openUpgradePending(key, vault, item, pending.sealed)).stage,
+          "challenge-pending");
+        return "123456";
+      },
+    });
+    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.equal(codeCalls, 1);
+    assert.equal(responseCalls, 1);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), sitePassword);
+    assert.equal(JSON.stringify(result).includes("123456"), false);
+  } finally { store.close(); }
+});
+
+test("cancelled, expired and redirected MFA challenges send no code and do not promote", async t => {
+  for (const mode of ["cancel", "expired", "redirect"] as const) {
+    const { store, vault, key, item, account, origin, oldPassword, operations } =
+      await executionFixture(t);
+    let documentUrl = `${origin}/settings/password`;
+    let codeCalls = 0;
+    let responseCalls = 0;
+    const site = {
+      observe: async () => ({ documentUrl, account }),
+      checkAccount: async () => ({ verified: true, account }),
+      submitChange: async () => {
+        documentUrl = mode === "redirect" ? "https://other.test/mfa" : `${origin}/mfa`;
+        return { account, challenge: { id: "synthetic-challenge-2", method: "code",
+          documentUrl: `${origin}/mfa`,
+          expiresAt: Date.now() + (mode === "expired" ? -1 : 60_000) } };
+      },
+      respondToMfa: async () => { responseCalls++; return { accepted: true, account,
+        challengeId: "synthetic-challenge-2" }; },
+      verifyOutcome: async () => ({ accepted: true, account }),
+    };
+    try {
+      const run = executeApprovedUpgradeAttempt({ ...operations, site,
+        provideCode: async () => { codeCalls++; return null; } });
+      if (mode === "cancel") assert.equal((await run).status, "pending-verification");
+      else await assert.rejects(run, TypeError);
+      assert.equal(responseCalls, 0);
+      assert.equal(codeCalls, mode === "cancel" ? 1 : 0);
+      const pending = store.pendingUpgrade(actor, vault, randomUUID())!;
+      assert.equal((await openUpgradePending(key, vault, item, pending.sealed)).stage,
+        "challenge-pending");
+      assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
+      assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!),
+        oldPassword);
+    } finally { store.close(); }
+  }
+});
+
+test("a verification-phase MFA code still requires a fresh successful site outcome", async t => {
+  const { store, vault, key, item, account, origin, operations } = await executionFixture(t);
+  let documentUrl = `${origin}/settings/password`;
+  let verifyCalls = 0;
+  let candidate = "";
+  const site = {
+    observe: async () => ({ documentUrl, account }),
+    checkAccount: async () => ({ verified: true, account }),
+    submitChange: async ({ candidatePassword }: any) => {
+      candidate = candidatePassword;
+      documentUrl = `${origin}/login`;
+      return { accepted: true, account };
+    },
+    verifyOutcome: async ({ candidatePassword }: any) => {
+      verifyCalls++;
+      assert.equal(candidatePassword, candidate);
+      if (verifyCalls === 1) {
+        documentUrl = `${origin}/mfa`;
+        return { account, challenge: { id: "sign-in-challenge", method: "code",
+          documentUrl, expiresAt: Date.now() + 60_000 } };
+      }
+      return { accepted: true, account };
+    },
+    respondToMfa: async ({ code, phase }: any) => {
+      assert.deepEqual({ code, phase }, { code: "654321", phase: "verify-outcome" });
+      documentUrl = `${origin}/login`;
+      return { accepted: true, account, challengeId: "sign-in-challenge" };
+    },
+  };
+  try {
+    assert.deepEqual(await executeApprovedUpgradeAttempt({ ...operations, site,
+      provideCode: async () => {
+        const pending = store.pendingUpgrade(actor, vault, randomUUID())!;
+        assert.equal((await openUpgradePending(key, vault, item, pending.sealed)).stage,
+          "challenge-pending");
+        return "654321";
+      },
+    }), { status: "updated", item, version: 2 });
+    assert.equal(verifyCalls, 2);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
+  } finally { store.close(); }
+});
+
+test("locking while a user supplies MFA keeps the old revision and never sends the code", async t => {
+  const { store, vault, key, item, account, origin, operations } = await executionFixture(t);
+  let active = true;
+  let responseCalls = 0;
+  let documentUrl = `${origin}/settings/password`;
+  const site = {
+    observe: async () => ({ documentUrl, account }),
+    checkAccount: async () => ({ verified: true, account }),
+    submitChange: async () => {
+      documentUrl = `${origin}/mfa`;
+      return { account, challenge: { id: "lock-challenge", method: "code",
+        documentUrl, expiresAt: Date.now() + 60_000 } };
+    },
+    respondToMfa: async () => { responseCalls++; return { accepted: true, account,
+      challengeId: "lock-challenge" }; },
+    verifyOutcome: async () => ({ accepted: true, account }),
+  };
+  try {
+    await assert.rejects(executeApprovedUpgradeAttempt({ ...operations,
+      active: () => active, site, provideCode: async () => { active = false; return "123456"; },
+    }), { name: "AbortError" });
+    assert.equal(responseCalls, 0);
+    assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
+    const pending = store.pendingUpgrade(actor, vault, randomUUID())!;
+    assert.equal((await openUpgradePending(key, vault, item, pending.sealed)).stage,
+      "challenge-pending");
+  } finally { store.close(); }
+});
