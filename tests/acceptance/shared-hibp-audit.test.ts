@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { employeeFixture } from "../fixtures/employee.ts";
 // @ts-expect-error Exercise the production browser audit against disposable HTTPS services.
-import { runManualSharedHibpAudit } from "../../src/human-vault/web/shared-hibp-audit.mjs";
+import { runManualSharedHibpAudit, saveSharedIncidentNoticeChoice } from "../../src/human-vault/web/shared-hibp-audit.mjs";
 // @ts-expect-error Use the production vault encryption and incident binding.
 import { createKey, openBreachMonitoring, openIncidentRecord, sealLogin } from "../../src/human-vault/web/crypto.mjs";
 // @ts-expect-error Exercise the browser rotation against the disposable protected service.
 import { rotateSharedIncidentVault } from "../../src/human-vault/web/shared-incident-rotation.mjs";
+// @ts-expect-error Exercise the encrypted per-installation choice.
+import { breachAlertAllowed } from "../../src/human-vault/web/breach-monitoring.mjs";
 
 const now = Date.parse("2026-12-29T12:00:00Z");
 const origin = "https://openpass.example.test";
@@ -180,6 +182,54 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   assert.equal(viewer.digest, null);
   await alice.request(shared.path + "/members", 200, "PUT", { subject: "bob", role: null });
   await bob.request(shared.path + "/breach-monitoring/head", 403);
+});
+
+test("a Family or shared notice choice cannot certify an unaudited inventory", async t => {
+  const { signIn, db } = await employeeFixture(t, true, undefined, true);
+  const alice = await signIn("alice");
+  for (const family of [false, true]) {
+    const id = randomUUID();
+    const item = randomUUID();
+    const key = await createKey(id, randomUUID());
+    const path = `/v1/${family ? "household" : "shared"}-vaults/${id}`;
+    await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped,
+      ...(family && { family: "incident-family", group: "incident-history" }) });
+    const current = { ...await alice.request(path), key: key.key } as {
+      id: string; key: any; role: string; rotationRequired: boolean;
+      keyGeneration: number; audience: { version: string }; rotationEpoch: number;
+      family?: string;
+    };
+    await alice.request(path + "/items/" + item, 201, "PUT", {
+      expectedVersion: 0, ...(family
+        ? { audienceVersion: current.audience.version } : { keyGeneration: current.keyGeneration }),
+      envelope: await sealLogin(key.key, id, item, 1, login("https://example.test/login")),
+    });
+    const api = (url: string, method = "GET", body?: object) =>
+      alice.request(url, 200, method, body);
+    const audit = () => runManualSharedHibpAudit({ api, current, path,
+      active: () => true, recheck: async () => true, storage: snapshotCache(), origin,
+      now, fetcher: async () => new Response(JSON.stringify([breach]),
+        { headers: { "content-type": "application/json" } }),
+    });
+    await audit();
+    assert.equal((await alice.request(path + "/breach-monitoring/head")).current, true);
+    const target = { id: randomUUID(), channel: "browser" };
+    const enabled = await saveSharedIncidentNoticeChoice({ api, current, path,
+      active: () => true, recheck: async () => true, target, allowed: true });
+    assert.ok(enabled);
+    assert.equal(breachAlertAllowed(enabled.policy, target), true);
+    assert.equal((await alice.request(path + "/breach-monitoring/head")).current, false,
+      "a settings-only write must not count as a completed audit");
+    assert.equal((await alice.request(path + "/breach-monitoring/head")).version, enabled.version);
+    await audit();
+    assert.equal((await alice.request(path + "/breach-monitoring/head")).current, true);
+    const disabled = await saveSharedIncidentNoticeChoice({ api, current, path,
+      active: () => true, recheck: async () => true, target, allowed: false });
+    assert.equal(breachAlertAllowed(disabled.policy, target), false);
+    assert.equal((await alice.request(path + "/breach-monitoring/head")).current, false);
+    assert.equal(JSON.stringify(db.prepare("SELECT * FROM shared_breach_coverage WHERE vault = ?")
+      .get(id)).includes(target.id), false, "the installation choice stays encrypted");
+  }
 });
 
 test("shared audit cannot save a complete receipt when a login appears during final persistence", async t => {

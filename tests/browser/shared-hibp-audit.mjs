@@ -180,6 +180,54 @@ test("manual Family and shared checks render only the selected vault's incident 
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
   });
 
+test("a custodian chooses generic notices separately for each unlocked vault in " + engine,
+  { timeout: 90_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const family = await createSharedLogin(alice, true);
+    const shared = await createSharedLogin(alice, false);
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true,
+      permissions: ["notifications"] });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin + "/shared/");
+    for (const vault of [family, shared]) {
+      await page.selectOption("#vault", vault.id);
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.locator("#unlocked").waitFor();
+      await page.click("#incidents summary");
+      await page.locator("#incident-notice-choice").waitFor({ state: "visible" });
+      await page.click("#incident-notice-on");
+      await page.getByText("Notices are selected for this device. Run a full check", { exact: false }).waitFor();
+      const row = await alice.request(vault.path + "/breach-monitoring");
+      const policy = await openBreachMonitoring(vault.key, vault.id, row.version, row.sealed);
+      assert.equal(policy.enabled, true);
+      assert.deepEqual(policy.alertTargets.map(target => target.channel), ["browser"]);
+      assert.equal((await alice.request(vault.path + "/breach-monitoring/head")).current, false);
+      await page.click("#lock");
+      assert.equal(await page.locator("#incident-notice-choice").isVisible(), false);
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.locator("#unlocked").waitFor();
+      await page.click("#incidents summary");
+      await page.locator("#incident-notice-off").waitFor({ state: "visible" });
+      await page.click("#incident-notice-off");
+      await page.getByText("Device notices are off for this vault.", { exact: true }).waitFor();
+      const disabled = await alice.request(vault.path + "/breach-monitoring");
+      const off = await openBreachMonitoring(vault.key, vault.id,
+        disabled.version, disabled.sealed);
+      assert.deepEqual(off.alertTargets, []);
+      await page.click("#lock");
+    }
+    await context.close();
+  });
+
 test("lock and sign-out abort a pending scoped public catalog fetch in " + engine,
   { timeout: 140_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);

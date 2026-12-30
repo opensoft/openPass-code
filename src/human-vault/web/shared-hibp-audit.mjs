@@ -1,5 +1,6 @@
 import { openBreachMonitoring, openItemSummary, sealBreachMonitoring, sealIncidentRecord } from "./crypto.mjs";
-import { defaultBreachMonitoring, recordBreachAudit } from "./breach-monitoring.mjs";
+import { defaultBreachMonitoring, recordBreachAudit, setBreachAlertTarget,
+  setBreachMonitoringChoice } from "./breach-monitoring.mjs";
 import { fetchHibpCatalog, readHibpSnapshot, replaceHibpSnapshot,
   currentHibpSnapshot } from "./hibp-catalog.mjs";
 import { coveredHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
@@ -156,4 +157,32 @@ export async function readSharedBreachCoverage(api, current, path) {
   return { version: coverage?.version ?? 0, policy: coverage
     ? await openBreachMonitoring(current.key, current.id, coverage.version, coverage.sealed)
     : defaultBreachMonitoring() };
+}
+
+// A custodian's explicit installation choice is a settings-only write. It
+// deliberately carries no inventory proof, so the service clears the current
+// coverage head and a full audit is required before any notice may be sent.
+export async function saveSharedIncidentNoticeChoice({ api, current, path, active,
+  recheck, target, allowed }) {
+  const custodian = () => ["owner", "manager"].includes(current?.role) &&
+    !current.rotationRequired;
+  if (typeof api !== "function" || typeof active !== "function" ||
+      typeof recheck !== "function" || !current?.id || !current?.key ||
+      path !== `/v1/${current.family ? "household" : "shared"}-vaults/${encodeURIComponent(current.id)}` ||
+      !custodian() || typeof allowed !== "boolean") return;
+  if (!active() || !await recheck(current) || !active() || !custodian()) return;
+  const { version, policy } = await readSharedBreachCoverage(api, current, path);
+  if (!active() || !await recheck(current) || !active() || !custodian()) return;
+  const enabled = allowed && !policy.enabled
+    ? setBreachMonitoringChoice(policy, true, policy.auditSchedule) : policy;
+  const next = setBreachAlertTarget(enabled, target, allowed);
+  if (JSON.stringify(next) === JSON.stringify(policy)) return { version, policy };
+  const sealed = await sealBreachMonitoring(current.key, current.id, version + 1, next);
+  if (!active() || !await recheck(current) || !active() || !custodian()) return;
+  const saved = await api(path + "/breach-monitoring", "PUT", {
+    expectedVersion: version, keyGeneration: current.keyGeneration,
+    ...(current.family && { audienceVersion: current.audience.version }), sealed,
+  });
+  if (!active() || saved?.version !== version + 1) return;
+  return { version: saved.version, policy: next };
 }

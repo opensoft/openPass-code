@@ -1400,14 +1400,16 @@ export function createVaultServer(options: VaultServerOptions) {
       }
       if (request.method !== "PUT") throw new Problem(400);
       audit.action = "write_shared_breach_coverage";
-      const fields = ["expectedVersion", "keyGeneration", "inventory", "sealed"];
+      const fields = ["expectedVersion", "keyGeneration", "sealed"];
       if (audit.household) fields.push("audienceVersion");
-      const body = await readWrite(request, access, fields, 49_152, ["expectedMonitoringVersion"]);
+      const body = await readWrite(request, access, fields, 49_152,
+        ["expectedMonitoringVersion", "inventory"]);
       const expectedVersion = body.expectedVersion;
       if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
           expectedVersion < 0 || expectedVersion >= maxItemVersion ||
-          !Array.isArray(body.inventory) || body.inventory.length > maxSharedItems) throw new Problem(400);
-      const inventory = body.inventory.map(value => {
+          (body.inventory !== undefined &&
+            (!Array.isArray(body.inventory) || body.inventory.length > maxSharedItems))) throw new Problem(400);
+      const inventory = body.inventory?.map(value => {
         if (!value || typeof value !== "object" || Array.isArray(value) ||
             Object.keys(value).length !== 2 || !Number.isSafeInteger(value.version) ||
             value.version < 1 || value.version > maxItemVersion) throw new Problem(400);

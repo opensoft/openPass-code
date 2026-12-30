@@ -126,6 +126,12 @@
         <p>Check this vault's saved logins against the full public breach catalog. Saved sites, accounts and passwords stay in openPass.</p>
         <button id="audit-incidents" type="button">Check this vault now</button>
         <output id="incident-audit-status" role="status"></output>
+        <div id="incident-notice-choice" hidden>
+          <p>Choose generic security notices for this installation. A full current check of this vault is required before notices can be sent. Permission is requested only when you choose.</p>
+          <button id="incident-notice-on" type="button">Turn on notices on this device</button>
+          <button id="incident-notice-off" type="button" hidden>Turn off notices on this device</button>
+          <output id="incident-notice-status" role="status"></output>
+        </div>
         <p>Source: <a href="https://haveibeenpwned.com/" rel="noreferrer">Have I Been Pwned</a>.</p>
         <button id="load-incidents" type="button">Load incident history</button>
         <ul id="incident-history" aria-label="Incident history for this vault"></ul>

@@ -5,7 +5,12 @@ import { installSignOut } from "./vault-sign-out.mjs";
 import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readSharedIncidentHistory,
   readSharedIncidentTimeline } from "./scoped-incident-history.mjs";
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
-import { readSharedBreachCoverage, runManualSharedHibpAudit } from "./shared-hibp-audit.mjs";
+import { readSharedBreachCoverage, runManualSharedHibpAudit,
+  saveSharedIncidentNoticeChoice } from "./shared-hibp-audit.mjs";
+import { breachAlertAllowed } from "./breach-monitoring.mjs";
+import { androidIncidentTargetId, browserIncidentTargetId,
+  installBrowserIncidentWorker, requestAndroidIncidentPermission,
+  requestBrowserIncidentPermission } from "./incident-notifications.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
   clearAccountHibpProgress, creditHistoricalScheduledHibpScope, currentScheduledPersonalHead,
@@ -106,6 +111,8 @@ function lock() {
   byId("items").replaceChildren();
   byId("incident-history").replaceChildren();
   byId("incident-audit-status").textContent = "";
+  byId("incident-notice-choice").hidden = true;
+  byId("incident-notice-status").textContent = "";
   byId("incidents").open = false;
   byId("members").replaceChildren();
   byId("member-form").reset();
@@ -555,6 +562,7 @@ byId("unlock-form").onsubmit = run(async active => {
       : "No full audit recorded for this vault.";
     byId("incident-audit-status").textContent += accountHibpProgressMessage(
       accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
+    await showSharedNoticeChoice(current, coverage, active);
   } catch {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
@@ -628,7 +636,11 @@ async function auditSharedScope(active, scheduled) {
         message += accountHibpProgressMessage(progress.run);
       }
     }
-    if (active() && view === current) byId("incident-audit-status").textContent = message;
+    if (active() && view === current) {
+      byId("incident-audit-status").textContent = message;
+      const { policy } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
+      if (active() && view === current) await showSharedNoticeChoice(current, policy, active);
+    }
   } catch (error) {
     if (!active() || view !== current) return;
     if (scheduled && error instanceof RequestError && error.code === 409) {
@@ -647,6 +659,88 @@ async function auditSharedScope(active, scheduled) {
 
 byId("audit-incidents").onclick = run(active => auditSharedScope(active),
   "Could not check this vault's saved logins.");
+
+async function sharedNoticeTarget(active) {
+  const android = Boolean(globalThis.openPassNotice);
+  const id = android ? await androidIncidentTargetId({ active }) :
+    await browserIncidentTargetId();
+  return active() && id ? { id, channel: android ? "android" : "browser" } : null;
+}
+
+async function showSharedNoticeChoice(current, policy, active) {
+  const panel = byId("incident-notice-choice");
+  panel.hidden = !canManage(current.role) || current.rotationRequired;
+  if (panel.hidden || !active() || view !== current) return;
+  const output = byId("incident-notice-status");
+  output.textContent = "Checking this device's notice choice…";
+  try {
+    const target = await sharedNoticeTarget(active);
+    if (!active() || view !== current) return;
+    if (!target) {
+      byId("incident-notice-on").disabled = true;
+      output.textContent = "Device notices are unavailable here. Protected history remains available.";
+      return;
+    }
+    const allowed = breachAlertAllowed(policy, target);
+    const head = await api(vaultPath(current.id) + "/breach-monitoring/head");
+    if (!active() || view !== current) return;
+    byId("incident-notice-on").disabled = false;
+    byId("incident-notice-on").hidden = allowed;
+    byId("incident-notice-off").hidden = !allowed;
+    output.textContent = allowed
+      ? head.current && !policy.auditInProgress
+        ? "Notices are selected for this device and this vault has a current full check."
+        : "Notices are selected for this device. Run a full check of this vault before delivery."
+      : "Device notices are off for this vault.";
+  } catch {
+    if (active() && view === current) {
+      byId("incident-notice-on").disabled = true;
+      output.textContent = "Could not check this device's notice choice. Reopen the vault and retry.";
+    }
+  }
+}
+
+byId("incident-notice-on").onclick = run(async active => {
+  const current = view;
+  if (!current || !canManage(current.role)) return;
+  // Begin the OS permission prompt in the click's user activation.
+  const android = Boolean(globalThis.openPassNotice);
+  const permission = android ? requestAndroidIncidentPermission({ active }) :
+    requestBrowserIncidentPermission();
+  const granted = await permission;
+  if (!active() || view !== current) return;
+  const output = byId("incident-notice-status");
+  if (granted !== "granted") {
+    output.textContent = "Notification permission was not granted. Device notices remain off.";
+    return;
+  }
+  const target = await sharedNoticeTarget(active);
+  if (!active() || view !== current) return;
+  if (!target) {
+    output.textContent = "Could not identify this device. Device notices remain off.";
+    return;
+  }
+  if (!android && !await installBrowserIncidentWorker()) {
+    output.textContent = "Could not prepare browser notifications. Device notices remain off.";
+    return;
+  }
+  if (!active() || view !== current) return;
+  const saved = await saveSharedIncidentNoticeChoice({ api, current,
+    path: vaultPath(current.id), active: () => active() && view === current,
+    recheck, target, allowed: true });
+  if (saved && active() && view === current) await showSharedNoticeChoice(current, saved.policy, active);
+}, "Could not save this device's notice choice. Check the connection and try again.");
+
+byId("incident-notice-off").onclick = run(async active => {
+  const current = view;
+  if (!current || !canManage(current.role)) return;
+  const target = await sharedNoticeTarget(active);
+  if (!active() || view !== current || !target) return;
+  const saved = await saveSharedIncidentNoticeChoice({ api, current,
+    path: vaultPath(current.id), active: () => active() && view === current,
+    recheck, target, allowed: false });
+  if (saved && active() && view === current) await showSharedNoticeChoice(current, saved.policy, active);
+}, "Could not turn off this device's notices. Reopen the vault and try again.");
 
 byId("load-incidents").onclick = run(async active => {
   const current = view;

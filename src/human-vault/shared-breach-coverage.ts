@@ -54,16 +54,18 @@ export function sharedBreachCoverage(db: DatabaseSync, destination: Destination,
 
   function write(actor: Actor, vault: string, expectedVersion: number,
     expectedKeyGeneration: number, expectedAudience: string | undefined,
-    inventory: Inventory, sealed: Envelope, event: SharedAudit,
+    inventory: Inventory | undefined, sealed: Envelope, event: SharedAudit,
     expectedMonitoringVersion?: number) {
     return atomic(() => {
-      const state = authorized(actor, vault, "editor");
+      // A settings-only write cannot certify a full item audit. Reserve those
+      // writes for custodians and clear the coverage proof until the next run.
+      const state = authorized(actor, vault, inventory ? "editor" : "manage");
       requireScheduledBreachPolicy(db, actor, expectedMonitoringVersion);
       if (state.rotationRequired || state.keyGeneration !== expectedKeyGeneration ||
           state.audience?.version !== expectedAudience) throw new Problem(409);
-      const rows = currentItems(vault);
-      if (rows.length !== inventory.length || rows.some((row, index) =>
-        row.id !== inventory[index]?.id || row.version !== inventory[index]?.version)) {
+      const rows = inventory ? currentItems(vault) : undefined;
+      if (inventory && (rows!.length !== inventory.length || rows!.some((row, index) =>
+        row.id !== inventory[index]?.id || row.version !== inventory[index]?.version))) {
         throw new Problem(409);
       }
       const prior = db.prepare(`SELECT version FROM shared_breach_coverage
@@ -76,7 +78,8 @@ export function sharedBreachCoverage(db: DatabaseSync, destination: Destination,
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(destination, vault)
         DO UPDATE SET version = excluded.version, sealed = excluded.sealed,
           inventory_digest = excluded.inventory_digest`)
-        .run(destination, vault, vault, version, JSON.stringify(sealed), digest(vault, state, rows));
+        .run(destination, vault, vault, version, JSON.stringify(sealed),
+          rows ? digest(vault, state, rows) : null);
       audit(actor, event, 200);
       return { version };
     });
