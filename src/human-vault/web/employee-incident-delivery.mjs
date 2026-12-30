@@ -143,6 +143,20 @@ export async function readCurrentEmployeeNotice({ call, access, target, active,
     candidates: currentKeys(history, items, snapshot) };
 }
 
+// A generic notification URL carries no company or case identity. Only a
+// deliberate choice inside the unlocked company may open its current history.
+export async function canOpenEmployeeIncidentReview({ call, access, target, active,
+  policyGate, readCurrent = readCurrentEmployeeNotice, ...options }) {
+  if (!live(active) || typeof policyGate !== "function" || !target?.id) return false;
+  const policyVersion = await policyGate();
+  if (!live(active) || !Number.isSafeInteger(policyVersion) || policyVersion < 1) return false;
+  const current = await readCurrent({ call, access, target, active, ...options });
+  if (!live(active) || current?.state !== "current") return false;
+  const delivered = current.candidates.some(candidate => current.ledger.entries.some(entry =>
+    entry.key === candidate.key && entry.target === target.id && entry.state === "delivered"));
+  return delivered && live(active) && await policyGate() === policyVersion && live(active);
+}
+
 export async function deliverEmployeeIncidentNotice({ call, access, target, active,
   policyGate, readCurrent = readCurrentEmployeeNotice, newToken = () => crypto.randomUUID(),
   registration = browserIncidentRegistration, browser = showBrowserIncidentNotice,

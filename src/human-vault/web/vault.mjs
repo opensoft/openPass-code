@@ -232,7 +232,6 @@ const directoryOptions = {
   switchVault(id) {
     if (busy || !csrf || !autoLock.check()) return;
     if (id === null) return selectPersonal();
-    clearIncidentReviewHint();
     lock({ leaving: true });
     if (id.startsWith("employee:")) location.assign("/employee/#company=" + encodeURIComponent(id.slice(9)));
     else location.assign("/shared/#vault=" + encodeURIComponent(id));

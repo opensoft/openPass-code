@@ -11,7 +11,8 @@ import { androidIncidentPermissionStatus, androidIncidentTargetId, browserIncide
 import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
-import { deliverEmployeeIncidentNotice } from "./employee-incident-delivery.mjs";
+import { canOpenEmployeeIncidentReview, deliverEmployeeIncidentNotice } from "./employee-incident-delivery.mjs";
+import { clearIncidentReviewHint, incidentReviewHintPending } from "./incident-review-route.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
   clearAccountHibpProgress, creditHistoricalScheduledHibpScope, currentScheduledPersonalHead,
@@ -196,6 +197,7 @@ function signedOut() {
   accountAuditBinding = undefined;
   session = undefined;
   lock("");
+  el("security-review-return").hidden = true;
   el("vaults-button").hidden = el("sign-out").hidden = true;
   el("sign-in").hidden = false;
   el("destination").textContent = el("ownership").textContent = "";
@@ -522,7 +524,7 @@ async function auditEmployeeScope(active, scheduled) {
 
 el("audit-incidents").onclick = () => run(active => auditEmployeeScope(active));
 
-el("load-incidents").onclick = () => run(async active => {
+async function loadEmployeeIncidentHistory(active, finalGate) {
   const current = access;
   if (!current || !current.scope) return;
   el("incident-history").replaceChildren();
@@ -534,6 +536,8 @@ el("load-incidents").onclick = () => run(async active => {
   if (!Array.isArray(latest?.cases)) throw new TypeError("Invalid current incident scope");
   const permitted = new Set(latest.cases.map(row => `${row.id}:${row.item}:${row.version}`));
   history = history.filter(row => permitted.has(`${row.id}:${row.item}:${row.version}`));
+  if (finalGate && !await finalGate()) return false;
+  if (!active() || access !== current) return false;
   const writable = new Set(JSON.parse(listing || "[]")
     .filter(row => ["editor", "custodian"].includes(row.role)).map(row => row.id));
   const render = () => paintScopedIncidentHistory(el("incident-history"), history,
@@ -560,6 +564,50 @@ el("load-incidents").onclick = () => run(async active => {
       status("Incident decision saved in this company.");
     }), entry => writable.has(entry.item));
   render();
+  return true;
+}
+
+el("load-incidents").onclick = () => run(loadEmployeeIncidentHistory);
+
+el("security-review-dismiss").onclick = () => {
+  clearIncidentReviewHint();
+  el("security-review-return").hidden = true;
+};
+
+el("security-review-company").onclick = () => run(async active => {
+  const current = access;
+  if (el("security-review-return").hidden || !incidentReviewHintPending()) return;
+  if (!currentNoticeAccess(current)) {
+    status("Unlock Employee, then choose this company to check the security notice.");
+    return;
+  }
+  const unavailable = "This company notice could not be opened. Check current access and run a fresh incident check.";
+  try {
+    const target = await employeeNoticeTarget(active);
+    if (!target || !active() || !currentNoticeAccess(current)) return;
+    const allowed = await canOpenEmployeeIncidentReview({ call, access: current, target,
+      active: () => active() && currentNoticeAccess(current),
+      policyGate: () => currentEmployeeMonitoringVersion(active) });
+    if (!active() || !currentNoticeAccess(current)) return;
+    clearIncidentReviewHint();
+    el("security-review-return").hidden = true;
+    if (!allowed) { status(unavailable); return; }
+    const opened = await loadEmployeeIncidentHistory(active, () =>
+      canOpenEmployeeIncidentReview({ call, access: current, target,
+        active: () => active() && currentNoticeAccess(current),
+        policyGate: () => currentEmployeeMonitoringVersion(active) }));
+    if (opened && active() && currentNoticeAccess(current)) {
+      el("incidents").open = true;
+      el("load-incidents").focus();
+      status("Company incident history opened after checking current access.");
+    } else if (active() && currentNoticeAccess(current)) status(unavailable);
+  } catch (error) {
+    if (!active() || !currentNoticeAccess(current)) return;
+    if (["401", "403", "409"].includes(error?.message)) throw error;
+    clearIncidentReviewHint();
+    el("security-review-return").hidden = true;
+    status(unavailable);
+  }
 });
 
 async function monitor() {
@@ -811,5 +859,6 @@ await openSession(() => api("/v1/session"), async (active, initial) => {
   el("destination").textContent = "Company · " + company;
   el("ownership").textContent = company + " owns these logins. Its authorized Super Admins can recover and transfer them.";
   el("locked").hidden = false;
+  el("security-review-return").hidden = !incidentReviewHintPending();
   extension.reset();
 }, signedOut);

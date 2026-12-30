@@ -6,10 +6,48 @@ import { employeeFixture } from "../fixtures/employee.ts";
 import { openEmployeeNoticeDelivery, sealEmployeeNoticeDelivery, sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
 import { claimEmployeeDelivery, emptyEmployeeDeliveryLedger,
   recordEmployeeDelivery } from "../../src/human-vault/web/employee-notice-delivery.mjs";
+// @ts-expect-error Exercise the browser's scoped return gate.
+import { canOpenEmployeeIncidentReview } from "../../src/human-vault/web/employee-incident-delivery.mjs";
 
 const login = { title: "Synthetic work login", username: "test@example.test",
   password: "synthetic-secret", website: "https://example.test", attachment: null };
 const deliveryKey = JSON.stringify(["synthetic-source", "notice-1", 1, "example.test"]);
+
+test("old Employee notice returns only to a current delivered company case", async () => {
+  const target = { id: randomUUID(), channel: "browser" };
+  const key = deliveryKey;
+  const token = randomUUID();
+  const claimed = claimEmployeeDelivery(emptyEmployeeDeliveryLedger(), key, token, target.id);
+  const delivered = recordEmployeeDelivery(claimed, key, token, target.id, randomUUID(),
+    "2026-12-30T12:00:00.000Z");
+  let policy = 4;
+  let current = { state: "current", candidates: [{ key }], ledger: delivered };
+  let open = true;
+  const options = { call: async () => null, access: { scope: "company" }, target,
+    active: () => open, policyGate: async () => policy,
+    readCurrent: async () => current };
+  assert.equal(await canOpenEmployeeIncidentReview(options), true);
+  current = { ...current, ledger: claimed };
+  assert.equal(await canOpenEmployeeIncidentReview(options), false,
+    "an interrupted send without a receipt cannot open history");
+  current = { ...current, ledger: delivered, candidates: [] };
+  assert.equal(await canOpenEmployeeIncidentReview(options), false,
+    "a changed or revoked item cannot reuse an old delivery receipt");
+  current = { ...current, candidates: [{ key }], state: "audit-stale" };
+  assert.equal(await canOpenEmployeeIncidentReview(options), false);
+  current = { ...current, state: "current" };
+  let reads = 0;
+  assert.equal(await canOpenEmployeeIncidentReview({ ...options,
+    policyGate: async () => ++reads === 1 ? 4 : 5 }), false,
+  "a policy change during the return cannot open history");
+  policy = 0;
+  assert.equal(await canOpenEmployeeIncidentReview(options), false,
+    "withdrawn Personal monitoring blocks the company return");
+  policy = 4;
+  open = false;
+  assert.equal(await canOpenEmployeeIncidentReview(options), false,
+    "closing the company during the return blocks history");
+});
 
 test("Employee notice claims and receipts are separate company-encrypted records per person", async t => {
   const { signIn, db } = await employeeFixture(t);
