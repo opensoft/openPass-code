@@ -287,6 +287,7 @@ function renderRole(role) {
     ? "Writes are paused until a manager rotates this Family vault’s key."
     : "Writes are paused until the owner rotates this shared vault’s key.";
   byId("membership").hidden = !canManage(role);
+  byId("incident-notice-choice").hidden = !canManage(role) || view.rotationRequired;
   if (!canManage(role)) {
     byId("member-form").reset();
     byId("members").replaceChildren();

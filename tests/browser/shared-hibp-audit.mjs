@@ -204,7 +204,11 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
       await page.click("#incidents summary");
       await page.locator("#incident-notice-choice").waitFor({ state: "visible" });
       await page.click("#incident-notice-on");
-      await page.getByText("Notices are selected for this device. Run a full check", { exact: false }).waitFor();
+      try {
+        await page.getByText("Notices are selected for this device. Run a full check", { exact: false }).waitFor();
+      } catch (error) {
+        throw new Error(`${vault.path} notice choice: ${await page.locator("#incident-notice-status").innerText()} / ${await page.locator("#status").innerText()}`, { cause: error });
+      }
       const row = await alice.request(vault.path + "/breach-monitoring");
       const policy = await openBreachMonitoring(vault.key, vault.id, row.version, row.sealed);
       assert.equal(policy.enabled, true);
