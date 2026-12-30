@@ -100,7 +100,8 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
   for (const item of items) {
     const prior = history.filter(row => row.item === item.id);
     const entry = { id: item.id, version: item.version, summary: item.summary };
-    const plan = planHibpAudit(snapshot, [entry], prior.map(row => row.record), current.id, now);
+    const plan = planHibpAudit(snapshot, [entry], prior.map(row => row.record), current.id, now,
+      { queueExternal: startedPolicy.externalAlerts });
     const byIdentity = new Map(prior.map(row => [row.record.identity, row]));
     plans.push({ item, plan, byIdentity });
     held += plan.held.length;

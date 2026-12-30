@@ -123,6 +123,7 @@ const assetTypes = {
   "/assets/employee-hibp-audit.mjs": ["employee-hibp-audit.mjs", "text/javascript"],
   "/assets/employee-breach-coverage.mjs": ["employee-breach-coverage.mjs", "text/javascript"],
   "/assets/shared-hibp-audit.mjs": ["shared-hibp-audit.mjs", "text/javascript"],
+  "/assets/shared-incident-delivery.mjs": ["shared-incident-delivery.mjs", "text/javascript"],
   "/assets/employee-page.mjs": ["employee-page.mjs", "text/javascript"],
   "/shared/": ["shared.html", "text/html"],
   "/organization/": ["organization.html", "text/html"],

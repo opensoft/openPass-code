@@ -271,6 +271,133 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
     await context.close();
   });
 
+test("a selected Family or shared installation sends one generic notice after a full audit in " + engine,
+  { timeout: 100_000 }, async t => {
+    const pageErrors = [];
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const family = await createSharedLogin(alice, true);
+    const shared = await createSharedLogin(alice, false);
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true,
+      permissions: ["notifications"] });
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route =>
+      route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    page.on("pageerror", error => pageErrors.push(error.message));
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin + "/shared/");
+    try { await page.locator("#vault").waitFor(); }
+    catch (error) {
+      throw new Error(`Shared vault did not open: ${await page.locator("body").innerText()} / ${pageErrors.join("; ")}`,
+        { cause: error });
+    }
+    // The disposable self-signed TLS fixture cannot register a real worker.
+    // The worker contract is checked separately; this checks the product caller.
+    await page.evaluate(() => {
+      globalThis.__syntheticNotices = [];
+      const registration = { scope: location.origin + "/",
+        active: { scriptURL: location.origin + "/incident-worker.js" },
+        showNotification: async (title, options) => {
+          globalThis.__syntheticNotices.push({ title, body: options.body, tag: options.tag });
+        } };
+      Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+        value: { register: async () => registration, getRegistration: async () => registration } });
+    });
+    for (const [index, vault] of [family, shared].entries()) {
+      await page.selectOption("#vault", vault.id);
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.locator("#unlocked").waitFor();
+      await page.click("#incidents summary");
+      await page.locator("#incident-notice-on").waitFor({ state: "visible" });
+      await page.click("#incident-notice-on");
+      await page.getByText("Run a full check of this vault before delivery.", { exact: false }).waitFor();
+      assert.equal((await alice.request(vault.path + "/breach-monitoring/head")).current, false);
+      await page.click("#audit-incidents");
+      await page.getByText("1 encrypted incident updates saved", { exact: false }).waitFor({ timeout: 20_000 });
+      await page.waitForFunction(expected => globalThis.__syntheticNotices?.length === expected,
+        index + 1, { timeout: 20_000 });
+      let record;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const rows = await alice.request(vault.path + "/incidents");
+        assert.equal(rows.length, 1);
+        record = await openIncidentRecord(vault.key, vault.id,
+          rows[0].id, rows[0].version, rows[0].sealed);
+        if (record.externalDelivery[0]?.state === "delivered") break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.deepEqual(record.externalDelivery.map(entry => entry.state), ["delivered"]);
+      await page.click("#audit-incidents");
+      await page.getByText("0 encrypted incident updates saved", { exact: false }).waitFor();
+      assert.equal(await page.evaluate(() => globalThis.__syntheticNotices.length), index + 1,
+        "a repeated full audit must not send the same generic notice again");
+      await page.click("#lock");
+    }
+    const notices = await page.evaluate(() => globalThis.__syntheticNotices);
+    assert.equal(notices.length, 2);
+    for (const notice of notices) {
+      assert.equal(notice.title, "openPass");
+      assert.equal(notice.body, "openPass has a security notice to review.");
+      assert.match(notice.tag, /^openpass-security-/);
+      assert.equal(JSON.stringify(notice).includes("example.test"), false);
+    }
+    await context.close();
+  });
+
+test("withdrawn browser permission leaves a shared notice pending without a send in " + engine,
+  { timeout: 60_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const shared = await createSharedLogin(alice, false);
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true,
+      permissions: ["notifications"] });
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route =>
+      route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin + "/shared/");
+    await page.locator("#vault").waitFor();
+    await page.evaluate(() => {
+      globalThis.__syntheticNotices = [];
+      const registration = { scope: location.origin + "/",
+        active: { scriptURL: location.origin + "/incident-worker.js" },
+        showNotification: async () => { globalThis.__syntheticNotices.push("unexpected"); } };
+      Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+        value: { register: async () => registration, getRegistration: async () => registration } });
+    });
+    await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.locator("#unlocked").waitFor();
+    await page.click("#incidents summary");
+    await page.locator("#incident-notice-on").waitFor({ state: "visible" });
+    await page.click("#incident-notice-on");
+    await page.getByText("Run a full check of this vault before delivery.", { exact: false }).waitFor();
+    await context.clearPermissions();
+    assert.notEqual(await page.evaluate(() => Notification.permission), "granted");
+    await page.click("#audit-incidents");
+    await page.getByText("1 encrypted incident updates saved", { exact: false }).waitFor({ timeout: 20_000 });
+    const rows = await alice.request(shared.path + "/incidents");
+    assert.equal(rows.length, 1);
+    const record = await openIncidentRecord(shared.key, shared.id,
+      rows[0].id, rows[0].version, rows[0].sealed);
+    assert.deepEqual(record.externalDelivery.map(entry => entry.state), ["pending"]);
+    assert.deepEqual(await page.evaluate(() => globalThis.__syntheticNotices), []);
+    await context.close();
+  });
+
 test("lock and sign-out abort a pending scoped public catalog fetch in " + engine,
   { timeout: 140_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);

@@ -7,8 +7,9 @@ import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncid
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { readSharedBreachCoverage, runManualSharedHibpAudit,
   saveSharedIncidentNoticeChoice } from "./shared-hibp-audit.mjs";
+import { deliverSharedIncidentNotice } from "./shared-incident-delivery.mjs";
 import { breachAlertAllowed } from "./breach-monitoring.mjs";
-import { androidIncidentTargetId, browserIncidentTargetId,
+import { androidIncidentPermissionStatus, androidIncidentTargetId, browserIncidentTargetId,
   installBrowserIncidentWorker, requestAndroidIncidentPermission,
   requestBrowserIncidentPermission } from "./incident-notifications.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
@@ -44,6 +45,7 @@ let accessCheck = 0;
 let observedOnline = false;
 let generatedReplacementCode = "";
 let incidentAuditController;
+const noticeDeliveryRunning = new WeakSet();
 const disconnected = "Shared vault locked while disconnected.";
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
@@ -533,6 +535,8 @@ byId("unlock-form").onsubmit = run(async active => {
   accessTimer = setInterval(observeAccess, recheckMs);
   byId("vault-title").focus();
   const scope = { kind: current.family ? "family" : "shared", id: current.id };
+  const scheduled = accountAuditBinding &&
+    pendingScheduledHibpScope(accountAuditBinding, scope);
   try {
     const { policy: coverage } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
     if (!active() || view !== current) return;
@@ -564,12 +568,14 @@ byId("unlock-form").onsubmit = run(async active => {
     byId("incident-audit-status").textContent += accountHibpProgressMessage(
       accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
     void showSharedNoticeChoice(current, coverage, active);
+    if (!scheduled && coverage.externalAlerts) {
+      // Resume an uncertain receipt only while this vault is still open.
+      void deliverCurrentSharedNotices(current, active);
+    }
   } catch {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
   }
-  const scheduled = accountAuditBinding &&
-    pendingScheduledHibpScope(accountAuditBinding, scope);
   if (scheduled) setTimeout(() => {
     if (view === current && !byId("unlocked").hidden && !document.hidden) {
       void run(next => auditSharedScope(next, scheduled),
@@ -640,7 +646,10 @@ async function auditSharedScope(active, scheduled) {
     if (active() && view === current) {
       byId("incident-audit-status").textContent = message;
       const { policy } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
-      if (active() && view === current) void showSharedNoticeChoice(current, policy, active);
+      if (active() && view === current) {
+        void showSharedNoticeChoice(current, policy, active);
+        if (policy.externalAlerts) void deliverCurrentSharedNotices(current, active);
+      }
     }
   } catch (error) {
     if (!active() || view !== current) return;
@@ -666,6 +675,39 @@ async function sharedNoticeTarget(active) {
   const id = android ? await androidIncidentTargetId({ active }) :
     await browserIncidentTargetId();
   return active() && id ? { id, channel: android ? "android" : "browser" } : null;
+}
+
+async function deliverCurrentSharedNotices(current, active) {
+  if (noticeDeliveryRunning.has(current) || !active() || view !== current ||
+      !canManage(current.role) || current.rotationRequired) return;
+  noticeDeliveryRunning.add(current);
+  try {
+    const path = vaultPath(current.id);
+    const target = await sharedNoticeTarget(active);
+    if (!target || !active() || view !== current) return;
+    const permission = target.channel === "android"
+      ? await androidIncidentPermissionStatus({ active })
+      : globalThis.Notification?.permission;
+    if (permission !== "granted" || !active() || view !== current) return;
+    const { version, policy } = await readSharedBreachCoverage(api, current, path);
+    if (!active() || view !== current || !breachAlertAllowed(policy, target) ||
+        policy.auditInProgress) return;
+    const head = await api(path + "/breach-monitoring/head");
+    if (!active() || view !== current || !head?.current || head.version !== version) return;
+    const rows = await api(path + "/items");
+    if (!active() || view !== current || !Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!active() || view !== current) return;
+      const outcome = await deliverSharedIncidentNotice({ api, current, path,
+        itemId: row.id, target, active: () => active() && view === current, recheck });
+      if (!outcome || !["current", "delivered"].includes(outcome.state)) return;
+    }
+  } catch {
+    if (active() && view === current) byId("incident-notice-status").textContent =
+      "Device notice delivery could not be confirmed. Check this vault and retry its full check.";
+  } finally {
+    noticeDeliveryRunning.delete(current);
+  }
 }
 
 async function showSharedNoticeChoice(current, policy, active) {

@@ -213,6 +213,10 @@ test("a Family or shared notice choice cannot certify an unaudited inventory", a
     });
     await audit();
     assert.equal((await alice.request(path + "/breach-monitoring/head")).current, true);
+    const before = (await alice.request(path + "/incidents") as any[])[0];
+    const beforeRecord = await openIncidentRecord(key.key, id, before.id, before.version, before.sealed);
+    assert.deepEqual(beforeRecord.externalDelivery, [],
+      "an audit before installation consent cannot queue an external notice");
     const target = { id: randomUUID(), channel: "browser" };
     const enabled = await saveSharedIncidentNoticeChoice({ api, current, path,
       active: () => true, recheck: async () => true, target, allowed: true });
@@ -223,6 +227,11 @@ test("a Family or shared notice choice cannot certify an unaudited inventory", a
     assert.equal((await alice.request(path + "/breach-monitoring/head")).version, enabled.version);
     await audit();
     assert.equal((await alice.request(path + "/breach-monitoring/head")).current, true);
+    const queued = (await alice.request(path + "/incidents") as any[])[0];
+    const queuedRecord = await openIncidentRecord(key.key, id, queued.id, queued.version, queued.sealed);
+    assert.equal(queuedRecord.externalDelivery.length, 1);
+    assert.equal(queuedRecord.externalDelivery[0].state, "pending",
+      "the full audit queues a generic notice only after explicit consent");
     const disabled = await saveSharedIncidentNoticeChoice({ api, current, path,
       active: () => true, recheck: async () => true, target, allowed: false });
     assert.equal(breachAlertAllowed(disabled.policy, target), false);
