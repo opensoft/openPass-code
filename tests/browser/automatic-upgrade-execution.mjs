@@ -47,7 +47,9 @@ test("reviewed synthetic HTTPS form changes one account and fresh sign-in proves
   { timeout: 60_000 }, async t => {
     const folder = await mkdtemp(join(tmpdir(), "openpass-site-upgrade-"));
     t.after(() => rm(folder, { recursive: true, force: true }));
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true,
+      ...(process.env.OPENPASS_TEST_BRAVE_PATH ?
+        { executablePath: process.env.OPENPASS_TEST_BRAVE_PATH } : { channel: "chromium" }) });
     t.after(() => browser.close());
     const page = await browser.newPage();
     const vault = randomUUID();
