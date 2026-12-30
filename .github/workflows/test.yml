@@ -47,6 +47,14 @@ jobs:
           node --test --test-name-pattern="qualifies the public HIBP catalog"
           tests/browser/standalone-accessibility.mjs
 
+      - name: Verify one public catalog across five disposable vault scopes
+        env:
+          OPENPASS_TEST_HIBP_LIVE: '1'
+          OPENPASS_TEST_SHARED_AUDIT_BROWSER: chromium
+        run: >-
+          node --test --test-name-pattern="qualifies the public HIBP catalog across"
+          tests/browser/shared-hibp-audit.mjs
+
   brave-extension:
     name: openPass Brave extension and vault
     if: ${{ github.event_name == 'workflow_dispatch' }}

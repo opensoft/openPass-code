@@ -20,7 +20,7 @@ const eligibleNotice = { Name: "Example", Title: "Example Service", Domain: "exa
   IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
   IsSpamList: false, IsMalware: false, IsStealerLog: false };
 
-async function createSharedLogin(alice, family) {
+async function createSharedLogin(alice, family, website = "https://example.test/login") {
   const id = randomUUID();
   const code = randomUUID();
   const key = await createKey(id, code);
@@ -32,7 +32,7 @@ async function createSharedLogin(alice, family) {
   await alice.request(path + "/items/" + item, 201, "PUT", { expectedVersion: 0,
     ...(family ? { audienceVersion: current.audience.version } : { keyGeneration: 1 }),
     envelope: await sealLogin(key.key, id, item, 1, { title: "Synthetic login",
-      website: "https://example.test/login", username: "synthetic@example.test",
+      website, username: "synthetic@example.test",
       password: "synthetic-secret", attachment: null }) });
   return { id, item, code, path, key: key.key };
 }
@@ -852,12 +852,26 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     assert.equal(requests.length, 3, "opt-out is checked before another public source request");
   });
 
-test("one catalog report stays scoped across Personal, Family, shared and two Employee companies in " + engine,
-  { timeout: 150_000 }, async t => {
+for (const publicCatalog of [false, true]) test(publicCatalog
+  ? "Chromium qualifies the public HIBP catalog across five disposable vault scopes"
+  : "one catalog report stays scoped across Personal, Family, shared and two Employee companies in " + engine,
+  { skip: publicCatalog && (process.env.OPENPASS_TEST_HIBP_LIVE !== "1" || engine !== "chromium"),
+    timeout: publicCatalog ? 180_000 : 150_000 }, async t => {
+    let host = "example.test";
+    if (publicCatalog) {
+      const { fetchHibpCatalog } = await import("../../src/human-vault/web/hibp-catalog.mjs");
+      const catalog = await fetchHibpCatalog();
+      const counts = new Map();
+      for (const notice of catalog.notices) counts.set(notice.host, (counts.get(notice.host) ?? 0) + 1);
+      const eligible = catalog.notices.find(notice => notice.held === null && counts.get(notice.host) === 1);
+      assert.ok(eligible, "The public catalog has no unambiguous eligible host for scoped qualification");
+      host = eligible.host;
+    }
+    const site = `https://${host}/login`;
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
-    const family = await createSharedLogin(alice, true);
-    const shared = await createSharedLogin(alice, false);
+    const family = await createSharedLogin(alice, true, site);
+    const shared = await createSharedLogin(alice, false, site);
     const companies = [];
     for (const company of ["studio", "other"]) {
       const actor = await fixture.signIn("alice", company);
@@ -865,7 +879,7 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       const item = randomUUID();
       await actor.act("save", { item, generation: 0,
         sealed: await sealWork(access, item, 1, { title: company + " synthetic login",
-          website: "https://example.test/login", username: "synthetic@example.test",
+          website: site, username: "synthetic@example.test",
           password: "synthetic-secret", attachment: null }) });
       companies.push({ id: company, actor, access });
     }
@@ -874,12 +888,22 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
     t.after(() => browser.close());
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const requests = [];
+    const publicRequests = [];
     const caseIds = [];
-    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
-      requests.push(route.request().url());
-      return route.fulfill({ status: 200, contentType: "application/json",
-        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
-    });
+    if (publicCatalog) {
+      context.on("request", request => {
+        if (request.url() === "https://haveibeenpwned.com/api/v3/breaches") {
+          requests.push(request.url());
+          publicRequests.push(request);
+        }
+      });
+    } else {
+      await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
+        requests.push(route.request().url());
+        return route.fulfill({ status: 200, contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) });
+      });
+    }
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
     fixture.claims("alice");
@@ -899,7 +923,7 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       .sort(compareKind), ["personal", "family", "shared", "employee", "employee"].sort(compareKind));
     await page.click("#add");
     await page.fill("#title", "Personal synthetic login");
-    await page.fill("#item-field-website", "https://example.test/login");
+    await page.fill("#item-field-website", site);
     await page.fill("#item-field-username", "synthetic@example.test");
     await page.fill("#item-field-password", "synthetic-secret");
     await page.getByRole("button", { name: "Save item", exact: true }).click();
@@ -931,7 +955,7 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       caseIds.push(scopedCases[0].id);
       await page.click("#load-incidents");
       const history = page.locator("#incident-history");
-      await history.getByText("example.test").waitFor();
+      await history.getByText(host).waitFor();
       assert.equal(await history.locator("li").count(), 1);
       await history.getByRole("button", { name: "Load source updates" }).click();
       await history.getByText("Complete source update history for this incident.").waitFor();
@@ -973,7 +997,7 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
       caseIds.push(companyCases[0].id);
       await page.click("#load-incidents");
       const history = page.locator("#incident-history");
-      await history.getByText("example.test").waitFor();
+      await history.getByText(host).waitFor();
       assert.equal(await history.locator("li").count(), 1);
       await history.getByRole("button", { name: "Load source updates" }).click();
       await history.getByText("Complete source update history for this incident.").waitFor();
@@ -995,9 +1019,16 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
     assert.equal(new Set(caseIds).size, 5, "each vault and company owns a distinct incident case");
     const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
     assert.equal(JSON.parse(progress).checked.length, 5);
-    assert.equal(progress.includes("example.test"), false, "cross-vault progress contains no saved sites");
+    assert.equal(progress.includes(host), false, "cross-vault progress contains no saved sites");
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"],
       "all five scopes reuse one credential-free public catalog snapshot");
+    if (publicCatalog) {
+      const headers = await publicRequests[0].allHeaders();
+      assert.equal(headers.origin, fixture.origin);
+      assert.equal(headers.cookie, undefined);
+      assert.equal(headers.authorization, undefined);
+      assert.equal(headers.referer, undefined);
+    }
 
     await page.goto(fixture.origin);
     await page.fill("#passphrase", passphrase);
