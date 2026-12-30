@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { chromium, firefox } from "playwright";
 import { assertFocus, scan } from "../fixtures/browser-accessibility.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
 import { employeeIncidentVault, openEmployeeNoticeChoice, openWorkIncident, sealWork,
   sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
 import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
+import { createKey, sealBreachMonitoring } from "../../src/human-vault/web/crypto.mjs";
+import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
+  "../../src/human-vault/web/breach-monitoring.mjs";
 
 const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
 assert.ok(["chromium", "firefox"].includes(engine));
@@ -290,6 +294,98 @@ test("Employee drops a delayed incident reply after the affected grant is remove
     await page.locator("#incident-history").getByText("No incident history in this vault.")
       .waitFor({ timeout: 5000 });
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
+  });
+
+test("Employee consent sends one generic browser notice after current Personal and company audits in " + engine,
+  { timeout: 90_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const actor = await fixture.signIn("alice");
+    const access = await actor.act("unlock");
+    const item = randomUUID();
+    await actor.act("save", { item, generation: 0,
+      sealed: await sealWork(access, item, 1, { title: "Synthetic Employee login",
+        website: "https://example.test/login", username: "synthetic@example.test",
+        password: "synthetic-secret", attachment: null }) });
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, permissions: ["notifications"] });
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route => route.fulfill({
+      status: 200, contentType: "application/json", body: JSON.stringify([{
+        Name: "Example", Title: "Example Service", Domain: "example.test",
+        BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+        ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+        IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
+        IsSpamList: false, IsMalware: false, IsStealerLog: false,
+      }]),
+    }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.click("#account-button");
+    await page.click("#vaults-button");
+    await page.locator("#vault-directory section").filter({ hasText: "Employee · studio" })
+      .getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.click("#incidents summary");
+    await page.click("#audit-incidents");
+    await page.waitForFunction(() => document.getElementById("incident-audit-status")?.textContent
+      ?.includes("1 encrypted incident updates saved"), undefined, { timeout: 20_000 });
+    const snapshot = await page.evaluate(async () => {
+      const { readHibpSnapshot } = await import("/assets/hibp-catalog.mjs");
+      return readHibpSnapshot();
+    });
+    assert.equal(snapshot.notices.length, 1);
+    const personalId = randomUUID();
+    const personal = await createKey(personalId, "disposable-monitoring-passphrase");
+    await actor.request("/v1/vault", 201, "PUT", { id: personalId,
+      salt: personal.salt, wrapped: personal.wrapped });
+    const enabled = setBreachMonitoringChoice(defaultBreachMonitoring(), true, "daily");
+    const policy = recordBreachAudit(enabled, { covered: 0, skipped: 0, held: 0,
+      coveredDomains: [], fetchedAt: snapshot.fetchedAt });
+    await actor.request(`/v1/vault/${personalId}/breach-monitoring`, 200, "PUT", {
+      expectedVersion: 0, sealed: await sealBreachMonitoring(personal.key, personalId, 1, policy),
+      inventory: [],
+    });
+    const personalHeadCurrent = await page.evaluate(async ({ personalId, audit }) => {
+      const progress = await import("/assets/account-hibp-progress.mjs");
+      const session = await (await fetch("/v1/session")).json();
+      const binding = await progress.accountAuditSessionBinding(session);
+      progress.startAccountHibpProgress(binding, [{ kind: "personal", id: personalId },
+        { kind: "employee", id: "studio" }], audit.at, sessionStorage, 1);
+      const head = await (await fetch(`/v1/vault/${personalId}/breach-monitoring/head`)).json();
+      const result = progress.recordAccountHibpScope(binding,
+        { kind: "personal", id: personalId }, audit, head);
+      return head.current && result.recorded;
+    }, { personalId, audit: policy.lastAudit });
+    assert.equal(personalHeadCurrent, true);
+    await page.evaluate(() => {
+      globalThis.__employeeNotices = [];
+      const registration = { scope: location.origin + "/",
+        active: { scriptURL: location.origin + "/incident-worker.js" },
+        showNotification: async (title, options) => {
+          globalThis.__employeeNotices.push({ title, body: options.body, tag: options.tag });
+        } };
+      Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+        value: { register: async () => registration, getRegistration: async () => registration } });
+    });
+    await page.click("#employee-notice-on");
+    await page.waitForFunction(() => globalThis.__employeeNotices?.length === 1);
+    assert.deepEqual(await page.evaluate(() => globalThis.__employeeNotices.map(
+      ({ title, body }) => ({ title, body }))), [{ title: "openPass",
+      body: "openPass has a security notice to review." }]);
+    let ledger;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      ledger = await actor.act("noticedelivery");
+      if (ledger?.version === 2) break;
+      await delay(100);
+    }
+    assert.equal(ledger?.version, 2, "the generic OS result has a separate encrypted receipt");
+    await page.click("#audit-incidents");
+    await page.waitForFunction(() => document.getElementById("incident-audit-status")?.textContent
+      ?.includes("0 encrypted incident updates saved"), undefined, { timeout: 20_000 });
+    assert.equal(await page.evaluate(() => globalThis.__employeeNotices.length), 1);
   });
 
 test("Employee installation notice choice is explicit and company-scoped in " + engine,
