@@ -398,8 +398,11 @@ test("Employee consent sends one generic browser notice after current Personal a
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0,
       "the generic return cannot expose company history before unlock and explicit review");
     await page.click("#unlock");
+    await page.waitForFunction(() => !document.getElementById("security-review-company")?.disabled);
     await page.click("#security-review-company");
-    await page.waitForTimeout(3000);
+    await page.waitForFunction(() => /opened|could not be opened/.test(
+      document.getElementById("status")?.textContent ?? ""), undefined,
+    { timeout: 8000 }).catch(() => {});
     const reviewState = await page.evaluate(() => ({
       status: document.getElementById("status")?.textContent ?? "",
       workHidden: document.getElementById("work")?.hidden,
@@ -443,6 +446,7 @@ test("Employee consent sends one generic browser notice after current Personal a
     await page.locator("#vault-directory section").filter({ hasText: "Employee · studio" })
       .getByRole("button", { name: /Employee/ }).click();
     await page.click("#unlock");
+    await page.waitForFunction(() => !document.getElementById("security-review-company")?.disabled);
     await page.click("#security-review-company");
     await page.getByText("This company notice could not be opened.", { exact: false }).waitFor();
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0,

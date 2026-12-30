@@ -162,6 +162,7 @@ el("continue-sign-in").onclick = () => {
 
 function lock(message) {
   epoch++;
+  el("security-review-company").disabled = true;
   incidentAuditController?.abort();
   incidentAuditController = undefined;
   directory.clear();
@@ -216,6 +217,7 @@ async function run(operation) {
   const start = epoch;
   const active = () => start === epoch && autoLock.check() && Boolean(session);
   busy = true;
+  el("security-review-company").disabled = true;
   el("work").inert = true;
   try {
     await operation(active);
@@ -224,6 +226,7 @@ async function run(operation) {
   } finally {
     el("work").inert = false;
     busy = false;
+    el("security-review-company").disabled = !currentNoticeAccess(access);
     if (start === epoch && access) extension.reset(!recovery && !access.unavailable);
   }
 }
@@ -576,7 +579,12 @@ el("security-review-dismiss").onclick = () => {
 
 el("security-review-company").onclick = () => run(async active => {
   const current = access;
-  if (el("security-review-return").hidden || !incidentReviewHintPending()) return;
+  if (el("security-review-return").hidden) return;
+  if (!incidentReviewHintPending()) {
+    el("security-review-return").hidden = true;
+    status("This security notice expired. Run a fresh incident check in this company.");
+    return;
+  }
   if (!currentNoticeAccess(current)) {
     status("Unlock Employee, then choose this company to check the security notice.");
     return;
