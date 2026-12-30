@@ -8,7 +8,9 @@ import { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitori
 import { employeeIncidentVault, openWorkIncident, sealWork, sealWorkIncident } from
   "../../src/human-vault/web/employee-crypto.mjs";
 import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
+import { parseHibpCatalog } from "../../src/human-vault/web/hibp-catalog.mjs";
 import { reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
+import { canOpenSharedIncidentReview } from "../../src/human-vault/web/shared-incident-delivery.mjs";
 import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
   "../../src/human-vault/web/breach-monitoring.mjs";
 
@@ -382,6 +384,18 @@ test("a selected Family or shared installation sends one generic notice after a 
         const cases = await alice.request(vault.path + "/incidents");
         const stored = await openIncidentRecord(vault.key, vault.id,
           cases[0].id, cases[0].version, cases[0].sealed);
+        const currentVault = await alice.request(vault.path);
+        const snapshot = parseHibpCatalog(JSON.stringify([eligibleNotice]),
+          Date.parse(policy.lastAudit.catalogAt));
+        let directReview;
+        try {
+          directReview = await canOpenSharedIncidentReview({
+            api: url => alice.request(url), current: { ...currentVault, key: vault.key,
+              family: vault === family }, path: vault.path, target: policy.alertTargets[0],
+            permissionStatus: async () => "granted", active: () => true,
+            recheck: async () => true, readSnapshot: async () => snapshot,
+          });
+        } catch (error) { directReview = String(error); }
         const browserState = await page.evaluate(async () => {
           try {
             const { readHibpSnapshot, currentHibpSnapshot } =
@@ -396,7 +410,7 @@ test("a selected Family or shared installation sends one generic notice after a 
           auditInProgress: policy.auditInProgress, targets: policy.alertTargets,
           itemVersions: (await alice.request(vault.path + "/items")).map(item => item.version),
           deliveries: stored.externalDelivery?.map(entry => ({ state: entry.state,
-            target: entry.target })), browserState, pageErrors });
+            target: entry.target })), directReview, browserState, pageErrors });
       }
       assert.match(returnState.status, /history opened/,
         `Scoped return ${vault === family ? "Family" : "shared"}: ${JSON.stringify(returnState)} ${diagnosis}`);
