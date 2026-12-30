@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { bindApprovedUpgradeBatch, checkUpgradeSiteScope, revalidateUpgradeTarget, reviewPendingUpgrade,
-  reviewUpgradeLogins } = await import(
+const { bindApprovedUpgradeBatch, checkUpgradeSiteScope, prepareApprovedUpgradeAttempt,
+  revalidateUpgradeTarget, reviewPendingUpgrade, reviewUpgradeLogins } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
-const { importVaultKey, sealUpgradePending } = await import(
+const { importVaultKey, openUpgradePending, sealLogin, sealUpgradePending } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 
 const adapter = { id: "synthetic-site", version: "1", origin: "https://example.test" };
@@ -182,4 +182,85 @@ test("pending review marks changed, archived and missing logins unsafe to resume
   assert.equal((await reviewPendingUpgrade(key, "vault-1", record, [])).itemChanged, true);
   await assert.rejects(reviewPendingUpgrade(key, "vault-1", { ...record, sealed: { ...record.sealed,
     data: "invalid" } }, [entry]));
+});
+
+const siteAdapter = { ...adapter, passwordRules: {
+  maximumLength: 24, minimumLength: 16,
+  allowedCharacters: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+  requiredGroups: ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"],
+} };
+
+async function preparedFixture() {
+  const key = await importVaultKey(crypto.getRandomValues(new Uint8Array(32)));
+  const previousPassword = "old-synthetic-password";
+  const item = login();
+  item.envelope = await sealLogin(key, "vault-1", item.id, item.version,
+    { title: item.summary.title, username: item.summary.username,
+      website: item.summary.website, password: previousPassword });
+  const batch = bindApprovedUpgradeBatch("vault-1", [item], [item.id],
+    new Map([[siteAdapter.origin, siteAdapter]]));
+  return { key, previousPassword, item, batch };
+}
+
+test("approved attempt persists a site-rule password before a site callback receives secrets", async () => {
+  const { key, previousPassword, item, batch } = await preparedFixture();
+  const order: string[] = [];
+  let stored: any;
+  const result = await prepareApprovedUpgradeAttempt({
+    batch, id: item.id, entry: item, vaultId: "vault-1", adapter: siteAdapter,
+    currentOrigin: siteAdapter.origin, key, active: () => true,
+    begin: async (record: any) => {
+      order.push("pending");
+      stored = record;
+      assert.equal(record.item, item.id);
+      assert.equal(record.expectedVersion, item.version);
+      assert.equal(JSON.stringify(record).includes(previousPassword), false);
+      return { attempt: "synthetic-attempt", stateVersion: 1 };
+    },
+    proceed: async (change: any) => {
+      order.push("site");
+      assert.ok(stored);
+      assert.equal(change.previousPassword, previousPassword);
+      assert.equal(change.candidatePassword.length, 24);
+      assert.notEqual(change.candidatePassword, previousPassword);
+      assert.equal(change.target.account, item.summary.username);
+    },
+  });
+  assert.deepEqual(order, ["pending", "site"]);
+  assert.deepEqual(result, { item: item.id, attempt: "synthetic-attempt", stateVersion: 1 });
+  const opened = await openUpgradePending(key, "vault-1", item.id, stored.sealed);
+  assert.equal(opened.previousPassword, previousPassword);
+  assert.equal(opened.candidatePassword.length, 24);
+  assert.equal(JSON.stringify(result).includes(opened.candidatePassword), false);
+});
+
+test("stale approval, rejected pending write and lock never reach the site callback", async () => {
+  const { key, item, batch } = await preparedFixture();
+  let siteCalls = 0;
+  let pendingCalls = 0;
+  const options = {
+    batch, id: item.id, entry: item, vaultId: "vault-1", adapter: siteAdapter,
+    currentOrigin: siteAdapter.origin, key, active: () => true,
+    begin: async () => { pendingCalls++; return { attempt: "synthetic-attempt", stateVersion: 1 }; },
+    proceed: async () => { siteCalls++; },
+  };
+  await assert.rejects(prepareApprovedUpgradeAttempt({ ...options,
+    entry: { ...item, version: 2 } }), TypeError);
+  await assert.rejects(prepareApprovedUpgradeAttempt({ ...options,
+    adapter: { ...siteAdapter, passwordRules: undefined } }), TypeError);
+  await assert.rejects(prepareApprovedUpgradeAttempt({ ...options,
+    adapter: { ...siteAdapter, passwordRules: {} } }), TypeError);
+  assert.equal(pendingCalls, 0);
+  await assert.rejects(prepareApprovedUpgradeAttempt({ ...options,
+    begin: async () => { pendingCalls++; throw new Error("write uncertain"); } }), /write uncertain/);
+  assert.equal(siteCalls, 0);
+  await assert.rejects(prepareApprovedUpgradeAttempt({ ...options,
+    begin: async () => { pendingCalls++; return { attempt: "synthetic-attempt", stateVersion: 1 }; },
+    active: (() => {
+      let calls = 0;
+      return () => ++calls < 4;
+    })(),
+  }), { name: "AbortError" });
+  assert.equal(siteCalls, 0);
+  assert.equal(pendingCalls, 2);
 });

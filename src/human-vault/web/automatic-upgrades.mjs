@@ -1,5 +1,6 @@
 import { matchesLoginOrigin } from "./checkout-client.mjs";
-import { openUpgradePending } from "./crypto.mjs";
+import { openPassword, openUpgradePending, sealUpgradePending } from "./crypto.mjs";
+import { generatePasswordForSite } from "./password-generator.mjs";
 
 function exactOrigin(value) {
   try {
@@ -78,6 +79,54 @@ export function revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, curr
     throw new TypeError("Upgrade target changed since approval");
   }
   return approved;
+}
+
+// Persist the encrypted old and candidate passwords before a versioned site adapter
+// receives either value. A failed or uncertain begin leaves the site untouched;
+// a later lock leaves the pending record for explicit recovery.
+export async function prepareApprovedUpgradeAttempt({ batch, id, entry, vaultId, adapter,
+  currentOrigin, key, active, begin, proceed }) {
+  if (typeof active !== "function" || typeof begin !== "function" ||
+      typeof proceed !== "function" || !key ||
+      !adapter?.passwordRules || typeof adapter.passwordRules !== "object" ||
+      Array.isArray(adapter.passwordRules) ||
+      !Number.isInteger(adapter.passwordRules.minimumLength) ||
+      typeof adapter.passwordRules.allowedCharacters !== "string" ||
+      !Array.isArray(adapter.passwordRules.requiredGroups)) {
+    throw new TypeError("Upgrade preparation needs site rules and a live vault");
+  }
+  const requireActive = () => {
+    if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
+  };
+  requireActive();
+  const target = revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, currentOrigin);
+  const previousPassword = await openPassword(key, vaultId, id, entry);
+  if (typeof previousPassword !== "string" || !previousPassword) {
+    throw new TypeError("Saved login has no usable password");
+  }
+  requireActive();
+  revalidateUpgradeTarget(batch, id, entry, vaultId, adapter, currentOrigin);
+  let candidatePassword;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    candidatePassword = generatePasswordForSite(adapter.passwordRules);
+    if (candidatePassword !== previousPassword) break;
+  }
+  if (candidatePassword === previousPassword) {
+    throw new TypeError("Could not generate a distinct password");
+  }
+  const sealed = await sealUpgradePending(key, vaultId, target,
+    { previousPassword, candidatePassword });
+  requireActive();
+  const pending = await begin({ item: id, expectedVersion: target.version, sealed });
+  if (typeof pending?.attempt !== "string" || !pending.attempt ||
+      !Number.isSafeInteger(pending.stateVersion) || pending.stateVersion < 1) {
+    throw new TypeError("Upgrade pending write was not confirmed");
+  }
+  requireActive();
+  await proceed({ target, attempt: pending.attempt, stateVersion: pending.stateVersion,
+    previousPassword, candidatePassword });
+  return Object.freeze({ item: id, attempt: pending.attempt,
+    stateVersion: pending.stateVersion });
 }
 
 // A site adapter must recheck this boundary before *each* site operation.

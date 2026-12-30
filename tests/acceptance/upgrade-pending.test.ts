@@ -14,6 +14,9 @@ const { createKey, importVaultKey, openAttachment, openPassword, openUpgradePend
   sealAttachment, sealLogin, sealUpgradePending, unlockKey } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 
+const { bindApprovedUpgradeBatch, prepareApprovedUpgradeAttempt } = await import(
+  new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
+
 const target = { id: "login-1", version: 3, account: "owner@example.test",
   origin: "https://example.test", adapterId: "synthetic-site", adapterVersion: "2" };
 const passwords = { previousPassword: "old-synthetic-secret", candidatePassword: "new-synthetic-secret-123" };
@@ -275,5 +278,67 @@ test("restoring a snapshot preserves pending ciphertext but requires site outcom
       passwords.candidatePassword);
   } finally {
     restored.close();
+  }
+});
+
+test("prepared approved attempt reaches the real pending store before a site callback", async t => {
+  const { store, vault, key } = await promotionStore(t);
+  try {
+    const item = randomUUID();
+    const currentPassword = "fixture-current-password";
+    const account = "owner@example.test";
+    const website = "https://example.test/account";
+    const envelope = await sealLogin(key, vault, item, 1,
+      { title: "Synthetic", username: account, website, password: currentPassword });
+    store.put(actor, vault, item, 0, envelope, undefined, randomUUID());
+    const entry = { id: item, version: 1, envelope, archived: false,
+      summary: { type: "login", title: "Synthetic", username: account, website } };
+    const adapter = { id: "synthetic-site", version: "1", origin: "https://example.test",
+      passwordRules: { minimumLength: 16, maximumLength: 24,
+        allowedCharacters: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        requiredGroups: ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"] } };
+    const batch = bindApprovedUpgradeBatch(vault, [entry], [item],
+      new Map([[adapter.origin, adapter]]));
+    let called = false;
+    const result = await prepareApprovedUpgradeAttempt({
+      batch, id: item, entry, vaultId: vault, adapter,
+      currentOrigin: adapter.origin, key, active: () => true,
+      begin: async ({ item: selected, expectedVersion, sealed }: any) =>
+        store.beginUpgrade(actor, vault, selected, expectedVersion, sealed, randomUUID()),
+      proceed: async ({ attempt, candidatePassword, previousPassword }: any) => {
+        called = true;
+        const pending = store.pendingUpgrade(actor, vault, randomUUID());
+        assert.equal(pending?.attempt, attempt);
+        assert.equal(pending?.stateVersion, 1);
+        assert.equal(pending?.expectedVersion, 1);
+        assert.equal(previousPassword, currentPassword);
+        assert.equal(candidatePassword.length, 24);
+        const opened = await openUpgradePending(key, vault, item, pending!.sealed);
+        assert.equal(opened.previousPassword, currentPassword);
+        assert.equal(opened.candidatePassword, candidatePassword);
+        assert.equal(JSON.stringify(pending).includes(candidatePassword), false);
+      },
+    });
+    assert.equal(called, true);
+    assert.equal(result.item, item);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID())?.attempt, result.attempt);
+    assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
+
+    store.retireUpgrade(actor, vault, result.attempt, result.stateVersion, randomUUID());
+    called = false;
+    await assert.rejects(prepareApprovedUpgradeAttempt({
+      batch, id: item, entry, vaultId: vault, adapter,
+      currentOrigin: adapter.origin, key, active: () => true,
+      begin: async ({ item: selected, expectedVersion, sealed }: any) => {
+        store.beginUpgrade(actor, vault, selected, expectedVersion, sealed, randomUUID());
+        throw new Error("pending reply lost");
+      },
+      proceed: async () => { called = true; },
+    }), /pending reply lost/);
+    assert.equal(called, false);
+    assert.ok(store.pendingUpgrade(actor, vault, randomUUID()));
+    assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
+  } finally {
+    store.close();
   }
 });
