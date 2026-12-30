@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import { employeeFixture } from "../fixtures/employee.ts";
+const { createKey, openIncidentRecord, sealBreachMonitoring, sealIncidentRecord, sealLogin } =
+  await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+const { parseHibpCatalog } =
+  await import(new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
+const { defaultBreachMonitoring, setBreachAlertTarget, setBreachMonitoringChoice } =
+  await import(new URL("../../src/human-vault/web/breach-monitoring.mjs", import.meta.url).href);
+const { planHibpAudit } =
+  await import(new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
+const { deliverSharedIncidentNotice } =
+  await import(new URL("../../src/human-vault/web/shared-incident-delivery.mjs", import.meta.url).href);
+
+const notice = { Name: "Example", Title: "Example Service", Domain: "example.test",
+  BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+  ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+  IsVerified: true, IsFabricated: false, IsSensitive: false, IsRetired: false,
+  IsSpamList: false, IsMalware: false, IsStealerLog: false };
+
+async function preparedVault(t: Parameters<typeof employeeFixture>[0], family: boolean) {
+  const fixture = await employeeFixture(t, true, undefined, family);
+  const alice = await fixture.signIn("alice");
+  const id = randomUUID();
+  const item = randomUUID();
+  const target = { id: randomUUID(), channel: "browser" };
+  const path = `/v1/${family ? "household" : "shared"}-vaults/${id}`;
+  const key = await createKey(id, randomUUID());
+  await alice.request(path, 201, "PUT", { salt: key.salt, wrapped: key.wrapped,
+    ...(family && { family: "incident-family", group: "incident-history" }) });
+  const vault = await alice.request(path);
+  await alice.request(path + "/items/" + item, 201, "PUT", {
+    expectedVersion: 0, ...(family
+      ? { audienceVersion: vault.audience.version } : { keyGeneration: vault.keyGeneration }),
+    envelope: await sealLogin(key.key, id, item, 1, { title: "Synthetic login",
+      website: "https://example.test/login", username: "synthetic@example.test",
+      password: "synthetic-secret", attachment: null }),
+  });
+  const policy = setBreachAlertTarget(
+    setBreachMonitoringChoice(defaultBreachMonitoring(), true, "manual"), target, true);
+  await alice.request(path + "/breach-monitoring", 200, "PUT", {
+    expectedVersion: 0, keyGeneration: vault.keyGeneration,
+    ...(family && { audienceVersion: vault.audience.version }),
+    inventory: [{ id: item, version: 1 }],
+    sealed: await sealBreachMonitoring(key.key, id, 1, policy),
+  });
+  const now = Date.now();
+  const snapshot = parseHibpCatalog(JSON.stringify([notice]), now);
+  const entry = { id: item, version: 1,
+    summary: { type: "login", website: "https://example.test/login" } };
+  const record = planHibpAudit(snapshot, [entry], [], id, now,
+    { queueExternal: true }).changes[0].record;
+  const caseId = randomUUID();
+  await alice.request(path + "/incidents/" + caseId, 200, "PUT", {
+    item, expectedItemVersion: 1, keyGeneration: vault.keyGeneration,
+    ...(family && { audienceVersion: vault.audience.version }),
+    expectedVersion: 0, sealed: await sealIncidentRecord(key.key, id, caseId, 1, record),
+  });
+  const api = (actor: typeof alice) => (url: string, method = "GET", payload?: object) =>
+    actor.request(url, 200, method, payload);
+  return { fixture, alice, id, item, caseId, path, key: key.key, target, snapshot, now,
+    current: { ...vault, key: key.key }, api };
+}
+
+test("shared and Family notices require an encrypted claim and receipt before counting delivery", async t => {
+  for (const family of [false, true]) {
+    const state = await preparedVault(t, family);
+    let sends = 0;
+    const options = { api: state.api(state.alice), current: state.current, path: state.path,
+      itemId: state.item, target: state.target, active: () => true, recheck: async () => true,
+      readSnapshot: async () => state.snapshot, now: () => state.now,
+      registration: async () => ({}),
+      browser: async (_token: string, { allowed }: { allowed: () => boolean }) => {
+        assert.equal(allowed(), true);
+        sends++;
+        return { state: "accepted", receipt: "receipt_123" };
+      } };
+    assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "delivered" });
+    assert.equal(sends, 1);
+    const row = (await state.alice.request(state.path + "/incidents"))[0];
+    assert.equal(row.version, 3, "claim and receipt are separate encrypted writes");
+    const record = await openIncidentRecord(state.key, state.id,
+      state.caseId, row.version, row.sealed);
+    assert.equal(record.externalDelivery[0].state, "delivered");
+    assert.equal(record.externalDelivery[0].target, state.target.id);
+    assert.equal(record.externalDelivery[0].receipt, "receipt_123");
+    assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "current" });
+    assert.equal(sends, 1, "a delivered site notice cannot be sent twice");
+  }
+});
+
+test("shared membership loss after the claim blocks the OS send and leaves owner history intact", async t => {
+  const state = await preparedVault(t, false);
+  await state.alice.request(state.path + "/members", 200, "PUT",
+    { subject: "bob", role: "editor" });
+  const bob = await state.fixture.signIn("bob");
+  let sends = 0;
+  let removed = false;
+  const api = async (url: string, method = "GET", payload?: object) => {
+    const result = await state.api(bob)(url, method, payload);
+    if (!removed && method === "PUT" && url.includes("/incidents/")) {
+      removed = true;
+      await state.alice.request(state.path + "/members", 200, "PUT",
+        { subject: "bob", role: null });
+    }
+    return result;
+  };
+  const options = { api, current: { ...await bob.request(state.path), key: state.key },
+    path: state.path, itemId: state.item, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
+  await assert.rejects(deliverSharedIncidentNotice(options));
+  assert.equal(removed, true);
+  assert.equal(sends, 0, "the removed member cannot invoke the OS adapter");
+  await bob.request(state.path + "/incidents", 403);
+  const ownerRow = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(ownerRow.version, 2);
+  const record = await openIncidentRecord(state.key, state.id,
+    state.caseId, ownerRow.version, ownerRow.sealed);
+  assert.equal(record.externalDelivery[0].state, "claimed");
+  assert.equal(record.externalDelivery[0].receipt, null);
+});
+
+test("shared access is checked again after worker registration and before the OS send", async t => {
+  const state = await preparedVault(t, false);
+  await state.alice.request(state.path + "/members", 200, "PUT",
+    { subject: "bob", role: "editor" });
+  const bob = await state.fixture.signIn("bob");
+  let sends = 0;
+  const options = { api: state.api(bob),
+    current: { ...await bob.request(state.path), key: state.key },
+    path: state.path, itemId: state.item, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => {
+      await state.alice.request(state.path + "/members", 200, "PUT",
+        { subject: "bob", role: null });
+      return {};
+    },
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
+  await assert.rejects(deliverSharedIncidentNotice(options));
+  assert.equal(sends, 0);
+  const row = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(row.version, 2, "the claim remains unconfirmed after access loss");
+});
+
+test("shared delivery retries a lost receipt with the same opaque replacement token", async t => {
+  const state = await preparedVault(t, false);
+  let receiptLost = true;
+  const tokens: string[] = [];
+  const api = async (url: string, method = "GET", payload?: object) => {
+    if (receiptLost && method === "PUT" && url.includes("/incidents/") &&
+        (payload as { expectedVersion?: number })?.expectedVersion === 2) {
+      receiptLost = false;
+      throw new Error("Receipt write interrupted");
+    }
+    return state.api(state.alice)(url, method, payload);
+  };
+  const options = { api, current: state.current, path: state.path,
+    itemId: state.item, target: state.target, active: () => true,
+    recheck: async () => true, readSnapshot: async () => state.snapshot,
+    now: () => state.now, registration: async () => ({}),
+    browser: async (token: string) => {
+      tokens.push(token);
+      return { state: "accepted", receipt: "receipt_123" };
+    } };
+  await assert.rejects(deliverSharedIncidentNotice(options), /Receipt write interrupted/);
+  const claimed = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(claimed.version, 2);
+  const record = await openIncidentRecord(state.key, state.id,
+    state.caseId, claimed.version, claimed.sealed);
+  assert.equal(record.externalDelivery[0].state, "claimed");
+  assert.equal(record.externalDelivery[0].receipt, null);
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "delivered" });
+  assert.deepEqual(tokens, [record.externalDelivery[0].token, record.externalDelivery[0].token]);
+  const delivered = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(delivered.version, 3);
+});

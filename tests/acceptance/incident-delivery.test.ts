@@ -156,6 +156,16 @@ test("consent withdrawal, stale source and changed login scope stop a platform s
   assert.deepEqual(await deliverOwnerIncidentNotice(revokedAfterClaim.options), { state: "off" });
   assert.equal(revokedAfterClaim.claims, 1);
   assert.equal(revokedAfterClaim.sends, 0);
+
+  const revokedDuringWorker = fixture();
+  revokedDuringWorker.options.registration = async () => {
+    revokedDuringWorker.policy = setBreachAlertTarget(revokedDuringWorker.policy,
+      revokedDuringWorker.destination, false);
+    return { showNotification: async () => { throw new Error("No send permitted"); } };
+  };
+  assert.deepEqual(await deliverOwnerIncidentNotice(revokedDuringWorker.options), { state: "off" });
+  assert.equal(revokedDuringWorker.claims, 1);
+  assert.equal(revokedDuringWorker.sends, 0);
 });
 
 test("a lost claim reply or lock never authorizes the OS call", async () => {

@@ -30,6 +30,7 @@ export async function deliverOwnerIncidentNotice({ api, key, vaultId, target, ac
   claim = claimOwnerExternalDelivery, save = saveOwnerExternalDelivery,
   registration = browserIncidentRegistration,
   browser = showBrowserIncidentNotice, android = showAndroidIncidentNotice,
+  authorize = async () => true,
   now = () => Date.now() }) {
   if (!active()) return { state: "inactive" };
   if (!key || !vaultId || !target || typeof readScope !== "function") {
@@ -55,7 +56,11 @@ export async function deliverOwnerIncidentNotice({ api, key, vaultId, target, ac
   if (!active() || !claimed) return { state: "inactive" };
 
   // A claim reply is required even on retry. The second read also catches a
-  // revocation or source correction that raced the encrypted CAS write.
+  // revocation or source correction that raced the encrypted CAS write. Resolve
+  // a browser worker before those reads so its asynchronous registration
+  // cannot leave a stale policy or login scope immediately before the OS call.
+  const worker = target.channel === "browser" ? await registration() : null;
+  if (!active()) return { state: "inactive" };
   const latestPolicy = await readPolicy(api, key, vaultId, active);
   if (!active() || !latestPolicy) return { state: "inactive" };
   if (!breachAlertAllowed(latestPolicy.policy, target)) return { state: "off" };
@@ -80,10 +85,10 @@ export async function deliverOwnerIncidentNotice({ api, key, vaultId, target, ac
   const allowed = () => active() && breachAlertAllowed(latestPolicy.policy, target);
   let result;
   if (target.channel === "browser") {
-    const worker = await registration();
-    if (!allowed()) return { state: "inactive" };
+    if (!await authorize(active) || !allowed()) return { state: "inactive" };
     result = await browser(intent.token, { registration: worker, active, allowed });
   } else if (target.channel === "android") {
+    if (!await authorize(active) || !allowed()) return { state: "inactive" };
     result = await android(intent.token, { active, allowed });
   } else throw new TypeError("Unsupported incident notice channel");
   if (!active() || result?.state !== "accepted") return result ?? { state: "unconfirmed" };
