@@ -12,6 +12,7 @@ import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human
 import { createKey, sealBreachMonitoring } from "../../src/human-vault/web/crypto.mjs";
 import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
   "../../src/human-vault/web/breach-monitoring.mjs";
+import { readCurrentEmployeeNotice } from "../../src/human-vault/web/employee-incident-delivery.mjs";
 
 const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
 assert.ok(["chromium", "firefox"].includes(engine));
@@ -398,6 +399,30 @@ test("Employee consent sends one generic browser notice after current Personal a
       "the generic return cannot expose company history before unlock and explicit review");
     await page.click("#unlock");
     await page.click("#security-review-company");
+    await page.waitForFunction(() => /opened|could not be opened/.test(
+      document.getElementById("status")?.textContent ?? ""));
+    const reviewStatus = await page.locator("#status").textContent();
+    if (!reviewStatus.includes("history opened")) {
+      const targetId = await page.evaluate(async () => {
+        const notices = await import("/assets/incident-notifications.mjs");
+        return notices.browserIncidentTargetId();
+      });
+      const current = await readCurrentEmployeeNotice({
+        call: (action, details) => actor.act(action, details), access,
+        target: { id: targetId, channel: "browser" }, active: () => true,
+        readSnapshot: async () => snapshot, browserPermission: async () => "granted",
+      });
+      const progress = await page.evaluate(async () => {
+        const audit = await import("/assets/account-hibp-progress.mjs");
+        const session = await (await fetch("/v1/session")).json();
+        return audit.readAccountHibpProgress(await audit.accountAuditSessionBinding(session));
+      });
+      assert.fail(`Company return: ${reviewStatus}; current=${current.state}; ` +
+        `candidate=${current.candidates?.length ?? 0}; ` +
+        `delivered=${current.ledger?.entries?.filter(row => row.state === "delivered").length ?? 0}; ` +
+        `policy=${progress?.scheduledPolicyVersion ?? "none"}; ` +
+        `Personal checked=${progress?.checked?.some(row => row.kind === "personal") ?? false}`);
+    }
     await page.locator("#incident-history").getByText("example.test").waitFor();
 
     await actor.act("save", { item, generation: 1,
