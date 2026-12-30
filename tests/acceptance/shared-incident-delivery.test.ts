@@ -90,6 +90,42 @@ test("shared and Family notices require an encrypted claim and receipt before co
   }
 });
 
+test("two item-bound cases for one affected site cannot send duplicate shared notices", async t => {
+  const state = await preparedVault(t, false);
+  const secondItem = randomUUID();
+  const secondCase = randomUUID();
+  const vault = await state.alice.request(state.path);
+  await state.alice.request(state.path + "/items/" + secondItem, 201, "PUT", {
+    expectedVersion: 0, keyGeneration: vault.keyGeneration,
+    envelope: await sealLogin(state.key, state.id, secondItem, 1, {
+      title: "Second synthetic login", website: "https://example.test/other",
+      username: "second@example.test", password: "second-synthetic-secret", attachment: null,
+    }),
+  });
+  const secondRecord = planHibpAudit(state.snapshot, [{ id: secondItem, version: 1,
+    summary: { type: "login", website: "https://example.test/other" } }], [], state.id,
+  state.now, { queueExternal: true }).changes[0].record;
+  await state.alice.request(state.path + "/incidents/" + secondCase, 200, "PUT", {
+    item: secondItem, expectedItemVersion: 1, keyGeneration: vault.keyGeneration,
+    expectedVersion: 0,
+    sealed: await sealIncidentRecord(state.key, state.id, secondCase, 1, secondRecord),
+  });
+  let sends = 0;
+  const result = await deliverSharedIncidentNotice({ api: state.api(state.alice),
+    current: state.current, path: state.path, itemId: state.item, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "unexpected" }; },
+  });
+  assert.deepEqual(result, { state: "inactive" });
+  assert.equal(sends, 0);
+  const history = await state.alice.request(state.path + "/incidents");
+  assert.equal(history.length, 2);
+  assert.ok(history.every((row: { version: number }) => row.version === 1),
+    "duplicate-case refusal does not claim or alter either incident");
+});
+
 test("shared membership loss after the claim blocks the OS send and leaves owner history intact", async t => {
   const state = await preparedVault(t, false);
   await state.alice.request(state.path + "/members", 200, "PUT",

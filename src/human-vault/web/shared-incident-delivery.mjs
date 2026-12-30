@@ -49,6 +49,16 @@ export async function deliverSharedIncidentNotice({ api, current, path, itemId, 
     if (!await currentVault()) return;
     const history = await readSharedIncidentHistory(api, current.key, current.id, path, active);
     if (!history || !await currentVault()) return;
+    // The manual scoped audit stores a case per affected item. Two items may
+    // therefore hold the same notice/site key. Until a vault-level claim can
+    // coordinate those rows, fail closed rather than send two OS notices.
+    const sites = new Set();
+    for (const row of history) for (const match of row.record.matches) {
+      if (match.relationship !== "affected") continue;
+      const site = JSON.stringify([row.record.identity, new URL(match.origin).hostname]);
+      if (sites.has(site)) return;
+      sites.add(site);
+    }
     return history.filter(row => row.item === itemId);
   }
 
