@@ -11,6 +11,7 @@ import { androidIncidentPermissionStatus, androidIncidentTargetId, browserIncide
 import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
+import { deliverEmployeeIncidentNotice } from "./employee-incident-delivery.mjs";
 import { scopedHibpAuditStatus } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
   clearAccountHibpProgress, creditHistoricalScheduledHibpScope, currentScheduledPersonalHead,
@@ -28,6 +29,7 @@ let busy = false;
 let recovery = false;
 let listing = "";
 let incidentAuditController;
+const noticeDeliveryRunning = new WeakSet();
 const autoLock = createVaultAutoLock(reason => {
   if (reason === "expired") {
     lock("Employee access expired. Unsaved changes were cleared. Sign in again, then choose your company.");
@@ -313,6 +315,44 @@ async function readEmployeeNoticeChoice(current, active) {
   return active() && currentNoticeAccess(current) ? { version: row.version, choice } : undefined;
 }
 
+// A scoped Employee page cannot decrypt Personal's policy. Its same-session
+// navigation receipt was created while Personal was unlocked and opted in; the
+// current Personal head and the scoped write transaction check that version.
+async function currentEmployeeMonitoringVersion(active) {
+  const run = accountAuditBinding && readAccountHibpProgress(accountAuditBinding);
+  const personal = run?.scopes.find(scope => scope.kind === "personal");
+  if (!run?.scheduledPolicyVersion || !personal ||
+      !run.checked.some(scope => scope.kind === "personal" && scope.id === personal.id)) return null;
+  const head = await api("/v1/vault/" + encodeURIComponent(personal.id) +
+    "/breach-monitoring/head");
+  if (!active()) return null;
+  return currentScheduledPersonalHead(head, run.scheduledPolicyVersion)
+    ? run.scheduledPolicyVersion : null;
+}
+
+async function deliverCurrentEmployeeNotice(current, active) {
+  if (!currentNoticeAccess(current) || !active() || noticeDeliveryRunning.has(current)) return;
+  noticeDeliveryRunning.add(current);
+  try {
+    const target = await employeeNoticeTarget(active);
+    if (!target || !active() || !currentNoticeAccess(current)) return;
+    const outcome = await deliverEmployeeIncidentNotice({ call, access: current, target,
+      active: () => active() && currentNoticeAccess(current),
+      policyGate: () => currentEmployeeMonitoringVersion(active) });
+    if (active() && currentNoticeAccess(current) && outcome?.state === "unconfirmed") {
+      el("employee-notice-status").textContent =
+        "Device notice delivery could not be confirmed. Review company incident history while Employee is open.";
+    }
+  } catch {
+    if (active() && currentNoticeAccess(current)) {
+      el("employee-notice-status").textContent =
+        "Device notice delivery is unavailable. Review company incident history and retry after a full check.";
+    }
+  } finally {
+    noticeDeliveryRunning.delete(current);
+  }
+}
+
 async function showEmployeeNoticeChoice(active) {
   const current = access;
   const output = el("employee-notice-status");
@@ -398,6 +438,7 @@ el("employee-notice-on").onclick = () => run(async active => {
   if (!active() || !currentNoticeAccess(current)) return;
   if (saved?.version !== before.version + 1) throw new TypeError("Company notice choice changed");
   await showEmployeeNoticeChoice(active);
+  await deliverCurrentEmployeeNotice(current, active);
 });
 
 el("employee-notice-off").onclick = () => run(async active => {
@@ -462,6 +503,7 @@ async function auditEmployeeScope(active, scheduled) {
       }
     }
     if (active() && access === current) el("incident-audit-status").textContent = message;
+    if (active() && access === current) await deliverCurrentEmployeeNotice(current, active);
   } catch (error) {
     if (!active() || access !== current) return;
     if (scheduled && error?.message === "409") {
@@ -595,6 +637,11 @@ el("unlock").onclick = () => run(async active => {
     }
   }, 0);
   void showEmployeeNoticeChoice(active);
+  if (!scheduled) setTimeout(() => {
+    if (access === descriptor && !el("work").hidden && !document.hidden) {
+      void run(deliveryActive => deliverCurrentEmployeeNotice(descriptor, deliveryActive));
+    }
+  }, 0);
 });
 el("lock").onclick = () => lock("Employee locked.");
 el("mine").onclick = () => run(async active => {

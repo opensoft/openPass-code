@@ -1575,22 +1575,23 @@ byId("incident-audit").onclick = run(async active => {
   let latestPolicy;
   let accountRun;
   try {
-    if (accountAuditBinding) {
-      try {
-        const directory = await api("/v1/vault-directory");
-        if (!active()) return;
-        accountRun = startAccountHibpProgress(accountAuditBinding,
-          inventoryHibpAuditScopes(directory, vault.id));
-      } catch {
-        clearAccountHibpProgress();
-        output.textContent = "Checking Personal. Other authorized vaults could not be inventoried; account-wide coverage is pending.";
-      }
-    }
     await reload(active);
     if (!active()) return;
     const before = await readOwnerBreachMonitoring(api, key, vault.id, active);
     if (!active() || !before) return;
     latestPolicy = before.policy;
+    if (accountAuditBinding) {
+      try {
+        const directory = await api("/v1/vault-directory");
+        if (!active()) return;
+        accountRun = startAccountHibpProgress(accountAuditBinding,
+          inventoryHibpAuditScopes(directory, vault.id), new Date().toISOString(),
+          sessionStorage, before.policy.enabled ? before.version : undefined);
+      } catch {
+        clearAccountHibpProgress();
+        output.textContent = "Checking Personal. Other authorized vaults could not be inventoried; account-wide coverage is pending.";
+      }
+    }
     const auditedEntries = entries;
     const result = await runManualHibpAudit({ api, key, vaultId: vault.id, entries: auditedEntries, active,
       recheck: () => readEntries(active), signal: controller.signal,
@@ -1602,6 +1603,10 @@ byId("incident-audit").onclick = run(async active => {
     const savedMonitoring = await saveOwnerBreachMonitoring(api, key, vault.id, monitoring, policy,
       active, auditedEntries);
     if (!active() || !savedMonitoring) return;
+    if (accountRun?.scheduledPolicyVersion && accountAuditBinding) {
+      accountRun = advanceAccountHibpScheduledPolicy(accountAuditBinding,
+        accountRun.startedAt, before.version, savedMonitoring.version);
+    }
     const coverageHead = await readOwnerBreachMonitoringHead(api, vault.id, active);
     if (!active() || !coverageHead) return;
     if (accountRun && accountAuditBinding) {
