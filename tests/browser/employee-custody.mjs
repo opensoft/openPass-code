@@ -5,7 +5,8 @@ import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { assertFocus, scan } from "../fixtures/browser-accessibility.mjs";
 import { employeeFixture } from "../fixtures/employee.ts";
-import { employeeIncidentVault, openWorkIncident, sealWork, sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
+import { employeeIncidentVault, openEmployeeNoticeChoice, openWorkIncident, sealWork,
+  sealWorkIncident } from "../../src/human-vault/web/employee-crypto.mjs";
 import { changeIncidentInbox, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 
 const engine = process.env.OPENPASS_TEST_EMPLOYEE_BROWSER ?? "chromium";
@@ -289,6 +290,69 @@ test("Employee drops a delayed incident reply after the affected grant is remove
     await page.locator("#incident-history").getByText("No incident history in this vault.")
       .waitFor({ timeout: 5000 });
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
+  });
+
+test("Employee installation notice choice is explicit and company-scoped in " + engine,
+  { timeout: 60_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const actor = await fixture.signIn("alice");
+    const access = await actor.act("unlock");
+    const otherActor = await fixture.signIn("alice", "other");
+    const otherAccess = await otherActor.act("unlock");
+    const item = randomUUID();
+    await actor.act("save", { item, generation: 0,
+      sealed: await sealWork(access, item, 1, { title: "Synthetic company login",
+        username: "test@example.test", password: "synthetic-secret",
+        website: "https://example.test", attachment: null }) });
+    const otherItem = randomUUID();
+    await otherActor.act("save", { item: otherItem, generation: 0,
+      sealed: await sealWork(otherAccess, otherItem, 1, { title: "Unrelated company login",
+        username: "other@example.test", password: "different-secret",
+        website: "https://other.example.test", attachment: null }) });
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, permissions: ["notifications"] });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.setDefaultTimeout(6000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.click("#account-button");
+    await page.click("#vaults-button");
+    await page.locator("#vault-directory section").filter({ hasText: "Employee · studio" })
+      .getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    await page.click("#incidents summary");
+    await page.locator("#employee-notice-on").waitFor();
+    assert.equal(await actor.act("noticechoice"), null,
+      "permission alone never opts in a company installation");
+    await page.click("#employee-notice-on");
+    await page.getByText("Generic security notices are enabled for this company on this installation.").waitFor();
+    const enabled = await actor.act("noticechoice");
+    const choice = await openEmployeeNoticeChoice(access.scope, access.principal,
+      enabled.version, enabled.sealed, enabled.key);
+    assert.equal(choice.alertTargets.length, 1);
+    assert.equal(choice.alertTargets[0].channel, "browser");
+    assert.equal(await page.locator("#employee-notice-off").isVisible(), true);
+    await page.click("#employee-notice-off");
+    await page.getByText("Device notices are off for this company.", { exact: false }).waitFor();
+    const disabled = await actor.act("noticechoice");
+    assert.equal(disabled.version, enabled.version + 1);
+    assert.deepEqual((await openEmployeeNoticeChoice(access.scope, access.principal,
+      disabled.version, disabled.sealed, disabled.key)).alertTargets, []);
+    await page.click("#vaults-button");
+    await page.locator("#vault-directory section").filter({ hasText: "Employee · other" })
+      .getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=other");
+    await page.click("#unlock");
+    await page.click("#incidents summary");
+    await page.locator("#employee-notice-on").waitFor();
+    assert.equal(await otherActor.act("noticechoice"), null,
+      "another company has a separate installation choice");
+    assert.deepEqual(errors, []);
   });
 
 test("Employee manual breach check stays in the selected company in " + engine,

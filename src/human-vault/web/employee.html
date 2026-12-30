@@ -129,6 +129,13 @@
         <p>Check editable work logins in this company against the full public breach catalog. Saved sites, accounts and passwords stay in openPass.</p>
         <button id="audit-incidents" type="button">Check company logins now</button>
         <output id="incident-audit-status" role="status"></output>
+        <section aria-label="Company security notices">
+          <h3>Security notices on this device</h3>
+          <p>Choose whether this installation may show a generic openPass security notice for this company. Sites, accounts and findings remain inside the unlocked company vault.</p>
+          <button id="employee-notice-on" type="button" hidden>Turn on device notices</button>
+          <button id="employee-notice-off" type="button" hidden>Turn off device notices</button>
+          <output id="employee-notice-status" role="status"></output>
+        </section>
         <p>Source: <a href="https://haveibeenpwned.com/" rel="noreferrer">Have I Been Pwned</a>.</p>
         <button id="load-incidents" type="button">Load incident history</button>
         <ul id="incident-history" aria-label="Incident history for this company"></ul>

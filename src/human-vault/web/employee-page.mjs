@@ -2,7 +2,12 @@ import { employeeExtension } from "./employee-extension.mjs";
 import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
-import { openWork, sealWork } from "./employee-crypto.mjs";
+import { openEmployeeNoticeChoice, openWork, sealEmployeeNoticeChoice, sealWork } from "./employee-crypto.mjs";
+import { emptyEmployeeNoticeChoice, employeeNoticeAllowed, setEmployeeNoticeTarget } from
+  "./employee-notice-choice.mjs";
+import { androidIncidentPermissionStatus, androidIncidentTargetId, browserIncidentTargetId,
+  installBrowserIncidentWorker, requestAndroidIncidentPermission,
+  requestBrowserIncidentPermission } from "./incident-notifications.mjs";
 import { decideEmployeeIncidentInbox, paintScopedIncidentHistory, paintScopedIncidentTimeline, readEmployeeIncidentHistory,
   readEmployeeIncidentTimeline } from "./scoped-incident-history.mjs";
 import { readEmployeeBreachCoverage, runManualEmployeeHibpAudit } from "./employee-hibp-audit.mjs";
@@ -172,6 +177,8 @@ function lock(message) {
   el("records").replaceChildren();
   el("incident-history").replaceChildren();
   el("incident-audit-status").textContent = "";
+  el("employee-notice-status").textContent = "";
+  el("employee-notice-on").hidden = el("employee-notice-off").hidden = true;
   el("incidents").open = false;
   el("work").hidden = el("lock").hidden = true;
   el("locked").hidden = !session;
@@ -285,7 +292,129 @@ async function refresh(active, message) {
   show(items);
   extension.reset(!recovery && !access.unavailable);
   status(message);
+  if (!el("work").hidden) void showEmployeeNoticeChoice(active);
 }
+
+const currentNoticeAccess = current => access === current && !current?.unavailable &&
+  !recovery && !el("work").hidden && autoLock.check();
+
+async function employeeNoticeTarget(active) {
+  const android = Boolean(globalThis.openPassNotice);
+  const id = android ? await androidIncidentTargetId({ active }) : await browserIncidentTargetId();
+  return active() && id ? { id, channel: android ? "android" : "browser" } : null;
+}
+
+async function readEmployeeNoticeChoice(current, active) {
+  const row = await call("noticechoice");
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (!row) return { version: 0, choice: emptyEmployeeNoticeChoice() };
+  const choice = await openEmployeeNoticeChoice(current.scope, current.principal,
+    row.version, row.sealed, row.key);
+  return active() && currentNoticeAccess(current) ? { version: row.version, choice } : undefined;
+}
+
+async function showEmployeeNoticeChoice(active) {
+  const current = access;
+  const output = el("employee-notice-status");
+  const on = el("employee-notice-on");
+  const off = el("employee-notice-off");
+  on.hidden = off.hidden = true;
+  if (!currentNoticeAccess(current)) return;
+  if (!JSON.parse(listing || "[]").length) {
+    output.textContent = "Device notices need at least one currently accessible company login.";
+    return;
+  }
+  output.textContent = "Checking this installation's company notice choice…";
+  try {
+    const target = await employeeNoticeTarget(active);
+    if (!active() || !currentNoticeAccess(current)) return;
+    if (!target) {
+      output.textContent = "Device notices are unavailable on this installation.";
+      return;
+    }
+    const saved = await readEmployeeNoticeChoice(current, active);
+    if (!saved) return;
+    const allowed = employeeNoticeAllowed(saved.choice, target);
+    on.hidden = allowed;
+    off.hidden = !allowed;
+    if (!allowed) {
+      output.textContent = "Device notices are off for this company. Turning them on requests notification permission.";
+      return;
+    }
+    const permission = target.channel === "android"
+      ? await androidIncidentPermissionStatus({ active }) : globalThis.Notification?.permission;
+    if (!active() || !currentNoticeAccess(current)) return;
+    output.textContent = permission === "granted" ?
+      "Generic security notices are enabled for this company on this installation." :
+      "The company choice is on, but device notification permission is unavailable. Turn it off or restore permission in device settings.";
+  } catch (error) {
+    if (!active() || !currentNoticeAccess(current)) return;
+    if (["401", "403", "409"].includes(error?.message)) failed(error);
+    else output.textContent = "Could not check this installation's company notice choice. Retry while Employee is open.";
+  }
+}
+
+el("employee-notice-on").onclick = () => run(async active => {
+  const current = access;
+  if (!currentNoticeAccess(current)) return;
+  // Request permission in the click's user activation, before any service or
+  // target-storage await. The background audit never requests OS permission.
+  const android = Boolean(globalThis.openPassNotice);
+  const permission = android ? requestAndroidIncidentPermission({ active }) :
+    requestBrowserIncidentPermission();
+  let granted;
+  try { granted = await permission; }
+  catch { granted = "unavailable"; }
+  if (!active() || !currentNoticeAccess(current)) return;
+  const output = el("employee-notice-status");
+  if (granted !== "granted") {
+    output.textContent = "Notification permission was not granted. Company device notices remain off.";
+    return;
+  }
+  const target = await employeeNoticeTarget(active);
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (!target) {
+    output.textContent = "Could not identify this installation. Company device notices remain off.";
+    return;
+  }
+  if (!android) {
+    try {
+      if (!(await installBrowserIncidentWorker())) {
+        output.textContent = "Could not prepare browser notifications. Company device notices remain off.";
+        return;
+      }
+    } catch {
+      if (active()) output.textContent = "Could not prepare browser notifications. Company device notices remain off.";
+      return;
+    }
+  }
+  if (!active() || !currentNoticeAccess(current)) return;
+  const before = await readEmployeeNoticeChoice(current, active);
+  if (!before) return;
+  const choice = setEmployeeNoticeTarget(before.choice, target, true);
+  const sealed = await sealEmployeeNoticeChoice(current, before.version + 1, choice);
+  if (!active() || !currentNoticeAccess(current)) return;
+  const saved = await call("noticewrite", { expectedVersion: before.version, sealed });
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (saved?.version !== before.version + 1) throw new TypeError("Company notice choice changed");
+  await showEmployeeNoticeChoice(active);
+});
+
+el("employee-notice-off").onclick = () => run(async active => {
+  const current = access;
+  if (!currentNoticeAccess(current)) return;
+  const target = await employeeNoticeTarget(active);
+  if (!active() || !currentNoticeAccess(current) || !target) return;
+  const before = await readEmployeeNoticeChoice(current, active);
+  if (!before) return;
+  const choice = setEmployeeNoticeTarget(before.choice, target, false);
+  const sealed = await sealEmployeeNoticeChoice(current, before.version + 1, choice);
+  if (!active() || !currentNoticeAccess(current)) return;
+  const saved = await call("noticewrite", { expectedVersion: before.version, sealed });
+  if (!active() || !currentNoticeAccess(current)) return;
+  if (saved?.version !== before.version + 1) throw new TypeError("Company notice choice changed");
+  await showEmployeeNoticeChoice(active);
+});
 
 async function auditEmployeeScope(active, scheduled) {
   const current = access;
@@ -465,6 +594,7 @@ el("unlock").onclick = () => run(async active => {
       void run(active => auditEmployeeScope(active, scheduled));
     }
   }, 0);
+  void showEmployeeNoticeChoice(active);
 });
 el("lock").onclick = () => lock("Employee locked.");
 el("mine").onclick = () => run(async active => {
