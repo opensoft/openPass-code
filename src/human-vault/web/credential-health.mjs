@@ -60,9 +60,12 @@ export async function readSiteCatalog(file) {
   return { asOf: catalog.asOf, sites };
 }
 
-function weakPassword(password) {
-  return [...password].length < 15 || /^(.{1,4})\1+$/su.test(password) ||
-    /^(?:password|qwerty|letmein|welcome|admin|1234567890)[0-9!@#$._-]*$/i.test(password);
+function weakPasswordReason(password) {
+  if ([...password].length < 15) return "Too short (fewer than 15 characters).";
+  if (/^(.{1,4})\1+$/su.test(password)) return "Repeated pattern.";
+  if (/^(?:password|qwerty|letmein|welcome|admin|1234567890)[0-9!@#$._-]*$/i.test(password)) {
+    return "Common password pattern.";
+  }
 }
 
 function localCalendarDay(now) {
@@ -101,7 +104,8 @@ export async function inspectCredentialHealth(entries, catalog, openSecret, acti
     if (!active()) return;
     const fingerprint = await passwordFingerprint(comparisonKey, password);
     const flags = [];
-    if (weakPassword(password)) flags.push("weak");
+    const weakReason = weakPasswordReason(password);
+    if (weakReason) flags.push("weak");
     const expiry = expiryFinding(entry.summary.passwordExpiresOn, localDate);
     if (expiry) flags.push(expiry);
     const site = catalog?.sites.get(websiteHost(entry.summary.website));
@@ -109,15 +113,20 @@ export async function inspectCredentialHealth(entries, catalog, openSecret, acti
     if (site?.mfa) flags.push("mfa");
     if (site?.passkeys) flags.push("passkey");
 
-    const finding = { id: entry.id, title: entry.summary.title, flags };
-    const first = byPassword.get(fingerprint);
-    if (first) {
-      if (!first.flags.includes("reused")) first.flags.push("reused");
-      flags.push("reused");
-    } else {
-      byPassword.set(fingerprint, finding);
-    }
+    const finding = { id: entry.id, vaultId: entry.vaultId ?? "personal", title: entry.summary.title,
+      flags, weakReason };
+    const group = byPassword.get(fingerprint) ?? [];
+    group.push(finding);
+    byPassword.set(fingerprint, group);
     findings.push(finding);
+  }
+  for (const group of byPassword.values()) {
+    if (group.length < 2) continue;
+    const reuseMembers = group.map(({ vaultId, id }) => ({ vaultId, id }));
+    for (const finding of group) {
+      finding.flags.push("reused");
+      finding.reuseMembers = reuseMembers;
+    }
   }
   if (active()) return findings.filter(finding => finding.flags.length);
 }

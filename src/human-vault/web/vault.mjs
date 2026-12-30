@@ -21,6 +21,7 @@ import { installSignOut } from "./vault-sign-out.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
 import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
+import { securityOverview } from "./security-overview.mjs";
 import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
@@ -745,6 +746,9 @@ function clearHealthReport() {
   const coverage = byId("health-coverage");
   coverage.textContent = "";
   coverage.hidden = true;
+  const counts = byId("health-counts");
+  counts.textContent = "";
+  counts.hidden = true;
   byId("health-summary").textContent = "";
   const findings = byId("health-findings");
   findings.setAttribute("aria-label", "Credential findings");
@@ -759,6 +763,7 @@ function holdEarlierHealthFindings() {
   const findings = byId("health-findings");
   findings.setAttribute("aria-label", lastHealthCheckAt ? "Earlier credential findings" : "Credential findings");
   for (const button of findings.querySelectorAll("button")) button.disabled = true;
+  byId("health-counts").hidden = true;
 }
 
 function healthCheckIncomplete(reason) {
@@ -780,7 +785,7 @@ function healthSummary(found, eligible, catalogChecked) {
     (eligible === 1 ? " active login. " : " active logins. ") + incomplete;
 }
 
-function healthResult({ id, title, flags }) {
+function healthResult({ id, title, flags, weakReason }) {
   const row = document.createElement("li");
   const item = document.createElement("button");
   item.type = "button";
@@ -792,7 +797,9 @@ function healthResult({ id, title, flags }) {
   const list = document.createElement("ul");
   for (const flag of flags) {
     const finding = document.createElement("li");
-    finding.textContent = healthMessages[flag];
+    finding.textContent = flag === "weak" && weakReason
+      ? "Weak password. " + weakReason + " Replace it with a longer, unique password."
+      : healthMessages[flag];
     list.append(finding);
   }
   row.append(item, list);
@@ -823,8 +830,17 @@ function publishHealthScan(snapshots, findings, catalog) {
       : "Site checks require a catalog.");
   coverage.hidden = false;
   byId("health-findings").replaceChildren(...findings.map(healthResult));
-  const eligible = entries.filter(entry => !entry.archived && entry.summary?.type === "login").length;
-  byId("health-summary").textContent = healthSummary(findings.length, eligible, Boolean(catalog));
+  const eligible = entries.filter(entry => !entry.archived && entry.summary?.type === "login");
+  const overview = securityOverview({ vaults: [{ id: "personal", label: "Personal", unlocked: true, permitted: true }],
+    eligible: eligible.map(entry => ({ id: entry.id, vaultId: "personal", type: "login" })), findings,
+    selectedVaultId: "personal", checkedAt: lastHealthCheckAt });
+  const counts = byId("health-counts");
+  counts.textContent = "Personal completed checks: " + overview.eligible + " eligible logins; " +
+    overview.affected + " with confirmed weak or reused passwords. Weak: " + overview.counts.weak +
+    "; reused: " + overview.counts.reused +
+    ". Password compromise, missing 2FA and website recovery readiness were not checked.";
+  counts.hidden = false;
+  byId("health-summary").textContent = healthSummary(findings.length, eligible.length, Boolean(catalog));
 }
 
 byId("health-form").onsubmit = run(async active => {
