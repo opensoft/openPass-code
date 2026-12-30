@@ -358,6 +358,7 @@ test("a selected Family or shared installation sends one generic notice after a 
       await page.locator("#security-review-return").waitFor({ state: "visible" });
       await page.goto(fixture.origin + "/shared/#vault=" + vault.id);
       await page.locator("#security-review-return").waitFor({ state: "visible" });
+      await page.selectOption("#vault", vault.id);
       assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
       await page.fill("#unlock-code", vault.code);
       await page.click("#open");
@@ -378,6 +379,7 @@ test("a selected Family or shared installation sends one generic notice after a 
       await page.click("#lock");
     }
     await page.goto(fixture.origin + "/shared/#vault=" + family.id);
+    await page.selectOption("#vault", family.id);
     await page.fill("#unlock-code", family.code);
     await page.click("#open");
     await page.locator("#unlocked").waitFor();
@@ -387,6 +389,7 @@ test("a selected Family or shared installation sends one generic notice after a 
     await page.click("#lock");
     await page.goto(fixture.origin + "/?security=review");
     await page.goto(fixture.origin + "/shared/#vault=" + family.id);
+    await page.selectOption("#vault", family.id);
     await page.fill("#unlock-code", family.code);
     await page.click("#open");
     await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
@@ -397,6 +400,7 @@ test("a selected Family or shared installation sends one generic notice after a 
     await page.click("#lock");
     await page.goto(fixture.origin + "/?security=review");
     await page.goto(fixture.origin + "/shared/#vault=" + shared.id);
+    await page.selectOption("#vault", shared.id);
     await page.fill("#unlock-code", shared.code);
     await page.click("#open");
     await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
@@ -413,6 +417,7 @@ test("a selected Family or shared installation sends one generic notice after a 
     await page.goto(fixture.origin + "/?security=review");
     await page.locator("#security-review-return").waitFor({ state: "visible" });
     await page.goto(fixture.origin + "/shared/#vault=" + shared.id);
+    await page.selectOption("#vault", shared.id);
     await page.fill("#unlock-code", shared.code);
     await page.click("#open");
     await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
