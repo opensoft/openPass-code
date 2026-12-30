@@ -3577,6 +3577,8 @@ test(chromiumClient + " qualifies the public HIBP catalog in a disposable Person
     for (const notice of catalog.notices) counts.set(notice.host, (counts.get(notice.host) ?? 0) + 1);
     const eligible = catalog.notices.find(notice => notice.held === null && counts.get(notice.host) === 1);
     assert.ok(eligible, "The public catalog has no unambiguous eligible host for the synthetic login");
+    assert.equal(counts.has("unmatched-openpass-qa.invalid"), false,
+      "The unrelated synthetic login must be absent from the source catalog");
 
     await withAccessibilityVault(async ({ issuer, now }) => {
       const browser = await chromium.launch({ ...browserSource, headless: true,
@@ -3592,25 +3594,36 @@ test(chromiumClient + " qualifies the public HIBP catalog in a disposable Person
         await page.goto(origin);
         await page.getByRole("link", { name: "Sign in", exact: true }).click();
         await unlock(page, true);
-        await seedPersonalItem(page, "Synthetic catalog login", `https://${eligible.host}/login`,
-          "synthetic@example.test");
+        await seedPersonalItem(page, "First synthetic catalog login", `https://${eligible.host}/login`,
+          "first-synthetic@example.test");
+        await seedPersonalItem(page, "Second synthetic catalog login", `https://${eligible.host}/account`,
+          "second-synthetic@example.test");
+        await seedPersonalItem(page, "Unrelated synthetic login", "https://unmatched-openpass-qa.invalid/login",
+          "unmatched-synthetic@example.test");
         await page.getByText("Security incident history", { exact: true }).click();
         await page.getByRole("button", { name: "Run full Personal audit" }).click();
-        await page.getByText(/Full Personal audit complete\. 1 eligible logins checked, 0 skipped, 1 case updates/)
+        await page.getByText(/Full Personal audit complete\. 3 eligible logins checked, 0 skipped, 1 case updates/)
           .waitFor({ timeout: 60_000 });
         await page.getByRole("heading", { name: eligible.host + " — new" }).waitFor();
         const stored = await page.evaluate(async secret => {
-          const { unlockKey, openBreachMonitoring } = await import("/assets/crypto.mjs");
+          const { unlockKey, openBreachMonitoring, openIncidentRecord } =
+            await import("/assets/crypto.mjs");
           const vault = await (await fetch("/v1/vault")).json();
           const incidents = await (await fetch(`/v1/vault/${vault.id}/incidents`)).json();
           const setting = await (await fetch(`/v1/vault/${vault.id}/breach-monitoring`)).json();
           const key = await unlockKey(vault.id, vault.key, secret);
           return { incidents, policy: await openBreachMonitoring(key, vault.id,
-            setting.version, setting.sealed) };
+            setting.version, setting.sealed), record: await openIncidentRecord(key, vault.id,
+            incidents[0].id, incidents[0].version, incidents[0].sealed) };
         }, passphrase);
         assert.equal(stored.incidents.length, 1);
+        assert.deepEqual(stored.record.matches.map(match => [match.origin, match.relationship]),
+          [[`https://${eligible.host}`, "affected"], [`https://${eligible.host}`, "affected"]]);
+        assert.equal(new Set(stored.record.matches.map(match => match.itemId)).size, 2);
         assert.equal(JSON.stringify(stored.incidents).includes(eligible.host), false);
-        assert.equal(JSON.stringify(stored.incidents).includes("synthetic@example.test"), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("first-synthetic@example.test"), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("second-synthetic@example.test"), false);
+        assert.equal(JSON.stringify(stored.incidents).includes("unmatched-openpass-qa.invalid"), false);
         assert.equal(stored.policy.enabled, false);
         assert.equal(requests.length, 1);
         assert.equal(requests[0].url(), "https://haveibeenpwned.com/api/v3/breaches");
