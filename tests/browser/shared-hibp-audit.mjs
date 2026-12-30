@@ -373,7 +373,7 @@ test("a selected Family or shared installation sends one generic notice after a 
         historyOpen: document.getElementById("incidents")?.open,
       }));
       assert.match(returnState.status, /history opened/,
-        `Scoped return ${index}: ${JSON.stringify(returnState)}`);
+        `Scoped return ${vault === family ? "Family" : "shared"}: ${JSON.stringify(returnState)}`);
       await page.locator("#incident-history").getByText("example.test").waitFor();
       await page.click("#lock");
     }
