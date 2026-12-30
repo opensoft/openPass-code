@@ -377,6 +377,33 @@ test("a selected Family or shared installation sends one generic notice after a 
       await page.locator("#incident-history").getByText("example.test").waitFor();
       await page.click("#lock");
     }
+    await page.goto(fixture.origin + "/shared/#vault=" + family.id);
+    await page.fill("#unlock-code", family.code);
+    await page.click("#open");
+    await page.locator("#unlocked").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#incident-notice-off");
+    await page.getByText("Device notices are off for this vault.", { exact: true }).waitFor();
+    await page.click("#lock");
+    await page.goto(fixture.origin + "/?security=review");
+    await page.goto(fixture.origin + "/shared/#vault=" + family.id);
+    await page.fill("#unlock-code", family.code);
+    await page.click("#open");
+    await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
+    await page.click("#security-review-vault");
+    await page.getByText("This vault notice could not be opened.", { exact: false }).waitFor();
+    assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0,
+      "Family opt-out must block its old notice return");
+    await page.click("#lock");
+    await page.goto(fixture.origin + "/?security=review");
+    await page.goto(fixture.origin + "/shared/#vault=" + shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
+    await page.click("#security-review-vault");
+    await page.getByText("Vault incident history opened", { exact: false }).waitFor();
+    await page.locator("#incident-history").getByText("example.test").waitFor();
+    await page.click("#lock");
     await alice.request(shared.path + "/items/" + shared.item, 201, "PUT", {
       expectedVersion: 1, keyGeneration: 1,
       envelope: await sealLogin(shared.key, shared.id, shared.item, 2,
