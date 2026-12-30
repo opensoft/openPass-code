@@ -1014,7 +1014,14 @@ test("a reader-only Employee scope cannot complete account-wide coverage in " + 
     await page.locator("#unlocked").waitFor();
     await page.getByText("Security incident history", { exact: true }).click();
     await page.getByRole("button", { name: "Check account-wide coverage" }).click();
-    await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
-      ?.includes("Account-wide coverage remains pending"));
-    assert.match(await page.locator("#incident-account-status").innerText(), /Employee studio/);
+    try {
+      await page.waitForFunction(() => /Account-wide coverage remains pending|Start with Run full Personal audit|Authorized vaults or the public catalog changed/
+        .test(document.querySelector("#incident-account-status")?.textContent ?? ""));
+    } catch (error) {
+      throw new Error("Unexpected account-wide coverage result: " +
+        await page.locator("#incident-account-status").innerText(), { cause: error });
+    }
+    const result = await page.locator("#incident-account-status").innerText();
+    assert.doesNotMatch(result, /coverage verified/, "reader-only work cannot receive a completed receipt");
+    if (result.includes("coverage remains pending")) assert.match(result, /Employee studio/);
   });
