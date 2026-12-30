@@ -72,6 +72,31 @@ test("unchanged or older revisions cannot alert again or rewrite owner progress"
   assert.throws(() => reconcileValidatedIncident(read, "other-vault", report, [affected]), /scope/);
 });
 
+test("same-site notices keep inbox choices and source corrections separate", () => {
+  const vault = "personal-1";
+  const firstReport = { ...report, notice: "notice-a" };
+  const secondReport = { ...report, notice: "notice-b" };
+  const first = reconcileValidatedIncident(null, vault, firstReport, [affected]).record;
+  const second = reconcileValidatedIncident(null, vault, secondReport, [affected]).record;
+  const chosen = changeIncidentInbox(changeIncidentInbox(first,
+    { kind: "dismiss" }), { kind: "remind", on: "2026-12-31" });
+  const corrected = reconcileValidatedIncident(chosen, vault,
+    { ...firstReport, revision: 2, types: ["credentials", "sessions"] }, [affected]);
+  assert.equal(corrected.alertKeys.length, 1);
+  assert.deepEqual(corrected.record.inbox, {
+    read: true, dismissed: true, reminderOn: "2026-12-31", updated: true,
+  });
+  assert.deepEqual(corrected.record.sourceEvents.map((event: { kind: string }) => event.kind),
+    ["reported", "corrected"]);
+  assert.deepEqual(second.inbox, {
+    read: false, dismissed: false, reminderOn: null, updated: false,
+  });
+  assert.deepEqual(second.sourceEvents.map((event: { kind: string }) => event.kind), ["reported"]);
+  assert.equal(reconcileValidatedIncident(second, vault, secondReport, [affected]).record, second);
+  assert.throws(() => reconcileValidatedIncident(second, vault,
+    { ...firstReport, revision: 2 }, [affected]), /scope/);
+});
+
 test("a material correction preserves unaffected work and reopens only newly applicable steps", () => {
   const initial = reconcileValidatedIncident(null, "personal-1", report, [affected]).record;
   const password = actionId("change-password", affected.itemId);

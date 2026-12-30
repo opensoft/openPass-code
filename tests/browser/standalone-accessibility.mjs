@@ -3483,6 +3483,16 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       await page.getByRole("button", { name: "Refresh history" }).click();
       await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false })
         .waitFor();
+      await first.getByRole("button", { name: "Dismiss notice" }).click();
+      await first.getByRole("button", { name: "Reopen notice" }).waitFor();
+      await second.getByRole("button", { name: "Dismiss notice" }).click();
+      await second.getByRole("button", { name: "Reopen notice" }).waitFor();
+      await first.getByRole("button", { name: "Reopen notice" }).click();
+      await first.getByRole("button", { name: "Dismiss notice" }).waitFor();
+      await second.getByRole("button", { name: "Reopen notice" }).waitFor();
+      await first.getByLabel("Reminder date for example.test").fill("2026-12-31");
+      await first.getByRole("button", { name: "Set reminder" }).click();
+      await first.getByRole("button", { name: "Clear reminder" }).waitFor();
       const saved = await page.evaluate(async secret => {
         const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
         const vault = await (await fetch("/v1/vault")).json();
@@ -3490,14 +3500,16 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
         const rows = await (await fetch(`/v1/vault/${vault.id}/incidents`)).json();
         const records = await Promise.all(rows.map(async row => {
           const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
-          return { notice: record.report.notice, version: row.version,
+          return { notice: record.report.notice, version: row.version, inbox: record.inbox,
             sessions: record.actions.find(step => step.kind === "review-sessions")?.state };
         }));
         return records.sort((a, b) => a.notice.localeCompare(b.notice));
       }, passphrase);
       assert.deepEqual(saved, [
-        { notice: "synthetic-a", version: 2, sessions: "owner-reported" },
-        { notice: "synthetic-b", version: 1, sessions: "outstanding" },
+        { notice: "synthetic-a", version: 5, sessions: "owner-reported",
+          inbox: { read: true, dismissed: false, reminderOn: "2026-12-31", updated: false } },
+        { notice: "synthetic-b", version: 2, sessions: "outstanding",
+          inbox: { read: true, dismissed: true, reminderOn: null, updated: false } },
       ]);
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-history-list").innerText(), "");
