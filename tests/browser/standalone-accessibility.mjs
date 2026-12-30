@@ -1208,6 +1208,16 @@ test(chromiumClient + " keeps browser breach notices off until this installation
           status: window.__noticeActions.includes("status"),
           permissionPrompt: window.__noticeActions.includes("permission"),
         })), { status: true, permissionPrompt: false });
+        await androidPage.getByRole("button", { name: "Android incident fixture", exact: true }).click();
+        await androidPage.getByRole("button", { name: "Archive item", exact: true }).click();
+        await androidPage.getByText("Item archived.", { exact: true }).waitFor();
+        await androidPage.getByRole("button", { name: "Lock vault", exact: true }).click();
+        await androidPage.goto(origin + "/?security=review");
+        await unlock(androidPage);
+        assert.equal(await androidPage.locator("#incident-history-panel").evaluate(panel => panel.open), false,
+          "an old Android notice cannot reopen history after the matched login is archived");
+        await androidPage.getByText("Security notice could not be opened automatically. Check access and refresh incident history.")
+          .waitFor();
       } finally {
         await browser.close();
       }
