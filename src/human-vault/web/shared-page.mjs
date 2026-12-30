@@ -721,9 +721,17 @@ byId("incident-notice-on").onclick = run(async active => {
     output.textContent = "Could not identify this device. Device notices remain off.";
     return;
   }
-  if (!android && !await installBrowserIncidentWorker()) {
-    output.textContent = "Could not prepare browser notifications. Device notices remain off.";
-    return;
+  if (!android) {
+    try {
+      if (!await installBrowserIncidentWorker()) {
+        output.textContent = "Could not prepare browser notifications. Device notices remain off.";
+        return;
+      }
+    } catch {
+      if (active() && view === current) output.textContent =
+        "Could not prepare browser notifications. Device notices remain off.";
+      return;
+    }
   }
   if (!active() || view !== current) return;
   const saved = await saveSharedIncidentNoticeChoice({ api, current,

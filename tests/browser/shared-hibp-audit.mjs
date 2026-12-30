@@ -199,13 +199,9 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
     // The disposable TLS issuer is accepted by the page context but rejected
     // by Chromium's separate service-worker script fetch. Worker registration
     // has its own contract checks; this case exercises the unlocked choice UI.
-    await page.evaluate(() => {
-      const registration = { scope: location.origin + "/",
-        active: { scriptURL: location.origin + "/incident-worker.js" },
-        showNotification: async () => {} };
-      Object.defineProperty(navigator, "serviceWorker", { configurable: true,
-        value: { register: async () => registration } });
-    });
+    await page.evaluate(() => Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true, value: { register: async () => { throw new Error("synthetic worker failure"); } },
+    }));
     for (const vault of [family, shared]) {
       await page.selectOption("#vault", vault.id);
       await page.fill("#unlock-code", vault.code);
@@ -213,6 +209,19 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
       await page.locator("#unlocked").waitFor();
       await page.click("#incidents summary");
       await page.locator("#incident-notice-choice").waitFor({ state: "visible" });
+      if (vault === family) {
+        await page.click("#incident-notice-on");
+        await page.getByText("Could not prepare browser notifications. Device notices remain off.").waitFor();
+        assert.equal(await alice.request(vault.path + "/breach-monitoring"), null,
+          "worker setup failure cannot save an installation choice");
+      }
+      await page.evaluate(() => {
+        const registration = { scope: location.origin + "/",
+          active: { scriptURL: location.origin + "/incident-worker.js" },
+          showNotification: async () => {} };
+        Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+          value: { register: async () => registration } });
+      });
       await page.click("#incident-notice-on");
       try {
         await page.getByText("Notices are selected for this device. Run a full check", { exact: false }).waitFor();
