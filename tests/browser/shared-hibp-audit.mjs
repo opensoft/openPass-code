@@ -196,6 +196,16 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
     await page.goto(fixture.origin + "/auth/login");
     await page.locator("#account-button").waitFor();
     await page.goto(fixture.origin + "/shared/");
+    // The disposable TLS issuer is accepted by the page context but rejected
+    // by Chromium's separate service-worker script fetch. Worker registration
+    // has its own contract checks; this case exercises the unlocked choice UI.
+    await page.evaluate(() => {
+      const registration = { scope: location.origin + "/",
+        active: { scriptURL: location.origin + "/incident-worker.js" },
+        showNotification: async () => {} };
+      Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+        value: { register: async () => registration } });
+    });
     for (const vault of [family, shared]) {
       await page.selectOption("#vault", vault.id);
       await page.fill("#unlock-code", vault.code);
