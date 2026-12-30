@@ -17,6 +17,8 @@ const { createKey, importVaultKey, openAttachment, openItemSecret, openPassword,
 const { bindApprovedUpgradeBatch, executeApprovedUpgradeAttempt, linkedUpgradeCode, prepareApprovedUpgradeAttempt,
   reviewPendingUpgrade } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
+const { prepareImport, readMigrationFile } = await import(
+  new URL("../../src/human-vault/web/migration.mjs", import.meta.url).href);
 
 const target = { id: "login-1", version: 3, account: "owner@example.test",
   origin: "https://example.test", adapterId: "synthetic-site", adapterVersion: "2" };
@@ -425,6 +427,30 @@ test("one-time-code link is encrypted, exact, and old unlinked items remain vali
           secret: { ...otpSetup, ...invalid } }), TypeError);
     }
   } finally { store.close(); }
+});
+
+test("migration keeps old unlinked codes valid and preserves only explicit optional link fields", async () => {
+  const key = await newKey();
+  const vault = randomUUID();
+  const link = { linkedLoginId: randomUUID(), linkedAccount: "owner@example.test",
+    linkedOrigin: "https://example.test" };
+  const records = [otpSetup, { ...otpSetup, ...link }].map((secret, index) =>
+    ({ summary: { type: "one-time-code", title: `Portable code ${index}` }, secret }));
+  const file = new File([JSON.stringify({ format: "openpass-vault-migration", version: 1, items: records })],
+    "codes.json", { type: "application/json" });
+  const source = await readMigrationFile(file);
+  const prepared = await prepareImport(key, vault,
+    { receipts: [], rows: [], capacity: 2 }, source, () => true);
+  assert.deepEqual(prepared!.outcomes, ["imported", "imported"]);
+  for (let index = 0; index < 2; index++) {
+    const item = prepared!.items[index];
+    assert.ok(item);
+    const expected = records[index];
+    assert.ok(expected);
+    const opened = await openItemSecret(key, vault, item.id,
+      { version: 1, envelope: item.envelope }, "one-time-code");
+    assert.deepEqual(opened, expected.secret);
+  }
 });
 
 test("linked code resolves only for the current exact login, account, origin and vault", async t => {

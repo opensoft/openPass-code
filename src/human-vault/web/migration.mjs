@@ -89,7 +89,9 @@ function portableRecord(record) {
   }
   if (tags?.length) summary.tags = tags;
   if (favorite) summary.favorite = true;
-  const secret = Object.fromEntries(itemTypes[type].protected.map(({ name }) => [name, record.secret[name]]));
+  const secret = Object.fromEntries(itemTypes[type].protected
+    .filter(({ name }) => Object.hasOwn(record.secret, name))
+    .map(({ name }) => [name, record.secret[name]]));
   return { record: { summary, secret } };
 }
 
