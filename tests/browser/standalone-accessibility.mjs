@@ -3433,6 +3433,80 @@ test(chromiumClient + " keeps incident history scoped to the unlocked Personal v
   });
 });
 
+test(chromiumClient + " keeps same-site incident responses separate", { timeout: 60_000 }, async () => {
+  await withAccessibilityVault(async ({ issuer, now }) => {
+    const browser = await chromium.launch({ ...browserSource, headless: true,
+      args: ["--ignore-certificate-errors"] });
+    try {
+      issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
+      const page = await browser.newPage({ ignoreHTTPSErrors: true });
+      await page.goto(origin);
+      await page.getByRole("link", { name: "Sign in", exact: true }).click();
+      await unlock(page, true);
+      await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.evaluate(async secret => {
+        const { unlockKey, sealIncidentRecord } = await import("/assets/crypto.mjs");
+        const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
+        const session = await (await fetch("/v1/session")).json();
+        const vault = await (await fetch("/v1/vault")).json();
+        const [item] = await (await fetch(`/v1/vault/${vault.id}/items`)).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const match = { itemId: item.id, itemVersion: item.version,
+          origin: "https://example.test", relationship: "affected" };
+        for (const notice of ["synthetic-a", "synthetic-b"]) {
+          const report = { source: "Have I Been Pwned", notice, revision: 1,
+            reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["sessions"] };
+          const record = reconcileValidatedIncident(null, vault.id, report, [match]).record;
+          const id = crypto.randomUUID();
+          const sealed = await sealIncidentRecord(key, vault.id, id, 1, record);
+          const response = await fetch(`/v1/vault/${vault.id}/incidents/${id}`, {
+            method: "PUT", headers: { "x-csrf-token": session.csrf, "content-type": "application/json" },
+            body: JSON.stringify({ expectedVersion: 0, sealed }),
+          });
+          if (!response.ok) throw new Error("Could not seed separate synthetic incidents");
+        }
+      }, passphrase);
+      await page.getByText("Security incident history", { exact: true }).click();
+      const rows = page.locator("#incident-history-list > li");
+      const first = rows.filter({ hasText: "Source notice: synthetic-a." });
+      const second = rows.filter({ hasText: "Source notice: synthetic-b." });
+      await first.getByText("Review sessions for Incident fixture — outstanding", { exact: false }).waitFor();
+      await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false }).waitFor();
+      assert.equal(await rows.count(), 2);
+      await first.getByRole("button", {
+        name: "Confirm completed: Review sessions for Incident fixture at example.test",
+      }).click();
+      await first.getByText("Review sessions for Incident fixture — owner-reported", { exact: false })
+        .waitFor();
+      await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      await page.getByRole("button", { name: "Refresh history" }).click();
+      await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      const saved = await page.evaluate(async secret => {
+        const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const rows = await (await fetch(`/v1/vault/${vault.id}/incidents`)).json();
+        const records = await Promise.all(rows.map(async row => {
+          const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
+          return { notice: record.report.notice, version: row.version,
+            sessions: record.actions.find(step => step.kind === "review-sessions")?.state };
+        }));
+        return records.sort((a, b) => a.notice.localeCompare(b.notice));
+      }, passphrase);
+      assert.deepEqual(saved, [
+        { notice: "synthetic-a", version: 2, sessions: "owner-reported" },
+        { notice: "synthetic-b", version: 1, sessions: "outstanding" },
+      ]);
+      await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+      assert.equal(await page.locator("#incident-history-list").innerText(), "");
+    } finally {
+      await browser.close();
+    }
+  });
+});
+
 test(chromiumClient + " qualifies the public HIBP catalog in a disposable Personal vault",
   { skip: process.env.OPENPASS_TEST_HIBP_LIVE !== "1", timeout: 120_000 }, async () => {
     const { fetchHibpCatalog } = await import("../../src/human-vault/web/hibp-catalog.mjs");

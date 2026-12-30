@@ -899,6 +899,9 @@ function renderIncidentHistory() {
           "Potentially affected accounts need review. ") +
       row.view.outstanding + " outstanding, " + row.view.resolved + " resolved.";
     li.append(heading, evidence);
+    const notice = document.createElement("p");
+    notice.textContent = "Source notice: " + row.view.report.notice + ".";
+    li.append(notice);
     const reportDetails = document.createElement("p");
     reportDetails.textContent = "Report revision " + row.view.report.revision +
       ". Reported categories: " + (row.view.report.types.length ?

@@ -510,6 +510,46 @@ test("manual response records only current external work under encrypted CAS", a
   assert.equal(saved, undefined, "a locked vault cannot write response progress");
 });
 
+test("a lost manual-response reply preserves one action and requires a fresh history read", async () => {
+  const { importVaultKey, openIncidentRecord, sealIncidentRecord } =
+    await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+  const { decideOwnerIncidentAction, readOwnerIncidentHistory } =
+    await import(new URL("../../src/human-vault/web/incident-history-client.mjs", import.meta.url).href);
+  const vault = randomUUID();
+  const id = randomUUID();
+  const key = await importVaultKey(randomBytes(32));
+  const initial = reconcileValidatedIncident(null, vault,
+    { ...report, types: ["sessions"] }, [affected]).record;
+  let row = { id, version: 1, sealed: await sealIncidentRecord(key, vault, id, 1, initial) };
+  let writes = 0;
+  const api = async (_path: string, options?: { payload: { expectedVersion: number; sealed: typeof row.sealed } }) => {
+    if (!options) return [row];
+    if (options.payload.expectedVersion !== row.version) throw new Error("Version conflict");
+    row = { id, version: row.version + 1, sealed: options.payload.sealed };
+    writes++;
+    return undefined; // The service accepted the write, but the reply was lost.
+  };
+  const scope = async () => [{ id: affected.itemId, version: affected.itemVersion,
+    summary: { type: "login" } }];
+  const current = (await readOwnerIncidentHistory(api, key, vault, () => true))[0];
+  const action = actionId("review-sessions", affected.itemId);
+  const update = { state: "owner-reported", evidence: "owner-confirmed" };
+  await assert.rejects(decideOwnerIncidentAction(api, key, vault, current,
+    action, update, scope, () => true), /version changed/);
+  assert.equal(writes, 1);
+  const refreshed = (await readOwnerIncidentHistory(api, key, vault, () => true))[0];
+  assert.equal(refreshed.version, 2);
+  assert.equal(refreshed.record.actions.find((step: { id: string }) => step.id === action)?.state,
+    "owner-reported");
+  assert.deepEqual(await openIncidentRecord(key, vault, id, 2, row.sealed), refreshed.record);
+  assert.equal(JSON.stringify(row).includes(report.host), false);
+  await assert.rejects(decideOwnerIncidentAction(api, key, vault, current,
+    action, update, scope, () => true), /Version conflict/);
+  assert.equal(await decideOwnerIncidentAction(api, key, vault, refreshed,
+    action, update, scope, () => true), refreshed);
+  assert.equal(writes, 1, "neither a stale retry nor an idempotent fresh retry writes twice");
+});
+
 test("external claim survives a lost reply and binds the receipt to one target", async () => {
   const { importVaultKey, sealIncidentRecord } =
     await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
