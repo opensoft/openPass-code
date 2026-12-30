@@ -95,7 +95,7 @@ test("reviewed synthetic HTTPS form changes one account and fresh sign-in proves
     });
     await page.goto(`${origin}/settings/password`);
     const status = async () => {
-      await page.locator("#status[data-result]").waitFor();
+      await page.locator("#status[data-result]").waitFor({ state: "attached" });
       return page.locator("#status").getAttribute("data-result");
     };
     const site = {
