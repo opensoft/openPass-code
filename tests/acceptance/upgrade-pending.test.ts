@@ -463,6 +463,7 @@ test("linked code resolves only for the current exact login, account, origin and
     const code = await linkedUpgradeCode(request);
     assert.match(code!.code, /^\d{6}$/);
     assert.ok(code!.expiresAt > Date.now());
+    assert.equal(code!.codeItemVersion, 1);
     for (const changed of [
       { ...bound, id: randomUUID() },
       { ...bound, account: "other@example.test" },
@@ -490,6 +491,7 @@ test("a linked code continues only its chosen synthetic account and still needs 
   let candidate = "";
   let sitePassword = oldPassword;
   let responseCalls = 0;
+  let codeReads = 0;
   const challengeId = "linked-code-challenge";
   const site = {
     observe: async () => ({ documentUrl, account }),
@@ -515,11 +517,13 @@ test("a linked code continues only its chosen synthetic account and still needs 
   try {
     const result = await executeApprovedUpgradeAttempt({ ...operations, site, linkedCodeItemId: codeItemId,
       readEntry: async (id: string) => {
+        if (id === codeItemId) codeReads++;
         const row = await readEntry(id);
         return id === item && row ? { ...row, summary: entry.summary } : row;
       } });
     assert.deepEqual(result, { status: "updated", item, version: 2 });
     assert.equal(responseCalls, 1);
+    assert.equal(codeReads, 3);
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
     assert.equal(JSON.stringify(result).includes(otpSetup.setupKey), false);
     assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), sitePassword);

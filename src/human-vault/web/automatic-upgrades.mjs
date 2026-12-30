@@ -188,7 +188,8 @@ export async function linkedUpgradeCode({ key, vaultId, target, codeItemId, read
     throw new TypeError("Linked login or code item changed during generation");
   }
   return result.expiresAt > Date.now() + validityMargin
-    ? Object.freeze({ code: result.code, expiresAt: result.expiresAt }) : null;
+    ? Object.freeze({ code: result.code, expiresAt: result.expiresAt,
+      codeItemVersion: codeItem.version }) : null;
 }
 
 // A qualified adapter supplies observations from the current site document and
@@ -262,6 +263,15 @@ export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId,
         const code = typeof supplied === "string" ? supplied : supplied?.code;
         if (typeof code !== "string" || !/^[A-Za-z0-9-]{4,64}$/.test(code)) return false;
         await checkedStep("mfa-response", challenge);
+        if (linkedCodeItemId) {
+          const currentCode = await readEntry(linkedCodeItemId);
+          if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
+          if (!currentCode?.envelope || currentCode.archived ||
+              currentCode.version !== supplied.codeItemVersion) {
+            throw new TypeError("Linked code item changed before site response");
+          }
+          await checkedStep("mfa-response", challenge);
+        }
         const sendBy = typeof supplied === "string" ? challenge.expiresAt :
           Number.isSafeInteger(supplied?.expiresAt)
             ? Math.min(supplied.expiresAt, challenge.expiresAt) : 0;
