@@ -399,9 +399,17 @@ test("Employee consent sends one generic browser notice after current Personal a
       "the generic return cannot expose company history before unlock and explicit review");
     await page.click("#unlock");
     await page.click("#security-review-company");
-    await page.waitForFunction(() => /opened|could not be opened/.test(
-      document.getElementById("status")?.textContent ?? ""));
-    const reviewStatus = await page.locator("#status").textContent();
+    await page.waitForTimeout(3000);
+    const reviewState = await page.evaluate(() => ({
+      status: document.getElementById("status")?.textContent ?? "",
+      workHidden: document.getElementById("work")?.hidden,
+      lockedHidden: document.getElementById("locked")?.hidden,
+      hintHidden: document.getElementById("security-review-return")?.hidden,
+      historyOpen: document.getElementById("incidents")?.open,
+    }));
+    const reviewStatus = reviewState.status;
+    assert.match(reviewStatus, /opened|could not be opened/,
+      `Company return state: ${JSON.stringify(reviewState)}`);
     if (!reviewStatus.includes("history opened")) {
       const targetId = await page.evaluate(async () => {
         const notices = await import("/assets/incident-notifications.mjs");
