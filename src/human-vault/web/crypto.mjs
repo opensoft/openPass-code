@@ -398,10 +398,26 @@ function checkSummary({ type, title, tags = [], favorite = false, ...visible }) 
   checkFields(visible, definition(type).visible);
 }
 
+function checkTotpLink(secret) {
+  const fields = ["linkedLoginId", "linkedAccount", "linkedOrigin"];
+  const present = fields.filter(name => Object.hasOwn(secret, name));
+  if (!present.length) return;
+  if (present.length !== fields.length || !secret.linkedLoginId ||
+      !secret.linkedAccount?.trim()) throw new TypeError("Incomplete one-time-code login link");
+  let origin;
+  try { origin = new URL(secret.linkedOrigin); }
+  catch { throw new TypeError("Invalid one-time-code login origin"); }
+  if (origin.protocol !== "https:" || origin.origin !== secret.linkedOrigin ||
+      origin.username || origin.password) throw new TypeError("Invalid one-time-code login origin");
+}
+
 export function validateItemRecord({ summary, secret }) {
   checkSummary(summary);
   checkFields(secret, definition(summary.type).protected);
-  if (summary.type === "one-time-code") validateTotpSetup(secret);
+  if (summary.type === "one-time-code") {
+    validateTotpSetup(secret);
+    checkTotpLink(secret);
+  }
 }
 
 export async function sealItem(key, vault, item, version, { summary, secret }) {
@@ -428,6 +444,7 @@ export async function openItemSecret(key, vault, item, { version, envelope }, ty
   const fields = definition(type).protected;
   const secret = await unseal(key, envelope.secret, associatedData(vault, item, version, type + "-secret"));
   checkFields(secret, fields);
+  if (type === "one-time-code") checkTotpLink(secret);
   return secret;
 }
 

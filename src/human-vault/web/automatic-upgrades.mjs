@@ -2,6 +2,7 @@ import { matchesLoginOrigin } from "./checkout-client.mjs";
 import { openAttachment, openItemSecret, openItemSummary, openPassword, openUpgradePending,
   sealAttachment, sealItem, sealUpgradePending } from "./crypto.mjs";
 import { generatePasswordForSite } from "./password-generator.mjs";
+import { createTotp } from "./totp.mjs";
 
 function exactOrigin(value) {
   try {
@@ -130,13 +131,73 @@ export async function prepareApprovedUpgradeAttempt({ batch, id, entry, vaultId,
     stateVersion: pending.stateVersion });
 }
 
+// Resolve an owner-selected code item only from this vault. The encrypted link
+// records the exact login ID, account and HTTPS origin at the owner's choice.
+// Re-read both items after generating so an edit, archive or removal cannot
+// silently redirect a code to another account.
+export async function linkedUpgradeCode({ key, vaultId, target, codeItemId, readEntry, active }) {
+  if (!key || typeof vaultId !== "string" || !vaultId ||
+      typeof codeItemId !== "string" || !codeItemId ||
+      typeof readEntry !== "function" || typeof active !== "function" ||
+      typeof target?.id !== "string" || typeof target.account !== "string" ||
+      !target.account.trim() || typeof target.origin !== "string") {
+    throw new TypeError("Invalid linked-code request");
+  }
+  exactOrigin(target.origin);
+  const requireActive = () => {
+    if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
+  };
+  requireActive();
+  const [login, codeItem] = await Promise.all([readEntry(target.id), readEntry(codeItemId)]);
+  requireActive();
+  if (!login?.envelope || login.archived || login.version !== target.version ||
+      !codeItem?.envelope || codeItem.archived ||
+      !Number.isSafeInteger(codeItem.version) || codeItem.version < 1) {
+    throw new TypeError("Linked login or code item changed");
+  }
+  const [loginSummary, codeSummary] = await Promise.all([
+    openItemSummary(key, vaultId, target.id, login),
+    openItemSummary(key, vaultId, codeItemId, codeItem),
+  ]);
+  requireActive();
+  if (loginSummary.type !== "login" || loginSummary.username !== target.account ||
+      !matchesLoginOrigin(loginSummary.website, target.origin) ||
+      codeSummary.type !== "one-time-code") {
+    throw new TypeError("Linked login or code account changed");
+  }
+  const secret = await openItemSecret(key, vaultId, codeItemId, codeItem, "one-time-code");
+  requireActive();
+  if (secret.linkedLoginId !== target.id || secret.linkedAccount !== target.account ||
+      secret.linkedOrigin !== target.origin) {
+    throw new TypeError("One-time code is not linked to this exact account");
+  }
+  const generate = await createTotp(secret);
+  let result = await generate(Date.now());
+  const validityMargin = Math.min(5000, Math.floor((result.expiresAt - result.startsAt) / 3));
+  if (result.expiresAt <= Date.now() + validityMargin) {
+    // Do not hand a code to the adapter as it is about to roll over.
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, result.expiresAt - Date.now() + 20)));
+    requireActive();
+    result = await generate(Date.now());
+  }
+  requireActive();
+  const [freshLogin, freshCode] = await Promise.all([readEntry(target.id), readEntry(codeItemId)]);
+  requireActive();
+  if (!freshLogin?.envelope || freshLogin.archived || freshLogin.version !== login.version ||
+      !freshCode?.envelope || freshCode.archived || freshCode.version !== codeItem.version) {
+    throw new TypeError("Linked login or code item changed during generation");
+  }
+  return result.expiresAt > Date.now() + validityMargin
+    ? Object.freeze({ code: result.code, expiresAt: result.expiresAt }) : null;
+}
+
 // A qualified adapter supplies observations from the current site document and
 // performs three separate operations. The client owns the pending and commit
 // protocol; an adapter's submit reply is never sufficient to change the vault.
 // No production adapter is registered yet.
 export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId, adapter,
   currentOrigin, key, active, readEntry, readPending, readAttachment, begin, replace, promote,
-  provideCode, site }) {
+  provideCode, linkedCodeItemId, site }) {
   if (typeof readEntry !== "function" || typeof readPending !== "function" ||
       typeof replace !== "function" ||
       typeof promote !== "function" || !site ||
@@ -191,11 +252,20 @@ export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId,
           consumed: false, expiresAt: offered.expiresAt };
         await replaceStage("challenge-pending");
         await checkedStep("mfa-response", challenge);
-        if (typeof provideCode !== "function" || typeof site.respondToMfa !== "function") return false;
-        const code = await provideCode({ account: target.account, origin: target.origin,
-          challengeId: challenge.id, expiresAt: challenge.expiresAt, phase });
+        if ((typeof provideCode !== "function" && !linkedCodeItemId) ||
+            (provideCode && linkedCodeItemId) || typeof site.respondToMfa !== "function") return false;
+        const supplied = linkedCodeItemId
+          ? await linkedUpgradeCode({ key, vaultId, target, codeItemId: linkedCodeItemId,
+            readEntry, active })
+          : await provideCode({ account: target.account, origin: target.origin,
+            challengeId: challenge.id, expiresAt: challenge.expiresAt, phase });
+        const code = typeof supplied === "string" ? supplied : supplied?.code;
         if (typeof code !== "string" || !/^[A-Za-z0-9-]{4,64}$/.test(code)) return false;
         await checkedStep("mfa-response", challenge);
+        const sendBy = typeof supplied === "string" ? challenge.expiresAt :
+          Number.isSafeInteger(supplied?.expiresAt)
+            ? Math.min(supplied.expiresAt, challenge.expiresAt) : 0;
+        if (sendBy <= Date.now() + 2000) return false;
         challenge.consumed = true;
         consumedChallenges.add(challenge.id);
         const response = await site.respondToMfa({ account: target.account,

@@ -161,6 +161,8 @@ function clearEditor() {
   configureGenerator();
   byId("visible-editor").replaceChildren();
   byId("protected-editor").replaceChildren();
+  byId("otp-login-link").replaceChildren();
+  byId("otp-login-link").hidden = true;
   byId("load-edit-fields").hidden = true;
   byId("item-form").hidden = true;
   editing = undefined;
@@ -1033,14 +1035,57 @@ function configureGenerator(rules) {
   byId("password-length").value = String(Math.min(length, maximumGeneratedLength));
 }
 
+const otpLinkFields = new Set(["linkedLoginId", "linkedAccount", "linkedOrigin"]);
+
+function otpLoginOrigin(entry) {
+  if (!entry?.envelope || entry.archived || entry.summary?.type !== "login" ||
+      typeof entry.summary.username !== "string" || !entry.summary.username.trim()) return null;
+  try {
+    const origin = new URL(entry.summary.website).origin;
+    return matchesLoginOrigin(entry.summary.website, origin) ? origin : null;
+  } catch { return null; }
+}
+
+function renderTotpLink(secret) {
+  const container = byId("otp-login-link");
+  const label = document.createElement("label");
+  label.textContent = "Link to a saved login for approved account changes";
+  const picker = document.createElement("select");
+  picker.id = "otp-linked-login";
+  picker.add(new Option("No linked login", "none"));
+  let matched = !secret?.linkedLoginId;
+  for (const entry of entries) {
+    const origin = otpLoginOrigin(entry);
+    if (!origin) continue;
+    picker.add(new Option(`${entry.summary.title} — ${entry.summary.username} (${origin})`, entry.id));
+    if (secret?.linkedLoginId === entry.id && secret.linkedAccount === entry.summary.username &&
+        secret.linkedOrigin === origin) {
+      picker.value = entry.id;
+      matched = true;
+    }
+  }
+  if (!matched) {
+    picker.add(new Option("Linked login changed. Choose a login or unlink it.", ""));
+    picker.value = "";
+    picker.required = true;
+  }
+  label.append(picker);
+  container.replaceChildren(label);
+  container.hidden = false;
+}
+
 function renderEditorFields(type, entry) {
   byId("password-generator").hidden = type !== "login";
   const { visible, protected: protectedFields } = itemTypes[type];
   byId("visible-editor").replaceChildren(...visible.map(field => editorField(field, entry?.summary[field.name])));
   const deferProtected = Boolean(entry && type !== "login");
   byId("protected-editor").replaceChildren(
-    ...(deferProtected ? [] : protectedFields.map(field => editorField(field, "", Boolean(entry)))),
+    ...(deferProtected ? [] : protectedFields.filter(field => !otpLinkFields.has(field.name))
+      .map(field => editorField(field, "", Boolean(entry)))),
   );
+  byId("otp-login-link").hidden = true;
+  byId("otp-login-link").replaceChildren();
+  if (type === "one-time-code" && !deferProtected) renderTotpLink();
   byId("load-edit-fields").hidden = !deferProtected;
 }
 
@@ -1893,7 +1938,9 @@ byId("load-edit-fields").onclick = run(async active => {
   const secret = await openItemSecret(key, vault.id, editing.id, editing, type);
   if (!active()) return;
   const fields = itemTypes[type].protected;
-  byId("protected-editor").replaceChildren(...fields.map(field => editorField(field, secret[field.name])));
+  byId("protected-editor").replaceChildren(...fields.filter(field => !otpLinkFields.has(field.name))
+    .map(field => editorField(field, secret[field.name])));
+  if (type === "one-time-code") renderTotpLink(secret);
   byId("load-edit-fields").hidden = true;
   byId(fieldId(fields[0].name)).focus();
 }, "Could not open the protected fields for editing.");
@@ -1920,7 +1967,31 @@ byId("item-form").onsubmit = run(async active => {
   const keepProtected = !firstField || (type === "login" && !firstField.value && editing);
   const secret = keepProtected
     ? await openItemSecret(key, vault.id, id, editing, type)
-    : Object.fromEntries(protectedFields.map(({ name }) => [name, byId(fieldId(name)).value]));
+    : Object.fromEntries(protectedFields.filter(field => !otpLinkFields.has(field.name))
+      .map(({ name }) => [name, byId(fieldId(name)).value]));
+  if (type === "one-time-code" && !keepProtected) {
+    const linkedId = byId("otp-linked-login").value;
+    if (!linkedId) {
+      status("Choose a saved login or No linked login.");
+      return;
+    }
+    if (linkedId !== "none") {
+      const linked = entries.find(candidate => candidate.id === linkedId);
+      const origin = otpLoginOrigin(linked);
+      if (!origin) throw new TypeError("Linked login is no longer eligible");
+      const latest = (await api(itemPath())).find(candidate => candidate.id === linkedId);
+      if (!active()) return;
+      const latestSummary = latest?.envelope &&
+        await openItemSummary(key, vault.id, linkedId, latest);
+      if (!latestSummary || latest.version !== linked.version || latest.archived ||
+          latestSummary.type !== "login" || latestSummary.username !== linked.summary.username ||
+          !matchesLoginOrigin(latestSummary.website, origin)) {
+        throw new TypeError("Linked login changed. Choose it again.");
+      }
+      Object.assign(secret, { linkedLoginId: linkedId,
+        linkedAccount: latestSummary.username, linkedOrigin: origin });
+    }
+  }
   if (!active()) return;
   const chosen = byId("attachment").files[0];
   const retain = editing?.hasAttachment && !byId("remove-attachment").checked;

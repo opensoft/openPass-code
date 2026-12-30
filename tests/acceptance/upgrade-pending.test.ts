@@ -10,11 +10,11 @@ import { rekeyIncidentVault } from "../../src/human-vault/incident-rekey.ts";
 import { openHumanVault } from "../../src/human-vault/store.ts";
 import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../src/human-vault/vault-backup.ts";
 
-const { createKey, importVaultKey, openAttachment, openPassword, openUpgradePending,
-  sealAttachment, sealLogin, sealUpgradePending, unlockKey } = await import(
+const { createKey, importVaultKey, openAttachment, openItemSecret, openPassword, openUpgradePending,
+  sealAttachment, sealItem, sealLogin, sealUpgradePending, unlockKey } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 
-const { bindApprovedUpgradeBatch, executeApprovedUpgradeAttempt, prepareApprovedUpgradeAttempt,
+const { bindApprovedUpgradeBatch, executeApprovedUpgradeAttempt, linkedUpgradeCode, prepareApprovedUpgradeAttempt,
   reviewPendingUpgrade } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
 
@@ -384,6 +384,118 @@ async function executionFixture(t: TestContext, withAttachment = false) {
   };
   return { store, vault, key, item, account, origin, oldPassword, entry, file, operations };
 }
+
+const otpSetup = { setupKey: "JBSWY3DPEHPK3PXP", algorithm: "SHA-1", digits: "6", period: "30" };
+
+async function linkedCodeFixture(t: TestContext) {
+  const fixture = await executionFixture(t);
+  const { store, vault, key, item, account, origin } = fixture;
+  const codeItemId = randomUUID();
+  const link = { linkedLoginId: item, linkedAccount: account, linkedOrigin: origin };
+  const envelope = await sealItem(key, vault, codeItemId, 1, {
+    summary: { type: "one-time-code", title: "Explicitly linked synthetic code" },
+    secret: { ...otpSetup, ...link },
+  });
+  store.put(actor, vault, codeItemId, 0, envelope, undefined, randomUUID());
+  const readEntry = async (id: string) => store.latest(actor, vault).find(row => row.id === id) ?? null;
+  const bound = { ...target, id: item, version: 1, account, origin };
+  return { ...fixture, codeItemId, link, envelope, readEntry, bound };
+}
+
+test("one-time-code link is encrypted, exact, and old unlinked items remain valid", async t => {
+  const { store, vault, key, codeItemId, envelope, link } = await linkedCodeFixture(t);
+  try {
+    const persisted = JSON.stringify(store.latest(actor, vault).find(row => row.id === codeItemId));
+    for (const value of [otpSetup.setupKey, link.linkedAccount, link.linkedOrigin, link.linkedLoginId]) {
+      assert.equal(persisted.includes(value), false);
+    }
+    assert.deepEqual(await openItemSecret(key, vault, codeItemId,
+      { version: 1, envelope }, "one-time-code"), { ...otpSetup, ...link });
+    const legacy = await sealItem(key, vault, randomUUID(), 1,
+      { summary: { type: "one-time-code", title: "Unlinked code" }, secret: otpSetup });
+    assert.ok(legacy.secret.data);
+    for (const invalid of [
+      { linkedLoginId: link.linkedLoginId },
+      { ...link, linkedAccount: "" },
+      { ...link, linkedOrigin: "http://example.test" },
+      { ...link, linkedOrigin: "https://example.test/path" },
+    ]) {
+      await assert.rejects(sealItem(key, vault, randomUUID(), 1,
+        { summary: { type: "one-time-code", title: "Invalid link" },
+          secret: { ...otpSetup, ...invalid } }), TypeError);
+    }
+  } finally { store.close(); }
+});
+
+test("linked code resolves only for the current exact login, account, origin and vault", async t => {
+  const { store, vault, key, codeItemId, readEntry, bound } = await linkedCodeFixture(t);
+  try {
+    const request = { key, vaultId: vault, target: bound, codeItemId, readEntry, active: () => true };
+    const code = await linkedUpgradeCode(request);
+    assert.match(code!.code, /^\d{6}$/);
+    assert.ok(code!.expiresAt > Date.now());
+    for (const changed of [
+      { ...bound, id: randomUUID() },
+      { ...bound, account: "other@example.test" },
+      { ...bound, origin: "https://other.test" },
+      { ...bound, version: 2 },
+    ]) await assert.rejects(linkedUpgradeCode({ ...request, target: changed }), TypeError);
+    await assert.rejects(linkedUpgradeCode({ ...request, vaultId: randomUUID() }));
+    await assert.rejects(linkedUpgradeCode({ ...request, active: () => false }), { name: "AbortError" });
+    const reads = new Map<string, number>();
+    await assert.rejects(linkedUpgradeCode({ ...request, readEntry: async (id: string) => {
+      const count = (reads.get(id) ?? 0) + 1;
+      reads.set(id, count);
+      const row = await readEntry(id);
+      return id === codeItemId && count === 2 ? { ...row, version: 2 } : row;
+    } }), /changed during generation/);
+    store.setArchive(actor, vault, codeItemId, 1, true, randomUUID());
+    await assert.rejects(linkedUpgradeCode(request), TypeError);
+  } finally { store.close(); }
+});
+
+test("a linked code continues only its chosen synthetic account and still needs outcome verification", async t => {
+  const { store, vault, key, item, account, origin, oldPassword, entry,
+    codeItemId, readEntry, operations } = await linkedCodeFixture(t);
+  let documentUrl = `${origin}/settings/password`;
+  let candidate = "";
+  let sitePassword = oldPassword;
+  let responseCalls = 0;
+  const challengeId = "linked-code-challenge";
+  const site = {
+    observe: async () => ({ documentUrl, account }),
+    checkAccount: async () => ({ verified: true, account }),
+    submitChange: async ({ candidatePassword }: any) => {
+      candidate = candidatePassword;
+      documentUrl = `${origin}/mfa`;
+      return { account, challenge: { id: challengeId, method: "code",
+        documentUrl, expiresAt: Date.now() + 60_000 } };
+    },
+    respondToMfa: async ({ code, account: selected, challengeId: received }: any) => {
+      responseCalls++;
+      assert.match(code, /^\d{6}$/);
+      assert.equal(selected, account);
+      assert.equal(received, challengeId);
+      sitePassword = candidate;
+      documentUrl = `${origin}/login`;
+      return { accepted: true, account, challengeId };
+    },
+    verifyOutcome: async ({ candidatePassword }: any) =>
+      ({ accepted: candidatePassword === sitePassword, account }),
+  };
+  try {
+    const result = await executeApprovedUpgradeAttempt({ ...operations, site, linkedCodeItemId: codeItemId,
+      readEntry: async (id: string) => {
+        const row = await readEntry(id);
+        return id === item && row ? { ...row, summary: entry.summary } : row;
+      } });
+    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.equal(responseCalls, 1);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
+    assert.equal(JSON.stringify(result).includes(otpSetup.setupKey), false);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), sitePassword);
+  } finally { store.close(); }
+});
 
 test("synthetic site accepts a change, independent sign-in verifies it, and vault promotion is atomic", async t => {
   const fixture = await executionFixture(t);
