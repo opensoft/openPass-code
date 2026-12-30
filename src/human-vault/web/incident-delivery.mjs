@@ -8,14 +8,16 @@ import { pendingExternalAlerts, retryableExternalAlerts } from "./incident-respo
 import { browserIncidentRegistration, showAndroidIncidentNotice,
   showBrowserIncidentNotice } from "./incident-notifications.mjs";
 
-function chooseDelivery(history, vaultId, target) {
+async function chooseDelivery(history, vaultId, target, select) {
   for (const row of history) {
-    const retry = retryableExternalAlerts(row.record, vaultId, target.id)[0];
-    if (retry) return { row, ...retry };
+    for (const retry of retryableExternalAlerts(row.record, vaultId, target.id)) {
+      if (await select(row, retry)) return { row, ...retry };
+    }
   }
   for (const row of history) {
-    const pending = pendingExternalAlerts(row.record, vaultId)[0];
-    if (pending) return { row, ...pending };
+    for (const pending of pendingExternalAlerts(row.record, vaultId)) {
+      if (await select(row, pending)) return { row, ...pending };
+    }
   }
   return null;
 }
@@ -30,7 +32,7 @@ export async function deliverOwnerIncidentNotice({ api, key, vaultId, target, ac
   claim = claimOwnerExternalDelivery, save = saveOwnerExternalDelivery,
   registration = browserIncidentRegistration,
   browser = showBrowserIncidentNotice, android = showAndroidIncidentNotice,
-  authorize = async () => true,
+  authorize = async () => true, select = async () => true,
   now = () => Date.now() }) {
   if (!active()) return { state: "inactive" };
   if (!key || !vaultId || !target || typeof readScope !== "function") {
@@ -49,7 +51,7 @@ export async function deliverOwnerIncidentNotice({ api, key, vaultId, target, ac
   if (planHibpAudit(snapshot, scope, history.map(row => row.record), vaultId, now()).changes.length) {
     return { state: "audit-stale" };
   }
-  const delivery = chooseDelivery(history, vaultId, target);
+  const delivery = await chooseDelivery(history, vaultId, target, select);
   if (!delivery) return { state: "current" };
   const intent = { key: delivery.key, token: delivery.token, target: target.id };
   const claimed = await claim(api, key, vaultId, delivery.row, intent, active);
@@ -85,10 +87,10 @@ export async function deliverOwnerIncidentNotice({ api, key, vaultId, target, ac
   const allowed = () => active() && breachAlertAllowed(latestPolicy.policy, target);
   let result;
   if (target.channel === "browser") {
-    if (!await authorize(active) || !allowed()) return { state: "inactive" };
+    if (!await authorize(active, latestRow, intent) || !allowed()) return { state: "inactive" };
     result = await browser(intent.token, { registration: worker, active, allowed });
   } else if (target.channel === "android") {
-    if (!await authorize(active) || !allowed()) return { state: "inactive" };
+    if (!await authorize(active, latestRow, intent) || !allowed()) return { state: "inactive" };
     result = await android(intent.token, { active, allowed });
   } else throw new TypeError("Unsupported incident notice channel");
   if (!active() || result?.state !== "accepted") return result ?? { state: "unconfirmed" };

@@ -541,10 +541,13 @@ byId("unlock-form").onsubmit = run(async active => {
           "/breach-monitoring/head");
       } catch { /* A changed or unavailable Personal policy cannot credit this scope. */ }
       if (!active() || view !== current) return;
-      creditHistoricalScheduledHibpScope(accountAuditBinding, scope, coverage.lastAudit,
+      creditHistoricalScheduledHibpScope(accountAuditBinding, scope,
+        coverage.auditInProgress ? null : coverage.lastAudit,
         head, personalHead);
     }
-    byId("incident-audit-status").textContent = coverage.lastAudit
+    byId("incident-audit-status").textContent = coverage.auditInProgress
+      ? "The previous breach check was interrupted. External notices are paused. Run a full check of this vault while unlocked to resume them."
+      : coverage.lastAudit
       ? `Historical audit ${coverage.lastAudit.complete ? "completed" : "incomplete"} at ${coverage.lastAudit.at}. ` +
         `${coverage.lastAudit.covered} eligible logins checked. Covered domains: ` +
         `${coverage.lastAudit.coveredDomains?.join(", ") || "none"}. ` +

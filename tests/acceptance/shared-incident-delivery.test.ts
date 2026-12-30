@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { employeeFixture } from "../fixtures/employee.ts";
-const { createKey, openIncidentRecord, sealBreachMonitoring, sealIncidentRecord, sealLogin } =
+const { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitoring,
+  sealIncidentRecord, sealLogin } =
   await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 const { parseHibpCatalog } =
   await import(new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
@@ -90,7 +91,7 @@ test("shared and Family notices require an encrypted claim and receipt before co
   }
 });
 
-test("two item-bound cases for one affected site cannot send duplicate shared notices", async t => {
+test("two item-bound cases share one scoped claim after complete inventory coverage", async t => {
   const state = await preparedVault(t, false);
   const secondItem = randomUUID();
   const secondCase = randomUUID();
@@ -124,63 +125,155 @@ test("two item-bound cases for one affected site cannot send duplicate shared no
   assert.equal(history.length, 2);
   assert.ok(history.every((row: { version: number }) => row.version === 1),
     "duplicate-case refusal does not claim or alter either incident");
+  const coverage = await state.alice.request(state.path + "/breach-monitoring");
+  const policy = await openBreachMonitoring(state.key, state.id,
+    coverage.version, coverage.sealed);
+  await state.alice.request(state.path + "/breach-monitoring", 200, "PUT", {
+    expectedVersion: coverage.version, keyGeneration: vault.keyGeneration,
+    inventory: [state.item, secondItem].sort().map(id => ({ id, version: 1 })),
+    sealed: await sealBreachMonitoring(state.key, state.id, 2, policy),
+  });
+  const first = await deliverSharedIncidentNotice({ api: state.api(state.alice),
+    current: state.current, path: state.path, itemId: state.item, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; },
+  });
+  const second = await deliverSharedIncidentNotice({ api: state.api(state.alice),
+    current: state.current, path: state.path, itemId: secondItem, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; },
+  });
+  assert.deepEqual([first.state, second.state].sort(), ["current", "delivered"]);
+  assert.equal(sends, 1);
+  const updated = await state.alice.request(state.path + "/incidents");
+  assert.deepEqual(updated.map((row: { version: number }) => row.version).sort(), [1, 3]);
+  assert.deepEqual(await deliverSharedIncidentNotice({ api: state.api(state.alice),
+    current: state.current, path: state.path, itemId: secondItem, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "unexpected" }; },
+  }), { state: "current" });
+  assert.equal(sends, 1, "repeated scans of the second item cannot send again");
 });
 
-test("shared membership loss after the claim blocks the OS send and leaves owner history intact", async t => {
+test("an interrupted scoped audit hold prevents delivery until a full receipt replaces it", async t => {
   const state = await preparedVault(t, false);
-  await state.alice.request(state.path + "/members", 200, "PUT",
-    { subject: "bob", role: "editor" });
-  const bob = await state.fixture.signIn("bob");
   let sends = 0;
-  let removed = false;
-  const api = async (url: string, method = "GET", payload?: object) => {
-    const result = await state.api(bob)(url, method, payload);
-    if (!removed && method === "PUT" && url.includes("/incidents/")) {
-      removed = true;
-      await state.alice.request(state.path + "/members", 200, "PUT",
-        { subject: "bob", role: null });
-    }
-    return result;
-  };
-  const options = { api, current: { ...await bob.request(state.path), key: state.key },
+  const options = { api: state.api(state.alice), current: state.current,
     path: state.path, itemId: state.item, target: state.target,
     active: () => true, recheck: async () => true,
     readSnapshot: async () => state.snapshot, now: () => state.now,
     registration: async () => ({}),
     browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
-  await assert.rejects(deliverSharedIncidentNotice(options));
-  assert.equal(removed, true);
-  assert.equal(sends, 0, "the removed member cannot invoke the OS adapter");
-  await bob.request(state.path + "/incidents", 403);
-  const ownerRow = (await state.alice.request(state.path + "/incidents"))[0];
-  assert.equal(ownerRow.version, 2);
-  const record = await openIncidentRecord(state.key, state.id,
-    state.caseId, ownerRow.version, ownerRow.sealed);
-  assert.equal(record.externalDelivery[0].state, "claimed");
-  assert.equal(record.externalDelivery[0].receipt, null);
+  const coverage = await state.alice.request(state.path + "/breach-monitoring");
+  const policy = await openBreachMonitoring(state.key, state.id,
+    coverage.version, coverage.sealed);
+  const vault = await state.alice.request(state.path);
+  await state.alice.request(state.path + "/breach-monitoring", 200, "PUT", {
+    expectedVersion: coverage.version, keyGeneration: vault.keyGeneration,
+    inventory: [{ id: state.item, version: 1 }],
+    sealed: await sealBreachMonitoring(state.key, state.id, 2,
+      { ...policy, auditInProgress: true }),
+  });
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "inactive" });
+  assert.equal(sends, 0);
+  assert.equal((await state.alice.request(state.path + "/incidents"))[0].version, 1);
+  await state.alice.request(state.path + "/breach-monitoring", 200, "PUT", {
+    expectedVersion: 2, keyGeneration: vault.keyGeneration,
+    inventory: [{ id: state.item, version: 1 }],
+    sealed: await sealBreachMonitoring(state.key, state.id, 3,
+      { ...policy, auditInProgress: false }),
+  });
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "delivered" });
+  assert.equal(sends, 1);
 });
 
-test("shared access is checked again after worker registration and before the OS send", async t => {
+test("shared editor cannot send without custody of archived notice cases", async t => {
   const state = await preparedVault(t, false);
   await state.alice.request(state.path + "/members", 200, "PUT",
     { subject: "bob", role: "editor" });
   const bob = await state.fixture.signIn("bob");
   let sends = 0;
-  const options = { api: state.api(bob),
-    current: { ...await bob.request(state.path), key: state.key },
+  const options = { api: state.api(bob), current: { ...await bob.request(state.path), key: state.key },
+    path: state.path, itemId: state.item, target: state.target,
+    active: () => true, recheck: async () => true,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "inactive" });
+  assert.equal(sends, 0);
+  await state.alice.request(state.path + "/members", 200, "PUT",
+    { subject: "bob", role: null });
+  await bob.request(state.path + "/incidents", 403);
+  const ownerRow = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(ownerRow.version, 1);
+});
+
+test("owner session loss after the claim blocks the OS send", async t => {
+  const state = await preparedVault(t, false);
+  let active = true;
+  let sends = 0;
+  const api = async (url: string, method = "GET", payload?: object) => {
+    const result = await state.api(state.alice)(url, method, payload);
+    if (method === "PUT" && url.includes("/incidents/")) active = false;
+    return result;
+  };
+  const options = { api, current: state.current,
+    path: state.path, itemId: state.item, target: state.target,
+    active: () => active, recheck: async () => active,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => ({}),
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "inactive" });
+  assert.equal(sends, 0);
+  const row = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(row.version, 2, "the claim remains unconfirmed after session loss");
+});
+
+test("shared authorization is checked after browser worker registration", async t => {
+  const state = await preparedVault(t, false);
+  let active = true;
+  let sends = 0;
+  const options = { api: state.api(state.alice), current: state.current,
+    path: state.path, itemId: state.item, target: state.target,
+    active: () => active, recheck: async () => active,
+    readSnapshot: async () => state.snapshot, now: () => state.now,
+    registration: async () => { active = false; return {}; },
+    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "inactive" });
+  assert.equal(sends, 0);
+  const row = (await state.alice.request(state.path + "/incidents"))[0];
+  assert.equal(row.version, 2);
+});
+
+test("withdrawing the shared installation choice during worker setup prevents a send", async t => {
+  const state = await preparedVault(t, false);
+  let sends = 0;
+  const options = { api: state.api(state.alice), current: state.current,
     path: state.path, itemId: state.item, target: state.target,
     active: () => true, recheck: async () => true,
     readSnapshot: async () => state.snapshot, now: () => state.now,
     registration: async () => {
-      await state.alice.request(state.path + "/members", 200, "PUT",
-        { subject: "bob", role: null });
+      const coverage = await state.alice.request(state.path + "/breach-monitoring");
+      const policy = await openBreachMonitoring(state.key, state.id,
+        coverage.version, coverage.sealed);
+      const withdrawn = setBreachAlertTarget(policy, state.target, false);
+      await state.alice.request(state.path + "/breach-monitoring", 200, "PUT", {
+        expectedVersion: coverage.version, keyGeneration: (await state.alice.request(state.path)).keyGeneration,
+        inventory: [{ id: state.item, version: 1 }],
+        sealed: await sealBreachMonitoring(state.key, state.id, coverage.version + 1, withdrawn),
+      });
       return {};
     },
-    browser: async () => { sends++; return { state: "accepted", receipt: "receipt_123" }; } };
-  await assert.rejects(deliverSharedIncidentNotice(options));
+    browser: async () => { sends++; return { state: "accepted", receipt: "unexpected" }; } };
+  assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "off" });
   assert.equal(sends, 0);
-  const row = (await state.alice.request(state.path + "/incidents"))[0];
-  assert.equal(row.version, 2, "the claim remains unconfirmed after access loss");
+  assert.equal((await state.alice.request(state.path + "/incidents"))[0].version, 2);
 });
 
 test("shared delivery retries a lost receipt with the same opaque replacement token", async t => {

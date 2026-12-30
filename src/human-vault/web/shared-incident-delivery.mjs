@@ -1,10 +1,13 @@
 import { openItemSummary, sealIncidentRecord } from "./crypto.mjs";
+import { breachAlertAllowed } from "./breach-monitoring.mjs";
 import { readSharedBreachCoverage } from "./shared-hibp-audit.mjs";
 import { readSharedIncidentHistory } from "./scoped-incident-history.mjs";
 import { claimExternalAlertDelivery, recordExternalAlertDelivery } from "./incident-response.mjs";
 import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 
-const canWrite = vault => ["owner", "manager", "editor"].includes(vault?.role) &&
+// A custodian can see archived cases too. An editor cannot safely deduplicate
+// against a delivered case whose affected item was later removed.
+const canWrite = vault => ["owner", "manager"].includes(vault?.role) &&
   !vault.rotationRequired;
 
 // Family and shared cases stay under their own data key. A caller must hold
@@ -42,24 +45,54 @@ export async function deliverSharedIncidentNotice({ api, current, path, itemId, 
 
   async function readPolicy() {
     if (!await currentVault()) return;
-    return readSharedBreachCoverage(api, current, path);
+    const coverage = await readSharedBreachCoverage(api, current, path);
+    const head = await api(path + "/breach-monitoring/head");
+    if (!await currentVault() || !head?.current || head.version !== coverage.version ||
+        coverage.policy.auditInProgress) return;
+    return coverage;
   }
 
   async function readHistory() {
     if (!await currentVault()) return;
     const history = await readSharedIncidentHistory(api, current.key, current.id, path, active);
     if (!history || !await currentVault()) return;
-    // The manual scoped audit stores a case per affected item. Two items may
-    // therefore hold the same notice/site key. Until a vault-level claim can
-    // coordinate those rows, fail closed rather than send two OS notices.
-    const sites = new Set();
-    for (const row of history) for (const match of row.record.matches) {
-      if (match.relationship !== "affected") continue;
-      const site = JSON.stringify([row.record.identity, new URL(match.origin).hostname]);
-      if (sites.has(site)) return;
-      sites.add(site);
-    }
     return history.filter(row => row.item === itemId);
+  }
+
+  // Coverage is written only after the whole current inventory is audited.
+  // Every sender then chooses the same case for a notice/site key and the
+  // service's versioned case write arbitrates simultaneous claims. A prior
+  // claim or receipt in an archived case still blocks a second item.
+  async function select(row, delivery) {
+    if (!await currentVault()) return false;
+    const head = await api(path + "/breach-monitoring/head");
+    if (!head?.current || !active()) return false;
+    const history = await readSharedIncidentHistory(api, current.key, current.id, path, active);
+    if (!history || !await currentVault()) return false;
+    const items = await api(path + "/items");
+    if (!Array.isArray(items) || !active()) return false;
+    const contenders = history.flatMap(candidate =>
+      (candidate.record.externalDelivery ?? [])
+        .filter(entry => entry.key === delivery.key)
+        .map(entry => ({ candidate, entry })));
+    const committed = contenders.filter(({ entry }) =>
+      entry.state === "claimed" || entry.state === "delivered");
+    if (committed.length) {
+      if (committed.length !== 1 || committed[0].candidate.id !== row.id ||
+          committed[0].entry.state !== "claimed" ||
+          committed[0].entry.target !== target.id ||
+          committed[0].entry.token !== delivery.token) return false;
+    } else {
+      const eligible = contenders.filter(({ candidate, entry }) =>
+        entry.state === "pending" && items.some(item =>
+          item.id === candidate.item && candidate.record.matches.some(match =>
+            match.itemId === item.id && match.itemVersion === item.version &&
+            match.relationship === "affected")));
+      const chosen = eligible.sort((a, b) => a.candidate.id.localeCompare(b.candidate.id))[0];
+      if (chosen?.candidate.id !== row.id) return false;
+    }
+    const latestHead = await api(path + "/breach-monitoring/head");
+    return Boolean(active() && latestHead?.current && await currentVault());
   }
 
   async function writeDelivery(row, update) {
@@ -92,6 +125,11 @@ export async function deliverSharedIncidentNotice({ api, current, path, itemId, 
     save: (_api, _key, _vault, row, delivery) =>
       writeDelivery(row, record => recordExternalAlertDelivery(
         record, delivery.key, delivery.token, delivery.target, delivery.receipt, delivery.at)),
-    authorize: async () => Boolean(await currentVault()),
+    select,
+    authorize: async (_active, row, delivery) => {
+      const policy = await readPolicy();
+      return Boolean(policy && breachAlertAllowed(policy.policy, target) &&
+        await select(row, delivery));
+    },
   });
 }

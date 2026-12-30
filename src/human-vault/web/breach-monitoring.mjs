@@ -1,5 +1,5 @@
 const schedules = new Set(["manual", "daily", "weekly"]);
-const fields = new Set(["enabled", "auditSchedule", "externalAlerts", "alertTargets", "lastAudit", "lastCompleteAt", "lastCompleteAudit"]);
+const fields = new Set(["enabled", "auditSchedule", "externalAlerts", "alertTargets", "lastAudit", "lastCompleteAt", "lastCompleteAudit", "auditInProgress"]);
 const targetFields = new Set(["id", "channel"]);
 const targetChannels = new Set(["browser", "android"]);
 const targetPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -55,10 +55,11 @@ function validTarget(target) {
 // leaving the owner client. Only a version and ciphertext reach the service.
 export function checkBreachMonitoring(policy) {
   if (!policy || typeof policy !== "object" || Array.isArray(policy) ||
-      Object.keys(policy).length < fields.size - 2 || Object.keys(policy).length > fields.size ||
+      Object.keys(policy).length < 5 || Object.keys(policy).length > fields.size ||
       Object.keys(policy).some(field => !fields.has(field)) ||
       typeof policy.enabled !== "boolean" || !schedules.has(policy.auditSchedule) ||
       typeof policy.externalAlerts !== "boolean" ||
+      (policy.auditInProgress !== undefined && typeof policy.auditInProgress !== "boolean") ||
       (policy.alertTargets === undefined ? policy.externalAlerts :
         !Array.isArray(policy.alertTargets) || policy.alertTargets.length > 8 ||
         policy.alertTargets.some(target => !validTarget(target)) ||

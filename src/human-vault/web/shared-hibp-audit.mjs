@@ -68,6 +68,30 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
     throw new TypeError("Shared login access changed during audit");
   }
 
+  // Reserve the complete scoped inventory before changing any item-bound
+  // case. A sender refuses this encrypted hold, so it cannot choose from a
+  // partial multi-item audit. An interrupted audit leaves delivery paused
+  // until a later full run replaces the hold.
+  const inventory = items.map(({ id, version }) => ({ id, version }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const priorCoverage = await api(path + "/breach-monitoring");
+  if (!active() || !await checkAccess()) return;
+  const priorPolicy = priorCoverage
+    ? await openBreachMonitoring(current.key, current.id,
+      priorCoverage.version, priorCoverage.sealed)
+    : defaultBreachMonitoring();
+  const startedVersion = (priorCoverage?.version ?? 0) + 1;
+  const startedPolicy = { ...priorPolicy, auditInProgress: true };
+  const started = await api(path + "/breach-monitoring", "PUT", {
+    expectedVersion: startedVersion - 1, keyGeneration: current.keyGeneration,
+    ...(expectedMonitoringVersion !== undefined && { expectedMonitoringVersion }),
+    ...(current.family && { audienceVersion: current.audience.version }),
+    inventory, sealed: await sealBreachMonitoring(current.key, current.id,
+      startedVersion, startedPolicy),
+  });
+  if (!active()) return;
+  if (started?.version !== startedVersion) throw new TypeError("Shared audit hold changed");
+
   let changed = 0;
   let held = 0;
   let total = 0;
@@ -111,25 +135,19 @@ export async function runManualSharedHibpAudit({ api, current, path, active, rec
   const result = { covered: items.filter(eligible).length, skipped: items.filter(item => !eligible(item)).length,
     changed, held, total, coveredDomains: coveredHibpAuditDomains(items),
     fetchedAt: snapshot.fetchedAt, source: snapshot.source };
-  const coverage = await api(path + "/breach-monitoring");
-  if (!active() || !await checkAccess()) return;
-  const prior = coverage
-    ? await openBreachMonitoring(current.key, current.id, coverage.version, coverage.sealed)
-    : defaultBreachMonitoring();
-  const auditAt = Math.max(now, (prior.lastAudit ? Date.parse(prior.lastAudit.at) + 1 : 0));
-  const next = recordBreachAudit(prior, result, auditAt);
-  const expectedVersion = coverage?.version ?? 0;
-  const sealed = await sealBreachMonitoring(current.key, current.id, expectedVersion + 1, next);
+  const auditAt = Math.max(now, (startedPolicy.lastAudit ? Date.parse(startedPolicy.lastAudit.at) + 1 : 0));
+  const next = { ...recordBreachAudit(startedPolicy, result, auditAt), auditInProgress: false };
+  const sealed = await sealBreachMonitoring(current.key, current.id, startedVersion + 1, next);
   if (!active() || !await checkAccess()) return;
   const saved = await api(path + "/breach-monitoring", "PUT", {
-    expectedVersion, keyGeneration: current.keyGeneration,
+    expectedVersion: startedVersion, keyGeneration: current.keyGeneration,
     ...(expectedMonitoringVersion !== undefined && { expectedMonitoringVersion }),
     ...(current.family && { audienceVersion: current.audience.version }),
-    inventory: items.map(({ id, version }) => ({ id, version })).sort((a, b) => a.id.localeCompare(b.id)),
+    inventory,
     sealed,
   });
   if (!active()) return;
-  if (saved?.version !== expectedVersion + 1) throw new TypeError("Shared breach coverage write changed");
+  if (saved?.version !== startedVersion + 1) throw new TypeError("Shared breach coverage write changed");
   return { ...result, coverageVersion: saved.version };
 }
 

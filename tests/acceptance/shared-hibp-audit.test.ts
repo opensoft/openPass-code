@@ -81,15 +81,30 @@ test("manual Family and independent shared audits keep encrypted cases in each s
   const audit = (vault: Awaited<ReturnType<typeof makeVault>>) => runManualSharedHibpAudit({
     ...vault, active: () => true, storage, origin, now, fetcher,
   });
-  const first = await audit(shared);
+  let observedHold = 0;
+  const first = await runManualSharedHibpAudit({ ...shared,
+    active: () => true, storage, origin, now, fetcher,
+    api: async (url: string, method = "GET", body?: object) => {
+      if (method === "PUT" && url.includes("/incidents/")) {
+        const held = await alice.request(shared.path + "/breach-monitoring");
+        const policy = await openBreachMonitoring(shared.current.key, shared.id,
+          held.version, held.sealed);
+        assert.equal(policy.auditInProgress, true,
+          "the encrypted hold precedes every item-bound case write");
+        observedHold++;
+      }
+      return shared.api(url, method, body);
+    },
+  });
   assert.deepEqual(first && [first.covered, first.changed], [2, 2]);
-  assert.equal(first?.coverageVersion, 1, "foreground progress binds to the saved receipt");
+  assert.equal(observedHold, 2);
+  assert.equal(first?.coverageVersion, 2, "foreground progress binds to the saved receipt");
   assert.deepEqual(first?.coveredDomains, ["example.test"], "two logins share one audited domain");
   assert.equal((await audit(shared))?.changed, 0);
   assert.equal((await audit(family))?.changed, 1);
   for (const vault of [shared, family]) {
     const coverage = await alice.request(vault.path + "/breach-monitoring") as any;
-    assert.equal(coverage.version, vault === shared ? 2 : 1);
+    assert.equal(coverage.version, vault === shared ? 4 : 2);
     const policy = await openBreachMonitoring(vault.current.key, vault.id, coverage.version, coverage.sealed);
     assert.equal(policy.lastAudit.complete, true);
     assert.deepEqual(policy.lastAudit.coveredDomains, ["example.test"]);

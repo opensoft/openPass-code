@@ -414,7 +414,7 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     await page.click("#open");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("2 of 3 scopes checked"), undefined, { timeout: 25_000 });
-    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
+    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 2);
     assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
 
     await page.goto(fixture.origin + "/employee/#company=studio");
@@ -492,7 +492,7 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     await page.click("#open");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("2 of 4 scopes checked"), undefined, { timeout: 25_000 });
-    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
+    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 2);
     await page.goto(fixture.origin + "/employee/#company=studio");
     await page.click("#unlock");
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
@@ -526,7 +526,7 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     await page.selectOption("#vault", shared.id);
     await page.fill("#unlock-code", shared.code);
     await lockDuringScheduledFetch(() => page.click("#open"));
-    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
+    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 2);
     assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
     await page.goto(fixture.origin + "/employee/#company=studio");
     await lockDuringScheduledFetch(() => page.click("#unlock"));
@@ -552,7 +552,7 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("Scheduled check stopped because Personal monitoring settings changed"), undefined,
     { timeout: 25_000 });
-    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 1);
+    assert.equal((await alice.request(shared.path + "/breach-monitoring")).version, 2);
     assert.equal(requests.length, 3, "opt-out is checked before another public source request");
   });
 

@@ -15,6 +15,8 @@ test("breach monitoring remains off by default and validates encrypted policy in
   assert.equal(monitoring.fullBreachAuditDue(policy, at), false);
   assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, sites: ["private.example"] }));
   assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, auditSchedule: "hourly" }));
+  assert.equal(monitoring.checkBreachMonitoring({ ...policy, auditInProgress: true }).auditInProgress, true);
+  assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, auditInProgress: "yes" }));
   assert.throws(() => monitoring.checkBreachMonitoring({ ...policy, lastCompleteAt: fetchedAt }));
 });
 

@@ -147,7 +147,7 @@ test("scheduled shared and Employee audits abort a pending source and stop at a 
 
   assert.equal((await auditShared(1))?.changed, 1);
   assert.equal((await auditEmployee(1))?.changed, 1);
-  assert.equal((await alice.request(`${sharedPath}/breach-monitoring`)).version, 1);
+  assert.equal((await alice.request(`${sharedPath}/breach-monitoring`)).version, 2);
   assert.equal((await alice.act("coverage")).version, 1);
 
   const disabled = setBreachMonitoringChoice(enabled, false, "daily");
@@ -157,7 +157,7 @@ test("scheduled shared and Employee audits abort a pending source and stop at a 
   await assert.rejects(auditEmployee(1, true), /Scheduled Employee write refused/);
   assert.deepEqual(refused.map(path => path.includes("shared-vaults") ? "shared coverage" : path),
     ["shared coverage", "coveragewrite"]);
-  assert.equal((await alice.request(`${sharedPath}/breach-monitoring`)).version, 1);
+  assert.equal((await alice.request(`${sharedPath}/breach-monitoring`)).version, 2);
   assert.equal((await alice.act("coverage")).version, 1);
 
   await saveShared(randomUUID());
@@ -165,7 +165,8 @@ test("scheduled shared and Employee audits abort a pending source and stop at a 
   await assert.rejects(auditShared(1, true), /Scheduled shared write refused/);
   await assert.rejects(auditEmployee(1, true), /Scheduled Employee write refused/);
   assert.equal(refused.length, 4);
-  assert.match(refused[2]!, /\/incidents\//);
+  assert.match(refused[2]!, /\/breach-monitoring$/,
+    "the scheduled hold is refused before any shared incident write");
   assert.equal(refused[3], "incidentwrite");
   assert.equal((await alice.request(`${sharedPath}/incidents`)).length, 1);
   assert.equal((await alice.act("incidentlist")).cases.length, 1);
@@ -188,7 +189,8 @@ test("scheduled shared and Employee audits abort a pending source and stop at a 
     },
   }), /Scheduled shared write refused/);
   assert.equal(optedOutDuringFetch, true);
-  assert.match(refused.at(-1)!, /\/incidents\//);
+  assert.match(refused.at(-1)!, /\/breach-monitoring$/,
+    "an opt-out during fetch refuses the hold before any case write");
   assert.equal((await alice.request(`${sharedPath}/incidents`)).length, 2,
     "a concurrent opt-out cannot be followed by another scheduled case write");
 });
