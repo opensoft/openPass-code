@@ -672,22 +672,26 @@ async function showSharedNoticeChoice(current, policy, active) {
   const panel = byId("incident-notice-choice");
   panel.hidden = !canManage(current.role) || current.rotationRequired;
   if (panel.hidden || !active() || view !== current) return;
+  const enable = byId("incident-notice-on");
+  const disable = byId("incident-notice-off");
+  enable.hidden = false;
+  enable.disabled = true;
+  disable.hidden = true;
   const output = byId("incident-notice-status");
   output.textContent = "Checking this device's notice choice…";
   try {
     const target = await sharedNoticeTarget(active);
     if (!active() || view !== current) return;
     if (!target) {
-      byId("incident-notice-on").disabled = true;
       output.textContent = "Device notices are unavailable here. Protected history remains available.";
       return;
     }
     const allowed = breachAlertAllowed(policy, target);
     const head = await api(vaultPath(current.id) + "/breach-monitoring/head");
     if (!active() || view !== current) return;
-    byId("incident-notice-on").disabled = false;
-    byId("incident-notice-on").hidden = allowed;
-    byId("incident-notice-off").hidden = !allowed;
+    enable.disabled = false;
+    enable.hidden = allowed;
+    disable.hidden = !allowed;
     output.textContent = allowed
       ? head.current && !policy.auditInProgress
         ? "Notices are selected for this device and this vault has a current full check."
@@ -695,7 +699,6 @@ async function showSharedNoticeChoice(current, policy, active) {
       : "Device notices are off for this vault.";
   } catch {
     if (active() && view === current) {
-      byId("incident-notice-on").disabled = true;
       output.textContent = "Could not check this device's notice choice. Reopen the vault and retry.";
     }
   }
