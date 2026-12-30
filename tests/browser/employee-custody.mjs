@@ -330,6 +330,19 @@ test("Employee installation notice choice is explicit and company-scoped in " + 
     assert.equal(await actor.act("noticechoice"), null,
       "permission alone never opts in a company installation");
     await page.click("#employee-notice-on");
+    await page.getByText("Could not prepare browser notifications. Company device notices remain off.").waitFor();
+    assert.equal(await actor.act("noticechoice"), null,
+      "a failed worker installation cannot save company consent");
+    // The disposable self-signed TLS fixture cannot register the real worker.
+    // Its implementation is covered separately by the Personal browser case.
+    await page.evaluate(() => {
+      const registration = { scope: location.origin + "/",
+        active: { scriptURL: location.origin + "/incident-worker.js" },
+        showNotification: async () => {} };
+      Object.defineProperty(navigator, "serviceWorker", { configurable: true,
+        value: { register: async () => registration, getRegistration: async () => registration } });
+    });
+    await page.click("#employee-notice-on");
     await page.getByText("Generic security notices are enabled for this company on this installation.")
       .waitFor().catch(async error => {
         const state = await page.evaluate(() => ({
