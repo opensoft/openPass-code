@@ -1,5 +1,6 @@
 import { matchesLoginOrigin } from "./checkout-client.mjs";
-import { openPassword, openUpgradePending, sealUpgradePending } from "./crypto.mjs";
+import { openAttachment, openItemSecret, openItemSummary, openPassword, openUpgradePending,
+  sealAttachment, sealItem, sealUpgradePending } from "./crypto.mjs";
 import { generatePasswordForSite } from "./password-generator.mjs";
 
 function exactOrigin(value) {
@@ -127,6 +128,106 @@ export async function prepareApprovedUpgradeAttempt({ batch, id, entry, vaultId,
     previousPassword, candidatePassword });
   return Object.freeze({ item: id, attempt: pending.attempt,
     stateVersion: pending.stateVersion });
+}
+
+// A qualified adapter supplies observations from the current site document and
+// performs three separate operations. The client owns the pending and commit
+// protocol; an adapter's submit reply is never sufficient to change the vault.
+// No production adapter is registered yet.
+export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId, adapter,
+  currentOrigin, key, active, readEntry, readPending, readAttachment, begin, replace, promote, site }) {
+  if (typeof readEntry !== "function" || typeof readPending !== "function" ||
+      typeof replace !== "function" ||
+      typeof promote !== "function" || !site ||
+      typeof site.observe !== "function" || typeof site.checkAccount !== "function" ||
+      typeof site.submitChange !== "function" || typeof site.verifyOutcome !== "function" ||
+      (entry?.hasAttachment && typeof readAttachment !== "function")) {
+    throw new TypeError("Upgrade execution needs a qualified site and protected vault operations");
+  }
+  let outcome;
+  await prepareApprovedUpgradeAttempt({ batch, id, entry, vaultId, adapter,
+    currentOrigin, key, active, begin, proceed: async ({ target, attempt, stateVersion,
+      previousPassword, candidatePassword }) => {
+      let currentStateVersion = stateVersion;
+      const checkedStep = async kind => {
+        if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
+        const pending = await readPending();
+        if (pending?.attempt !== attempt || pending.item !== id ||
+            pending.expectedVersion !== target.version ||
+            pending.stateVersion !== currentStateVersion || pending.requiresVerification) {
+          throw new TypeError("Upgrade pending attempt changed");
+        }
+        const current = await readEntry(id);
+        const observed = await site.observe();
+        checkUpgradeSiteScope(batch, id, current, vaultId, adapter,
+          { kind, documentUrl: observed?.documentUrl, account: observed?.account });
+        return current;
+      };
+      // Prepare the complete replacement before touching the site. A missing
+      // attachment or an unreadable item cannot strand a changed site password.
+      const current = await checkedStep("account-check");
+      const summary = await openItemSummary(key, vaultId, id, current);
+      const secret = await openItemSecret(key, vaultId, id, current, "login");
+      if (summary.username !== target.account ||
+          !matchesLoginOrigin(summary.website, target.origin) ||
+          secret.password !== previousPassword) {
+        throw new TypeError("Upgrade item ciphertext differs from approval");
+      }
+      const envelope = await sealItem(key, vaultId, id, target.version + 1,
+        { summary, secret: { ...secret, password: candidatePassword } });
+      let attachment;
+      if (current.hasAttachment) {
+        const oldFile = await readAttachment(id, target.version);
+        const file = await openAttachment(key, vaultId, id, target.version, oldFile);
+        attachment = await sealAttachment(key, vaultId, id, target.version + 1, file);
+      }
+      await checkedStep("account-check");
+      const account = await site.checkAccount({ account: target.account, password: previousPassword });
+      if (account?.verified !== true || account.account !== target.account) {
+        outcome = Object.freeze({ status: "needs-attention", item: id, attempt });
+        return;
+      }
+      await checkedStep("submit-change");
+      const uncertain = await sealUpgradePending(key, vaultId, target,
+        { previousPassword, candidatePassword, stage: "submitted-unverified" });
+      const updated = await replace({ attempt, expectedStateVersion: stateVersion, sealed: uncertain });
+      if (!Number.isSafeInteger(updated?.stateVersion) || updated.stateVersion <= stateVersion) {
+        throw new TypeError("Upgrade pending state was not confirmed");
+      }
+      currentStateVersion = updated.stateVersion;
+      await checkedStep("submit-change");
+      const submitted = await site.submitChange({ account: target.account,
+        previousPassword, candidatePassword });
+      if (submitted?.accepted !== true || submitted.account !== target.account) {
+        outcome = Object.freeze({ status: "pending-verification", item: id, attempt });
+        return;
+      }
+      await checkedStep("verify-outcome");
+      const verified = await site.verifyOutcome({ account: target.account,
+        candidatePassword });
+      if (verified?.accepted !== true || verified.account !== target.account) {
+        outcome = Object.freeze({ status: "pending-verification", item: id, attempt });
+        return;
+      }
+      await checkedStep("verify-outcome");
+      const confirmed = await sealUpgradePending(key, vaultId, target,
+        { previousPassword, candidatePassword, stage: "verified" });
+      const finalState = await replace({ attempt, expectedStateVersion: updated.stateVersion,
+        sealed: confirmed });
+      if (!Number.isSafeInteger(finalState?.stateVersion) ||
+          finalState.stateVersion <= updated.stateVersion) {
+        throw new TypeError("Verified upgrade state was not confirmed");
+      }
+      if (!active()) throw new DOMException("Upgrade no longer active", "AbortError");
+      const result = await promote({ attempt, expectedStateVersion: finalState.stateVersion,
+        item: id, expectedVersion: target.version,
+        envelope, ...(attachment ? { attachment } : {}) });
+      if (result?.version !== target.version + 1) {
+        throw new TypeError("Upgrade promotion was not confirmed");
+      }
+      outcome = Object.freeze({ status: "updated", item: id, version: result.version });
+    } });
+  return outcome;
 }
 
 // A site adapter must recheck this boundary before *each* site operation.

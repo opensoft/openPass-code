@@ -14,7 +14,8 @@ const { createKey, importVaultKey, openAttachment, openPassword, openUpgradePend
   sealAttachment, sealLogin, sealUpgradePending, unlockKey } = await import(
   new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 
-const { bindApprovedUpgradeBatch, prepareApprovedUpgradeAttempt } = await import(
+const { bindApprovedUpgradeBatch, executeApprovedUpgradeAttempt, prepareApprovedUpgradeAttempt,
+  reviewPendingUpgrade } = await import(
   new URL("../../src/human-vault/web/automatic-upgrades.mjs", import.meta.url).href);
 
 const target = { id: "login-1", version: 3, account: "owner@example.test",
@@ -340,5 +341,168 @@ test("prepared approved attempt reaches the real pending store before a site cal
     assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
   } finally {
     store.close();
+  }
+});
+
+async function executionFixture(t: TestContext, withAttachment = false) {
+  const { store, vault, key } = await promotionStore(t);
+  const item = randomUUID();
+  const account = "owner@example.test";
+  const origin = "https://example.test";
+  const oldPassword = "fixture-current-password";
+  const website = `${origin}/account`;
+  const envelope = await sealLogin(key, vault, item, 1,
+    { title: "Synthetic", username: account, website, password: oldPassword });
+  const file = { name: "fixture.txt", data: new TextEncoder().encode("synthetic attachment") };
+  store.put(actor, vault, item, 0, envelope,
+    withAttachment ? await sealAttachment(key, vault, item, 1, file) : undefined, randomUUID());
+  const adapter = { id: "synthetic-site", version: "1", origin,
+    passwordRules: { minimumLength: 16, maximumLength: 24,
+      allowedCharacters: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      requiredGroups: ["abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"] } };
+  const entry = { id: item, version: 1, envelope, archived: false, hasAttachment: withAttachment,
+    summary: { type: "login", title: "Synthetic", username: account, website } };
+  const batch = bindApprovedUpgradeBatch(vault, [entry], [item], new Map([[origin, adapter]]));
+  const readEntry = async () => {
+    const current = store.latest(actor, vault).find(row => row.id === item);
+    return current ? { ...current, summary: entry.summary } : null;
+  };
+  const operations = {
+    batch, id: item, entry, vaultId: vault, adapter, currentOrigin: origin, key,
+    active: () => true, readEntry,
+    readPending: async () => store.pendingUpgrade(actor, vault, randomUUID()),
+    readAttachment: async (selected: string, version: number) =>
+      store.readAttachment(actor, vault, selected, version),
+    begin: async ({ item: selected, expectedVersion, sealed }: any) =>
+      store.beginUpgrade(actor, vault, selected, expectedVersion, sealed, randomUUID()),
+    replace: async ({ attempt, expectedStateVersion, sealed }: any) =>
+      store.replaceUpgrade(actor, vault, attempt, expectedStateVersion, sealed, randomUUID()),
+    promote: async ({ attempt, expectedStateVersion, item: selected, expectedVersion,
+      envelope: replacement, attachment }: any) =>
+      store.promoteUpgrade(actor, vault, attempt, expectedStateVersion,
+        { item: selected, expectedVersion, envelope: replacement, attachment }, randomUUID()),
+  };
+  return { store, vault, key, item, account, origin, oldPassword, entry, file, operations };
+}
+
+test("synthetic site accepts a change, independent sign-in verifies it, and vault promotion is atomic", async t => {
+  const fixture = await executionFixture(t);
+  const { store, vault, key, item, account, origin, oldPassword, entry, operations } = fixture;
+  let sitePassword = oldPassword;
+  const steps: string[] = [];
+  const site = {
+    observe: async () => ({ documentUrl: `${origin}/settings/password`, account }),
+    checkAccount: async ({ account: checked, password }: any) => {
+      steps.push("account");
+      assert.equal(checked, account);
+      assert.equal(password, sitePassword);
+      assert.equal((await openUpgradePending(key, vault, item,
+        store.pendingUpgrade(actor, vault, randomUUID())!.sealed)).stage, "prepared");
+      return { verified: true, account };
+    },
+    submitChange: async ({ account: checked, previousPassword, candidatePassword }: any) => {
+      steps.push("submit");
+      assert.equal(checked, account);
+      assert.equal(previousPassword, sitePassword);
+      assert.equal((await openUpgradePending(key, vault, item,
+        store.pendingUpgrade(actor, vault, randomUUID())!.sealed)).stage, "submitted-unverified");
+      sitePassword = candidatePassword;
+      return { accepted: true, account };
+    },
+    verifyOutcome: async ({ account: checked, candidatePassword }: any) => {
+      steps.push("verify");
+      assert.equal(checked, account);
+      assert.equal(candidatePassword, sitePassword);
+      assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
+      return { accepted: true, account };
+    },
+  };
+  try {
+    const result = await executeApprovedUpgradeAttempt({ ...operations, site });
+    assert.deepEqual(steps, ["account", "submit", "verify"]);
+    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), sitePassword);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[1]!), oldPassword);
+    assert.equal(JSON.stringify(result).includes(sitePassword), false);
+    assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 2);
+  } finally { store.close(); }
+});
+
+test("uncertain site outcome retains the old login and encrypted pending recovery", async t => {
+  const fixture = await executionFixture(t);
+  const { store, vault, key, item, account, origin, oldPassword, entry, operations } = fixture;
+  let sitePassword = oldPassword;
+  const site = {
+    observe: async () => ({ documentUrl: `${origin}/settings/password`, account }),
+    checkAccount: async () => ({ verified: true, account }),
+    submitChange: async ({ candidatePassword }: any) => {
+      sitePassword = candidatePassword;
+      return { accepted: true, account };
+    },
+    verifyOutcome: async () => ({ accepted: false, account }),
+  };
+  try {
+    const result = await executeApprovedUpgradeAttempt({ ...operations, site });
+    assert.deepEqual(result, { status: "pending-verification", item,
+      attempt: store.pendingUpgrade(actor, vault, randomUUID())?.attempt });
+    const pending = store.pendingUpgrade(actor, vault, randomUUID())!;
+    assert.equal((await openUpgradePending(key, vault, item, pending.sealed)).candidatePassword, sitePassword);
+    assert.equal((await openUpgradePending(key, vault, item, pending.sealed)).stage, "submitted-unverified");
+    assert.equal((await reviewPendingUpgrade(key, vault, pending, [entry])).needsSiteCheck, true);
+    assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), oldPassword);
+    assert.equal(store.latest(actor, vault).find(row => row.id === item)?.version, 1);
+    assert.equal(JSON.stringify(result).includes(sitePassword), false);
+  } finally { store.close(); }
+});
+
+test("a qualified flow carries an attached file to the new encrypted item revision", async t => {
+  const { store, vault, key, item, account, origin, file, operations } =
+    await executionFixture(t, true);
+  const site = {
+    observe: async () => ({ documentUrl: `${origin}/settings/password`, account }),
+    checkAccount: async () => ({ verified: true, account }),
+    submitChange: async () => ({ accepted: true, account }),
+    verifyOutcome: async () => ({ accepted: true, account }),
+  };
+  try {
+    assert.deepEqual(await executeApprovedUpgradeAttempt({ ...operations, site }),
+      { status: "updated", item, version: 2 });
+    assert.deepEqual(await openAttachment(key, vault, item, 2,
+      store.readAttachment(actor, vault, item, 2)), file);
+    assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
+  } finally { store.close(); }
+});
+
+test("a changed site, login or pending attempt after account check cannot submit a candidate", async t => {
+  for (const change of ["origin", "revision", "retired"] as const) {
+    const fixture = await executionFixture(t);
+    const { store, vault, item, account, origin, oldPassword, operations } = fixture;
+    let documentUrl = `${origin}/settings/password`;
+    let submitted = false;
+    const site = {
+      observe: async () => ({ documentUrl, account }),
+      checkAccount: async () => {
+        if (change === "origin") documentUrl = "https://other.test/settings/password";
+        else if (change === "revision") store.put(actor, vault, item, 1, await sealLogin(operations.key, vault, item, 2,
+          { title: "Synthetic", username: account, website: `${origin}/account`, password: oldPassword }),
+          undefined, randomUUID());
+        else {
+          const pending = store.pendingUpgrade(actor, vault, randomUUID())!;
+          store.retireUpgrade(actor, vault, pending.attempt, pending.stateVersion, randomUUID());
+        }
+        return { verified: true, account };
+      },
+      submitChange: async () => { submitted = true; return { accepted: true, account }; },
+      verifyOutcome: async () => ({ accepted: true, account }),
+    };
+    try {
+      await assert.rejects(executeApprovedUpgradeAttempt({ ...operations, site }), TypeError);
+      assert.equal(submitted, false);
+      const pending = store.pendingUpgrade(actor, vault, randomUUID());
+      if (change === "retired") assert.equal(pending, null);
+      else assert.equal((await openUpgradePending(operations.key, vault, item, pending!.sealed)).stage,
+        "prepared");
+    } finally { store.close(); }
   }
 });
