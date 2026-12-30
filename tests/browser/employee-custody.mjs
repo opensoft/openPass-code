@@ -436,10 +436,11 @@ test("Employee consent sends one generic browser notice after current Personal a
     }
     await page.locator("#incident-history").getByText("example.test").waitFor();
 
-    await actor.act("save", { item, generation: 1,
+    const changedSite = await actor.act("save", { item, generation: 1,
       sealed: await sealWork(access, item, 2, { title: "Updated synthetic Employee login",
-        website: "https://example.test/login", username: "synthetic@example.test",
+        website: "https://unrelated.test/login", username: "synthetic@example.test",
         password: "synthetic-replacement", attachment: null }) });
+    assert.equal(changedSite.revision, 2);
     await page.goto(fixture.origin + "/?security=review");
     await page.locator("#security-review-return").waitFor({ state: "visible" });
     await page.click("#security-review-vaults");
@@ -461,7 +462,7 @@ test("Employee consent sends one generic browser notice after current Personal a
     assert.match(staleState.status, /This company notice could not be opened/,
       `Stale company return state: ${JSON.stringify(staleState)}`);
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0,
-      "a stale saved-login revision cannot reopen an old notice");
+      "an old notice cannot reopen after the affected site is removed from saved-login scope");
   });
 
 test("Employee installation notice choice is explicit and company-scoped in " + engine,
