@@ -535,8 +535,7 @@ byId("unlock-form").onsubmit = run(async active => {
   accessTimer = setInterval(observeAccess, recheckMs);
   byId("vault-title").focus();
   const scope = { kind: current.family ? "family" : "shared", id: current.id };
-  const scheduled = accountAuditBinding &&
-    pendingScheduledHibpScope(accountAuditBinding, scope);
+  let resumeNoticeDelivery = false;
   try {
     const { policy: coverage } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
     if (!active() || view !== current) return;
@@ -568,13 +567,16 @@ byId("unlock-form").onsubmit = run(async active => {
     byId("incident-audit-status").textContent += accountHibpProgressMessage(
       accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
     void showSharedNoticeChoice(current, coverage, active);
-    if (!scheduled && coverage.externalAlerts) {
-      // Resume an uncertain receipt only while this vault is still open.
-      void deliverCurrentSharedNotices(current, active);
-    }
+    resumeNoticeDelivery = coverage.externalAlerts;
   } catch {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
+  }
+  const scheduled = accountAuditBinding &&
+    pendingScheduledHibpScope(accountAuditBinding, scope);
+  if (!scheduled && resumeNoticeDelivery && active() && view === current) {
+    // Resume an uncertain receipt only while this vault is still open.
+    void deliverCurrentSharedNotices(current, active);
   }
   if (scheduled) setTimeout(() => {
     if (view === current && !byId("unlocked").hidden && !document.hidden) {
