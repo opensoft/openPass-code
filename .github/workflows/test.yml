@@ -90,7 +90,7 @@ jobs:
           package-manager-cache: false
 
       - name: Install locked dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Install Chromium system dependencies
         run: node node_modules/playwright/cli.js install-deps chromium
