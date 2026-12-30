@@ -81,6 +81,10 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
   const revoked = securityOverview({ ...input, vaults: familyRevoked });
   assert.equal(revoked.counts.reused, 0);
   assert.equal(revoked.rows.some(row => row.vaultId === "family"), false);
+  assert.deepEqual(securityOverview({ ...input, vaults: familyRevoked, selectedVaultId: "family" }),
+    { state: "selected-unavailable" });
+  assert.deepEqual(securityOverview({ ...input, vaults: vaults.map(vault => ({ ...vault, permitted: false })) }),
+    { state: "no-authorized-vaults" });
   assert.deepEqual(securityOverview({ ...input, vaults: vaults.map(vault => ({ ...vault, unlocked: false })) }),
     { state: "all-locked" }, "All locked exposes no protected counts or names");
   const single = [{ vaultId: "personal", id: "one", type: "login" }];
@@ -101,8 +105,15 @@ test("Credential assessment gives weakness reasons without exposing comparison v
     login("family", "common", "password1234567890"),
     login("family", "strong", "N7!aQ2#rT9@xV4$z"),
     login("personal", "same", "N7!aQ2#rT9@xV4$z")];
+  const excluded = [Object.assign(login("personal", "archived", "excluded-secret"), { archived: true }),
+    Object.assign(login("personal", "trashed", "excluded-secret"), { trashed: true }),
+    Object.assign(login("family", "restricted", "excluded-secret"), { restricted: true })];
+  const opened = [];
   const findings = await inspectCredentialHealth(entries, undefined,
-    async entry => ({ password: entry.password }), () => true);
+    async entry => { opened.push(entry.id); return { password: entry.password }; }, () => true);
+  await inspectCredentialHealth(excluded, undefined,
+    async entry => { opened.push(entry.id); return { password: entry.password }; }, () => true);
+  assert.equal(opened.some(id => ["archived", "trashed", "restricted"].includes(id)), false);
   const byId = id => findings.find(row => row.id === id);
   assert.equal(byId("short").weakReason, "Too short (fewer than 15 characters).");
   assert.equal(byId("repeated").weakReason, "Repeated pattern.");

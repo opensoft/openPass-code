@@ -830,7 +830,8 @@ function publishHealthScan(snapshots, findings, catalog) {
       : "Site checks require a catalog.");
   coverage.hidden = false;
   byId("health-findings").replaceChildren(...findings.map(healthResult));
-  const eligible = entries.filter(entry => !entry.archived && entry.summary?.type === "login");
+  const eligible = entries.filter(entry => !entry.archived && !entry.trashed && !entry.restricted &&
+    entry.summary?.type === "login");
   const overview = securityOverview({ vaults: [{ id: "personal", label: "Personal", unlocked: true, permitted: true }],
     eligible: eligible.map(entry => ({ id: entry.id, vaultId: "personal", type: "login" })), findings,
     selectedVaultId: "personal", checkedAt: lastHealthCheckAt });

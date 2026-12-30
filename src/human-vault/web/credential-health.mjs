@@ -99,7 +99,7 @@ export async function inspectCredentialHealth(entries, catalog, openSecret, acti
 
   for (const entry of entries) {
     if (!active()) return;
-    if (entry.archived || entry.summary?.type !== "login") continue;
+    if (entry.archived || entry.trashed || entry.restricted || entry.summary?.type !== "login") continue;
     const { password } = await openSecret(entry);
     if (!active()) return;
     const fingerprint = await passwordFingerprint(comparisonKey, password);

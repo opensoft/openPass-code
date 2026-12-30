@@ -29,9 +29,11 @@ function scopedRows(findings, scope, eligibleIds) {
 // narrowed selection never silently expands after that vault loses access.
 export function securityOverview({ vaults, eligible, findings, selectedVaultId = null, checkedAt }) {
   const available = vaults.filter(vault => vault.unlocked && vault.permitted);
-  if (!available.length) return { state: "all-locked" };
+  if (!available.length) return { state: vaults.some(vault => vault.unlocked)
+    ? "no-authorized-vaults" : "all-locked" };
   const selected = selectedVaultId === null ? available : available.filter(vault => vault.id === selectedVaultId);
-  if (!selected.length) return { state: "selected-locked" };
+  if (!selected.length) return { state: vaults.some(vault => vault.id === selectedVaultId && !vault.permitted)
+    ? "selected-unavailable" : "selected-locked" };
   const scope = new Set(selected.map(vault => vault.id));
   if (!checkedAt) return { state: "unknown", scope: selected.map(vault => vault.label) };
 
