@@ -112,6 +112,12 @@ test("an old generic notice cannot reopen shared or Employee history after acces
     assert.equal((await page.locator("body").innerText()).includes("example.test"), false);
     assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
     assert.equal((await alice.act("incidentlist")).cases.length, 1);
+    await page.goto(fixture.origin + "/shared/#vault=" + shared.id);
+    await page.locator("#security-review-return").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#vault option[value='" + shared.id + "']").count(), 0);
+    assert.equal(await page.locator("#security-review-vault").isDisabled(), true);
+    assert.equal((await page.locator("body").innerText()).includes("example.test"), false,
+      "the old return cannot expose a revoked shared vault");
   });
 
 test("manual Family and shared checks render only the selected vault's incident in " + engine,
@@ -272,7 +278,7 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
   });
 
 test("a selected Family or shared installation sends one generic notice after a full audit in " + engine,
-  { timeout: 100_000 }, async t => {
+  { timeout: 150_000 }, async t => {
     const pageErrors = [];
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
@@ -347,6 +353,35 @@ test("a selected Family or shared installation sends one generic notice after a 
       assert.match(notice.tag, /^openpass-security-/);
       assert.equal(JSON.stringify(notice).includes("example.test"), false);
     }
+    for (const vault of [family, shared]) {
+      await page.goto(fixture.origin + "/?security=review");
+      await page.locator("#security-review-return").waitFor({ state: "visible" });
+      await page.goto(fixture.origin + "/shared/#vault=" + vault.id);
+      await page.locator("#security-review-return").waitFor({ state: "visible" });
+      assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0);
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
+      await page.click("#security-review-vault");
+      await page.locator("#incident-history").getByText("example.test").waitFor();
+      await page.click("#lock");
+    }
+    await alice.request(shared.path + "/items/" + shared.item, 201, "PUT", {
+      expectedVersion: 1, keyGeneration: 1,
+      envelope: await sealLogin(shared.key, shared.id, shared.item, 2,
+        { title: "Unrelated saved login", website: "https://unrelated.test/login",
+          username: "synthetic@example.test", password: "synthetic-replacement", attachment: null }),
+    });
+    await page.goto(fixture.origin + "/?security=review");
+    await page.locator("#security-review-return").waitFor({ state: "visible" });
+    await page.goto(fixture.origin + "/shared/#vault=" + shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.waitForFunction(() => !document.getElementById("security-review-vault")?.disabled);
+    await page.click("#security-review-vault");
+    await page.getByText("This vault notice could not be opened.", { exact: false }).waitFor();
+    assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0,
+      "an old shared notice cannot reopen history after its affected site leaves scope");
     await context.close();
   });
 

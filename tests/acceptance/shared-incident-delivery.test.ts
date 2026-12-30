@@ -7,11 +7,11 @@ const { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitorin
   await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
 const { parseHibpCatalog } =
   await import(new URL("../../src/human-vault/web/hibp-catalog.mjs", import.meta.url).href);
-const { defaultBreachMonitoring, setBreachAlertTarget, setBreachMonitoringChoice } =
+const { defaultBreachMonitoring, recordBreachAudit, setBreachAlertTarget, setBreachMonitoringChoice } =
   await import(new URL("../../src/human-vault/web/breach-monitoring.mjs", import.meta.url).href);
 const { planHibpAudit } =
   await import(new URL("../../src/human-vault/web/hibp-audit.mjs", import.meta.url).href);
-const { deliverSharedIncidentNotice } =
+const { canOpenSharedIncidentReview, deliverSharedIncidentNotice } =
   await import(new URL("../../src/human-vault/web/shared-incident-delivery.mjs", import.meta.url).href);
 
 const notice = { Name: "Example", Title: "Example Service", Domain: "example.test",
@@ -88,6 +88,48 @@ test("shared and Family notices require an encrypted claim and receipt before co
     assert.equal(record.externalDelivery[0].receipt, "receipt_123");
     assert.deepEqual(await deliverSharedIncidentNotice(options), { state: "current" });
     assert.equal(sends, 1, "a delivered site notice cannot be sent twice");
+  }
+});
+
+test("Family and shared return require current coverage, permission and affected scope", async t => {
+  for (const family of [false, true]) {
+    const state = await preparedVault(t, family);
+    const api = state.api(state.alice);
+    const current = await api(state.path);
+    const first = await api(state.path + "/breach-monitoring");
+    const policy = await openBreachMonitoring(state.key, state.id,
+      first.version, first.sealed);
+    const complete = recordBreachAudit(policy, { covered: 1, skipped: 0, changed: 1,
+      held: 0, total: 1, coveredDomains: ["example.test"],
+      fetchedAt: state.snapshot.fetchedAt, source: state.snapshot.source }, state.now);
+    await state.alice.request(state.path + "/breach-monitoring", 200, "PUT", {
+      expectedVersion: first.version, keyGeneration: current.keyGeneration,
+      ...(family && { audienceVersion: current.audience.version }),
+      inventory: [{ id: state.item, version: 1 }],
+      sealed: await sealBreachMonitoring(state.key, state.id, first.version + 1, complete),
+    });
+    const delivery = { api, current: state.current, path: state.path, itemId: state.item,
+      target: state.target, active: () => true, recheck: async () => true,
+      readSnapshot: async () => state.snapshot, now: () => state.now,
+      registration: async () => ({}), browser: async () => ({ state: "accepted", receipt: "receipt_123" }) };
+    assert.deepEqual(await deliverSharedIncidentNotice(delivery), { state: "delivered" });
+    let permitted = true;
+    const review = { api, current: state.current, path: state.path, target: state.target,
+      active: () => true, recheck: async () => true, readSnapshot: async () => state.snapshot,
+      permissionStatus: async () => permitted ? "granted" : "denied", now: () => state.now };
+    assert.equal(await canOpenSharedIncidentReview(review), true);
+    permitted = false;
+    assert.equal(await canOpenSharedIncidentReview(review), false);
+    permitted = true;
+    await state.alice.request(state.path + "/items/" + state.item, 201, "PUT", {
+      expectedVersion: 1, keyGeneration: current.keyGeneration,
+      ...(family && { audienceVersion: current.audience.version }),
+      envelope: await sealLogin(state.key, state.id, state.item, 2,
+        { title: "Unrelated login", website: "https://unrelated.test/login",
+          username: "synthetic@example.test", password: "synthetic-replacement", attachment: null }),
+    });
+    assert.equal(await canOpenSharedIncidentReview(review), false,
+      "the old receipt cannot open history after the affected site leaves this vault");
   }
 });
 

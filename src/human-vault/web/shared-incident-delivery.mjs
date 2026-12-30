@@ -2,6 +2,8 @@ import { openItemSummary, sealIncidentRecord } from "./crypto.mjs";
 import { breachAlertAllowed } from "./breach-monitoring.mjs";
 import { readSharedBreachCoverage } from "./shared-hibp-audit.mjs";
 import { readSharedIncidentHistory } from "./scoped-incident-history.mjs";
+import { currentHibpSnapshot, readHibpSnapshot } from "./hibp-catalog.mjs";
+import { coveredHibpAuditDomains, eligibleHibpAuditDomain, planHibpAudit } from "./hibp-audit.mjs";
 import { claimExternalAlertDelivery, recordExternalAlertDelivery } from "./incident-response.mjs";
 import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 
@@ -9,6 +11,63 @@ import { deliverOwnerIncidentNotice } from "./incident-delivery.mjs";
 // against a delivered case whose affected item was later removed.
 const canWrite = vault => ["owner", "manager"].includes(vault?.role) &&
   !vault.rotationRequired;
+
+// A generic URL never selects a vault or case. The caller supplies only its
+// currently unlocked vault, then rechecks both the selected scope and a
+// receipt delivered to this installation before showing protected history.
+export async function canOpenSharedIncidentReview({ api, current, path, target,
+  permissionStatus, active, recheck, readSnapshot = readHibpSnapshot,
+  now = () => Date.now() }) {
+  if (typeof api !== "function" || typeof active !== "function" ||
+      typeof recheck !== "function" || !active() || !current?.id || !current?.key ||
+      path !== `/v1/${current.family ? "household" : "shared"}-vaults/${encodeURIComponent(current.id)}` ||
+      !target?.id || !["browser", "android"].includes(target.channel) ||
+      typeof permissionStatus !== "function" ||
+      await permissionStatus() !== "granted" || !await recheck(current) || !active()) return false;
+  const { version, policy } = await readSharedBreachCoverage(api, current, path);
+  const head = await api(path + "/breach-monitoring/head");
+  const snapshot = await readSnapshot();
+  if (!active() || !head?.current || head.version !== version ||
+      policy.auditInProgress || !breachAlertAllowed(policy, target) ||
+      !snapshot || !currentHibpSnapshot(snapshot, now())) return false;
+  const rows = await api(path + "/items");
+  if (!active() || !Array.isArray(rows) || rows.length > 128) return false;
+  const items = [];
+  for (const row of rows) {
+    if (!row?.id || !Number.isSafeInteger(row.version)) return false;
+    const summary = await openItemSummary(current.key, current.id, row.id, row);
+    if (!active()) return false;
+    items.push({ id: row.id, version: row.version, summary });
+  }
+  if (!policy.lastAudit?.complete || policy.lastAudit.catalogAt !== snapshot.fetchedAt ||
+      policy.lastAudit.covered !== items.filter(item => eligibleHibpAuditDomain(item.summary)).length ||
+      JSON.stringify(policy.lastAudit.coveredDomains) !==
+        JSON.stringify(coveredHibpAuditDomains(items))) return false;
+  const history = await readSharedIncidentHistory(api, current.key, current.id, path, active);
+  if (!active() || !history) return false;
+  for (const item of items) {
+    const prior = history.filter(row => row.item === item.id).map(row => row.record);
+    const plan = planHibpAudit(snapshot, [item], prior, current.id, now());
+    if (plan.changes.length || plan.held.length) return false;
+  }
+  const delivered = history.some(row => items.some(item => item.id === row.item &&
+    row.record.report.state === "active" && !row.record.sourceHold &&
+    row.record.matches.some(match => match.itemId === item.id &&
+      match.itemVersion === item.version && match.relationship === "affected") &&
+    row.record.externalDelivery?.some(entry => entry.state === "delivered" &&
+      entry.target === target.id)));
+  if (!delivered || !await recheck(current) || !active()) return false;
+  const finalHead = await api(path + "/breach-monitoring/head");
+  const finalRows = await api(path + "/items");
+  const finalSnapshot = await readSnapshot();
+  return Boolean(active() && finalHead?.current && finalHead.version === version &&
+    finalHead.digest === head.digest && Array.isArray(finalRows) &&
+    finalSnapshot?.fetchedAt === snapshot.fetchedAt &&
+    finalSnapshot.source === snapshot.source && currentHibpSnapshot(finalSnapshot, now()) &&
+    JSON.stringify(finalRows.map(row => [row.id, row.version])) ===
+      JSON.stringify(rows.map(row => [row.id, row.version])) &&
+    await permissionStatus() === "granted" && await recheck(current) && active());
+}
 
 // Family and shared cases stay under their own data key. A caller must hold
 // that selected vault open; this function never opens another vault or enables

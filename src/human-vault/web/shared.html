@@ -19,6 +19,12 @@
   </header>
   <main id="main" tabindex="-1">
     <output id="status" aria-atomic="true"></output>
+    <section id="security-review-return" hidden aria-labelledby="security-review-title">
+      <h1 id="security-review-title" tabindex="-1">Security notice</h1>
+      <p>Choose and unlock a vault to check its current incident history. The notice contains no account or site details.</p>
+      <button id="security-review-vault" type="button" disabled>Review this vault</button>
+      <button id="security-review-dismiss" type="button">Dismiss notice</button>
+    </section>
     <section id="sign-in" hidden>
       <h1>Open shared vaults</h1>
       <a id="sign-in-link" class="primary" href="/auth/login">Sign in</a>

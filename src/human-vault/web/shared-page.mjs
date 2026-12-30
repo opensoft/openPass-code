@@ -7,7 +7,8 @@ import { decideSharedIncidentInbox, paintScopedIncidentHistory, paintScopedIncid
 import { rotateSharedIncidentVault } from "./shared-incident-rotation.mjs";
 import { readSharedBreachCoverage, runManualSharedHibpAudit,
   saveSharedIncidentNoticeChoice } from "./shared-hibp-audit.mjs";
-import { deliverSharedIncidentNotice } from "./shared-incident-delivery.mjs";
+import { canOpenSharedIncidentReview, deliverSharedIncidentNotice } from "./shared-incident-delivery.mjs";
+import { clearIncidentReviewHint, incidentReviewHintPending } from "./incident-review-route.mjs";
 import { breachAlertAllowed } from "./breach-monitoring.mjs";
 import { androidIncidentPermissionStatus, androidIncidentTargetId, browserIncidentTargetId,
   installBrowserIncidentWorker, requestAndroidIncidentPermission,
@@ -98,6 +99,7 @@ function resetRotation() {
 }
 
 function lock() {
+  byId("security-review-vault").disabled = true;
   incidentAuditController?.abort();
   incidentAuditController = undefined;
   directory.clear();
@@ -147,6 +149,7 @@ function signedOut(message) {
   accountAuditBinding = undefined;
   session = undefined;
   lock();
+  byId("security-review-return").hidden = true;
   choices = [];
   renderDestinations(null, []);
   byId("vault").replaceChildren();
@@ -193,6 +196,7 @@ function run(operation, failure) {
     const started = epoch;
     const active = () => started === epoch && autoLock.check() && checkConnection();
     busy = true;
+    byId("security-review-vault").disabled = true;
     status("");
     try {
       await operation(active);
@@ -200,6 +204,7 @@ function run(operation, failure) {
       if (active()) handleFailure(error, failure);
     } finally {
       busy = false;
+      byId("security-review-vault").disabled = !view || byId("unlocked").hidden;
     }
   };
 }
@@ -798,13 +803,15 @@ byId("incident-notice-off").onclick = run(async active => {
   if (saved && active() && view === current) await showSharedNoticeChoice(current, saved.policy, active);
 }, "Could not turn off this device's notices. Reopen the vault and try again.");
 
-byId("load-incidents").onclick = run(async active => {
+async function loadSharedIncidentHistory(active, finalGate) {
   const current = view;
   if (!current || !await recheck(current) || !active()) return;
   byId("incident-history").replaceChildren();
   let history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
     () => active() && view === current);
   if (!active() || view !== current || !history || !await recheck(current)) return;
+  if (finalGate && !await finalGate()) return false;
+  if (!active() || view !== current) return false;
   const render = () => paintScopedIncidentHistory(byId("incident-history"), history,
     (entry, target, button) => void run(async timelineActive => {
       if (!await recheck(current) || !timelineActive() || view !== current) return;
@@ -826,7 +833,56 @@ byId("load-incidents").onclick = run(async active => {
       status("Incident decision saved in this vault.");
     }, "Could not save this incident decision. Refresh and check your access.")() : null);
   render();
-}, "Could not load incident history. Check your access and try again.");
+  return true;
+}
+
+byId("load-incidents").onclick = run(loadSharedIncidentHistory,
+  "Could not load incident history. Check your access and try again.");
+
+byId("security-review-dismiss").onclick = () => {
+  clearIncidentReviewHint();
+  byId("security-review-return").hidden = true;
+};
+
+byId("security-review-vault").onclick = run(async active => {
+  if (byId("security-review-return").hidden) return;
+  if (!incidentReviewHintPending()) {
+    byId("security-review-return").hidden = true;
+    status("This security notice expired. Run a fresh incident check in this vault.");
+    return;
+  }
+  const current = view;
+  if (!current || byId("unlocked").hidden) {
+    status("Choose and unlock a vault, then review its security notice.");
+    return;
+  }
+  const unavailable = "This vault notice could not be opened. Check current access and run a fresh incident check.";
+  try {
+    const target = await sharedNoticeTarget(active);
+    if (!target || !active() || view !== current) return;
+    const permissionStatus = () => target.channel === "android" ?
+      androidIncidentPermissionStatus({ active }) : globalThis.Notification?.permission;
+    const review = () => canOpenSharedIncidentReview({ api, current,
+      path: vaultPath(current.id), target, permissionStatus,
+      active: () => active() && view === current, recheck });
+    const allowed = await review();
+    if (!active() || view !== current) return;
+    clearIncidentReviewHint();
+    byId("security-review-return").hidden = true;
+    if (!allowed) { status(unavailable); return; }
+    const opened = await loadSharedIncidentHistory(active, review);
+    if (opened && active() && view === current) {
+      byId("incidents").open = true;
+      status("Vault incident history opened after checking current access.");
+    } else if (active() && view === current) status(unavailable);
+  } catch (error) {
+    if (!active() || view !== current) return;
+    if (error instanceof RequestError && [401, 403, 423].includes(error.code)) throw error;
+    clearIncidentReviewHint();
+    byId("security-review-return").hidden = true;
+    status(unavailable);
+  }
+}, "Could not check the security notice. Reopen the vault and try again.");
 
 byId("reveal").onclick = run(async active => {
   if (!byId("secret").hidden) return redact();
@@ -985,6 +1041,7 @@ await openSession(() => api("/v1/session"), async (active, initial) => {
   byId("creation").hidden = Boolean(session.sharedGuest);
   byId("sign-out").hidden = false;
   lock();
+  byId("security-review-return").hidden = !incidentReviewHintPending();
   if (autoLock.setAccessDeadline(session.expires)) await refreshVaults(() => Boolean(session), destination);
 }, error => {
   if (error instanceof RequestError && error.code === 401) signedOut("");
