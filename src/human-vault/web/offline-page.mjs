@@ -501,6 +501,8 @@ function assertEditCurrent(snapshot, selection) {
   }
 }
 
+const otpLinkNames = new Set(["linkedLoginId", "linkedAccount", "linkedOrigin"]);
+
 byId("show-protected").onclick = run(async active => {
   if (!selected || !key) return;
   requireAccess(profile);
@@ -510,7 +512,7 @@ byId("show-protected").onclick = run(async active => {
     const secret = await openItemSecret(key, profile.vault.id, entry.id, entry, summary.type);
     if (!active()) return;
     requireAccess(profile);
-    const controls = itemTypes[summary.type].protected.map(field => {
+    const controls = itemTypes[summary.type].protected.filter(field => !otpLinkNames.has(field.name)).map(field => {
       const shownField = field.control === "password" ? { ...field, control: "text" } : field;
       return itemField(shownField, secret[field.name], canEdit);
     });
@@ -564,7 +566,8 @@ byId("editor").onsubmit = run(async active => {
   const first = byId(definition.protected[0].name);
   const retainSecret = !first || (source.type === "login" && !first.value);
   const editedSecret = retainSecret ? undefined
-    : Object.fromEntries(definition.protected.map(({ name }) => [name, byId(name).value]));
+    : Object.fromEntries(definition.protected.filter(field => !otpLinkNames.has(field.name))
+      .map(({ name }) => [name, byId(name).value]));
   const attachmentSource = byId("offline-attachment").files[0] ?? (entry.attachment ? entry : undefined);
   const vaultKey = key;
   await offlineExclusive(async () => {
@@ -573,7 +576,11 @@ byId("editor").onsubmit = run(async active => {
     requireCurrent(snapshot);
     requireAccess(snapshot);
     assertEditCurrent(snapshot, selected);
-    const secret = editedSecret ?? await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, source.type);
+    const originalSecret = await openItemSecret(vaultKey, snapshot.vault.id, entry.id, entry, source.type);
+    const secret = editedSecret && source.type === "one-time-code"
+      ? { ...editedSecret, ...Object.fromEntries(Object.entries(originalSecret)
+        .filter(([name]) => otpLinkNames.has(name))) }
+      : editedSecret ?? originalSecret;
     const next = await sealDraft(vaultKey, snapshot.vault.id, entry.id, draft?.expectedVersion ?? entry.version,
       { summary, secret }, attachmentSource);
     if (!active()) return;

@@ -86,6 +86,10 @@ export const itemTypes = {
       { name: "digits", label: "Code digits", limit: 1, choices: totpDigits, defaultValue: "6", required: true },
       { name: "period", label: "Time step (seconds)", limit: 3, inputMode: "numeric",
         defaultValue: "30", required: true },
+      // Set through the explicit saved-login picker, never by matching titles.
+      { name: "linkedLoginId", label: "Linked login ID", limit: 128, optional: true },
+      { name: "linkedAccount", label: "Linked account", limit: 240, optional: true },
+      { name: "linkedOrigin", label: "Linked HTTPS origin", limit: 500, optional: true },
     ],
   },
   "recovery-codes": {

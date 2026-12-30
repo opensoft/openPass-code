@@ -283,6 +283,15 @@
     <section id="unlocked" hidden>
       <div class="vault-heading"><h1>Vault items</h1><button class="primary" id="add" type="button">New item</button></div>
 
+      <section id="upgrade-review" aria-labelledby="upgrade-review-heading" hidden>
+        <h2 id="upgrade-review-heading">Pending password change</h2>
+        <p id="upgrade-review-message" role="status"></p>
+        <div class="actions">
+          <button id="upgrade-review-item" type="button" hidden>Review saved login</button>
+          <button id="upgrade-review-refresh" type="button">Check status</button>
+        </div>
+      </section>
+
 
       <details id="device-settings" hidden>
         <summary>Trusted devices</summary>
@@ -347,6 +356,23 @@
         <p id="health-coverage" hidden></p>
         <p id="health-summary" role="status"></p>
         <ul id="health-findings" aria-label="Credential findings"></ul>
+      </details>
+
+      <details id="upgrade-planner">
+        <summary>Upgrade passwords</summary>
+        <p>Review active Personal logins before changing passwords. Automatic changes require a qualified site flow and your approval. Other accounts need guided changes.</p>
+        <button id="upgrade-review-start" type="button">Review saved logins</button>
+        <p id="upgrade-review-summary" role="status"></p>
+        <form id="upgrade-approval" hidden>
+          <fieldset>
+            <legend>Accounts eligible for automatic change</legend>
+            <div id="upgrade-eligible"></div>
+          </fieldset>
+          <button type="submit">Approve selected upgrades</button>
+        </form>
+        <h3>Accounts needing guided changes</h3>
+        <p>Open the saved site yourself. Confirm the new password works there before updating the saved login.</p>
+        <ul id="upgrade-guided" aria-label="Guided password changes"></ul>
       </details>
 
       <details id="vault-key-settings" hidden>
@@ -539,6 +565,7 @@
             <label class="inline-option"><input id="item-favorite" type="checkbox"> Favorite</label>
 
             <div id="protected-editor"></div>
+            <div id="otp-login-link" hidden></div>
             <fieldset id="password-generator" hidden>
               <legend>Password generator</legend>
               <label>Length<input id="password-length" type="text" inputmode="numeric" maxlength="3" value="24"></label>

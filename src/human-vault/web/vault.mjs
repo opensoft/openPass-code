@@ -13,6 +13,7 @@ import { createTotp, TotpSetupError } from "./totp.mjs";
 import { vaultOrigin as extensionDemoOrigin } from "./extension-binding.mjs";
 import { captureCheckout, checkoutRequest, clearCheckout, matchesLoginOrigin, sendCheckout } from "./checkout-client.mjs";
 import { generatePassword, maximumGeneratedLength, minimumGeneratedLength } from "./password-generator.mjs";
+import { bindApprovedUpgradeBatch, reviewPendingUpgrade, reviewUpgradeLogins } from "./automatic-upgrades.mjs";
 
 
 import { purgeTravelCopy, suspendOfflineUnlock, travelPolicyFromDenial } from "./offline-cache.mjs";
@@ -36,6 +37,10 @@ const devices = deviceControls({ api, run, status, currentVault: () => vault, cu
 let vault;
 let key;
 let entries = [];
+let pendingUpgradeItem;
+const qualifiedUpgradeAdapters = new Map();
+let approvedUpgradeBatch;
+let lastHealthFindings = [];
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -156,6 +161,8 @@ function clearEditor() {
   configureGenerator();
   byId("visible-editor").replaceChildren();
   byId("protected-editor").replaceChildren();
+  byId("otp-login-link").replaceChildren();
+  byId("otp-login-link").hidden = true;
   byId("load-edit-fields").hidden = true;
   byId("item-form").hidden = true;
   editing = undefined;
@@ -347,6 +354,8 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   devices.configure(deviceAccess && Boolean(csrf) && !travelClosed, deviceFailure, keepVerification);
   extensionUnlock = undefined;
   entries = [];
+  clearPendingUpgradeReview();
+  clearUpgradePlanner({ close: true });
   selected = undefined;
   byId("items").replaceChildren();
   clearHealthReport();
@@ -731,21 +740,158 @@ async function readEntries(active) {
 }
 
 async function reload(active) {
+  clearUpgradePlanner();
   const snapshots = await readEntries(active);
   if (!active()) return;
   entries = snapshots;
   clearHealthReport();
   renderTags();
   renderList();
+  await refreshPendingUpgradeReview(active);
 }
 
+function clearPendingUpgradeReview() {
+  pendingUpgradeItem = undefined;
+  byId("upgrade-review").hidden = true;
+  byId("upgrade-review-message").textContent = "";
+  byId("upgrade-review-item").hidden = true;
+}
+
+function showPendingUpgradeWarning(message) {
+  pendingUpgradeItem = undefined;
+  byId("upgrade-review").hidden = false;
+  byId("upgrade-review-message").textContent = message;
+  byId("upgrade-review-item").hidden = true;
+}
+
+async function refreshPendingUpgradeReview(active) {
+  if (!key || !vault || !active()) return;
+  let record;
+  try {
+    record = await api("/v1/vault/" + vault.id + "/upgrade-pending");
+  } catch (error) {
+    if (!active()) return;
+    if (error instanceof RequestError && error.statusCode === 403) {
+      lockWithMessage("Vault access changed. Sign in again before continuing.");
+      return;
+    }
+    if (error instanceof RequestError && [401, 423].includes(error.statusCode)) throw error;
+    showPendingUpgradeWarning("Could not check for a pending password change. Try Check status before changing a saved login.");
+    return;
+  }
+  if (!active()) return;
+  try {
+    const review = await reviewPendingUpgrade(key, vault.id, record, entries);
+    if (!active()) return;
+    if (!review) return clearPendingUpgradeReview();
+    pendingUpgradeItem = review.itemId;
+    byId("upgrade-review").hidden = false;
+    byId("upgrade-review-item").hidden = !entries.some(entry => entry.id === review.itemId && entry.summary);
+    byId("upgrade-review-message").textContent = review.itemChanged
+      ? "The saved login changed since this password change began. Check the site's current password before trying again."
+      : review.needsSiteCheck
+        ? "The site's result is not confirmed for " + review.title + ". Check which password works before retrying or updating the vault."
+        : "A password change is pending for " + review.title + ". Check the site's current password before continuing.";
+  } catch {
+    if (active()) showPendingUpgradeWarning("An encrypted pending password change could not be read. Keep the current saved login and seek help before retrying.");
+  }
+}
+
+byId("upgrade-review-refresh").onclick = run(async active => {
+  if (key) await reload(active);
+}, "Could not check the pending password change.");
+byId("upgrade-review-item").onclick = () => {
+  if (!key || busy || !autoLock.check()) return;
+  const entry = entries.find(value => value.id === pendingUpgradeItem && value.summary);
+  if (entry) select(entry, { focus: true });
+};
+
 function clearHealthReport() {
+  lastHealthFindings = [];
   const coverage = byId("health-coverage");
   coverage.textContent = "";
   coverage.hidden = true;
   byId("health-summary").textContent = "";
   byId("health-findings").replaceChildren();
 }
+
+function clearUpgradePlanner({ close = false } = {}) {
+  approvedUpgradeBatch = undefined;
+  byId("upgrade-approval").hidden = true;
+  byId("upgrade-eligible").replaceChildren();
+  byId("upgrade-guided").replaceChildren();
+  byId("upgrade-review-summary").textContent = "";
+  if (close) byId("upgrade-planner").open = false;
+}
+
+function renderUpgradePlanner(rows) {
+  const automatic = [];
+  const guided = [];
+  for (const row of rows) {
+    if (row.eligible) {
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = row.id;
+      label.append(check, " " + row.title + " — " + row.account + " at " + row.origin);
+      automatic.push(label);
+    } else {
+      const li = document.createElement("li");
+      const item = document.createElement("button");
+      item.type = "button";
+      item.textContent = row.title + " — " + row.account;
+      item.onclick = () => {
+        if (!key || busy || !autoLock.check()) return;
+        const entry = entries.find(value => value.id === row.id);
+        if (entry) select(entry, { focus: true });
+      };
+      const detail = document.createElement("span");
+      detail.textContent = (row.origin ? row.origin + ". " : "") + row.reason;
+      li.append(item, detail);
+      if (row.handoffOrigin) {
+        const handoff = document.createElement("a");
+        handoff.href = row.handoffOrigin;
+        handoff.target = "_blank";
+        handoff.rel = "noopener noreferrer";
+        handoff.textContent = "Open saved site for a guided change";
+        li.append(handoff);
+      }
+      guided.push(li);
+    }
+  }
+  byId("upgrade-eligible").replaceChildren(...automatic);
+  byId("upgrade-guided").replaceChildren(...guided);
+  byId("upgrade-approval").hidden = !automatic.length;
+  byId("upgrade-review-summary").textContent = automatic.length
+    ? automatic.length + " account(s) support automatic change; " + guided.length + " need guided changes. Select accounts to approve."
+    : rows.length ? "No qualified automatic site flow is available for these logins. Review guided accounts individually."
+      : "No active saved logins to review.";
+}
+
+byId("upgrade-review-start").onclick = run(async active => {
+  if (!key) return;
+  const priorFindings = lastHealthFindings;
+  await reload(active);
+  if (!active()) return;
+  const current = new Map(entries.map(entry => [entry.id, entry.version]));
+  const findings = priorFindings.filter(finding => current.get(finding.id) === finding.version);
+  renderUpgradePlanner(reviewUpgradeLogins(entries, findings, qualifiedUpgradeAdapters));
+}, "Could not review the saved logins.");
+
+byId("upgrade-approval").onsubmit = run(async active => {
+  if (!key) return;
+  const selected = [...byId("upgrade-eligible").querySelectorAll("input:checked")].map(input => input.value);
+  if (!selected.length) return status("Select at least one eligible account before approving.");
+  await reload(active);
+  if (!active()) return;
+  if (!byId("upgrade-review").hidden) return status("Resolve the pending password change before approving another batch.");
+  try {
+    approvedUpgradeBatch = bindApprovedUpgradeBatch(vault.id, entries, selected, qualifiedUpgradeAdapters);
+  } catch {
+    return status("A selected login or site changed. Review the accounts again before approving.");
+  }
+  status("Approved " + approvedUpgradeBatch.targets.length + " account(s) for this unlocked session. No site change has started.");
+}, "Could not approve the selected accounts.");
 
 function healthResult({ id, title, flags }) {
   const row = document.createElement("li");
@@ -785,6 +931,8 @@ byId("health-form").onsubmit = run(async active => {
   const findings = await inspectCredentialHealth(entries, catalog,
     entry => openItemSecret(key, vault.id, entry.id, entry, "login"), active);
   if (!active()) return;
+  const versions = new Map(entries.map(entry => [entry.id, entry.version]));
+  lastHealthFindings = findings.map(finding => ({ ...finding, version: versions.get(finding.id) }));
   const coverage = byId("health-coverage");
   coverage.textContent = catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
     : "Site checks require a catalog.";
@@ -887,14 +1035,57 @@ function configureGenerator(rules) {
   byId("password-length").value = String(Math.min(length, maximumGeneratedLength));
 }
 
+const otpLinkFields = new Set(["linkedLoginId", "linkedAccount", "linkedOrigin"]);
+
+function otpLoginOrigin(entry) {
+  if (!entry?.envelope || entry.archived || entry.summary?.type !== "login" ||
+      typeof entry.summary.username !== "string" || !entry.summary.username.trim()) return null;
+  try {
+    const origin = new URL(entry.summary.website).origin;
+    return matchesLoginOrigin(entry.summary.website, origin) ? origin : null;
+  } catch { return null; }
+}
+
+function renderTotpLink(secret) {
+  const container = byId("otp-login-link");
+  const label = document.createElement("label");
+  label.textContent = "Link to a saved login for approved account changes";
+  const picker = document.createElement("select");
+  picker.id = "otp-linked-login";
+  picker.add(new Option("No linked login", "none"));
+  let matched = !secret?.linkedLoginId;
+  for (const entry of entries) {
+    const origin = otpLoginOrigin(entry);
+    if (!origin) continue;
+    picker.add(new Option(`${entry.summary.title} — ${entry.summary.username} (${origin})`, entry.id));
+    if (secret?.linkedLoginId === entry.id && secret.linkedAccount === entry.summary.username &&
+        secret.linkedOrigin === origin) {
+      picker.value = entry.id;
+      matched = true;
+    }
+  }
+  if (!matched) {
+    picker.add(new Option("Linked login changed. Choose a login or unlink it.", ""));
+    picker.value = "";
+    picker.required = true;
+  }
+  label.append(picker);
+  container.replaceChildren(label);
+  container.hidden = false;
+}
+
 function renderEditorFields(type, entry) {
   byId("password-generator").hidden = type !== "login";
   const { visible, protected: protectedFields } = itemTypes[type];
   byId("visible-editor").replaceChildren(...visible.map(field => editorField(field, entry?.summary[field.name])));
   const deferProtected = Boolean(entry && type !== "login");
   byId("protected-editor").replaceChildren(
-    ...(deferProtected ? [] : protectedFields.map(field => editorField(field, "", Boolean(entry)))),
+    ...(deferProtected ? [] : protectedFields.filter(field => !otpLinkFields.has(field.name))
+      .map(field => editorField(field, "", Boolean(entry)))),
   );
+  byId("otp-login-link").hidden = true;
+  byId("otp-login-link").replaceChildren();
+  if (type === "one-time-code" && !deferProtected) renderTotpLink();
   byId("load-edit-fields").hidden = !deferProtected;
 }
 
@@ -1267,6 +1458,8 @@ async function showUnlocked(active, unlocked, device) {
   autoLock.start();
   extensionUnlock = crypto.randomUUID();
   announceExtensionState();
+  await refreshPendingUpgradeReview(active);
+  if (!active()) return;
   // In Android WebView an editable focus reopens the keyboard and hides the lock control.
   if (!checkout && globalThis.openPassDevice) {
     byId("choose-vault").focus();
@@ -1745,7 +1938,9 @@ byId("load-edit-fields").onclick = run(async active => {
   const secret = await openItemSecret(key, vault.id, editing.id, editing, type);
   if (!active()) return;
   const fields = itemTypes[type].protected;
-  byId("protected-editor").replaceChildren(...fields.map(field => editorField(field, secret[field.name])));
+  byId("protected-editor").replaceChildren(...fields.filter(field => !otpLinkFields.has(field.name))
+    .map(field => editorField(field, secret[field.name])));
+  if (type === "one-time-code") renderTotpLink(secret);
   byId("load-edit-fields").hidden = true;
   byId(fieldId(fields[0].name)).focus();
 }, "Could not open the protected fields for editing.");
@@ -1772,7 +1967,31 @@ byId("item-form").onsubmit = run(async active => {
   const keepProtected = !firstField || (type === "login" && !firstField.value && editing);
   const secret = keepProtected
     ? await openItemSecret(key, vault.id, id, editing, type)
-    : Object.fromEntries(protectedFields.map(({ name }) => [name, byId(fieldId(name)).value]));
+    : Object.fromEntries(protectedFields.filter(field => !otpLinkFields.has(field.name))
+      .map(({ name }) => [name, byId(fieldId(name)).value]));
+  if (type === "one-time-code" && !keepProtected) {
+    const linkedId = byId("otp-linked-login").value;
+    if (!linkedId) {
+      status("Choose a saved login or No linked login.");
+      return;
+    }
+    if (linkedId !== "none") {
+      const linked = entries.find(candidate => candidate.id === linkedId);
+      const origin = otpLoginOrigin(linked);
+      if (!origin) throw new TypeError("Linked login is no longer eligible");
+      const latest = (await api(itemPath())).find(candidate => candidate.id === linkedId);
+      if (!active()) return;
+      const latestSummary = latest?.envelope &&
+        await openItemSummary(key, vault.id, linkedId, latest);
+      if (!latestSummary || latest.version !== linked.version || latest.archived ||
+          latestSummary.type !== "login" || latestSummary.username !== linked.summary.username ||
+          !matchesLoginOrigin(latestSummary.website, origin)) {
+        throw new TypeError("Linked login changed. Choose it again.");
+      }
+      Object.assign(secret, { linkedLoginId: linkedId,
+        linkedAccount: latestSummary.username, linkedOrigin: origin });
+    }
+  }
   if (!active()) return;
   const chosen = byId("attachment").files[0];
   const retain = editing?.hasAttachment && !byId("remove-attachment").checked;

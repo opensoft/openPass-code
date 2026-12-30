@@ -26,6 +26,7 @@ const standaloneTables = [
   "vault_recovery_requests", "vault_recovery_audit", "vault_travel", "vault_travel_audit", "shared_vaults",
   "shared_vault_members", "shared_vault_items", "shared_vault_audit", "item_links", "migration_receipts",
 ];
+const upgradePendingTables = ["upgrade_pending"];
 
 function checkStandalone(db: DatabaseSync) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'")
@@ -36,7 +37,7 @@ function checkStandalone(db: DatabaseSync) {
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
     familyBenefitTables, familyPairTables, personalRegistrationTables,
-    browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables].map(feature => {
+    browserHandoffTables, partnerTables, walletPasskeyTables, sharedVaultKeyTables, upgradePendingTables].map(feature => {
     const present = feature.filter(table => tables.delete(table)).length;
     return present !== 0 && present !== feature.length;
   }).some(Boolean);
@@ -169,6 +170,9 @@ function retireSnapshotAccess(db: DatabaseSync, digest: string, now: number) {
       ON CONFLICT (vault) DO UPDATE SET generation = excluded.generation, rotation_required = 1
     `).run(randomInt(2 ** 47, 2 ** 48));
     const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    if (hasTable.get("upgrade_pending")) db.prepare(
+      "UPDATE upgrade_pending SET requires_verification = 1, state_version = ?",
+    ).run(randomInt(2 ** 47, 2 ** 48));
     if (hasTable.get("account_devices")) db.exec("DELETE FROM account_devices");
     if (hasTable.get("vault_trusted_devices")) db.exec("DELETE FROM vault_trusted_devices");
     const walletPasskeyLinks = hasTable.get("vault_wallet_passkeys")

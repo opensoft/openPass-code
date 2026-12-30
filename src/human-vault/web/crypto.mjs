@@ -296,6 +296,56 @@ async function unseal(key, sealed, bind) {
   }
 }
 
+const upgradePendingFormat = "openpass-upgrade-pending-v1";
+const upgradePendingStages = new Set(["prepared", "challenge-pending", "submitted-unverified", "verified"]);
+
+function exactUpgradeOrigin(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === value && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function validUpgradePending(vaultId, itemId, pending) {
+  const target = pending?.target;
+  return typeof vaultId === "string" && Boolean(vaultId) &&
+    typeof itemId === "string" && Boolean(itemId) &&
+    pending?.format === upgradePendingFormat && target?.id === itemId &&
+    Number.isSafeInteger(target.version) && target.version > 0 &&
+    typeof target.account === "string" && Boolean(target.account.trim()) &&
+    typeof target.origin === "string" && exactUpgradeOrigin(target.origin) &&
+    typeof target.adapterId === "string" && Boolean(target.adapterId) &&
+    typeof target.adapterVersion === "string" && Boolean(target.adapterVersion) &&
+    upgradePendingStages.has(pending.stage) &&
+    typeof pending.previousPassword === "string" && pending.previousPassword.length > 0 &&
+    pending.previousPassword.length <= 400 &&
+    typeof pending.candidatePassword === "string" && pending.candidatePassword.length >= 16 &&
+    pending.candidatePassword.length <= 400 &&
+    pending.previousPassword !== pending.candidatePassword;
+}
+
+// The caller persists only this sealed value, before contacting the site.
+// Account, origin, passwords and state are authenticated ciphertext.
+export function sealUpgradePending(key, vaultId, target, { previousPassword, candidatePassword, stage = "prepared" }) {
+  const pending = { format: upgradePendingFormat, target, previousPassword, candidatePassword, stage };
+  if (!validUpgradePending(vaultId, target?.id, pending)) throw new TypeError("Invalid pending upgrade");
+  return seal(key, pending, associatedData(vaultId, target.id, upgradePendingFormat));
+}
+
+export async function openUpgradePending(key, vaultId, itemId, sealed) {
+  const pending = await unseal(key, sealed, associatedData(vaultId, itemId, upgradePendingFormat));
+  if (!validUpgradePending(vaultId, itemId, pending)) throw new TypeError("Invalid pending upgrade");
+  return pending;
+}
+
+export async function rekeyUpgradePending(key, replacement, vaultId, itemId, sealed) {
+  const { target, previousPassword, candidatePassword, stage } =
+    await openUpgradePending(key, vaultId, itemId, sealed);
+  return sealUpgradePending(replacement, vaultId, target, { previousPassword, candidatePassword, stage });
+}
+
 export function sealWalletPasskey(key, vault, item, reference) {
   return seal(key, reference, associatedData(vault, item, "wallet-passkey-preview"));
 }
@@ -348,10 +398,26 @@ function checkSummary({ type, title, tags = [], favorite = false, ...visible }) 
   checkFields(visible, definition(type).visible);
 }
 
+function checkTotpLink(secret) {
+  const fields = ["linkedLoginId", "linkedAccount", "linkedOrigin"];
+  const present = fields.filter(name => Object.hasOwn(secret, name));
+  if (!present.length) return;
+  if (present.length !== fields.length || !secret.linkedLoginId ||
+      !secret.linkedAccount?.trim()) throw new TypeError("Incomplete one-time-code login link");
+  let origin;
+  try { origin = new URL(secret.linkedOrigin); }
+  catch { throw new TypeError("Invalid one-time-code login origin"); }
+  if (origin.protocol !== "https:" || origin.origin !== secret.linkedOrigin ||
+      origin.username || origin.password) throw new TypeError("Invalid one-time-code login origin");
+}
+
 export function validateItemRecord({ summary, secret }) {
   checkSummary(summary);
   checkFields(secret, definition(summary.type).protected);
-  if (summary.type === "one-time-code") validateTotpSetup(secret);
+  if (summary.type === "one-time-code") {
+    validateTotpSetup(secret);
+    checkTotpLink(secret);
+  }
 }
 
 export async function sealItem(key, vault, item, version, { summary, secret }) {
@@ -378,6 +444,7 @@ export async function openItemSecret(key, vault, item, { version, envelope }, ty
   const fields = definition(type).protected;
   const secret = await unseal(key, envelope.secret, associatedData(vault, item, version, type + "-secret"));
   checkFields(secret, fields);
+  if (type === "one-time-code") checkTotpLink(secret);
   return secret;
 }
 

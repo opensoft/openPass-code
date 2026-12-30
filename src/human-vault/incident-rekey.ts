@@ -23,6 +23,7 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
     rekeyAttachment(key: Key, next: Key, vault: string, item: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyCollections(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyMigrationReceipt(key: Key, next: Key, vault: string, item: string, sealed: Envelope): Promise<Envelope>;
+    rekeyUpgradePending(key: Key, next: Key, vault: string, item: string, sealed: Envelope): Promise<Envelope>;
   };
 
   db.exec("BEGIN IMMEDIATE");
@@ -71,6 +72,15 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
       const { sealed } = readReceipt.get(vault, item)!;
       const next = await crypto.rekeyMigrationReceipt(previous, replacement, vault, item, JSON.parse(String(sealed)));
       writeReceipt.run(JSON.stringify(next), vault, item);
+    }
+
+    const hasPendingTable = Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'upgrade_pending'").get());
+    const pending = hasPendingTable ? db.prepare("SELECT item, sealed FROM upgrade_pending WHERE vault = ?").get(vault) as
+      { item: string; sealed: string } | undefined : undefined;
+    if (pending) {
+      const next = await crypto.rekeyUpgradePending(previous, replacement, vault, pending.item, JSON.parse(pending.sealed));
+      db.prepare("UPDATE upgrade_pending SET sealed = ?, requires_verification = 1, state_version = ? WHERE vault = ?")
+        .run(JSON.stringify(next), randomInt(2 ** 47, 2 ** 48), vault);
     }
 
     const nextKey: VaultKey = { ...wrap, rotation: { ...rotation, generation: randomInt(2 ** 47, 2 ** 48) } };

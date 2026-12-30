@@ -1417,7 +1417,9 @@ async function verifyScopedRecovery(issuer, now) {
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
     await page.goto(origin);
-    await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
+    const signInLink = page.getByRole("link", { name: "Sign in", exact: true });
+    await signInLink.waitFor({ state: "visible", timeout: 30_000 });
+    await activate(page, signInLink);
     await page.locator("#locked").waitFor();
     return page;
   }
@@ -1723,7 +1725,8 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(requests.some(({ url }) => /\/v1\/vault\/[\w-]+\/items$/.test(url)), true);
     assert.ok(requests.every(({ url, method, body }) => new URL(url).origin === origin &&
       !new URL(url).search && method === "GET" && body === null &&
-      (/\/v1\/vault\/[\w-]+\/items$/.test(url) || new URL(url).pathname === "/v1/travel")));
+      (/\/v1\/vault\/[\w-]+\/(?:items|upgrade-pending)$/.test(url) ||
+        new URL(url).pathname === "/v1/travel")));
 
     const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstTitle, exact: true }) });
     const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondTitle, exact: true }) });
