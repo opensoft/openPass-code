@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { employeeFixture } from "../fixtures/employee.ts";
-import { createKey, openBreachMonitoring, sealBreachMonitoring, sealLogin } from
+import { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitoring, sealLogin, unlockKey } from
   "../../src/human-vault/web/crypto.mjs";
-import { sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
+import { openWorkIncident, sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
 import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
 import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
   "../../src/human-vault/web/breach-monitoring.mjs";
@@ -478,7 +478,7 @@ test("unlock resumes interrupted scheduled shared and Employee audits until Pers
   });
 
 test("one catalog report stays scoped across Personal, Family, shared and two Employee companies in " + engine,
-  { timeout: 120_000 }, async t => {
+  { timeout: 150_000 }, async t => {
     const fixture = await employeeFixture(t, true, undefined, true);
     const alice = await fixture.signIn("alice", "studio");
     const family = await createSharedLogin(alice, true);
@@ -492,13 +492,14 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
         sealed: await sealWork(access, item, 1, { title: company + " synthetic login",
           website: "https://example.test/login", username: "synthetic@example.test",
           password: "synthetic-secret", attachment: null }) });
-      companies.push({ id: company, actor });
+      companies.push({ id: company, actor, access });
     }
 
     const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const requests = [];
+    const caseIds = [];
     await context.route("https://haveibeenpwned.com/api/v3/breaches", route => {
       requests.push(route.request().url());
       return route.fulfill({ status: 200, contentType: "application/json",
@@ -532,7 +533,9 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("Account-wide audit in progress: 1 of 5 scopes checked"), undefined,
     { timeout: 25_000 });
-    assert.equal((await alice.request("/v1/vault/" + personal.id + "/incidents")).length, 1);
+    const personalCases = await alice.request("/v1/vault/" + personal.id + "/incidents");
+    assert.equal(personalCases.length, 1);
+    caseIds.push(personalCases[0].id);
 
     await page.goto(fixture.origin + "/shared/");
     await page.locator("#vault").waitFor();
@@ -548,8 +551,30 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
         ?.includes(`Account-wide audit in progress: ${expected} of 5 scopes checked`), checked,
       { timeout: 25_000 });
       assert.match(await page.locator("#incident-audit-status").innerText(), /Full audit complete\./);
-      assert.equal((await alice.request(vault.path + "/incidents")).length, 1);
+      const scopedCases = await alice.request(vault.path + "/incidents");
+      assert.equal(scopedCases.length, 1);
+      caseIds.push(scopedCases[0].id);
+      await page.click("#load-incidents");
+      const history = page.locator("#incident-history");
+      await history.getByText("example.test").waitFor();
+      assert.equal(await history.locator("li").count(), 1);
+      await history.getByRole("button", { name: "Load source updates" }).click();
+      await history.getByText("Complete source update history for this incident.").waitFor();
+      if (index === 0) {
+        await history.getByRole("button", { name: "Mark report read" }).click();
+        await page.getByText("Incident decision saved in this vault.").waitFor();
+        const changed = (await alice.request(vault.path + "/incidents"))[0];
+        assert.equal(changed.version, 2);
+        assert.equal((await openIncidentRecord(vault.key, vault.id, changed.id,
+          changed.version, changed.sealed)).inbox.read, true);
+      } else {
+        assert.equal(scopedCases[0].version, 1,
+          "the Family inbox choice cannot advance the independent shared case");
+        assert.equal((await openIncidentRecord(vault.key, vault.id, scopedCases[0].id,
+          scopedCases[0].version, scopedCases[0].sealed)).inbox.read, false);
+      }
       await page.click("#lock");
+      assert.equal(await history.innerText(), "", "locking clears this vault's protected history");
     }
 
     for (const [index, company] of companies.entries()) {
@@ -568,8 +593,31 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
           ?.includes("All scopes were checked"), undefined, { timeout: 25_000 });
       }
       assert.match(await page.locator("#incident-audit-status").innerText(), /Full audit complete\./);
-      assert.equal((await company.actor.act("incidentlist")).cases.length, 1);
+      const companyCases = (await company.actor.act("incidentlist")).cases;
+      assert.equal(companyCases.length, 1);
+      caseIds.push(companyCases[0].id);
+      await page.click("#load-incidents");
+      const history = page.locator("#incident-history");
+      await history.getByText("example.test").waitFor();
+      assert.equal(await history.locator("li").count(), 1);
+      await history.getByRole("button", { name: "Load source updates" }).click();
+      await history.getByText("Complete source update history for this incident.").waitFor();
+      if (index === 0) {
+        await history.getByRole("button", { name: "Mark report read" }).click();
+        await page.getByText("Incident decision saved in this company.").waitFor();
+        const changed = (await company.actor.act("incidentlist")).cases[0];
+        assert.equal(changed.version, 2);
+        assert.equal((await openWorkIncident(company.access.scope, changed.item, changed.id,
+          changed.version, changed.sealed, changed.key)).inbox.read, true);
+      } else {
+        assert.equal(companyCases[0].version, 1,
+          "the Studio inbox choice cannot advance the Other case");
+        assert.equal((await openWorkIncident(company.access.scope, companyCases[0].item,
+          companyCases[0].id, companyCases[0].version, companyCases[0].sealed,
+          companyCases[0].key)).inbox.read, false);
+      }
     }
+    assert.equal(new Set(caseIds).size, 5, "each vault and company owns a distinct incident case");
     const progress = await page.evaluate(() => sessionStorage.getItem("openpass-account-hibp-progress-v1"));
     assert.equal(JSON.parse(progress).checked.length, 5);
     assert.equal(progress.includes("example.test"), false, "cross-vault progress contains no saved sites");
@@ -581,6 +629,12 @@ test("one catalog report stays scoped across Personal, Family, shared and two Em
     await page.click("#unlock");
     await page.locator("#unlocked").waitFor();
     await page.getByText("Security incident history", { exact: true }).click();
+    const unchangedPersonal = await alice.request("/v1/vault/" + personal.id + "/incidents");
+    assert.equal(unchangedPersonal[0].version, personalCases[0].version,
+      "scoped inbox choices cannot advance the Personal case");
+    const personalKey = await unlockKey(personal.id, personal.key, passphrase);
+    assert.equal((await openIncidentRecord(personalKey, personal.id, unchangedPersonal[0].id,
+      unchangedPersonal[0].version, unchangedPersonal[0].sealed)).inbox.read, false);
     await page.getByRole("button", { name: "Check account-wide coverage" }).click();
     await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
       ?.includes("Current account-wide coverage verified for all authorized scopes"));
