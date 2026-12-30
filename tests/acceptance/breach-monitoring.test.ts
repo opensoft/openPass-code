@@ -66,6 +66,8 @@ test("full audit scheduling retains the last complete result and retries incompl
     coveredDomains: ["example.test", "example.test"], fetchedAt }, at));
   assert.equal(monitoring.fullBreachAuditDue(completed, at + 86_400_000), false);
   assert.equal(monitoring.fullBreachAuditDue(completed, at + 7 * 86_400_000), true);
+  assert.equal(monitoring.fullBreachAuditDue(completed, at - 1), true,
+    "a clock rollback must not postpone a completed audit indefinitely");
   const partial = monitoring.recordBreachAudit(completed, {
     covered: 3, skipped: 1, held: 0, coveredDomains: ["later.test"], fetchedAt,
   }, at + 7 * 86_400_000);
@@ -92,6 +94,8 @@ test("full audit scheduling retains the last complete result and retries incompl
   assert.throws(() => monitoring.describeBreachAuditFailure(partial, "all-clear"));
   assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 + 59 * 60_000), false);
   assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 + 60 * 60_000), true);
+  assert.equal(monitoring.fullBreachAuditDue(partial, at + 7 * 86_400_000 - 1), true,
+    "a clock rollback must not postpone incomplete coverage indefinitely");
   assert.equal(monitoring.fullBreachAuditDue({ ...partial, enabled: false }, at + 8 * 86_400_000), false);
   assert.throws(() => monitoring.checkBreachMonitoring({ ...partial,
     lastAudit: { ...partial.lastAudit, complete: true } }));

@@ -177,9 +177,11 @@ export function fullBreachAuditDue(policy, now = Date.now()) {
   const interval = policy.auditSchedule === "daily" ? 86_400_000 : 7 * 86_400_000;
   const last = policy.lastAudit && Date.parse(policy.lastAudit.at);
   // A partial audit needs a bounded catch-up rather than waiting for the next
-  // weekly slot. The caller still checks current access, unlock and catalog.
+  // weekly slot. A clock rollback cannot defer an audit until the old clock
+  // catches up. The caller still checks current access, unlock and catalog.
   const retry = policy.lastAudit?.complete ? interval : 3_600_000;
-  return !last || now - last >= retry;
+  const age = now - last;
+  return !last || age < 0 || age >= retry;
 }
 
 // Refresh the public catalog once a day after explicit opt-in. Its cadence is
