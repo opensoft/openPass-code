@@ -3,10 +3,12 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { chromium, firefox } from "playwright";
 import { employeeFixture } from "../fixtures/employee.ts";
-import { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitoring, sealLogin, unlockKey } from
+import { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitoring, sealIncidentRecord, sealLogin, unlockKey } from
   "../../src/human-vault/web/crypto.mjs";
-import { openWorkIncident, sealWork } from "../../src/human-vault/web/employee-crypto.mjs";
+import { employeeIncidentVault, openWorkIncident, sealWork, sealWorkIncident } from
+  "../../src/human-vault/web/employee-crypto.mjs";
 import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
+import { reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
   "../../src/human-vault/web/breach-monitoring.mjs";
 
@@ -32,8 +34,85 @@ async function createSharedLogin(alice, family) {
     envelope: await sealLogin(key.key, id, item, 1, { title: "Synthetic login",
       website: "https://example.test/login", username: "synthetic@example.test",
       password: "synthetic-secret", attachment: null }) });
-  return { id, code, path, key: key.key };
+  return { id, item, code, path, key: key.key };
 }
+
+test("an old generic notice cannot reopen shared or Employee history after access loss in " + engine,
+  { timeout: 90_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const alice = await fixture.signIn("alice", "studio");
+    const bob = await fixture.signIn("bob", "studio");
+    const shared = await createSharedLogin(alice, false);
+    const caseId = randomUUID();
+    const report = { source: "synthetic-source", notice: "old-notice", revision: 1,
+      reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials"] };
+    const record = (vault, item) => reconcileValidatedIncident(null, vault, report,
+      [{ itemId: item, itemVersion: 1, origin: "https://example.test", relationship: "affected" }]).record;
+    const sharedRecord = record(shared.id, shared.item);
+    await alice.request(shared.path + "/incidents/" + caseId, 200, "PUT", {
+      item: shared.item, expectedItemVersion: 1, keyGeneration: 1, expectedVersion: 0,
+      sealed: await sealIncidentRecord(shared.key, shared.id, caseId, 1, sharedRecord),
+    });
+    await alice.request(shared.path + "/members", 200, "PUT", { subject: "bob", role: "viewer" });
+
+    const access = await alice.act("unlock");
+    await bob.act("unlock");
+    const item = randomUUID();
+    await alice.act("save", { item, generation: 0,
+      sealed: await sealWork(access, item, 1, { title: "Synthetic work login",
+        website: "https://example.test/login", username: "synthetic@example.test",
+        password: "synthetic-secret", attachment: null }) });
+    const first = (await alice.act("list")).items.find(row => row.id === item);
+    const workRecord = record(employeeIncidentVault(access.scope, item), item);
+    await alice.act("incidentwrite", { item, generation: first.generation, case: caseId,
+      expectedVersion: 0, expectedItemRevision: 1, audience: first.audience,
+      sealed: await sealWorkIncident(access, item, caseId, 1, workRecord) });
+    await alice.act("grant", { item, generation: first.generation,
+      recipient: "user:bob", role: "viewer" });
+
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("bob");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.goto(fixture.origin + "/shared/");
+    await page.selectOption("#vault", shared.id);
+    await page.fill("#unlock-code", shared.code);
+    await page.click("#open");
+    await page.locator("#unlocked").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#load-incidents");
+    await page.locator("#incident-history").getByText("example.test").waitFor();
+    await alice.request(shared.path + "/members", 200, "PUT", { subject: "bob", role: null });
+    await page.click("#load-incidents");
+    await page.locator("#locked").waitFor();
+    assert.equal(await page.locator("#incident-history").innerText(), "");
+    await bob.request(shared.path + "/incidents", 403);
+
+    await page.goto(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    await page.click("#incidents summary");
+    await page.click("#load-incidents");
+    await page.locator("#incident-history").getByText("example.test").waitFor();
+    await alice.act("grant", { item, generation: first.generation + 1,
+      recipient: "user:bob", role: "remove" });
+    await page.locator("#locked").waitFor({ timeout: 25_000 });
+    assert.equal(await page.locator("#incident-history").innerText(), "");
+    assert.deepEqual((await bob.act("incidentlist")).cases, []);
+
+    await page.goto(fixture.origin + "/?security=review");
+    await page.locator("#security-review-return").waitFor({ state: "visible" });
+    assert.match(await page.locator("#security-review-return").innerText(),
+      /Choose a vault, unlock it, then review its current incident history/);
+    assert.equal(await page.getByRole("button", { name: "Review Personal history" }).isDisabled(), true);
+    assert.equal((await page.locator("body").innerText()).includes("example.test"), false);
+    assert.equal((await alice.request(shared.path + "/incidents")).length, 1);
+    assert.equal((await alice.act("incidentlist")).cases.length, 1);
+  });
 
 test("manual Family and shared checks render only the selected vault's incident in " + engine,
   { timeout: 70_000 }, async t => {
