@@ -448,7 +448,18 @@ test("Employee consent sends one generic browser notice after current Personal a
     await page.click("#unlock");
     await page.waitForFunction(() => !document.getElementById("security-review-company")?.disabled);
     await page.click("#security-review-company");
-    await page.getByText("This company notice could not be opened.", { exact: false }).waitFor();
+    await page.waitForFunction(() => /could not be opened|history opened|is locked|expired/.test(
+      document.getElementById("status")?.textContent ?? ""), undefined,
+    { timeout: 8000 }).catch(() => {});
+    const staleState = await page.evaluate(() => ({
+      status: document.getElementById("status")?.textContent ?? "",
+      workHidden: document.getElementById("work")?.hidden,
+      lockedHidden: document.getElementById("locked")?.hidden,
+      hintHidden: document.getElementById("security-review-return")?.hidden,
+      historyOpen: document.getElementById("incidents")?.open,
+    }));
+    assert.match(staleState.status, /This company notice could not be opened/,
+      `Stale company return state: ${JSON.stringify(staleState)}`);
     assert.equal(await page.locator("#incident-history").getByText("example.test").count(), 0,
       "a stale saved-login revision cannot reopen an old notice");
   });
