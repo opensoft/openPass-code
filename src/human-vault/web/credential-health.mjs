@@ -121,8 +121,10 @@ export async function inspectCredentialHealth(entries, catalog, openSecret, acti
     findings.push(finding);
   }
   for (const group of byPassword.values()) {
-    if (group.length < 2) continue;
-    const reuseMembers = group.map(({ vaultId, id }) => ({ vaultId, id }));
+    const distinct = new Map(group.map(finding =>
+      [JSON.stringify([finding.vaultId, finding.id]), finding]));
+    if (distinct.size < 2) continue;
+    const reuseMembers = [...distinct.values()].map(({ vaultId, id }) => ({ vaultId, id }));
     for (const finding of group) {
       finding.flags.push("reused");
       finding.reuseMembers = reuseMembers;

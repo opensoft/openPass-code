@@ -15,7 +15,9 @@ function scopedRows(findings, scope, eligibleIds) {
     const id = identity(row);
     if (!scope.has(row.vaultId) || !eligibleIds.has(id)) continue;
     const flags = row.flags.filter(flag => flag !== "reused" ||
-      row.reuseMembers?.filter(member => scope.has(member.vaultId) && eligibleIds.has(identity(member))).length >= 2);
+      new Set(row.reuseMembers?.filter(member => scope.has(member.vaultId) && eligibleIds.has(identity(member)))
+        .map(identity)).size >= 2);
+    if (!flags.length) continue;
     const current = rows.get(id);
     if (current) current.flags = [...new Set([...current.flags, ...flags])];
     else rows.set(id, { ...row, flags });

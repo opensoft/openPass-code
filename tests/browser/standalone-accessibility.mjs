@@ -77,8 +77,17 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
   assert.equal(remaining.rows.some(row => row.title === "Family login"), false);
   assert.deepEqual(securityOverview({ ...input, vaults: familyLocked, selectedVaultId: "family" }),
     { state: "selected-locked" }, "A locked selected vault cannot silently broaden its review");
+  const familyRevoked = vaults.map(vault => ({ ...vault, permitted: vault.id !== "family" }));
+  const revoked = securityOverview({ ...input, vaults: familyRevoked });
+  assert.equal(revoked.counts.reused, 0);
+  assert.equal(revoked.rows.some(row => row.vaultId === "family"), false);
   assert.deepEqual(securityOverview({ ...input, vaults: vaults.map(vault => ({ ...vault, unlocked: false })) }),
     { state: "all-locked" }, "All locked exposes no protected counts or names");
+  const single = [{ vaultId: "personal", id: "one", type: "login" }];
+  const noPair = securityOverview({ vaults: [vaults[0]], eligible: single, checkedAt,
+    findings: [{ vaultId: "personal", id: "one", flags: ["reused"], reuseMembers: [single[0], single[0]] }] });
+  assert.equal(noPair.state, "checked-categories-clear");
+  assert.equal(noPair.rows.length, 0, "A duplicate identity is not a reuse pair");
   assert.equal(securityOverview({ ...input, checkedAt: undefined }).state, "unknown");
   assert.equal(securityOverview({ ...input, eligible: [], findings: [] }).state, "empty");
   assert.equal(securityOverview({ ...input, findings: [] }).state, "checked-categories-clear");
@@ -102,6 +111,10 @@ test("Credential assessment gives weakness reasons without exposing comparison v
     [{ vaultId: "family", id: "strong" }, { vaultId: "personal", id: "same" }]);
   assert.equal(byId("same").flags.includes("reused"), true);
   for (const entry of entries) assert.equal(JSON.stringify(findings).includes(entry.password), false);
+  const duplicate = login("personal", "one", "N7!aQ2#rT9@xV4$z");
+  assert.deepEqual(await inspectCredentialHealth([duplicate, duplicate], undefined,
+    async entry => ({ password: entry.password }), () => true),
+  [], "The same stable login repeated in a response is not password reuse");
 });
 const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const browserSource = braveExecutable ? { executablePath: braveExecutable } : { channel: "chromium" };
