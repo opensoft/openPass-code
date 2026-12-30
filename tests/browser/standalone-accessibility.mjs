@@ -1028,6 +1028,11 @@ test(chromiumClient + " keeps browser breach notices off until this installation
           ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
           IsVerified: true, IsFabricated: false, IsSensitive: false,
           IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false },
+        { Name: "BrowserReturn", Title: "Browser Return", Domain: "third.test",
+          BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
+          ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
+          IsVerified: true, IsFabricated: false, IsSensitive: false,
+          IsRetired: false, IsSpamList: false, IsMalware: false, IsStealerLog: false },
         { Name: "AndroidExample", Title: "Android Service", Domain: "second.test",
           BreachDate: "2024-01-02", AddedDate: "2024-02-03T10:20:30Z",
           ModifiedDate: "2025-03-04T11:22:33Z", DataClasses: ["Passwords"],
@@ -1132,10 +1137,10 @@ test(chromiumClient + " keeps browser breach notices off until this installation
           .waitFor();
         assert.equal(sourceRequests.length, 1, "revoked scope cannot trigger a new public fetch");
         await page.getByText("Security incident history", { exact: true }).click();
-        await seedPersonalItem(page, "Second incident fixture", "https://second.test",
+        await seedPersonalItem(page, "Second incident fixture", "https://third.test",
           "second@example.test");
         await page.getByRole("button", { name: "Run full Personal audit" }).click();
-        await page.getByRole("heading", { name: "second.test — new" }).waitFor();
+        await page.getByRole("heading", { name: "third.test — new" }).waitFor();
         let secondReceipt;
         for (let attempt = 0; attempt < 120 && !secondReceipt; attempt++) {
           secondReceipt = await page.evaluate(async secret => {
@@ -1145,7 +1150,7 @@ test(chromiumClient + " keeps browser breach notices off until this installation
             const rows = await (await fetch("/v1/vault/" + vault.id + "/incidents")).json();
             for (const row of rows) {
               const record = await openIncidentRecord(key, vault.id, row.id, row.version, row.sealed);
-              if (record.report.host === "second.test") {
+              if (record.report.host === "third.test") {
                 return record.externalDelivery?.find(delivery => delivery.state === "delivered")?.receipt;
               }
             }
@@ -1162,7 +1167,7 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), false,
           "an old notice cannot automatically open another current case");
         await page.getByRole("button", { name: "Review Personal history" }).click();
-        await page.getByRole("heading", { name: "second.test — new" }).waitFor();
+        await page.getByRole("heading", { name: "third.test — new" }).waitFor();
         assert.equal(await page.locator("#incident-history-panel").evaluate(panel => panel.open), true,
           "the owner can explicitly choose a currently authorized review");
         await page.getByRole("button", { name: "Turn off notices on this device" }).click();
@@ -1183,6 +1188,7 @@ test(chromiumClient + " keeps browser breach notices off until this installation
         }, passphrase);
         assert.deepEqual(off.alertTargets, []);
         assert.equal(off.externalAlerts, false);
+        await context.close();
 
         // A separate installation simulates the Android WebView bridge. Its
         // notification tap still requires a fresh Personal unlock and a
