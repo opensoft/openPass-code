@@ -35,7 +35,7 @@ function snapshotCache() {
   }) };
 }
 
-async function ready(t: Parameters<typeof employeeFixture>[0]) {
+async function ready(t: Parameters<typeof employeeFixture>[0], duplicate = false) {
   const { signIn } = await employeeFixture(t);
   const alice = await signIn("alice");
   const access = await alice.act("unlock");
@@ -50,6 +50,11 @@ async function ready(t: Parameters<typeof employeeFixture>[0]) {
   const item = randomUUID();
   await alice.act("save", { item, generation: 0,
     sealed: await sealWork(access, item, 1, login) });
+  if (duplicate) {
+    const otherItem = randomUUID();
+    await alice.act("save", { item: otherItem, generation: 0,
+      sealed: await sealWork(access, otherItem, 1, { ...login, title: "Second matching work login" }) });
+  }
   const storage = snapshotCache();
   const result = await runManualEmployeeHibpAudit({ call: alice.act, access,
     active: () => true, storage, origin, now,
@@ -59,7 +64,7 @@ async function ready(t: Parameters<typeof employeeFixture>[0]) {
     expectedMonitoringVersion: 1,
   });
   assert.equal(result?.coverageVersion, 1);
-  assert.equal(result?.changed, 1);
+  assert.equal(result?.changed, duplicate ? 2 : 1);
   const target = { id: randomUUID(), channel: "browser" };
   const choice = setEmployeeNoticeTarget(emptyEmployeeNoticeChoice(), target, true);
   await alice.act("noticewrite", { expectedVersion: 0,
@@ -71,10 +76,10 @@ async function ready(t: Parameters<typeof employeeFixture>[0]) {
 }
 
 test("Employee delivery requires current company coverage and records one OS receipt", async t => {
-  const { alice, context } = await ready(t);
+  const { alice, context } = await ready(t, true);
   const first = await readCurrentEmployeeNotice(context);
   assert.equal(first.state, "current");
-  assert.equal(first.candidates.length, 1);
+  assert.equal(first.candidates.length, 2, "two item-bound cases can share one per-person notice key");
   const calls: string[] = [];
   const browser = async (token: string) => {
     calls.push(token);
