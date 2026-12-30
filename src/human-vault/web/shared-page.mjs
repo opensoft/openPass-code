@@ -370,6 +370,21 @@ async function recheck(current, allowEpochChange = false) {
   return true;
 }
 
+// A notice resume may check access at the same time as the owner opens its
+// generic return. Review reads must not lose their result to the write-path
+// access-check counter, but must still reject any changed vault authority.
+async function reviewAccess(current) {
+  if (view !== current || !autoLock.check() || !checkConnection()) return false;
+  let latest;
+  try { latest = await api(vaultPath(current.id)); }
+  catch { return false; }
+  return Boolean(latest && view === current && autoLock.check() && checkConnection() &&
+    latest.keyGeneration === current.keyGeneration &&
+    latest.rotationEpoch === current.rotationEpoch &&
+    latest.audience?.version === current.audience?.version &&
+    latest.role === current.role && !latest.rotationRequired);
+}
+
 function observeAccess() {
   if (view && checkConnection() && !busy) void recheck(view);
 }
@@ -805,11 +820,12 @@ byId("incident-notice-off").onclick = run(async active => {
 
 async function loadSharedIncidentHistory(active, finalGate) {
   const current = view;
-  if (!current || !await recheck(current) || !active()) return;
+  const access = finalGate ? reviewAccess : recheck;
+  if (!current || !await access(current) || !active()) return;
   byId("incident-history").replaceChildren();
   let history = await readSharedIncidentHistory(api, current.key, current.id, vaultPath(current.id),
     () => active() && view === current);
-  if (!active() || view !== current || !history || !await recheck(current)) return;
+  if (!active() || view !== current || !history || !await access(current)) return;
   if (finalGate && !await finalGate()) return false;
   if (!active() || view !== current) return false;
   const render = () => paintScopedIncidentHistory(byId("incident-history"), history,
@@ -864,7 +880,7 @@ byId("security-review-vault").onclick = run(async active => {
       androidIncidentPermissionStatus({ active }) : globalThis.Notification?.permission;
     const review = () => canOpenSharedIncidentReview({ api, current,
       path: vaultPath(current.id), target, permissionStatus,
-      active: () => active() && view === current, recheck });
+      active: () => active() && view === current, recheck: reviewAccess });
     const allowed = await review();
     if (!active() || view !== current) return;
     clearIncidentReviewHint();
