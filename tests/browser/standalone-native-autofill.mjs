@@ -513,6 +513,21 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(await site.evaluate(() => window.activity.submissions), 0);
   }
 
+  async function clickConfirmedFill(popup) {
+    try {
+      await popup.click("#fill");
+    } catch (error) {
+      // Edge may dismiss the native popup during the mouse release. Accept
+      // that only after the selected revision filled the exact test form.
+      if (!installedEdge || !popupConnectionError(error) || await popupTarget() ||
+          !await site.evaluate(({ account, password }) =>
+            document.querySelector("#account").value === account &&
+            document.querySelector("#secret").value === password,
+          { account: testAccount, password: diagnostic.currentSecret })) throw error;
+      diagnostic.log("Edge dismissed the native popup after the exact login filled.");
+    }
+  }
+
   async function hear(marker, action) {
     const previous = await countSpeechMarker(marker);
     await action();
@@ -1071,7 +1086,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     popup = await openNativeFieldPicker();
     await assertUnfilled();
-    await popup.click("#fill");
+    await clickConfirmedFill(popup);
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("The native field control opened the toolbar popup, and explicit fill matched revision 2.");
@@ -1079,7 +1094,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     await site.reload();
     popup = await openNativeFieldPicker(clickInlineSuggestion);
     await assertUnfilled();
-    await popup.click("#fill");
+    await clickConfirmedFill(popup);
     await expectFilled(popup);
     await closePopup(popup);
     diagnostic.log("Inline selection required native confirmation and filled the current revision.");
@@ -1110,7 +1125,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     } else {
       popup = await chooseFromToolbar();
       await assertUnfilled();
-      await popup.click("#fill");
+      await clickConfirmedFill(popup);
     }
     await expectFilled(popup);
     await closePopup(popup);
