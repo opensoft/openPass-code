@@ -1667,6 +1667,7 @@ async function verifyCredentialHealth(issuer, now) {
     version: 1, asOf: "2025-12-31",
     sites: [{ host: "health.example.test", breachedOn: "2025-01-30", mfa: true, passkeys: true }],
   };
+  const itemList = "**/v1/vault/*/items";
   try {
     issuer.setClaims({ sub: "health-owner", acr: providerAcr, auth_time: now, exp: now + 1200 });
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -1678,12 +1679,20 @@ async function verifyCredentialHealth(issuer, now) {
     await unlock(page, true);
     const healthPanel = page.getByText("Credential health", { exact: true });
     const scanButton = page.getByRole("button", { name: "Scan logins" });
+    const catalogInput = page.getByLabel("Site catalog (optional)");
     await activate(page, healthPanel);
+    await catalogInput.setInputFiles({ name: "invalid.json", mimeType: "application/json", buffer: Buffer.from("{") });
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText(/No completed scan is available/).waitFor();
+    assert.equal(await page.locator("#health-coverage").isHidden(), true);
+    await catalogInput.setInputFiles([]);
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText(
       "No active logins in Personal to check. Site breaches, account 2FA and recovery readiness were not checked.",
       { exact: true },
     ).waitFor();
+    assert.match(await page.locator("#health-coverage").innerText(),
+      /Last completed scan:.*Site checks require a catalog/);
     await activate(page, healthPanel);
     const nearDate = await page.evaluate(() => {
       const date = new Date();
@@ -1721,13 +1730,17 @@ async function verifyCredentialHealth(issuer, now) {
     await page.locator("#health-summary").getByText(/Site breaches, account 2FA and recovery readiness were not checked/).waitFor();
     assert.equal(await report.getByText(/Site breach reported/).count(), 0);
     await page.getByText("Site checks require a catalog.").waitFor();
+    const earlierCoverage = await page.locator("#health-coverage").innerText();
 
-    const catalogInput = page.getByLabel("Site catalog (optional)");
     await catalogInput.setInputFiles({ name: "invalid.json", mimeType: "application/json",
       buffer: Buffer.from(JSON.stringify({ ...catalog, sites: [...catalog.sites, ...catalog.sites] })) });
     await activate(page, scanButton);
     await page.getByText("Choose a valid version 1 site catalog up to 1 MiB.").waitFor();
-    assert.equal(await report.getByRole("button").count(), 0);
+    await page.locator("#health-summary").getByText(/Check incomplete: the site catalog is invalid/).waitFor();
+    assert.equal(await report.getByRole("button").count(), 2);
+    assert.equal(await report.getByRole("button").first().isDisabled(), true);
+    assert.equal(await page.locator("#health-coverage").innerText(), earlierCoverage);
+    assert.equal(await report.getAttribute("aria-label"), "Earlier credential findings");
 
     await catalogInput.setInputFiles({ name: "sites.json", mimeType: "application/json",
       buffer: Buffer.from(JSON.stringify(catalog)) });
@@ -1753,6 +1766,19 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(await report.getByRole("button", { name: cleanTitle, exact: true }).count(), 0);
     assert.equal(await report.getByRole("button", { name: archivedTitle, exact: true }).count(), 0);
     assert.ok(!(await report.innerText()).includes(fixturePassword));
+    const catalogCoverage = await page.locator("#health-coverage").innerText();
+    const failScan = route => route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+    await page.route(itemList, failScan);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText(/Check incomplete: the latest scan did not finish/).waitFor();
+    assert.equal(await report.getByRole("button").count(), 2);
+    assert.equal(await report.getByRole("button").first().isDisabled(), true);
+    assert.equal(await page.locator("#health-coverage").innerText(), catalogCoverage);
+    await page.unroute(itemList, failScan);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    assert.equal(await report.getByRole("button").first().isEnabled(), true);
+    assert.equal(await report.getAttribute("aria-label"), "Credential findings");
     await scan(page, "credential health report");
 
     await activate(page, report.getByRole("button", { name: firstTitle, exact: true }));
@@ -1768,7 +1794,6 @@ async function verifyCredentialHealth(issuer, now) {
     await first.getByText(/expiry date has passed/).waitFor();
     assert.equal(await report.getByText(/Reused password/).count(), 0);
 
-    const itemList = "**/v1/vault/*/items";
     let resume;
     const pending = new Promise(resolve => { resume = resolve; });
     await page.route(itemList, async route => {
@@ -1788,6 +1813,16 @@ async function verifyCredentialHealth(issuer, now) {
     }
     await page.unrouteAll({ behavior: "wait" });
     assert.equal(await page.locator("#health-summary").textContent(), "");
+    await unlock(page);
+    await activate(page, healthPanel);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    await page.route(itemList, route => route.fulfill({ status: 403, contentType: "application/json", body: "{}" }));
+    await activate(page, scanButton);
+    await page.locator("#locked").waitFor();
+    assert.equal(await report.getByRole("button", { includeHidden: true }).count(), 0);
+    assert.equal(await page.locator("#health-summary").textContent(), "");
+    assert.equal(await page.locator("#health-coverage").isHidden(), true);
   } finally {
     await browser.close();
   }

@@ -57,19 +57,72 @@ jobs:
   # Preserve the required check name and fail it if either suite did not run successfully.
   code-tests:
     name: openPass code tests
-    needs: [core-tests, trusted-device-tests]
+    needs: [core-tests, trusted-device-tests, chrome120-fallback]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require both test results
+      - name: Require all test results
         env:
           CORE: ${{ needs.core-tests.result }}
           DEVICES: ${{ needs.trusted-device-tests.result }}
+          CHROME120: ${{ needs.chrome120-fallback.result }}
         run: |
-          echo "Core $CORE, trusted devices $DEVICES"
+          echo "Core $CORE, trusted devices $DEVICES, Chrome 120 $CHROME120"
           test "$CORE" = success
           test "$DEVICES" = success
+          test "$CHROME120" = success
+
+  chrome120-fallback:
+    name: openPass Chrome 120 toolbar fallback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install Chromium system dependencies
+        run: node node_modules/playwright/cli.js install-deps chromium
+
+      - name: Test native toolbar fallback on Chrome 120
+        run: |
+          sudo apt-get install --yes --no-install-recommends openbox x11-utils xdotool
+          archive="$RUNNER_TEMP/openpass-chrome-120.zip"
+          directory="$RUNNER_TEMP/openpass-chrome-120"
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
+            'https://storage.googleapis.com/chrome-for-testing-public/120.0.6099.109/linux64/chrome-linux64.zip?generation=1708104302059908' \
+            --output "$archive"
+          unzip -q "$archive" -d "$directory"
+          OPENPASS_TEST_CHROME_PATH="$directory/chrome-linux64/chrome" OPENPASS_TEST_CHROME_LEGACY=1 \
+            xvfb-run -a -s "-screen 0 1280x900x24" bash -eu -o pipefail -c '
+              openbox --sm-disable > "$RUNNER_TEMP/openpass-openbox.log" 2>&1 &
+              window_manager=$!
+              trap "kill $window_manager 2>/dev/null || true" EXIT
+              ready=false
+              for attempt in {1..40}; do
+                if [[ $(xprop -root _NET_SUPPORTING_WM_CHECK) == *"window id #"* ]]; then
+                  ready=true
+                  break
+                fi
+                sleep 0.1
+              done
+              if [[ "$ready" != true ]]; then
+                cat "$RUNNER_TEMP/openpass-openbox.log"
+                exit 1
+              fi
+              npm run test:chromium-native
+            '
 
   trusted-device-tests:
     name: openPass Chromium trusted devices (${{ matrix.suite }})
@@ -140,7 +193,7 @@ jobs:
   core-tests:
     name: openPass core tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -228,35 +281,6 @@ jobs:
 
       - name: Test native Chromium popup and vault bridge recovery
         run: xvfb-run -a npm run test:chromium-native
-
-      - name: Test native toolbar fallback on Chrome 120
-        run: |
-          sudo apt-get install --yes --no-install-recommends openbox x11-utils xdotool
-          archive="$RUNNER_TEMP/openpass-chrome-120.zip"
-          directory="$RUNNER_TEMP/openpass-chrome-120"
-          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
-            'https://storage.googleapis.com/chrome-for-testing-public/120.0.6099.109/linux64/chrome-linux64.zip?generation=1708104302059908' \
-            --output "$archive"
-          unzip -q "$archive" -d "$directory"
-          OPENPASS_TEST_CHROME_PATH="$directory/chrome-linux64/chrome" OPENPASS_TEST_CHROME_LEGACY=1 \
-            xvfb-run -a -s "-screen 0 1280x900x24" bash -eu -o pipefail -c '
-              openbox --sm-disable > "$RUNNER_TEMP/openpass-openbox.log" 2>&1 &
-              window_manager=$!
-              trap "kill $window_manager 2>/dev/null || true" EXIT
-              ready=false
-              for attempt in {1..40}; do
-                if [[ $(xprop -root _NET_SUPPORTING_WM_CHECK) == *"window id #"* ]]; then
-                  ready=true
-                  break
-                fi
-                sleep 0.1
-              done
-              if [[ "$ready" != true ]]; then
-                cat "$RUNNER_TEMP/openpass-openbox.log"
-                exit 1
-              fi
-              npm run test:chromium-native
-            '
 
       - name: Test standalone vault accessibility in Chromium
         run: npm run test:a11y
