@@ -4,6 +4,7 @@ import { configuredPath, exact, readBounded, record, string } from "../config/pr
 import { isOrganizationId } from "./organizations.ts";
 import { checkIncidentRecord } from "./web/incident-response.mjs";
 import { checkEmployeeCoverage } from "./web/employee-breach-coverage.mjs";
+import { checkEmployeeNoticeChoice } from "./web/employee-notice-choice.mjs";
 
 export interface Company {
   tenant: string;
@@ -185,24 +186,22 @@ export function releaseIncidentKey(company: Company, scope: string, item: string
 // A per-principal company audit receipt is never treated as a login or an
 // incident. Its inventory digest is part of the authenticated address, so a
 // receipt cannot be replayed after the person's effective work scope changes.
-export function releaseEmployeeCoverageKey(company: Company, scope: string, principal: string,
-  version: number, digest: string, sealed: ReturnType<typeof envelope>) {
+function releaseCompanyRecordKey(company: Company, sealed: ReturnType<typeof envelope>,
+  address: unknown[], maximum: number, check: (value: unknown) => unknown) {
   const { key } = custodyKey(company, sealed.kid);
-  const binding = Buffer.from(JSON.stringify([
-    "openpass-employee-coverage-v1", scope, principal, version, digest, sealed.kid,
-  ]));
+  const binding = Buffer.from(JSON.stringify(address));
   let dataKey: Buffer | undefined;
   let clear: Buffer | undefined;
   try {
     dataKey = privateDecrypt({ key, oaepHash: "sha256", oaepLabel: binding }, bytes(sealed.wrapped, 2048));
     const data = bytes(sealed.data, 600_000);
-    if (data.length < 16 || data.length > 400_016) throw new Problem(400);
+    if (data.length < 16 || data.length > maximum + 16) throw new Problem(400);
     const cipher = createDecipheriv("aes-256-gcm", dataKey, bytes(sealed.iv, 16), { authTagLength: 16 });
     cipher.setAAD(binding);
     cipher.setAuthTag(data.subarray(-16));
     clear = cipher.update(data.subarray(0, -16));
     cipher.final();
-    checkEmployeeCoverage(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(clear)));
+    check(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(clear)));
     return dataKey.toString("base64url");
   } catch {
     throw new Problem(400);
@@ -210,4 +209,18 @@ export function releaseEmployeeCoverageKey(company: Company, scope: string, prin
     clear?.fill(0);
     dataKey?.fill(0);
   }
+}
+
+export function releaseEmployeeCoverageKey(company: Company, scope: string, principal: string,
+  version: number, digest: string, sealed: ReturnType<typeof envelope>) {
+  return releaseCompanyRecordKey(company, sealed,
+    ["openpass-employee-coverage-v1", scope, principal, version, digest, sealed.kid],
+    400_000, checkEmployeeCoverage);
+}
+
+export function releaseEmployeeNoticeChoiceKey(company: Company, scope: string, principal: string,
+  version: number, sealed: ReturnType<typeof envelope>) {
+  return releaseCompanyRecordKey(company, sealed,
+    ["openpass-employee-notice-choice-v1", scope, principal, version, sealed.kid],
+    1024, checkEmployeeNoticeChoice);
 }

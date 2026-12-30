@@ -42,6 +42,7 @@ function checkStandalone(db: DatabaseSync) {
   tables.delete("breach_monitoring");
   tables.delete("shared_breach_coverage");
   tables.delete("employee_breach_coverage");
+  tables.delete("employee_notice_choices");
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, employeeIncidentTables,
     organizationTables, directoryTables, reportingTables,
