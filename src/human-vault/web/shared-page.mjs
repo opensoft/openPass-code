@@ -563,7 +563,7 @@ byId("unlock-form").onsubmit = run(async active => {
       : "No full audit recorded for this vault.";
     byId("incident-audit-status").textContent += accountHibpProgressMessage(
       accountAuditBinding && readAccountHibpProgress(accountAuditBinding));
-    await showSharedNoticeChoice(current, coverage, active);
+    void showSharedNoticeChoice(current, coverage, active);
   } catch {
     if (active() && view === current) byId("incident-audit-status").textContent =
       "Previous breach audit status unavailable. The vault remains open; retry the check when connected.";
@@ -640,7 +640,7 @@ async function auditSharedScope(active, scheduled) {
     if (active() && view === current) {
       byId("incident-audit-status").textContent = message;
       const { policy } = await readSharedBreachCoverage(api, current, vaultPath(current.id));
-      if (active() && view === current) await showSharedNoticeChoice(current, policy, active);
+      if (active() && view === current) void showSharedNoticeChoice(current, policy, active);
     }
   } catch (error) {
     if (!active() || view !== current) return;

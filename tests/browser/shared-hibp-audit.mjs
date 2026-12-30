@@ -202,11 +202,31 @@ test("a custodian chooses generic notices separately for each unlocked vault in 
     await page.evaluate(() => Object.defineProperty(navigator, "serviceWorker", {
       configurable: true, value: { register: async () => { throw new Error("synthetic worker failure"); } },
     }));
+    let releaseHead;
+    const heldHead = new Promise(resolve => { releaseHead = resolve; });
+    let headStarted;
+    const enteredHead = new Promise(resolve => { headStarted = resolve; });
+    let holdingHead = true;
+    await page.route("**/breach-monitoring/head", async route => {
+      if (holdingHead && route.request().url().includes(family.path)) {
+        headStarted();
+        await heldHead;
+        holdingHead = false;
+      }
+      await route.continue();
+    });
     for (const vault of [family, shared]) {
       await page.selectOption("#vault", vault.id);
       await page.fill("#unlock-code", vault.code);
       await page.click("#open");
       await page.locator("#unlocked").waitFor();
+      if (vault === family) {
+        await enteredHead;
+        await page.click("#new-login");
+        await page.locator("#item-form").waitFor({ state: "visible" });
+        await page.click("#cancel");
+        releaseHead();
+      }
       await page.click("#incidents summary");
       await page.locator("#incident-notice-choice").waitFor({ state: "visible" });
       if (vault === family) {
