@@ -150,11 +150,12 @@ function validNormalizedNotice(notice) {
 }
 
 export function checkHibpSnapshot(snapshot) {
+  const fetchedAt = typeof snapshot?.fetchedAt === "string" ? Date.parse(snapshot.fetchedAt) : NaN;
   if (!snapshot || Object.keys(snapshot).some(field => !["source", "fetchedAt", "notices"].includes(field)) ||
       snapshot.source !== source || !Array.isArray(snapshot.notices) ||
       snapshot.notices.length === 0 || snapshot.notices.length > maxNotices ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(snapshot.fetchedAt) ||
-      new Date(snapshot.fetchedAt).toISOString() !== snapshot.fetchedAt) {
+      !Number.isFinite(fetchedAt) || new Date(fetchedAt).toISOString() !== snapshot.fetchedAt) {
     throw new TypeError("Invalid HIBP snapshot");
   }
   const seen = new Set();

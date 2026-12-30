@@ -122,6 +122,10 @@ test("HIBP keeps one local public snapshot and refuses stale or corrupted cache 
   assert.equal(await readHibpSnapshot(storage, origin), null);
   responses.set(address, new Response(JSON.stringify({ ...second, source: "untrusted" })));
   assert.equal(await readHibpSnapshot(storage, origin), null);
+  responses.set(address, new Response(JSON.stringify({ ...second,
+    fetchedAt: "2026-99-99T00:00:00.000Z" })));
+  assert.equal(await readHibpSnapshot(storage, origin), null,
+    "an invalid cached date must allow a fresh authorized catalog fetch");
   await replaceHibpSnapshot(second, storage, origin);
   assert.deepEqual(await readHibpSnapshot(storage, origin), second);
   await removeHibpSnapshot(storage, origin);
