@@ -747,6 +747,16 @@ function clearHealthReport() {
   byId("health-findings").replaceChildren();
 }
 
+function healthSummary(found, eligible, catalogChecked) {
+  const incomplete = catalogChecked
+    ? "Breach coverage is limited to the selected site catalog; account 2FA and recovery readiness were not checked."
+    : "Site breaches, account 2FA and recovery readiness were not checked.";
+  if (!eligible) return "No active logins in Personal to check. " + incomplete;
+  if (found) return "Logins with findings: " + found + ". " + incomplete;
+  return "No findings in completed checks for " + eligible +
+    (eligible === 1 ? " active login. " : " active logins. ") + incomplete;
+}
+
 function healthResult({ id, title, flags }) {
   const row = document.createElement("li");
   const item = document.createElement("button");
@@ -790,8 +800,8 @@ byId("health-form").onsubmit = run(async active => {
     : "Site checks require a catalog.";
   coverage.hidden = false;
   byId("health-findings").replaceChildren(...findings.map(healthResult));
-  byId("health-summary").textContent = findings.length ? "Logins with findings: " + findings.length + "."
-    : "No findings in the checks run.";
+  const eligible = entries.filter(entry => !entry.archived && entry.summary?.type === "login").length;
+  byId("health-summary").textContent = healthSummary(findings.length, eligible, Boolean(catalog));
 }, "Could not scan these logins.");
 
 function describe(fields) {

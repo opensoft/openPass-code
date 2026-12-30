@@ -1676,6 +1676,15 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(await page.getByText("Credential health", { exact: true }).isVisible(), false);
     await activate(page, page.getByRole("link", { name: "Sign in", exact: true }));
     await unlock(page, true);
+    const healthPanel = page.getByText("Credential health", { exact: true });
+    const scanButton = page.getByRole("button", { name: "Scan logins" });
+    await activate(page, healthPanel);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText(
+      "No active logins in Personal to check. Site breaches, account 2FA and recovery readiness were not checked.",
+      { exact: true },
+    ).waitFor();
+    await activate(page, healthPanel);
     const nearDate = await page.evaluate(() => {
       const date = new Date();
       date.setDate(date.getDate() + 10);
@@ -1690,18 +1699,26 @@ async function verifyCredentialHealth(issuer, now) {
       await activate(page, page.getByRole("button", { name: "Save item" }));
       await page.getByRole("heading", { name: title, exact: true }).waitFor();
     }
+    await createLogin(cleanTitle, "https://health.example.test.other.example.test", password);
+    await activate(page, healthPanel);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText(
+      "No findings in completed checks for 1 active login. " +
+      "Site breaches, account 2FA and recovery readiness were not checked.",
+      { exact: true },
+    ).waitFor();
+    await activate(page, healthPanel);
     await createLogin(firstTitle, "https://health.example.test/profile", fixturePassword, "2025-01-01");
     await createLogin(secondTitle, "https://other.example.test", fixturePassword, nearDate);
-    await createLogin(cleanTitle, "https://health.example.test.other.example.test", password);
     await createLogin(archivedTitle, "https://health.example.test", fixturePassword);
     await activate(page, page.getByRole("button", { name: "Archive item" }));
     await page.getByText("Item archived.", { exact: true }).waitFor();
 
-    await activate(page, page.getByText("Credential health", { exact: true }));
-    const scanButton = page.getByRole("button", { name: "Scan logins" });
+    await activate(page, healthPanel);
     const report = page.getByRole("list", { name: "Credential findings" });
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    await page.locator("#health-summary").getByText(/Site breaches, account 2FA and recovery readiness were not checked/).waitFor();
     assert.equal(await report.getByText(/Site breach reported/).count(), 0);
     await page.getByText("Site checks require a catalog.").waitFor();
 
@@ -1719,6 +1736,9 @@ async function verifyCredentialHealth(issuer, now) {
     page.on("request", observe);
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    await page.locator("#health-summary").getByText(
+      /Breach coverage is limited to the selected site catalog; account 2FA and recovery readiness were not checked/,
+    ).waitFor();
     page.off("request", observe);
     assert.equal(requests.some(({ url }) => /\/v1\/vault\/[\w-]+\/items$/.test(url)), true);
     assert.ok(requests.every(({ url, method, body }) => new URL(url).origin === origin &&
