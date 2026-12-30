@@ -1251,6 +1251,8 @@ test("a reader-only Employee scope cannot complete account-wide coverage in " + 
     assert.deepEqual(inventoryHibpAuditScopes(directory, personal.id).map(scope => scope.kind),
       ["personal", "employee"]);
     await page.getByText("Security incident history", { exact: true }).click();
+    await page.waitForFunction(() => Boolean(document.querySelector("#incident-history-status")?.textContent),
+      undefined, { timeout: 25_000 });
     await page.getByRole("button", { name: "Run full Personal audit" }).click();
     await page.waitForFunction(() => document.querySelector("#incident-audit-status")?.textContent
       ?.includes("Account-wide audit in progress: 1 of 2 scopes checked"), undefined,
@@ -1275,13 +1277,19 @@ test("a reader-only Employee scope cannot complete account-wide coverage in " + 
     await page.click("#unlock");
     await page.locator("#unlocked").waitFor();
     await page.getByText("Security incident history", { exact: true }).click();
+    await page.waitForFunction(() => Boolean(document.querySelector("#incident-history-status")?.textContent),
+      undefined, { timeout: 25_000 });
     await page.getByRole("button", { name: "Check account-wide coverage" }).click();
     try {
       await page.waitForFunction(() => /Account-wide coverage remains pending|Start with Run full Personal audit|Authorized vaults or the public catalog changed/
         .test(document.querySelector("#incident-account-status")?.textContent ?? ""));
     } catch (error) {
-      throw new Error("Unexpected account-wide coverage result: " +
-        await page.locator("#incident-account-status").innerText(), { cause: error });
+      throw new Error("Unexpected account-wide coverage result: " + JSON.stringify(await page.evaluate(() => ({
+        account: document.querySelector("#incident-account-status")?.textContent,
+        history: document.querySelector("#incident-history-status")?.textContent,
+        status: document.querySelector("#status")?.textContent,
+        locked: document.querySelector("#unlocked")?.hidden,
+      }))), { cause: error });
     }
     const result = await page.locator("#incident-account-status").innerText();
     assert.doesNotMatch(result, /coverage verified/, "reader-only work cannot receive a completed receipt");
