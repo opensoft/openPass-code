@@ -749,7 +749,7 @@ function clearHealthReport() {
 
 function healthSummary(found, eligible, catalogChecked) {
   const incomplete = catalogChecked
-    ? "Account 2FA and recovery readiness were not checked."
+    ? "Breach coverage is limited to the selected site catalog; account 2FA and recovery readiness were not checked."
     : "Site breaches, account 2FA and recovery readiness were not checked.";
   if (!eligible) return "No active logins in Personal to check. " + incomplete;
   if (found) return "Logins with findings: " + found + ". " + incomplete;

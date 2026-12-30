@@ -1736,7 +1736,9 @@ async function verifyCredentialHealth(issuer, now) {
     page.on("request", observe);
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
-    await page.locator("#health-summary").getByText(/Account 2FA and recovery readiness were not checked/).waitFor();
+    await page.locator("#health-summary").getByText(
+      /Breach coverage is limited to the selected site catalog; account 2FA and recovery readiness were not checked/,
+    ).waitFor();
     page.off("request", observe);
     assert.equal(requests.some(({ url }) => /\/v1\/vault\/[\w-]+\/items$/.test(url)), true);
     assert.ok(requests.every(({ url, method, body }) => new URL(url).origin === origin &&
