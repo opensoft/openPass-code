@@ -118,6 +118,8 @@ test("an old generic notice cannot reopen Family, shared or Employee history aft
     await bob.request(family.path + "/incidents", 403);
     assert.equal((await alice.request(family.path + "/incidents")).length, 1);
     assert.equal((await alice.request(family.path)).rotationRequired, true);
+    await page.goto(fixture.origin + "/?security=review");
+    await page.locator("#security-review-return").waitFor({ state: "visible" });
     await page.goto(fixture.origin + "/shared/#vault=" + family.id);
     await page.locator("#security-review-return").waitFor({ state: "visible" });
     assert.equal(await page.locator("#vault option[value='" + family.id + "']").count(), 0);
