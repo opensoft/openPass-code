@@ -261,7 +261,7 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       const version = (body.expectedVersion as number) + 1;
       const keyId = hash(releaseEmployeeCoverageKey(company, scope, principal, version, digest, sealed));
       for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
-        "employee_breach_coverage"]) {
+        "employee_breach_coverage", "employee_notice_choices"]) {
         if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
       }
       db.prepare(`INSERT INTO employee_breach_coverage
@@ -343,7 +343,8 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       retainedKids(sealed.kid);
       const keyId = hash(releaseIncidentKey(company, scope, item.id, body.case as string, version,
         sealed, item.revision));
-      for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions"]) {
+      for (const table of ["employee_history", "employee_incidents", "employee_incident_revisions",
+        "employee_notice_choices"]) {
         if (db.prepare(`SELECT 1 FROM ${table} WHERE key_id=?`).get(keyId)) throw new Problem(409);
       }
       if (row) db.prepare(`
@@ -394,7 +395,8 @@ export function employeeVaults(db: DatabaseSync, clock: () => number, atomic: <T
       if (sealed.kid !== company.keys[0]!.id) throw new Problem(409);
       retainedKids(sealed.kid);
       const keyId = hash(releaseKey(company, scope, id, revision, sealed));
-      if (db.prepare("SELECT 1 FROM employee_history WHERE key_id=?").get(keyId)) throw new Problem(409);
+      if (db.prepare("SELECT 1 FROM employee_history WHERE key_id=?").get(keyId) ||
+          db.prepare("SELECT 1 FROM employee_notice_choices WHERE key_id=?").get(keyId)) throw new Problem(409);
       if (existing) {
         db.prepare("UPDATE employee_items SET revision=?, generation=generation+1 WHERE scope=? AND id=?")
           .run(revision, scope, id);

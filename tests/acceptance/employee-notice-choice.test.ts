@@ -53,3 +53,24 @@ test("Employee installation consent is encrypted per person and retired on grant
   assert.equal(await bob.act("noticechoice"), null, "regrant does not restore old consent");
   assert.equal((await alice.act("noticechoice")).version, 1);
 });
+
+test("directory deactivation retires an Employee installation choice in the same transaction", async t => {
+  const { signIn, db, provision } = await employeeFixture(t);
+  await provision(true, 1);
+  const alice = await signIn("alice");
+  const worker = await signIn("provisioned");
+  const aliceAccess = await alice.act("unlock");
+  const workerAccess = await worker.act("unlock");
+  const item = randomUUID();
+  await alice.act("save", { item, generation: 0, sealed: await sealWork(aliceAccess, item, 1, login) });
+  await alice.act("grant", { item, generation: 1, recipient: "user:provisioned", role: "viewer" });
+  const choice = setEmployeeNoticeTarget(emptyEmployeeNoticeChoice(),
+    { id: randomUUID(), channel: "android" }, true);
+  await worker.act("noticewrite", { expectedVersion: 0,
+    sealed: await sealEmployeeNoticeChoice(workerAccess, 1, choice) });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM employee_notice_choices").get()?.n, 1);
+  await provision(false, 2);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM employee_notice_choices").get()?.n, 0);
+  assert.equal(await worker.act("noticechoice", {}, 401).then(result => result.code), "unauthenticated");
+  assert.equal((await alice.act("list")).items.length, 1, "company item remains with its custodian");
+});
