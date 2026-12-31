@@ -1306,6 +1306,9 @@ for (const loss of ["tab", "session"]) test("a changed catalog recovers after " 
       ?.includes("Run a full Personal audit before checking other vaults"), undefined,
     { timeout: 20_000 });
     await page.getByText("Security incident history", { exact: true }).click();
+    // History loading uses the same action gate as the coverage button.
+    await page.waitForFunction(() => document.querySelector("#incident-history-status")?.textContent
+      ?.includes("reported incident"), undefined, { timeout: 25_000 });
     await page.getByRole("button", { name: "Check account-wide coverage" }).click();
     await page.waitForFunction(() => document.querySelector("#incident-account-status")?.textContent
       ?.includes("Start with Run full Personal audit"));
