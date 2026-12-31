@@ -159,6 +159,7 @@ const assetTypes = {
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
   "/assets/security-overview.mjs": ["security-overview.mjs", "text/javascript"],
+  "/assets/security-review-sources.mjs": ["security-review-sources.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/item-controls.mjs": ["item-controls.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],

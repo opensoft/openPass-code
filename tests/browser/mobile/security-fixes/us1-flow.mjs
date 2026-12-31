@@ -63,3 +63,73 @@ test("P21 partial source and grant withdrawal never earn a fix", async () => {
     await browser.close();
   }
 });
+
+test("P21 combined scan discards a grant withdrawn during decryption", async () => {
+  const { browser, page } = await openReviewPage();
+  try {
+    const result = await page.evaluate(async () => {
+      const asset = name => new URL(name + ".mjs", location.href).href;
+      const [{ inspectReviewSources, ReviewSourceChanged }, { securityOverview }] = await Promise.all([
+        import(asset("security-review-sources")), import(asset("security-overview")),
+      ]);
+      let familyPermitted = true;
+      let familyChecks = 0;
+      const password = "same-secret-longer-2026";
+      const source = (id, title, verify) => ({
+        id,
+        verify,
+        read: async () => [{ id: "same-id", version: 1,
+          summary: { type: "login", title, website: "https://example.test" } }],
+        open: async () => ({ password }),
+      });
+      const personal = source("personal", "Personal login", async () => true);
+      const family = source("family", "Family login", async () => {
+        familyChecks++;
+        return familyPermitted;
+      });
+      const active = () => true;
+      const combined = await inspectReviewSources([personal, family], null, active);
+      const vaults = [{ id: "personal", label: "Personal", unlocked: true, permitted: true },
+        { id: "family", label: "Family", unlocked: true, permitted: true }];
+      const eligible = combined.entries.map(entry => ({ id: entry.id, vaultId: entry.vaultId, type: "login" }));
+      const before = securityOverview({ vaults, eligible, findings: combined.findings,
+        checkedAt: new Date("2026-12-30T12:00:00Z") });
+      familyPermitted = false;
+      let discarded = false;
+      try {
+        await inspectReviewSources([personal, family], null, active);
+      } catch (error) {
+        discarded = error instanceof ReviewSourceChanged;
+      }
+      // The source can also disappear after read and decryption but before
+      // publication. Its second verification must discard the candidate.
+      familyPermitted = true;
+      familyChecks = 0;
+      const withdrawnMidScan = source("family", "Family login", async () => {
+        familyChecks++;
+        return familyChecks === 1;
+      });
+      let lateDiscarded = false;
+      try {
+        await inspectReviewSources([personal, withdrawnMidScan], null, active);
+      } catch (error) {
+        lateDiscarded = error instanceof ReviewSourceChanged;
+      }
+      const personalOnly = await inspectReviewSources([personal], null, active);
+      const after = securityOverview({ vaults: [vaults[0], { ...vaults[1], permitted: false }],
+        eligible: personalOnly.entries.map(entry => ({ id: entry.id, vaultId: entry.vaultId, type: "login" })),
+        findings: personalOnly.findings, checkedAt: new Date("2026-12-30T12:01:00Z") });
+      return { before: { affected: before.affected, reused: before.counts.reused },
+        discarded, lateDiscarded,
+        after: { affected: after.affected, reused: after.counts.reused,
+          unavailable: after.unavailableVaults, rows: after.rows.map(row => row.title) } };
+    });
+    assert.deepEqual(result.before, { affected: 2, reused: 2 });
+    assert.equal(result.discarded, true);
+    assert.equal(result.lateDiscarded, true);
+    assert.deepEqual(result.after, { affected: 0, reused: 0, unavailable: 1, rows: [] },
+      "Lost access removes cross-vault reuse without counting a fix");
+  } finally {
+    await browser.close();
+  }
+});

@@ -20,8 +20,9 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
-import { healthMessages, inspectCredentialHealth, readSiteCatalog, renderSecurityReview } from "./credential-health.mjs";
+import { healthMessages, readSiteCatalog, renderSecurityReview } from "./credential-health.mjs";
 import { securityOverview } from "./security-overview.mjs";
+import { inspectReviewSources, ReviewSourceChanged } from "./security-review-sources.mjs";
 import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
@@ -813,6 +814,11 @@ function healthResult({ id, title, flags, weakReason }) {
 
 function handleHealthScanError(error, active) {
   if (!active()) return;
+  if (error instanceof ReviewSourceChanged) {
+    clearHealthReport();
+    healthCheckIncomplete("vault access changed during the scan");
+    return;
+  }
   if (error instanceof RequestError && [403, 404].includes(error.statusCode)) {
     lockWithMessage("Vault access changed. Unlock a permitted vault to continue.");
     return;
@@ -879,10 +885,17 @@ byId("health-form").onsubmit = run(async active => {
   let snapshots;
   let findings;
   try {
-    snapshots = await readEntries(active);
-    if (!active()) return;
-    findings = await inspectCredentialHealth(snapshots, catalog,
-      entry => openItemSecret(key, vault.id, entry.id, entry, "login"), active);
+    const sourceVault = vault;
+    ({ entries: snapshots, findings } = await inspectReviewSources([{
+      id: "personal",
+      verify: async () => {
+        const latest = await api("/v1/vault");
+        return latest?.id === sourceVault.id &&
+          latest.key?.rotation?.generation === sourceVault.key?.rotation?.generation;
+      },
+      read: () => readEntries(active),
+      open: entry => openItemSecret(key, sourceVault.id, entry.id, entry, "login"),
+    }], catalog, active));
   } catch (error) {
     handleHealthScanError(error, active);
     return;
