@@ -10,13 +10,13 @@ test("T002 counts only confirmed site, save and same-revision reassessment", () 
   let ledger = beginProgress(emptyProgressLedger(), 7, "operation-a", login);
   ledger = applyProgressEvent(ledger, { kind: "save", scopeRevision: 7, operationId: "operation-a",
     login, outcome: "saved", receiptId: "save-receipt", revision: 3 });
-  assert.deepEqual(visibleProgress(ledger, 7, [login]), { completed: 0, pending: 1,
+  assert.deepEqual(visibleProgress(ledger, 7, [{ ...login, revision: 3 }]), { completed: 0, pending: 1,
     operations: ledger.operations }, "A confirmed vault save alone is not a confirmed site change");
   ledger = applyProgressEvent(ledger, { kind: "site", scopeRevision: 7, operationId: "operation-a",
     login, outcome: "unknown" });
   ledger = applyProgressEvent(ledger, { kind: "reassessment", scopeRevision: 7, operationId: "operation-a",
     login, outcome: "clear", receiptId: "scan-receipt", revision: 2 });
-  assert.equal(visibleProgress(ledger, 7, [login]).completed, 0,
+  assert.equal(visibleProgress(ledger, 7, [{ ...login, revision: 3 }]).completed, 0,
     "An earlier revision's clean result cannot close the change");
   assert.deepEqual(ledger.operations[0]?.site, { state: "unknown" });
 
@@ -28,12 +28,19 @@ test("T002 counts only confirmed site, save and same-revision reassessment", () 
   complete = applyProgressEvent(complete, { kind: "reassessment", scopeRevision: 7, operationId: "operation-b",
     login, outcome: "clear", receiptId: "scan-receipt", revision: 3 });
   assert.equal(confirmedProgress(complete.operations[0]!), true);
-  assert.equal(visibleProgress(complete, 7, [login]).completed, 1);
+  assert.equal(visibleProgress(complete, 7, [login]).completed, 0);
+  assert.equal(visibleProgress(complete, 7, [{ ...login, revision: 3 }]).completed, 1,
+    "A confirmed save remains visible at its new vault revision");
+  assert.equal(visibleProgress(complete, 7, [{ ...login, revision: 4 }]).completed, 0,
+    "A later change requires a fresh review rather than inheriting the prior result");
+  assert.deepEqual(visibleProgress(complete, 7, [login, { ...login, revision: 3 }]),
+    { completed: 0, pending: 0, operations: [] }, "An ambiguous current listing fails closed");
   assert.equal(visibleProgress(complete, 7, [other]).completed, 0,
     "The same item ID in another vault has no progress credit");
   const repeated = applyProgressEvent(complete, { kind: "save", scopeRevision: 7, operationId: "operation-b",
     login, outcome: "saved", receiptId: "save-receipt", revision: 3 });
-  assert.equal(visibleProgress(repeated, 7, [login]).completed, 1, "A repeated receipt cannot count twice");
+  assert.equal(visibleProgress(repeated, 7, [{ ...login, revision: 3 }]).completed, 1,
+    "A repeated receipt cannot count twice");
 });
 
 test("T002 preserves unresolved outcomes while visibility and notification state change", () => {

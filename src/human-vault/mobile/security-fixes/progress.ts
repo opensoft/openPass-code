@@ -107,9 +107,19 @@ export function confirmedProgress(operation: ProgressOperation): boolean {
 export function visibleProgress(ledger: ProgressLedger, scopeRevision: number,
   permittedLogins: readonly LoginRef[]) {
   if (ledger.retiredScopes.includes(scopeRevision)) return { completed: 0, pending: 0, operations: [] };
-  const allowed = new Set(permittedLogins.map(login => JSON.stringify([loginKey(login), login.revision])));
-  const operations = ledger.operations.filter(operation => operation.scopeRevision === scopeRevision &&
-    allowed.has(JSON.stringify([loginKey(operation.login), operation.login.revision])));
+  const allowed = new Map<string, number>();
+  const ambiguous = new Set<string>();
+  for (const login of permittedLogins) {
+    const key = loginKey(login);
+    if (allowed.has(key)) ambiguous.add(key);
+    allowed.set(key, login.revision);
+  }
+  const operations = ledger.operations.filter(operation => {
+    const key = loginKey(operation.login);
+    const expectedRevision = operation.save.state === "saved" ? operation.save.revision : operation.login.revision;
+    return operation.scopeRevision === scopeRevision && !ambiguous.has(key) &&
+      validRevision(expectedRevision ?? 0) && allowed.get(key) === expectedRevision;
+  });
   return { completed: operations.filter(confirmedProgress).length,
     pending: operations.filter(operation => !confirmedProgress(operation)).length, operations };
 }
