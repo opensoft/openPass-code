@@ -27,7 +27,7 @@ import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
 import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerIncidentAction,
   decideOwnerIncidentInbox } from "./incident-history-client.mjs";
-import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
+import { bindIncidentPasswordChange, hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
@@ -1001,10 +1001,21 @@ function renderIncidentHistory() {
       if (!row.view.sourceHold && row.view.report.state === "active" &&
           ["outstanding", "pending"].includes(step.state)) {
         if (step.kind === "change-password" && item) {
-          const open = incidentButton("Open saved login for manual change", () => {
-            select(item, { focus: true });
-            status("Review the saved login and its site. A password change is not credited until the site and saved item are verified.");
-          });
+          const open = incidentButton("Open saved login for manual change", run(async active => {
+            if (!key || byId("unlocked").hidden) return;
+            await reload(active);
+            if (!active()) return;
+            const fresh = entries.find(entry => entry.id === step.itemId);
+            try {
+              const target = bindIncidentPasswordChange(row.record, vault.id, step.id, fresh);
+              select(fresh, { focus: true });
+              status("Review " + target.account + " at " + target.origin +
+                " in this vault, saved revision " + target.itemVersion +
+                ". Confirm the site accepted a new password before updating this login. This incident step remains open until both are verified.");
+            } catch {
+              status("The incident or saved login changed. Refresh history before continuing.");
+            }
+          }, "Could not recheck the saved login. Try again while connected."));
           open.setAttribute("aria-label", "Open " + item.summary.title + " for manual password change");
           detail.append(open);
         } else if (step.kind !== "change-password") {

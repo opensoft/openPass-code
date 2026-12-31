@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
-const { changeIncidentAction, changeIncidentInbox, checkIncidentRecord,
+const { bindIncidentPasswordChange, changeIncidentAction, changeIncidentInbox, checkIncidentRecord,
   claimExternalAlertDelivery, genericIncidentAlert, hasUnqueuedExternalAlerts,
   holdIncidentSource, incidentView,
   matchActiveIncidentLogins, pendingExternalAlerts, retryableExternalAlerts,
@@ -62,6 +62,39 @@ test("a validated notice keeps affected and reused logins separate without chang
   assert.equal(genericIncidentAlert().includes(report.host), false);
 });
 
+test("each incident password handoff binds one current vault, site, account and revision", () => {
+  const { record } = reconcileValidatedIncident(null, "personal-1", report, [affected, reused]);
+  const entry = (match: typeof affected, username: string) => ({
+    id: match.itemId, version: match.itemVersion,
+    summary: { type: "login", website: match.origin + "/login", username },
+  });
+  const first = bindIncidentPasswordChange(record, "personal-1",
+    actionId("change-password", affected.itemId), entry(affected, "owner@example.test"));
+  const second = bindIncidentPasswordChange(record, "personal-1",
+    actionId("change-password", reused.itemId), entry(reused, "other@example.test"));
+  assert.deepEqual(first, { incident: record.identity, stepId: actionId("change-password", affected.itemId),
+    vaultId: "personal-1", itemId: affected.itemId, itemVersion: 1,
+    origin: affected.origin, account: "owner@example.test" });
+  assert.equal(second.itemId, reused.itemId);
+  assert.equal(second.itemVersion, 3);
+  assert.equal(second.origin, reused.origin);
+  assert.equal(second.account, "other@example.test");
+  assert.equal(record.actions.filter((step: { state: string }) => step.state === "outstanding").length, 3);
+  assert.throws(() => bindIncidentPasswordChange(record, "other-vault",
+    first.stepId, entry(affected, first.account)), /Invalid incident/);
+  assert.throws(() => bindIncidentPasswordChange(record, "personal-1",
+    first.stepId, { ...entry(affected, first.account), version: 2 }), /changed/);
+  assert.throws(() => bindIncidentPasswordChange(record, "personal-1",
+    first.stepId, { ...entry(affected, first.account), archived: true }), /changed/);
+  assert.throws(() => bindIncidentPasswordChange(record, "personal-1",
+    first.stepId, { ...entry(affected, first.account),
+      summary: { type: "login", website: reused.origin, username: first.account } }), /not bound/);
+  assert.throws(() => bindIncidentPasswordChange(record, "personal-1",
+    first.stepId, entry(affected, "")), /not bound/);
+  const held = holdIncidentSource(record, "retired", "2026-12-29T12:00:00.000Z", 2);
+  assert.throws(() => bindIncidentPasswordChange(held, "personal-1",
+    first.stepId, entry(affected, first.account)), /changed/);
+});
 test("unchanged or older revisions cannot alert again or rewrite owner progress", () => {
   const newer = { ...report, revision: 2 };
   const first = reconcileValidatedIncident(null, "personal-1", newer, [affected]);

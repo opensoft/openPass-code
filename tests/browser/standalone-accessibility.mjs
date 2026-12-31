@@ -3514,7 +3514,7 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
           origin: "https://example.test", relationship: "affected" };
         for (const notice of ["synthetic-a", "synthetic-b"]) {
           const report = { source: "Have I Been Pwned", notice, revision: 1,
-            reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["sessions"] };
+            reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["credentials", "sessions"] };
           const reusedMatch = { itemId: reusedItem.id, itemVersion: reusedItem.version,
             origin: "https://other.test", relationship: "reused" };
           const record = reconcileValidatedIncident(null, vault.id, report, [match, reusedMatch]).record;
@@ -3552,6 +3552,25 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       });
       assert.deepEqual(opened, { itemVersions: [1, 1], incidentVersions: [1, 1] },
         "opening a response checklist does not write the saved login or either incident");
+      await first.getByRole("button", { name: "Open Incident fixture for manual password change" }).click();
+      await page.locator("#status").getByText(
+        /Review owner@example.test at https:\/\/example.test in this vault, saved revision 1.*remains open/
+      ).waitFor();
+      await first.getByText("Change the password for Incident fixture — outstanding", { exact: false })
+        .waitFor();
+      await first.getByText("Change the password for Reuse fixture — outstanding", { exact: false })
+        .waitFor();
+      const afterHandoff = await page.evaluate(async () => {
+        const vault = await (await fetch("/v1/vault")).json();
+        const [items, incidents] = await Promise.all([
+          fetch(`/v1/vault/${vault.id}/items`).then(response => response.json()),
+          fetch(`/v1/vault/${vault.id}/incidents`).then(response => response.json()),
+        ]);
+        return { itemVersions: items.map(item => item.version),
+          incidentVersions: incidents.map(incident => incident.version).sort() };
+      });
+      assert.deepEqual(afterHandoff, opened,
+        "selecting one password handoff cannot write either login or incident");
       await first.getByRole("button", {
         name: "Confirm completed: Review sessions for Incident fixture at example.test",
       }).click();

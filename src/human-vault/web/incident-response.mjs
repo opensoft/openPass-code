@@ -500,6 +500,28 @@ export function changeIncidentInbox(record, decision) {
   return { ...record, inbox };
 }
 
+export function bindIncidentPasswordChange(record, vaultId, id, entry) {
+  checkIncidentRecord(record, vaultId);
+  const step = record.actions.find(candidate => candidate.id === id &&
+    candidate.applicable && candidate.kind === "change-password");
+  if (!step || record.sourceHold || record.report.state !== "active" ||
+      entry?.id !== step.itemId || entry?.version !== step.itemVersion ||
+      entry?.archived || entry?.summary?.type !== "login") {
+    throw new TypeError("Incident password step or saved login changed");
+  }
+  let site;
+  try { site = new URL(entry.summary.website); }
+  catch { throw new TypeError("Saved login has no bound HTTPS site"); }
+  const account = entry.summary.username;
+  if (site.protocol !== "https:" || site.origin !== step.origin ||
+      site.username || site.password || typeof account !== "string" ||
+      !account.trim() || account.length > 512 || /[\u0000-\u001f\u007f]/u.test(account)) {
+    throw new TypeError("Saved login site or account is not bound");
+  }
+  return Object.freeze({ incident: record.identity, stepId: id, vaultId,
+    itemId: step.itemId, itemVersion: step.itemVersion,
+    origin: step.origin, account });
+}
 // The caller must verify a site outcome and the saved item revision before
 // recording a verified password action. This reducer does not contact a site.
 export function changeIncidentAction(record, id, update) {
