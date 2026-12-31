@@ -215,6 +215,17 @@ test("Employee findings join an authorized Personal review and leave it when acc
     await counts.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
     await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
     await page.getByRole("button", { name: /Employee · studio · Employee reuse fixture/ }).waitFor();
+    await page.getByLabel("Review scope", { exact: true }).selectOption("personal");
+    await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    assert.equal(await page.locator("#health-findings button").count(), 0);
+    await page.getByRole("button", { name: "Scan logins" }).click();
+    await counts.getByText("Scope: Personal", { exact: true }).waitFor();
+    await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    await page.getByLabel("Review scope", { exact: true }).selectOption("employee:studio");
+    await counts.getByText("Scope: Employee · studio", { exact: true }).waitFor();
+    assert.equal(await page.locator("#health-findings button").count(), 0);
+    await page.getByLabel("Review scope", { exact: true }).selectOption("");
+    await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
 
     await page.getByText("Include one Employee vault in this review", { exact: true }).click();
     await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();

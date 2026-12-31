@@ -2236,6 +2236,14 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
     await reviewer.getByRole("button", { name: /Shared vault.*Shared login edited after rotation/ }).waitFor();
     assert.equal(await reviewer.getByLabel("Shared vault unlock code", { exact: true }).inputValue(), "");
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption("personal");
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").count(), 0);
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption(shared.id);
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").count(), 0);
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption("");
+    await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
     await reviewer.bringToFront();
     assert.equal((await request(owner, sharedPath + "/members", "PUT",
       { subject: "shared-editor", role: null })).status, 200);

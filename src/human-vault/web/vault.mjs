@@ -41,6 +41,7 @@ let key;
 let entries = [];
 let lastHealthCheckAt;
 let lastSecurityOverview;
+let lastHealthCandidate;
 let sharedReview;
 let sharedChoices = [];
 let sharedReviewTimer;
@@ -767,6 +768,10 @@ async function reload(active) {
 function clearHealthReport() {
   lastHealthCheckAt = undefined;
   lastSecurityOverview = undefined;
+  lastHealthCandidate = undefined;
+  const scope = byId("health-scope");
+  scope.replaceChildren(new Option("All unlocked vaults in this review", ""));
+  scope.disabled = true;
   const coverage = byId("health-coverage");
   coverage.textContent = "";
   coverage.hidden = true;
@@ -955,6 +960,7 @@ function healthCheckTime(date) {
 }
 
 function holdEarlierHealthFindings() {
+  byId("health-scope").disabled = true;
   const findings = byId("health-findings");
   findings.setAttribute("aria-label", lastHealthCheckAt ? "Earlier credential findings" : "Credential findings");
   for (const button of findings.querySelectorAll("button")) button.disabled = true;
@@ -1051,35 +1057,20 @@ function handleHealthScanError(error, active) {
   throw error;
 }
 
-function publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployee) {
-  entries = snapshots.filter(entry => entry.vaultId === "personal");
-  clearHealthReport();
-  renderTags();
-  renderList();
-  lastHealthCheckAt = new Date();
-  const coverage = byId("health-coverage");
-  coverage.textContent = "Last completed scan: " + healthCheckTime(lastHealthCheckAt) + ". " +
-    (catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
-      : "Site checks require a catalog.");
-  coverage.hidden = false;
-  byId("health-findings").replaceChildren(...findings.map(healthResult));
-  const eligible = snapshots.filter(entry => !entry.archived && !entry.trashed && !entry.restricted &&
-    entry.summary?.type === "login");
-  const vaults = [{ id: "personal", label: "Personal", unlocked: true, permitted: true }];
-  if (includedShared) vaults.push({ id: includedShared.id, label: includedShared.label,
-    unlocked: true, permitted: true });
-  else if (unavailableSharedReview) vaults.push({ id: "unavailable-shared", label: "Shared unavailable",
-    unlocked: false, permitted: false });
-  if (includedEmployee) vaults.push({ id: includedEmployee.sourceId, label: includedEmployee.label,
-    unlocked: true, permitted: true });
-  else if (unavailableEmployeeReview) vaults.push({ id: "unavailable-employee", label: "Employee unavailable",
-    unlocked: false, permitted: false });
+function renderHealthScope(candidate, selectedVaultId) {
+  const { vaults, eligible, findings, catalog } = candidate;
   const overview = securityOverview({ vaults,
     eligible: eligible.map(entry => ({ id: entry.id, vaultId: entry.vaultId, type: "login" })), findings,
-    selectedVaultId: includedShared || includedEmployee || unavailableSharedReview || unavailableEmployeeReview
-      ? null : "personal",
-    checkedAt: lastHealthCheckAt });
+    selectedVaultId, checkedAt: lastHealthCheckAt });
   lastSecurityOverview = overview;
+  const scope = new Set(selectedVaultId ? [selectedVaultId] : vaults.filter(row => row.unlocked && row.permitted)
+    .map(row => row.id));
+  const reused = new Set(overview.rows.filter(row => row.flags.includes("reused"))
+    .map(row => JSON.stringify([row.vaultId, row.id])));
+  const visible = findings.filter(row => scope.has(row.vaultId)).map(row => ({ ...row,
+    flags: row.flags.filter(flag => flag !== "reused" || reused.has(JSON.stringify([row.vaultId, row.id]))) }))
+    .filter(row => row.flags.length);
+  byId("health-findings").replaceChildren(...visible.map(healthResult));
   byId("health-counts").setAttribute("aria-label", overview.scope.join(", ") + " security review");
   renderSecurityReview(byId("health-counts"), overview, {
     onReview: row => {
@@ -1094,10 +1085,81 @@ function publishHealthScan(snapshots, findings, catalog, includedShared, include
       button?.focus();
     },
   });
-  byId("health-summary").textContent = healthSummary(findings.length, eligible.length,
-    Boolean(catalog), Boolean(includedShared || includedEmployee),
-    Number(unavailableSharedReview) + Number(unavailableEmployeeReview));
+  byId("health-summary").textContent = healthSummary(visible.length, overview.eligible,
+    Boolean(catalog), [...scope].some(id => id !== "personal"), overview.unavailableVaults);
 }
+
+function publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployee) {
+  const previousScope = byId("health-scope").value;
+  entries = snapshots.filter(entry => entry.vaultId === "personal");
+  clearHealthReport();
+  renderTags();
+  renderList();
+  lastHealthCheckAt = new Date();
+  const coverage = byId("health-coverage");
+  coverage.textContent = "Last completed scan: " + healthCheckTime(lastHealthCheckAt) + ". " +
+    (catalog ? "Site catalog dated " + catalog.asOf + " (" + catalog.sites.size + " hosts)."
+      : "Site checks require a catalog.");
+  coverage.hidden = false;
+  const eligible = snapshots.filter(entry => !entry.archived && !entry.trashed && !entry.restricted &&
+    entry.summary?.type === "login");
+  const vaults = [{ id: "personal", label: "Personal", unlocked: true, permitted: true }];
+  if (includedShared) vaults.push({ id: includedShared.id, label: includedShared.label,
+    unlocked: true, permitted: true });
+  else if (unavailableSharedReview) vaults.push({ id: "unavailable-shared", label: "Shared unavailable",
+    unlocked: false, permitted: false });
+  if (includedEmployee) vaults.push({ id: includedEmployee.sourceId, label: includedEmployee.label,
+    unlocked: true, permitted: true });
+  else if (unavailableEmployeeReview) vaults.push({ id: "unavailable-employee", label: "Employee unavailable",
+    unlocked: false, permitted: false });
+  const candidate = { vaults, eligible, findings, catalog, includedShared, includedEmployee };
+  lastHealthCandidate = candidate;
+  const selector = byId("health-scope");
+  selector.replaceChildren(new Option("All unlocked vaults in this review", ""),
+    ...vaults.filter(row => row.unlocked && row.permitted)
+      .map(row => new Option(row.label + " only", row.id)));
+  if ([...selector.options].some(option => option.value === previousScope)) selector.value = previousScope;
+  selector.disabled = false;
+  renderHealthScope(candidate, selector.value || null);
+}
+
+byId("health-scope").onchange = async () => {
+  const candidate = lastHealthCandidate;
+  if (!candidate || !key || busy || !autoLock.check()) return;
+  const selector = byId("health-scope");
+  const selected = selector.value || null;
+  selector.disabled = true;
+  byId("health-counts").hidden = true;
+  byId("health-findings").replaceChildren();
+  byId("health-summary").textContent = "Checking the selected review scope.";
+  const sourceCurrent = async (source, verify, retire) => {
+    try {
+      if (await verify(source)) return true;
+      retire(source);
+    } catch (error) {
+      if (error instanceof RequestError && error.statusCode === 401) sessionEnded(false);
+      else retire(source);
+    }
+    return false;
+  };
+  try {
+    if (candidate.includedShared && !await sourceCurrent(candidate.includedShared,
+      verifySharedReview, retireSharedReview)) {
+      return;
+    }
+    if (candidate.includedEmployee && !await sourceCurrent(candidate.includedEmployee,
+      verifyEmployeeReview, retireEmployeeReview)) {
+      return;
+    }
+    if (lastHealthCandidate !== candidate || !key || !autoLock.check()) return;
+    renderHealthScope(candidate, selected);
+  } catch {
+    clearHealthReport();
+    byId("health-summary").textContent = "The selected review could not be shown. Scan logins again.";
+  } finally {
+    if (lastHealthCandidate === candidate) selector.disabled = false;
+  }
+};
 
 byId("health-form").onsubmit = run(async active => {
   if (!key) return;
