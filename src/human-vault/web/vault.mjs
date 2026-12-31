@@ -1336,7 +1336,9 @@ byId("health-form").onsubmit = run(async active => {
             if (typeof value?.title !== "string" || typeof value.password !== "string") {
               throw new ReviewSourceChanged();
             }
-            const snapshot = { id: row.id, summary: { type: "login", title: value.title,
+            const snapshot = { id: row.id, generation: row.generation, revision: row.revision,
+              role: row.role, audience: row.audience,
+              summary: { type: "login", title: value.title,
               website: value.website, username: value.username } };
             secrets.set(snapshot, value.password);
             rows.push(snapshot);
