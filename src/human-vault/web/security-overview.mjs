@@ -45,14 +45,18 @@ export function securityOverview({ vaults, eligible, findings, selectedVaultId =
   if (!selected.length) return { state: vaults.some(vault => vault.id === selectedVaultId && !vault.permitted)
     ? "selected-unavailable" : "selected-locked" };
   const scope = new Set(selected.map(vault => vault.id));
-  if (!checkedAt) return { state: "unknown", scope: selected.map(vault => vault.label) };
+  // A reduced all-vault scope is a visibility change, never a completed fix.
+  // Do not retain names or findings from the unavailable vault in this view.
+  const unavailableVaults = selectedVaultId === null
+    ? vaults.filter(vault => !vault.unlocked || !vault.permitted).length : 0;
+  if (!checkedAt) return { state: "unknown", scope: selected.map(vault => vault.label), unavailableVaults };
 
   const eligibleIds = new Set(eligible.filter(row => scope.has(row.vaultId) && row.type === "login" &&
     !row.archived && !row.trashed && !row.restricted).map(identity));
   const checked = new Set(checkedCategories);
   const checkedFlags = new Set(Object.entries(categories).filter(([category]) => checked.has(category))
     .map(([, flag]) => flag));
-  if (!checkedFlags.size) return { state: "unknown", scope: selected.map(vault => vault.label) };
+  if (!checkedFlags.size) return { state: "unknown", scope: selected.map(vault => vault.label), unavailableVaults };
   const rows = scopedRows(findings, scope, eligibleIds, checkedFlags);
   const counts = Object.fromEntries(Object.entries(categories).map(([category, flag]) =>
     [category, checked.has(category) ? rows.filter(row => row.flags.includes(flag)).length : null]));
@@ -63,6 +67,7 @@ export function securityOverview({ vaults, eligible, findings, selectedVaultId =
     checkedAt,
     eligible: eligibleIds.size,
     affected,
+    unavailableVaults,
     counts,
     coverage: Object.fromEntries(Object.keys(categories).map(category =>
       [category, checked.has(category) ? "checked" : "not-checked"])),
