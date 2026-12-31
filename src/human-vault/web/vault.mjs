@@ -42,10 +42,10 @@ let entries = [];
 let lastHealthCheckAt;
 let lastSecurityOverview;
 let lastHealthCandidate;
-let sharedReview;
+const sharedReviews = new Map();
 let sharedChoices = [];
 let sharedReviewTimer;
-let unavailableSharedReview = false;
+const unavailableSharedReviews = new Set();
 const employeeReviews = new Map();
 let employeeChoices = [];
 let employeeReviewTimer;
@@ -363,7 +363,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   entries = [];
   selected = undefined;
   forgetSharedReview();
-  unavailableSharedReview = false;
+  unavailableSharedReviews.clear();
   sharedChoices = [];
   byId("health-shared").open = false;
   byId("health-shared-vault").replaceChildren(new Option("Choose a shared vault", ""));
@@ -784,10 +784,13 @@ function clearHealthReport() {
   findings.replaceChildren();
 }
 
-function forgetSharedReview() {
-  clearInterval(sharedReviewTimer);
-  sharedReviewTimer = undefined;
-  sharedReview = undefined;
+function forgetSharedReview(vaultId) {
+  if (vaultId) sharedReviews.delete(vaultId);
+  else sharedReviews.clear();
+  if (!sharedReviews.size) {
+    clearInterval(sharedReviewTimer);
+    sharedReviewTimer = undefined;
+  }
   byId("health-shared-code").value = "";
 }
 
@@ -799,7 +802,7 @@ function sharedPath(choice) {
 async function verifySharedReview(current) {
   try {
     const latest = await api(current.path);
-    return sharedReview === current && latest.id === current.id &&
+    return sharedReviews.get(current.id) === current && latest.id === current.id &&
       latest.keyGeneration === current.keyGeneration;
   } catch (error) {
     if (error instanceof RequestError && [403, 404].includes(error.statusCode)) return false;
@@ -808,11 +811,10 @@ async function verifySharedReview(current) {
 }
 
 function retireSharedReview(current) {
-  if (sharedReview !== current) return;
-  forgetSharedReview();
-  unavailableSharedReview = true;
-  byId("health-shared").open = false;
-  byId("health-shared-vault").value = "";
+  if (sharedReviews.get(current.id) !== current) return;
+  forgetSharedReview(current.id);
+  unavailableSharedReviews.add(current.id);
+  if (byId("health-shared-vault").value === current.id) byId("health-shared-vault").value = "";
   clearHealthReport();
   byId("health-summary").textContent = "Shared vault access changed. Its findings were removed; checking Personal again.";
   setTimeout(() => {
@@ -821,16 +823,18 @@ function retireSharedReview(current) {
 }
 
 function monitorSharedReview() {
-  const current = sharedReview;
-  if (!current || current.checking || busy || !key || !autoLock.check()) return;
-  current.checking = true;
-  void verifySharedReview(current).then(available => {
-    if (!available) retireSharedReview(current);
-  }).catch(error => {
-    if (sharedReview !== current) return;
-    if (error instanceof RequestError && error.statusCode === 401) sessionEnded(false);
-    else retireSharedReview(current);
-  }).finally(() => { current.checking = false; });
+  if (busy || !key || !autoLock.check()) return;
+  for (const current of sharedReviews.values()) {
+    if (current.checking) continue;
+    current.checking = true;
+    void verifySharedReview(current).then(available => {
+      if (!available) retireSharedReview(current);
+    }).catch(error => {
+      if (sharedReviews.get(current.id) !== current) return;
+      if (error instanceof RequestError && error.statusCode === 401) sessionEnded(false);
+      else retireSharedReview(current);
+    }).finally(() => { current.checking = false; });
+  }
 }
 
 byId("health-load-shared").onclick = run(async active => {
@@ -848,22 +852,22 @@ byId("health-load-shared").onclick = run(async active => {
   selector.replaceChildren(new Option("Choose a shared vault", ""), ...sharedChoices.map(choice =>
     new Option(choice.label, choice.id)));
   if (sharedChoices.some(choice => choice.id === selected)) selector.value = selected;
-  if (sharedReview && !sharedChoices.some(choice => choice.id === sharedReview.id)) {
-    retireSharedReview(sharedReview);
+  for (const review of sharedReviews.values()) {
+    if (!sharedChoices.some(choice => choice.id === review.id)) retireSharedReview(review);
   }
   byId("health-shared-status").textContent = sharedChoices.length
-    ? "Choose one vault and enter its unlock code before scanning."
+    ? "Choose a vault and scan to add it. Enter its unlock code when prompted."
     : "No shared vault is currently assigned to this account.";
 }, "Could not load shared vaults.");
 
 byId("health-shared-vault").onchange = () => {
-  forgetSharedReview();
-  unavailableSharedReview = false;
+  byId("health-shared-code").value = "";
   clearHealthReport();
 };
 byId("health-shared").addEventListener("toggle", () => {
-  if (byId("health-shared").open || !sharedReview) return;
+  if (byId("health-shared").open || !sharedReviews.size && !unavailableSharedReviews.size) return;
   forgetSharedReview();
+  unavailableSharedReviews.clear();
   clearHealthReport();
   if (key && !busy && autoLock.check()) byId("health-form").requestSubmit();
 });
@@ -1004,8 +1008,9 @@ function healthResult({ id, vaultId, title, flags, weakReason }) {
   const item = document.createElement("button");
   item.type = "button";
   const employeeSource = [...employeeReviews.values()].find(review => review.sourceId === vaultId);
+  const sharedSource = sharedReviews.get(vaultId);
   item.textContent = vaultId === "personal" ? title :
-    (employeeSource?.label ?? sharedReview?.label ?? "Other vault") + " · " + title;
+    (employeeSource?.label ?? sharedSource?.label ?? "Other vault") + " · " + title;
   item.dataset.entryId = id;
   item.dataset.vaultId = vaultId;
   item.onclick = () => {
@@ -1020,10 +1025,10 @@ function healthResult({ id, vaultId, title, flags, weakReason }) {
         }).catch(() => retireEmployeeReview(current));
         return;
       }
-      const current = sharedReview;
-      if (!current || current.id !== vaultId || !key || busy || !autoLock.check()) return;
+      const current = sharedSource;
+      if (!current || !key || busy || !autoLock.check()) return;
       void verifySharedReview(current).then(available => {
-        if (available && sharedReview === current) {
+        if (available && sharedReviews.get(current.id) === current) {
           location.assign("/shared/#vault=" + encodeURIComponent(current.id));
         } else retireSharedReview(current);
       }).catch(() => retireSharedReview(current));
@@ -1093,7 +1098,7 @@ function renderHealthScope(candidate, selectedVaultId) {
     Boolean(catalog), [...scope].some(id => id !== "personal"), overview.unavailableVaults);
 }
 
-function publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployees) {
+function publishHealthScan(snapshots, findings, catalog, includedSharedReviews, includedEmployees) {
   const previousScope = byId("health-scope").value;
   entries = snapshots.filter(entry => entry.vaultId === "personal");
   clearHealthReport();
@@ -1108,17 +1113,19 @@ function publishHealthScan(snapshots, findings, catalog, includedShared, include
   const eligible = snapshots.filter(entry => !entry.archived && !entry.trashed && !entry.restricted &&
     entry.summary?.type === "login");
   const vaults = [{ id: "personal", label: "Personal", unlocked: true, permitted: true }];
-  if (includedShared) vaults.push({ id: includedShared.id, label: includedShared.label,
+  for (const review of includedSharedReviews) vaults.push({ id: review.id, label: review.label,
     unlocked: true, permitted: true });
-  else if (unavailableSharedReview) vaults.push({ id: "unavailable-shared", label: "Shared unavailable",
-    unlocked: false, permitted: false });
+  for (let index = 0; index < unavailableSharedReviews.size; index++) {
+    vaults.push({ id: "unavailable-shared-" + index, label: "Shared unavailable",
+      unlocked: false, permitted: false });
+  }
   for (const review of includedEmployees) vaults.push({ id: review.sourceId, label: review.label,
     unlocked: true, permitted: true });
   for (let index = 0; index < unavailableEmployeeReviews.size; index++) {
     vaults.push({ id: "unavailable-employee-" + index, label: "Employee unavailable",
       unlocked: false, permitted: false });
   }
-  const candidate = { vaults, eligible, findings, catalog, includedShared, includedEmployees };
+  const candidate = { vaults, eligible, findings, catalog, includedSharedReviews, includedEmployees };
   lastHealthCandidate = candidate;
   const selector = byId("health-scope");
   selector.replaceChildren(new Option("All unlocked vaults in this review", ""),
@@ -1149,9 +1156,8 @@ byId("health-scope").onchange = async () => {
     return false;
   };
   try {
-    if (candidate.includedShared && !await sourceCurrent(candidate.includedShared,
-      verifySharedReview, retireSharedReview)) {
-      return;
+    for (const review of candidate.includedSharedReviews) {
+      if (!await sourceCurrent(review, verifySharedReview, retireSharedReview)) return;
     }
     for (const review of candidate.includedEmployees) {
       if (!await sourceCurrent(review, verifyEmployeeReview, retireEmployeeReview)) return;
@@ -1202,7 +1208,7 @@ byId("health-form").onsubmit = run(async active => {
   if (!active()) return;
   let snapshots;
   let findings;
-  let includedShared;
+  let includedSharedReviews = [];
   let includedEmployees = [];
   try {
     const sourceVault = vault;
@@ -1219,15 +1225,17 @@ byId("health-form").onsubmit = run(async active => {
       open: entry => openItemSecret(key, sourceVault.id, entry.id, entry, "login"),
     }];
     const selectedShared = byId("health-shared").open ? byId("health-shared-vault").value : "";
-    if (!selectedShared && sharedReview) forgetSharedReview();
+    if (!byId("health-shared").open && sharedReviews.size) forgetSharedReview();
     if (selectedShared) {
       const choice = sharedChoices.find(row => row.id === selectedShared);
       if (!choice) throw new ReviewSourceChanged();
-      if (sharedReview?.id !== choice.id || sharedReview.path !== sharedPath(choice)) {
+      if (sharedReviews.has(choice.id) && sharedReviews.get(choice.id).path !== sharedPath(choice)) {
+        forgetSharedReview(choice.id);
+      }
+      if (!sharedReviews.has(choice.id)) {
         const codeField = byId("health-shared-code");
         const code = codeField.value.trim();
         codeField.value = "";
-        forgetSharedReview();
         if (!code) {
           healthCheckIncomplete("the selected shared vault needs its unlock code");
           byId("health-shared-status").textContent = "Enter the shared vault unlock code to include it.";
@@ -1246,12 +1254,17 @@ byId("health-form").onsubmit = run(async active => {
           return;
         }
         if (!active()) return;
-        sharedReview = { id: choice.id, label: choice.label, path: sharedPath(choice),
-          key: sharedKey, keyGeneration: current.keyGeneration };
+        sharedReviews.set(choice.id, { id: choice.id, label: choice.label, path: sharedPath(choice),
+          key: sharedKey, keyGeneration: current.keyGeneration });
       }
-      includedShared = sharedReview;
-      unavailableSharedReview = false;
-      byId("health-shared-status").textContent = "Shared vault unlocked for this review.";
+      unavailableSharedReviews.delete(choice.id);
+    }
+    includedSharedReviews = byId("health-shared").open ? [...sharedReviews.values()] : [];
+    if (includedSharedReviews.length) {
+      byId("health-shared-status").textContent = includedSharedReviews.length + " shared " +
+        (includedSharedReviews.length === 1 ? "vault" : "vaults") + " unlocked for this review.";
+    }
+    for (const includedShared of includedSharedReviews) {
       sources.push({
         id: includedShared.id,
         verify: () => verifySharedReview(includedShared),
@@ -1265,7 +1278,9 @@ byId("health-form").onsubmit = run(async active => {
             }
             throw error;
           }
-          if (!active() || sharedReview !== includedShared) throw new ReviewSourceChanged();
+          if (!active() || sharedReviews.get(includedShared.id) !== includedShared) {
+            throw new ReviewSourceChanged();
+          }
           return Promise.all(rows.map(async row => ({ ...row, summary: row.envelope
             ? await openItemSummary(includedShared.key, includedShared.id, row.id, row) : null })));
         },
@@ -1379,15 +1394,15 @@ byId("health-form").onsubmit = run(async active => {
       });
     }
     const sourceActive = () => active() &&
-      (!includedShared || sharedReview === includedShared && byId("health-shared").open &&
-        byId("health-shared-vault").value === includedShared.id) &&
+      includedSharedReviews.every(review => sharedReviews.get(review.id) === review &&
+        byId("health-shared").open) &&
       includedEmployees.every(review => employeeReviews.get(review.id) === review &&
         byId("health-employee").open && Date.now() < review.until);
     ({ entries: snapshots, findings } = await inspectReviewSources(sources, catalog, sourceActive));
   } catch (error) {
     if (error instanceof ReviewSourceChanged) {
-      if (includedShared && !await verifySharedReview(includedShared).catch(() => false)) {
-        retireSharedReview(includedShared);
+      for (const review of includedSharedReviews) {
+        if (!await verifySharedReview(review).catch(() => false)) retireSharedReview(review);
       }
       for (const review of includedEmployees) {
         if (!await verifyEmployeeReview(review).catch(() => false)) retireEmployeeReview(review);
@@ -1397,8 +1412,8 @@ byId("health-form").onsubmit = run(async active => {
     return;
   }
   if (!active()) return;
-  publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployees);
-  if (includedShared && !sharedReviewTimer) sharedReviewTimer = setInterval(monitorSharedReview, 3000);
+  publishHealthScan(snapshots, findings, catalog, includedSharedReviews, includedEmployees);
+  if (includedSharedReviews.length && !sharedReviewTimer) sharedReviewTimer = setInterval(monitorSharedReview, 3000);
   if (includedEmployees.length && !employeeReviewTimer) employeeReviewTimer = setInterval(monitorEmployeeReview, 3000);
 }, "Could not scan these logins.");
 

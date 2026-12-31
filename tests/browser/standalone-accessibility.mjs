@@ -2217,6 +2217,16 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.ok((await openItemSecret(newKey, shared.id, item.id, updated, "login")).password === sharedPassword);
     assert.equal((await request(guest, sharedPath + "/items")).status, 403);
 
+    await activate(owner, owner.getByRole("button", { name: "Lock shared vault", exact: true }));
+    await openSharedVault(owner, unrelated);
+    await activate(owner, owner.getByText("Manage members", { exact: true }));
+    await grantSharedVault(owner, "shared-editor", "editor");
+    await activate(owner, owner.getByRole("button", { name: "New shared login" }));
+    await enterText(owner, owner.getByLabel("Title", { exact: true }), "Other shared reuse fixture");
+    await enterText(owner, owner.getByLabel("Password", { exact: true }), sharedPassword);
+    await activate(owner, owner.getByRole("button", { name: "Save shared login" }));
+    await owner.getByText("Shared login saved.").waitFor();
+
     const reviewer = await editor.context().newPage();
     await reviewer.goto(origin);
     await unlock(reviewer, true);
@@ -2226,7 +2236,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await activate(reviewer, reviewer.getByRole("button", { name: "Save item", exact: true }));
     await reviewer.getByRole("heading", { name: "Personal reuse fixture", exact: true }).waitFor();
     await activate(reviewer, reviewer.getByText("Credential health", { exact: true }));
-    await activate(reviewer, reviewer.getByText("Include one shared vault in this review", { exact: true }));
+    await activate(reviewer, reviewer.getByText("Include shared vaults in this review", { exact: true }));
     await activate(reviewer, reviewer.getByRole("button", { name: "Find my shared vaults" }));
     await reviewer.getByLabel("Shared vault", { exact: true }).selectOption(shared.id);
     await reviewer.getByLabel("Shared vault unlock code", { exact: true }).fill(replacement);
@@ -2244,6 +2254,16 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal(await reviewer.locator("#health-findings button").count(), 0);
     await reviewer.getByLabel("Review scope", { exact: true }).selectOption("");
     await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
+    await reviewer.getByLabel("Shared vault", { exact: true }).selectOption(unrelated.id);
+    await reviewer.getByLabel("Shared vault unlock code", { exact: true }).fill(unrelated.code);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    await review.getByText("3 affected of 3 eligible logins in completed categories.").waitFor();
+    await review.getByText("Reused passwords: 3", { exact: true }).waitFor();
+    await reviewer.getByRole("button", { name: /Shared vault.*Other shared reuse fixture/ }).waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption(unrelated.id);
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption("");
+    await review.getByText("Reused passwords: 3", { exact: true }).waitFor();
     await reviewer.bringToFront();
     assert.equal((await request(owner, sharedPath + "/members", "PUT",
       { subject: "shared-editor", role: null })).status, 200);
@@ -2257,8 +2277,9 @@ async function verifySharedVaults(issuer, now, dbPath) {
         summary: await reviewer.locator("#health-summary").innerText(),
       }));
     }
-    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
     assert.equal(await reviewer.locator("#health-findings").getByText(postRotationTitle).count(), 0);
+    await reviewer.getByRole("button", { name: /Shared vault.*Other shared reuse fixture/ }).waitFor();
     assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
 
     const personal = await owner.context().newPage();
