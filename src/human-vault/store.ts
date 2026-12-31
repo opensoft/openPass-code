@@ -361,52 +361,49 @@ export function openHumanVault(path: string, clock: () => number = Date.now, pol
     });
   }
 
-  function readCollections(actor: Actor, vault: string, request: string) {
+  type SealedDocumentTable = "collections" | "vault_security_progress";
+
+  function readSealedDocument(actor: Actor, vault: string, request: string,
+    table: SealedDocumentTable, action: string) {
     requireVault(actor, vault);
-    const row = db.prepare("SELECT version, sealed FROM collections WHERE vault = ?")
+    const row = db.prepare(`SELECT version, sealed FROM ${table} WHERE vault = ?`)
       .get(vault) as { version: number; sealed: string } | undefined;
-    audit(actor, request, "read_collections", 200, null);
+    audit(actor, request, action, 200, null);
     return row ? { version: row.version, sealed: JSON.parse(row.sealed) as Envelope } : null;
+  }
+
+  function writeSealedDocument(actor: Actor, vault: string, expectedVersion: number, sealed: Envelope,
+    request: string, table: SealedDocumentTable, action: string) {
+    return atomic(() => {
+      requireVault(actor, vault);
+      const row = db.prepare(`SELECT version FROM ${table} WHERE vault = ?`).get(vault);
+      const current = Number(row?.version ?? 0);
+      if (current !== expectedVersion) throw new Problem(409);
+      const version = current + 1;
+      db.prepare(`
+        INSERT INTO ${table} (vault, version, sealed) VALUES (?, ?, ?)
+        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
+      `).run(vault, version, JSON.stringify(sealed));
+      audit(actor, request, action, 200, null);
+      return { version };
+    });
+  }
+
+  function readCollections(actor: Actor, vault: string, request: string) {
+    return readSealedDocument(actor, vault, request, "collections", "read_collections");
   }
 
   function writeCollections(actor: Actor, vault: string, expectedVersion: number, sealed: Envelope, request: string) {
-    return atomic(() => {
-      requireVault(actor, vault);
-      const row = db.prepare("SELECT version FROM collections WHERE vault = ?").get(vault);
-      const current = Number(row?.version ?? 0);
-      if (current !== expectedVersion) throw new Problem(409);
-      const version = current + 1;
-      db.prepare(`
-        INSERT INTO collections (vault, version, sealed) VALUES (?, ?, ?)
-        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
-      `).run(vault, version, JSON.stringify(sealed));
-      audit(actor, request, "write_collections", 200, null);
-      return { version };
-    });
+    return writeSealedDocument(actor, vault, expectedVersion, sealed, request, "collections", "write_collections");
   }
 
   function readSecurityProgress(actor: Actor, vault: string, request: string) {
-    requireVault(actor, vault);
-    const row = db.prepare("SELECT version, sealed FROM vault_security_progress WHERE vault = ?")
-      .get(vault) as { version: number; sealed: string } | undefined;
-    audit(actor, request, "read_security_progress", 200, null);
-    return row ? { version: row.version, sealed: JSON.parse(row.sealed) as Envelope } : null;
+    return readSealedDocument(actor, vault, request, "vault_security_progress", "read_security_progress");
   }
 
   function writeSecurityProgress(actor: Actor, vault: string, expectedVersion: number, sealed: Envelope, request: string) {
-    return atomic(() => {
-      requireVault(actor, vault);
-      const row = db.prepare("SELECT version FROM vault_security_progress WHERE vault = ?").get(vault);
-      const current = Number(row?.version ?? 0);
-      if (current !== expectedVersion) throw new Problem(409);
-      const version = current + 1;
-      db.prepare(`
-        INSERT INTO vault_security_progress (vault, version, sealed) VALUES (?, ?, ?)
-        ON CONFLICT(vault) DO UPDATE SET version = excluded.version, sealed = excluded.sealed
-      `).run(vault, version, JSON.stringify(sealed));
-      audit(actor, request, "write_security_progress", 200, null);
-      return { version };
-    });
+    return writeSealedDocument(actor, vault, expectedVersion, sealed, request,
+      "vault_security_progress", "write_security_progress");
   }
 
   function initializeTrash() {
