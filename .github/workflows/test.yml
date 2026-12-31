@@ -54,22 +54,53 @@ jobs:
         if: ${{ !cancelled() && steps.brave.outcome == 'success' }}
         run: npm run test:a11y
 
-  # Preserve the required check name and fail it if either suite did not run successfully.
+  upgrade-browser-tests:
+    name: openPass synthetic upgrade browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install disposable Chromium
+        run: node node_modules/playwright/cli.js install --with-deps --no-shell chromium
+
+      - name: Verify exact site outcome, pending recovery and code binding
+        run: >-
+          node --test --test-concurrency=1
+          tests/browser/automatic-upgrade-execution.mjs
+          tests/browser/automatic-upgrade-recovery.mjs
+          tests/browser/automatic-upgrade-totp-link.mjs
+
+  # Preserve the required check name and fail it unless every required suite succeeds.
   code-tests:
     name: openPass code tests
-    needs: [core-tests, trusted-device-tests]
+    needs: [core-tests, trusted-device-tests, upgrade-browser-tests]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require both test results
+      - name: Require all test results
         env:
           CORE: ${{ needs.core-tests.result }}
           DEVICES: ${{ needs.trusted-device-tests.result }}
+          UPGRADE: ${{ needs.upgrade-browser-tests.result }}
         run: |
-          echo "Core $CORE, trusted devices $DEVICES"
+          echo "Core $CORE, trusted devices $DEVICES, synthetic upgrade $UPGRADE"
           test "$CORE" = success
           test "$DEVICES" = success
+          test "$UPGRADE" = success
 
   trusted-device-tests:
     name: openPass Chromium trusted devices (${{ matrix.suite }})
