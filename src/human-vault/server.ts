@@ -69,7 +69,7 @@ interface Session {
   binding: string;
   providerId: string;
   assuranceUntil: number;
-  employee?: { company: string; handle: string };
+  employees?: Map<string, string>;
   device?: string;
   actor: Actor;
   renewal?: Renewal;
@@ -1129,13 +1129,14 @@ export function createVaultServer(options: VaultServerOptions) {
     const { actor, assuranceUntil } = session;
     const company = employeePolicy(actor, id);
     if (!company) throw new Problem(403);
-    if (action !== "unlock" && (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
+    const currentHandle = session.employees?.get(id);
+    if (action !== "unlock" && (!currentHandle || currentHandle !== handle)) throw new Problem(403);
     if (action === "lock") {
-      delete session.employee;
+      session.employees?.delete(id);
       return sendJson(response, 200, {});
     }
     const result = db.employees.request({
-      actor, company, assuranceUntil, handle: session.employee?.handle ?? "",
+      actor, company, assuranceUntil, handle: currentHandle ?? "",
       current() {
         requireCurrentAccess(access);
         requireTravelAccess(actor);
@@ -1143,8 +1144,10 @@ export function createVaultServer(options: VaultServerOptions) {
       eligible: subject => Boolean(employeePolicy({ ...actor, subject }, id)),
     }, action, details as Record<string, unknown>);
     if (action === "unlock") {
-      session.employee = { company: id, handle: randomUUID() };
-      return sendJson(response, 200, { ...result, handle: session.employee.handle, until: Math.min(assuranceUntil, session.expires) });
+      const nextHandle = randomUUID();
+      session.employees ??= new Map();
+      session.employees.set(id, nextHandle);
+      return sendJson(response, 200, { ...result, handle: nextHandle, until: Math.min(assuranceUntil, session.expires) });
     }
     return sendJson(response, 200, result);
   }
