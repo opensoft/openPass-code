@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { chromium, devices, firefox } from "playwright";
 import { createVaultServer } from "../../src/human-vault/server.ts";
 import { openItemSecret, openItemSummary, unlockKey } from "../../src/human-vault/web/crypto.mjs";
+import { inspectCredentialHealth } from "../../src/human-vault/web/credential-health.mjs";
+import { securityOverview } from "../../src/human-vault/web/security-overview.mjs";
 import { accessibilityTree, activate, assertFocus, enterText, scan, tabTo } from "../fixtures/browser-accessibility.mjs";
 import { desktopSession, exerciseClientRecovery } from "../fixtures/desktop-app.mjs";
 import { createDesktopVaultFixture, desktopFixturePin, testVaultRecovery, testWithWalletUnavailable } from "../fixtures/desktop-vault.mjs";
@@ -30,6 +32,117 @@ const title = "Keyboard fixture login";
 const offlineTitle = "Accessible offline edit";
 const password = randomBytes(24).toString("base64url");
 const providerAcr = "urn:openpass:test:passkey";
+
+test("Security overview scopes distinct logins and drops locked vault relationships", () => {
+  const checkedAt = new Date("2026-12-30T12:00:00Z");
+  const vaults = [{ id: "personal", label: "Personal", unlocked: true, permitted: true },
+    { id: "family", label: "Family", unlocked: true, permitted: true }];
+  const eligible = [{ vaultId: "personal", id: "same", type: "login" },
+    { vaultId: "family", id: "same", type: "login" },
+    { vaultId: "personal", id: "other", type: "login" },
+    { vaultId: "family", id: "archived", type: "login", archived: true },
+    { vaultId: "personal", id: "trashed", type: "login", trashed: true },
+    { vaultId: "family", id: "restricted", type: "login", restricted: true }];
+  const reuseMembers = [{ vaultId: "personal", id: "same" }, { vaultId: "family", id: "same" }];
+  const findings = [
+    { vaultId: "personal", id: "same", title: "Private login", flags: ["weak", "reused"], reuseMembers },
+    { vaultId: "family", id: "same", title: "Family login", flags: ["reused", "recovery"], reuseMembers },
+    { vaultId: "personal", id: "other", title: "Another login", flags: ["missing2fa"] },
+    { vaultId: "personal", id: "same", title: "Private login", flags: ["compromised", "breach"],
+      internalComparison: "must-not-leave-model" },
+    { vaultId: "family", id: "archived", title: "Archived login", flags: ["weak"] },
+    { vaultId: "personal", id: "trashed", title: "Trashed login", flags: ["weak"] },
+    { vaultId: "family", id: "restricted", title: "Restricted login", flags: ["weak"] },
+  ];
+  const input = { vaults, eligible, findings, checkedAt,
+    checkedCategories: ["compromised", "reused", "weak", "missingTwoFactor", "recoveryReadiness"] };
+  const all = securityOverview(input);
+  assert.equal(all.state, "findings");
+  assert.equal(all.eligible, 3);
+  assert.equal(all.affected, 3);
+  assert.deepEqual(all.counts, { compromised: 1, reused: 2, weak: 1,
+    missingTwoFactor: 1, recoveryReadiness: 1 });
+  const localOnly = securityOverview({ vaults, eligible, findings, checkedAt });
+  assert.equal(localOnly.counts.compromised, null);
+  assert.equal(localOnly.counts.missingTwoFactor, null);
+  assert.equal(localOnly.counts.recoveryReadiness, null);
+  assert.equal(localOnly.coverage.compromised, "not-checked");
+  assert.equal(localOnly.affected, 2, "Unknown categories cannot contribute to a confirmed total");
+  assert.equal(localOnly.rows.length, 2, "Unchecked-only findings are omitted");
+  assert.equal(localOnly.rows.some(row => row.flags.some(flag =>
+    ["compromised", "missing2fa", "recovery", "breach"].includes(flag))), false);
+  assert.equal(all.rows.length, 3, "Overlapping evidence and identical IDs in different vaults stay distinct");
+  assert.deepEqual(all.rows.find(row => row.vaultId === "personal" && row.id === "same").flags,
+    ["weak", "reused", "compromised"]);
+  assert.equal(JSON.stringify(all.rows).includes("must-not-leave-model"), false);
+
+  const personal = securityOverview({ ...input, selectedVaultId: "personal" });
+  assert.equal(personal.eligible, 2);
+  assert.equal(personal.affected, 2);
+  assert.equal(personal.counts.reused, 0, "A narrowed scope cannot reveal a match in Family");
+  assert.equal(personal.rows.some(row => row.vaultId === "family"), false);
+  assert.equal(JSON.stringify(personal.rows).includes('"vaultId":"family"'), false,
+    "A surviving weak finding cannot carry an out-of-scope reuse member");
+
+  const familyLocked = vaults.map(vault => ({ ...vault, unlocked: vault.id !== "family" }));
+  const remaining = securityOverview({ ...input, vaults: familyLocked });
+  assert.equal(remaining.eligible, 2);
+  assert.equal(remaining.counts.reused, 0);
+  assert.equal(remaining.rows.some(row => row.title === "Family login"), false);
+  assert.deepEqual(securityOverview({ ...input, vaults: familyLocked, selectedVaultId: "family" }),
+    { state: "selected-locked" }, "A locked selected vault cannot silently broaden its review");
+  const familyRevoked = vaults.map(vault => ({ ...vault, permitted: vault.id !== "family" }));
+  const revoked = securityOverview({ ...input, vaults: familyRevoked });
+  assert.equal(revoked.counts.reused, 0);
+  assert.equal(revoked.rows.some(row => row.vaultId === "family"), false);
+  assert.deepEqual(securityOverview({ ...input, vaults: familyRevoked, selectedVaultId: "family" }),
+    { state: "selected-unavailable" });
+  assert.deepEqual(securityOverview({ ...input, vaults: vaults.map(vault => ({ ...vault, permitted: false })) }),
+    { state: "no-authorized-vaults" });
+  assert.deepEqual(securityOverview({ ...input, vaults: vaults.map(vault => ({ ...vault, unlocked: false })) }),
+    { state: "all-locked" }, "All locked exposes no protected counts or names");
+  const single = [{ vaultId: "personal", id: "one", type: "login" }];
+  const noPair = securityOverview({ vaults: [vaults[0]], eligible: single, checkedAt,
+    findings: [{ vaultId: "personal", id: "one", flags: ["reused"], reuseMembers: [single[0], single[0]] }] });
+  assert.equal(noPair.state, "checked-categories-clear");
+  assert.equal(noPair.rows.length, 0, "A duplicate identity is not a reuse pair");
+  assert.equal(securityOverview({ ...input, checkedAt: undefined }).state, "unknown");
+  assert.equal(securityOverview({ ...input, checkedCategories: [] }).state, "unknown",
+    "No checked categories cannot produce an all-clear");
+  assert.equal(securityOverview({ ...input, eligible: [], findings: [] }).state, "empty");
+  assert.equal(securityOverview({ ...input, findings: [] }).state, "checked-categories-clear");
+});
+
+test("Credential assessment gives weakness reasons without exposing comparison values", async () => {
+  const login = (vaultId, id, password) => ({ vaultId, id, password,
+    summary: { type: "login", title: id, website: "https://example.test" } });
+  const entries = [login("personal", "short", "password123!"),
+    login("personal", "repeated", "abcdabcdabcdabcd"),
+    login("family", "common", "password1234567890"),
+    login("family", "strong", "N7!aQ2#rT9@xV4$z"),
+    login("personal", "same", "N7!aQ2#rT9@xV4$z")];
+  const excluded = [Object.assign(login("personal", "archived", "excluded-secret"), { archived: true }),
+    Object.assign(login("personal", "trashed", "excluded-secret"), { trashed: true }),
+    Object.assign(login("family", "restricted", "excluded-secret"), { restricted: true })];
+  const opened = [];
+  const findings = await inspectCredentialHealth(entries, undefined,
+    async entry => { opened.push(entry.id); return { password: entry.password }; }, () => true);
+  await inspectCredentialHealth(excluded, undefined,
+    async entry => { opened.push(entry.id); return { password: entry.password }; }, () => true);
+  assert.equal(opened.some(id => ["archived", "trashed", "restricted"].includes(id)), false);
+  const byId = id => findings.find(row => row.id === id);
+  assert.equal(byId("short").weakReason, "Too short (fewer than 15 characters).");
+  assert.equal(byId("repeated").weakReason, "Repeated pattern.");
+  assert.equal(byId("common").weakReason, "Common password pattern.");
+  assert.deepEqual(byId("strong").reuseMembers,
+    [{ vaultId: "family", id: "strong" }, { vaultId: "personal", id: "same" }]);
+  assert.equal(byId("same").flags.includes("reused"), true);
+  for (const entry of entries) assert.equal(JSON.stringify(findings).includes(entry.password), false);
+  const duplicate = login("personal", "one", "N7!aQ2#rT9@xV4$z");
+  assert.deepEqual(await inspectCredentialHealth([duplicate, duplicate], undefined,
+    async entry => ({ password: entry.password }), () => true),
+  [], "The same stable login repeated in a response is not password reuse");
+});
 const braveExecutable = process.env.OPENPASS_TEST_BRAVE_PATH;
 const browserSource = braveExecutable ? { executablePath: braveExecutable } : { channel: "chromium" };
 
@@ -1727,6 +1840,7 @@ async function verifyCredentialHealth(issuer, now) {
     const report = page.getByRole("list", { name: "Credential findings" });
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    await page.locator("#health-counts").getByText(/Personal completed checks: 3 eligible logins; 2 with confirmed weak or reused passwords/).waitFor();
     await page.locator("#health-summary").getByText(/Site breaches, account 2FA and recovery readiness were not checked/).waitFor();
     assert.equal(await report.getByText(/Site breach reported/).count(), 0);
     await page.getByText("Site checks require a catalog.").waitFor();
@@ -1762,6 +1876,7 @@ async function verifyCredentialHealth(issuer, now) {
     const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondTitle, exact: true }) });
     for (const text of [/Weak password/, /Reused password/, /expiry date has passed/, /Site breach reported/,
       /MFA support/, /passkey support/]) await first.getByText(text).waitFor();
+    await first.getByText(/Too short \(fewer than 15 characters\)/).waitFor();
     for (const text of [/Weak password/, /Reused password/, /expires within 30 days/]) await second.getByText(text).waitFor();
     assert.equal(await report.getByRole("button", { name: cleanTitle, exact: true }).count(), 0);
     assert.equal(await report.getByRole("button", { name: archivedTitle, exact: true }).count(), 0);
@@ -1771,6 +1886,7 @@ async function verifyCredentialHealth(issuer, now) {
     await page.route(itemList, failScan);
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText(/Check incomplete: the latest scan did not finish/).waitFor();
+    assert.equal(await page.locator("#health-counts").isHidden(), true);
     assert.equal(await report.getByRole("button").count(), 2);
     assert.equal(await report.getByRole("button").first().isDisabled(), true);
     assert.equal(await page.locator("#health-coverage").innerText(), catalogCoverage);
