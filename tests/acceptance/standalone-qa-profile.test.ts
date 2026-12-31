@@ -238,8 +238,11 @@ test("the packaged vault requires the separate QA profile before listening", { t
   await writeFile(file, JSON.stringify(settings));
   const app = launch(true);
   try {
-    const [line] = await Promise.race([once(app.stdout, "data"), once(app.stderr, "data")]);
-    assert.equal(String(line).trim(), "Standalone vault listening at " + origin);
+    const ready = await Promise.race([
+      once(app.stdout, "data").then(([line]) => String(line).trim()),
+      once(app, "close").then(([code]) => `Vault exited before listening (${code})`),
+    ]);
+    assert.equal(ready, "Standalone vault listening at " + origin);
     const local = "https://127.0.0.1:" + port;
     const get = trustedLoopbackFetch(tls.cert, [local]);
     const headers = { host: new URL(origin).host };
