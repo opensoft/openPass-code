@@ -21,7 +21,9 @@ const recordFields = new Set(["identity", "vaultId", "revision", "signature", "s
 const reportFields = new Set(["source", "notice", "revision", "reportedOn", "host", "state",
   "types", "coveredHosts"]);
 const actionFields = new Set(["id", "kind", "itemId", "itemVersion", "origin", "binding",
-  "applicable", "state", "evidence", "reason"]);
+  "applicable", "state", "evidence", "reason", "guided"]);
+const guidedFields = new Set(["id", "account", "stage", "reportRevision", "startedAt"]);
+const guidedStages = new Set(["site-handoff", "outcome-uncertain", "site-accepted"]);
 const inboxFields = new Set(["read", "dismissed", "reminderOn", "updated"]);
 const sourceHoldFields = new Set(["reason", "observedAt", "revision"]);
 const sourceHoldReasons = new Set(["unmatched-domain", "unverified", "fabricated", "sensitive",
@@ -251,8 +253,19 @@ function validActionForStorage(step, applicable) {
     (step.origin === null || exactHttpsOrigin(step.origin)) &&
     step.id === JSON.stringify([step.kind, step.itemId]) &&
     typeof step.binding === "string" && step.binding.length <= 512 &&
-    [null, "owner-confirmed", "site-and-vault-confirmed", "site-unchanged-confirmed"].includes(step.evidence) &&
-    (step.reason === null || typeof step.reason === "string" && step.reason.length <= 300);
+    [null, "owner-confirmed", "site-and-vault-confirmed", "site-unchanged-confirmed",
+      "owner-confirmed-site-and-vault"].includes(step.evidence) &&
+    (step.reason === null || typeof step.reason === "string" && step.reason.length <= 300) &&
+    (step.guided === undefined || (step.kind === "change-password" &&
+      step.state === "pending" && step.evidence === null && step.reason === null &&
+      onlyFields(step.guided, guidedFields) &&
+      Object.keys(step.guided).length === guidedFields.size &&
+      opaqueToken.test(step.guided.id) && guidedStages.has(step.guided.stage) &&
+      typeof step.guided.account === "string" &&
+      step.guided.account.trim().length > 0 && step.guided.account.length <= 512 &&
+      !/[\u0000-\u001f\u007f]/u.test(step.guided.account) &&
+      Number.isSafeInteger(step.guided.reportRevision) &&
+      step.guided.reportRevision > 0 && timestamp(step.guided.startedAt)));
 }
 
 // Check the bounded, password-free state shape before it enters encrypted history.
@@ -522,6 +535,93 @@ export function bindIncidentPasswordChange(record, vaultId, id, entry) {
     itemId: step.itemId, itemVersion: step.itemVersion,
     origin: step.origin, account });
 }
+
+// A guided change never submits to the website. Save the bound target before
+// opening its clean HTTPS origin, so an interrupted owner visit remains pending.
+export function beginGuidedIncidentPasswordChange(record, vaultId, id, entry, operationId, at) {
+  const binding = bindIncidentPasswordChange(record, vaultId, id, entry);
+  const step = record.actions.find(candidate => candidate.id === id);
+  if (step.state !== "outstanding" || step.guided || !opaqueToken.test(operationId) ||
+      !timestamp(at)) throw new TypeError("Guided password change cannot start");
+  const guided = { id: operationId, account: binding.account, stage: "site-handoff",
+    reportRevision: binding.reportRevision, startedAt: at };
+  const actions = record.actions.map(candidate => candidate.id === id
+    ? { ...candidate, state: "pending", evidence: null, guided } : candidate);
+  return checkIncidentRecord({ ...record, actions }, vaultId);
+}
+
+function currentGuidedStep(record, vaultId, id) {
+  checkIncidentRecord(record, vaultId);
+  const step = record.actions.find(candidate => candidate.id === id &&
+    candidate.applicable && candidate.kind === "change-password");
+  if (!step?.guided || step.state !== "pending" || record.sourceHold ||
+      record.report.state !== "active") {
+    throw new TypeError("Guided password change is no longer current");
+  }
+  return step;
+}
+
+// The owner makes the website decision. An uncertain submission remains
+// pending and is never replayed by openPass. "Accepted" is an owner report,
+// not independent proof that the relying site changed its password.
+export function advanceGuidedIncidentPasswordChange(record, vaultId, id, decision, entry) {
+  const step = currentGuidedStep(record, vaultId, id);
+  const binding = bindIncidentPasswordChange(record, vaultId, id, entry);
+  if (binding.account !== step.guided.account) {
+    throw new TypeError("Guided password target or report changed");
+  }
+  let replacement;
+  if (decision === "unchanged") {
+    const { guided, ...rest } = step;
+    replacement = { ...rest, state: "outstanding", evidence: "site-unchanged-confirmed" };
+  } else if (decision === "uncertain" && step.guided.stage === "site-handoff") {
+    replacement = { ...step, guided: { ...step.guided, stage: "outcome-uncertain" } };
+  } else if (decision === "accepted" &&
+             ["site-handoff", "outcome-uncertain"].includes(step.guided.stage)) {
+    replacement = { ...step, guided: { ...step.guided, stage: "site-accepted" } };
+  } else {
+    throw new TypeError("Guided password decision is stale or repeated");
+  }
+  const actions = record.actions.map(candidate => candidate.id === id ? replacement : candidate);
+  return checkIncidentRecord({ ...record, actions }, vaultId);
+}
+
+// Credit only the one login after the owner confirms site acceptance, then
+// separately saves and checks the same account at exactly the next revision.
+// The result remains owner-reported; qualified adapters use the verified path.
+export function completeGuidedIncidentPasswordChange(record, vaultId, id, entry) {
+  const step = currentGuidedStep(record, vaultId, id);
+  const match = record.matches.find(candidate => candidate.itemId === step.itemId);
+  if (step.guided.stage !== "site-accepted" ||
+      !match || match.itemVersion !== step.itemVersion || match.origin !== step.origin ||
+      entry?.id !== step.itemId || entry?.version !== step.itemVersion + 1 ||
+      entry.archived || entry.trashed || entry.summary?.type !== "login" ||
+      entry.summary.username !== step.guided.account) {
+    throw new TypeError("Guided saved login or incident changed");
+  }
+  let site;
+  try { site = new URL(entry.summary.website); }
+  catch { throw new TypeError("Guided saved login site changed"); }
+  if (site.protocol !== "https:" || site.origin !== step.origin ||
+      site.username || site.password) {
+    throw new TypeError("Guided saved login site changed");
+  }
+  const matches = record.matches.map(candidate => candidate.itemId === step.itemId
+    ? { ...candidate, itemVersion: entry.version } : candidate);
+  const next = reconcileValidatedIncident(record, vaultId, record.report, matches).record;
+  const prior = new Map(record.actions.filter(candidate => candidate.itemId === step.itemId &&
+    candidate.kind !== "change-password").map(candidate => [candidate.id, candidate]));
+  const actions = next.actions.map(candidate => {
+    if (candidate.id === id) return { ...candidate, state: "owner-reported",
+      evidence: "owner-confirmed-site-and-vault" };
+    const independent = prior.get(candidate.id);
+    return independent?.itemVersion === step.itemVersion &&
+      independent.origin === step.origin && candidate.origin === step.origin
+      ? { ...candidate, state: independent.state, evidence: independent.evidence,
+        reason: independent.reason } : candidate;
+  });
+  return checkIncidentRecord({ ...next, actions }, vaultId);
+}
 // Only the qualified upgrade executor may supply an "updated" outcome. A
 // pending or uncertain site result never reaches this reducer. Reconcile just
 // the changed login revision before crediting its own password step; a
@@ -531,7 +631,7 @@ export function confirmIncidentPasswordOutcome(record, binding, outcome, entry) 
   const step = record.actions.find(candidate => candidate.id === binding?.stepId &&
     candidate.applicable && candidate.kind === "change-password");
   const match = record.matches.find(candidate => candidate.itemId === binding?.itemId);
-  if (!step || !match || record.sourceHold || record.report.state !== "active" ||
+  if (!step || !match || step.guided || record.sourceHold || record.report.state !== "active" ||
       record.identity !== binding.incident || record.report.revision !== binding.reportRevision ||
       step.itemId !== binding.itemId || step.itemVersion !== binding.itemVersion ||
       step.origin !== binding.origin || match.itemVersion !== binding.itemVersion ||
@@ -574,6 +674,9 @@ export function changeIncidentAction(record, id, update) {
   const step = record?.actions?.find(candidate => candidate.id === id && candidate.applicable);
   if (!step || !update || !actionStates.has(update.state)) {
     throw new TypeError("Invalid incident action");
+  }
+  if (step.guided) {
+    throw new TypeError("Resolve the pending guided website outcome first");
   }
   if (update.state === "owner-reported" && !externalActions.has(step.kind)) {
     throw new TypeError("A password change needs site and saved-item verification");
@@ -634,8 +737,10 @@ export function incidentView(record, vaultId, unlocked) {
     report: { ...record.report, types: [...record.report.types],
       coveredHosts: [...record.report.coveredHosts] },
     matches: record.matches.map(match => ({ ...match })),
-    actions: current.map(step => ({ ...step })), outstanding, resolved,
-    retiredActions: record.history.map(step => ({ ...step })),
+    actions: current.map(step => ({ ...step,
+      ...(step.guided && { guided: { ...step.guided } }) })), outstanding, resolved,
+    retiredActions: record.history.map(step => ({ ...step,
+      ...(step.guided && { guided: { ...step.guided } }) })),
     sourceHold: record.sourceHold ? { ...record.sourceHold } : null,
     sourceEvents: record.sourceEvents?.map(event => ({ ...event, types: [...event.types] })) ?? [],
     sourceTimelineIncomplete: record.sourceTimelineIncomplete ?? true,

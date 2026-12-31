@@ -3552,14 +3552,16 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       });
       assert.deepEqual(opened, { itemVersions: [1, 1], incidentVersions: [1, 1] },
         "opening a response checklist does not write the saved login or either incident");
-      await first.getByRole("button", { name: "Open Incident fixture for manual password change" }).click();
-      await page.locator("#status").getByText(
-        /Review owner@example.test at https:\/\/example.test in this vault, saved revision 1.*remains open/
-      ).waitFor();
-      await first.getByText("Change the password for Incident fixture — outstanding", { exact: false })
+      await first.getByRole("button", { name: "Start guided website change" }).click();
+      await first.getByText("Change the password for Incident fixture — pending", { exact: false })
         .waitFor();
       await first.getByText("Change the password for Reuse fixture — outstanding", { exact: false })
         .waitFor();
+      const siteLink = first.getByRole("link", { name: "Open saved HTTPS site in a new tab" });
+      assert.equal(await siteLink.getAttribute("href"), "https://example.test");
+      assert.equal(await siteLink.getAttribute("target"), "_blank");
+      assert.match(await siteLink.getAttribute("rel"), /noopener noreferrer/);
+      assert.equal(await siteLink.getAttribute("referrerpolicy"), "no-referrer");
       const afterHandoff = await page.evaluate(async () => {
         const vault = await (await fetch("/v1/vault")).json();
         const [items, incidents] = await Promise.all([
@@ -3569,8 +3571,13 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
         return { itemVersions: items.map(item => item.version),
           incidentVersions: incidents.map(incident => incident.version).sort() };
       });
-      assert.deepEqual(afterHandoff, opened,
-        "selecting one password handoff cannot write either login or incident");
+      assert.deepEqual(afterHandoff, { itemVersions: [1, 1], incidentVersions: [1, 2] },
+        "starting one guided handoff writes only its encrypted pending case");
+      await first.getByRole("button", { name: "I submitted, but the result is uncertain" }).click();
+      await first.getByText("Website outcome: outcome uncertain", { exact: false }).waitFor();
+      await first.getByRole("button", { name: "I checked the site and no change occurred" }).click();
+      await first.getByText("Change the password for Incident fixture — outstanding",
+        { exact: false }).waitFor();
       await first.getByRole("button", {
         name: "Confirm completed: Review sessions for Incident fixture at example.test",
       }).click();
@@ -3604,11 +3611,43 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
         return records.sort((a, b) => a.notice.localeCompare(b.notice));
       }, passphrase);
       assert.deepEqual(saved, [
-        { notice: "synthetic-a", version: 5, sessions: "owner-reported",
+        { notice: "synthetic-a", version: 8, sessions: "owner-reported",
           inbox: { read: true, dismissed: false, reminderOn: "2026-12-31", updated: false } },
         { notice: "synthetic-b", version: 2, sessions: "outstanding",
           inbox: { read: true, dismissed: true, reminderOn: null, updated: false } },
       ]);
+      await first.getByRole("button", { name: "Start guided website change" }).click();
+      await first.getByRole("button", { name: "I submitted and confirmed the new password works" }).click();
+      await first.getByRole("button", { name: "Open saved login to update" }).click();
+      await button(page, "Edit").click();
+      await page.locator("#item-field-password").fill(synthetic());
+      await button(page, "Save item").click();
+      await first.getByRole("button", { name: "I checked the saved password at the site" }).click();
+      await first.getByText("Change the password for Incident fixture — owner-reported",
+        { exact: false }).waitFor();
+      await second.getByText("Change the password for a login that needs rechecking — outstanding",
+        { exact: false }).waitFor();
+      const afterGuided = await page.evaluate(async secret => {
+        const { unlockKey, openIncidentRecord } = await import("/assets/crypto.mjs");
+        const vault = await (await fetch("/v1/vault")).json();
+        const key = await unlockKey(vault.id, vault.key, secret);
+        const [items, rows] = await Promise.all([
+          fetch("/v1/vault/" + vault.id + "/items").then(response => response.json()),
+          fetch("/v1/vault/" + vault.id + "/incidents").then(response => response.json()),
+        ]);
+        const records = await Promise.all(rows.map(async row =>
+          openIncidentRecord(key, vault.id, row.id, row.version, row.sealed)));
+        return { itemVersions: items.map(item => item.version).sort(),
+          passwords: records.map(record => ({
+            notice: record.report.notice,
+            state: record.actions.find(step => step.kind === "change-password" &&
+              step.itemId === window.affectedItemId)?.state,
+          })).sort((a, b) => a.notice.localeCompare(b.notice)) };
+      }, passphrase);
+      assert.deepEqual(afterGuided, { itemVersions: [1, 2], passwords: [
+        { notice: "synthetic-a", state: "owner-reported" },
+        { notice: "synthetic-b", state: "outstanding" },
+      ] }, "one owner-reported guided change cannot credit another incident");
       await page.getByRole("button", { name: "Lock vault", exact: true }).click();
       assert.equal(await page.locator("#incident-history-list").innerText(), "");
     } finally {

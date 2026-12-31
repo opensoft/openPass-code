@@ -25,9 +25,9 @@ import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
 import { createVaultPicker } from "./vault-picker.mjs";
 import { createMigrationControls } from "./migration-controls.mjs";
-import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerIncidentAction,
-  decideOwnerIncidentInbox } from "./incident-history-client.mjs";
-import { bindIncidentPasswordChange, hasUnqueuedExternalAlerts } from "./incident-response.mjs";
+import { readOwnerIncidentHistory, readOwnerIncidentTimeline, decideOwnerGuidedPasswordChange,
+  decideOwnerIncidentAction, decideOwnerIncidentInbox } from "./incident-history-client.mjs";
+import { hasUnqueuedExternalAlerts } from "./incident-response.mjs";
 import { runManualHibpAudit } from "./hibp-audit-client.mjs";
 import { inventoryHibpAuditScopes } from "./hibp-audit.mjs";
 import { accountAuditSessionBinding, accountHibpProgressMessage,
@@ -875,7 +875,7 @@ const incidentActionNames = {
 };
 
 const incidentActionHelp = {
-  "change-password": "Change this login at its saved HTTPS site. Confirm that the site accepted the new password, then update the saved login separately. This step stays open until both are verified.",
+  "change-password": "Open the saved HTTPS site without sending a password from openPass. Handle sign-in, CAPTCHA and second factors yourself. Submit a change deliberately, confirm whether the site accepted it, then update the saved login separately. This guided result is owner-reported, not independently verified.",
   "review-sessions": "Review active sessions at the provider and end unfamiliar sessions. Record what you did; a report does not prove that a session was accessed.",
   "replace-factors": "Review the affected account's sign-in factors at its provider. Replace a factor only when the provider confirms it is affected.",
   "replace-recovery-codes": "Review recovery codes at the provider. Replace affected codes and store the new codes through the normal vault flow.",
@@ -984,7 +984,9 @@ function renderIncidentHistory() {
     checklist.setAttribute("aria-label", "Current response steps for " + row.view.report.host);
     for (const step of row.view.actions) {
       const item = step.itemId && entries.find(entry => entry.id === step.itemId &&
-        entry.version === step.itemVersion && !entry.archived && entry.summary?.type === "login");
+        (entry.version === step.itemVersion ||
+          step.guided?.stage === "site-accepted" && entry.version === step.itemVersion + 1) &&
+        !entry.archived && !entry.trashed && entry.summary?.type === "login");
       const detail = document.createElement("li");
       const actionLabel = incidentActionNames[step.kind] +
         (step.itemId ? item ? " for " + item.summary.title : " for a login that needs rechecking" : "");
@@ -1000,24 +1002,54 @@ function renderIncidentHistory() {
       }
       if (!row.view.sourceHold && row.view.report.state === "active" &&
           ["outstanding", "pending"].includes(step.state)) {
-        if (step.kind === "change-password" && item) {
-          const open = incidentButton("Open saved login for manual change", run(async active => {
-            if (!key || byId("unlocked").hidden) return;
-            await reload(active);
-            if (!active()) return;
-            const fresh = entries.find(entry => entry.id === step.itemId);
-            try {
-              const target = bindIncidentPasswordChange(row.record, vault.id, step.id, fresh);
-              select(fresh, { focus: true });
-              status("Review " + target.account + " at " + target.origin +
-                " in this vault, saved revision " + target.itemVersion +
-                ". Confirm the site accepted a new password before updating this login. This incident step remains open until both are verified.");
-            } catch {
-              status("The incident or saved login changed. Refresh history before continuing.");
+        if (step.kind === "change-password") {
+          if (step.state === "outstanding" && item?.version === step.itemVersion) {
+            detail.append(incidentButton("Start guided website change",
+              saveGuidedPasswordAction(row.id, step.id, "start")));
+          }
+          if (step.guided) {
+            const guidance = document.createElement("p");
+            guidance.textContent = "Account " + step.guided.account + " at " + step.origin +
+              ". Website outcome: " + step.guided.stage.replaceAll("-", " ") +
+              ". This incident step remains pending until the site outcome and saved login are checked.";
+            detail.append(guidance);
+            const link = document.createElement("a");
+            link.href = step.origin;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.referrerPolicy = "no-referrer";
+            link.textContent = "Open saved HTTPS site in a new tab";
+            detail.append(link);
+            if (step.guided.stage !== "site-accepted") {
+              const instruction = document.createElement("p");
+              instruction.textContent = "Submit any password change on the site yourself. If the result is uncertain, check which password works before doing anything again. openPass will not replay a submission.";
+              detail.append(instruction);
+              if (step.guided.stage === "site-handoff") {
+                detail.append(incidentButton("I submitted, but the result is uncertain",
+                  saveGuidedPasswordAction(row.id, step.id, "uncertain")));
+              }
+              detail.append(incidentButton("I submitted and confirmed the new password works",
+                saveGuidedPasswordAction(row.id, step.id, "accepted")));
+              detail.append(incidentButton("I checked the site and no change occurred",
+                saveGuidedPasswordAction(row.id, step.id, "unchanged")));
+            } else if (item?.version === step.itemVersion) {
+              const instruction = document.createElement("p");
+              instruction.textContent = "Now update this saved login separately. The incident remains pending until you save and recheck it.";
+              detail.append(instruction);
+              detail.append(incidentButton("Open saved login to update", () =>
+                select(item, { focus: true })));
+            } else if (item?.version === step.itemVersion + 1) {
+              const instruction = document.createElement("p");
+              instruction.textContent = "After checking the saved password works at the site, confirm this separate vault update. This records your report, not an independent site verification.";
+              detail.append(instruction);
+              detail.append(incidentButton("I checked the saved password at the site",
+                saveGuidedPasswordAction(row.id, step.id, "complete")));
+            } else {
+              const warning = document.createElement("p");
+              warning.textContent = "The saved login changed or is unavailable. Keep this step pending and refresh history before deciding what worked at the site.";
+              detail.append(warning);
             }
-          }, "Could not recheck the saved login. Try again while connected."));
-          open.setAttribute("aria-label", "Open " + item.summary.title + " for manual password change");
-          detail.append(open);
+          }
         } else if (step.kind !== "change-password") {
           const confirm = incidentButton("Confirm external step completed", saveIncidentAction(row.id,
             step.id, { state: "owner-reported", evidence: "owner-confirmed" }));
@@ -1025,21 +1057,23 @@ function renderIncidentHistory() {
             " at " + row.view.report.host);
           detail.append(confirm);
         }
-        const reason = document.createElement("input");
-        reason.type = "text";
-        reason.maxLength = 300;
-        reason.minLength = 8;
-        reason.required = true;
-        reason.setAttribute("aria-label", "Reason " + actionLabel +
-          " is inapplicable at " + row.view.report.host);
-        const mark = incidentButton("Mark step inapplicable", event => {
-          if (!reason.reportValidity()) return;
-          void saveIncidentAction(row.id, step.id, { state: "inapplicable",
-            reason: reason.value })(event);
-        });
-        mark.setAttribute("aria-label", "Mark inapplicable: " + actionLabel +
-          " at " + row.view.report.host);
-        detail.append(reason, mark);
+        if (!step.guided) {
+          const reason = document.createElement("input");
+          reason.type = "text";
+          reason.maxLength = 300;
+          reason.minLength = 8;
+          reason.required = true;
+          reason.setAttribute("aria-label", "Reason " + actionLabel +
+            " is inapplicable at " + row.view.report.host);
+          const mark = incidentButton("Mark step inapplicable", event => {
+            if (!reason.reportValidity()) return;
+            void saveIncidentAction(row.id, step.id, { state: "inapplicable",
+              reason: reason.value })(event);
+          });
+          mark.setAttribute("aria-label", "Mark inapplicable: " + actionLabel +
+            " at " + row.view.report.host);
+          detail.append(reason, mark);
+        }
       }
       checklist.append(detail);
     }
@@ -1590,6 +1624,22 @@ function saveIncidentAction(id, stepId, update) {
   }, "Could not update the response step. Refresh history and check the saved login before retrying.");
 }
 
+function saveGuidedPasswordAction(id, stepId, decision) {
+  return run(async active => {
+    if (!key || byId("unlocked").hidden) return;
+    const index = incidentRows.findIndex(row => row.id === id);
+    if (index < 0) return;
+    const updated = await decideOwnerGuidedPasswordChange(api, key, vault.id,
+      incidentRows[index], stepId, decision, readEntries, active);
+    if (!active() || !updated) return;
+    incidentRows[index] = updated;
+    renderIncidentHistory();
+    status(decision === "complete" ? "The password step is recorded as owner-reported." :
+      decision === "unchanged" ? "The site was checked unchanged. The step is outstanding again." :
+        "The guided website step is saved. Continue with the instructions in incident history.");
+  }, "Could not save the guided change. Refresh incident history and the saved login before retrying. Do not submit a website change again until you know its outcome.");
+}
+
 byId("incident-refresh").onclick = loadIncidentHistory;
 byId("incident-audit").onclick = run(async active => {
   if (!key || byId("unlocked").hidden) return;
@@ -2008,6 +2058,7 @@ async function write(active, id, expectedVersion, record, attachmentSource) {
     const entry = entries.find(candidate => candidate.id === id);
     if (entry) select(entry, { focus: true });
     else byId("search").focus();
+    renderIncidentHistory();
     status("Vault updated.");
   }
   return true;

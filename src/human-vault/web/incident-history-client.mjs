@@ -1,5 +1,7 @@
 import { openIncidentRecord, sealIncidentRecord } from "./crypto.mjs";
-import { changeIncidentAction, changeIncidentInbox, claimExternalAlertDelivery, confirmIncidentPasswordOutcome, incidentView,
+import { advanceGuidedIncidentPasswordChange, beginGuidedIncidentPasswordChange,
+  changeIncidentAction, changeIncidentInbox, claimExternalAlertDelivery,
+  completeGuidedIncidentPasswordChange, confirmIncidentPasswordOutcome, incidentView,
   recordExternalAlertDelivery } from
   "./incident-response.mjs";
 
@@ -155,6 +157,38 @@ export async function saveVerifiedIncidentPasswordOutcome(api, key, vaultId, cur
   });
   if (!active()) return;
   if (result?.version !== version) throw new TypeError("Incident password result version changed");
+  return { ...current, version, record, view: incidentView(record, vaultId, true) };
+}
+// Each owner decision is a separate encrypted CAS write. An uncertain website
+// outcome can be resumed after unlock, but this path never submits or retries
+// a site change. Completion is owner-reported after a separate saved-item write.
+export async function decideOwnerGuidedPasswordChange(api, key, vaultId, current,
+  id, decision, readScope, active) {
+  if (!active() || !current || current.record.vaultId !== vaultId) return;
+  if (typeof readScope !== "function") throw new TypeError("Saved login read is required");
+  const entries = await readScope(active);
+  if (!active()) return;
+  if (!Array.isArray(entries)) throw new TypeError("Saved login scope is unavailable");
+  const step = current.record.actions.find(candidate => candidate.id === id &&
+    candidate.applicable && candidate.kind === "change-password");
+  if (!step) throw new TypeError("Incident password action is no longer current");
+  const matching = entries.filter(candidate => candidate.id === step.itemId);
+  if (matching.length !== 1) throw new TypeError("Saved login scope is ambiguous");
+  const entry = matching[0];
+  const record = decision === "start"
+    ? beginGuidedIncidentPasswordChange(current.record, vaultId, id, entry,
+      crypto.randomUUID(), new Date().toISOString())
+    : decision === "complete"
+      ? completeGuidedIncidentPasswordChange(current.record, vaultId, id, entry)
+      : advanceGuidedIncidentPasswordChange(current.record, vaultId, id, decision, entry);
+  const version = current.version + 1;
+  const sealed = await sealIncidentRecord(key, vaultId, current.id, version, record);
+  if (!active()) return;
+  const result = await api(path(vaultId) + "/" + current.id, {
+    method: "PUT", payload: { expectedVersion: current.version, sealed },
+  });
+  if (!active()) return;
+  if (result?.version !== version) throw new TypeError("Guided incident version changed");
   return { ...current, version, record, view: incidentView(record, vaultId, true) };
 }
 // A versioned encrypted claim must be acknowledged before a platform send.
