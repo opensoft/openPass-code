@@ -1006,6 +1006,8 @@ function renderIncidentHistory() {
           if (step.state === "outstanding" && item?.version === step.itemVersion) {
             detail.append(incidentButton("Start guided website change",
               saveGuidedPasswordAction(row.id, step.id, "start")));
+            detail.append(incidentButton("Open " + item.summary.title + " for manual password change",
+              () => select(item, { focus: true })));
           }
           if (step.guided) {
             const guidance = document.createElement("p");

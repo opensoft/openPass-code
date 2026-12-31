@@ -3552,7 +3552,10 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       });
       assert.deepEqual(opened, { itemVersions: [1, 1], incidentVersions: [1, 1] },
         "opening a response checklist does not write the saved login or either incident");
-      await first.getByRole("button", { name: "Start guided website change" }).click();
+      const guidedIncident = first.getByRole("list", {
+        name: "Current response steps for example.test",
+      }).locator("li").filter({ hasText: "Change the password for Incident fixture" });
+      await guidedIncident.getByRole("button", { name: "Start guided website change" }).click();
       await first.getByText("Change the password for Incident fixture — pending", { exact: false })
         .waitFor();
       await first.getByText("Change the password for Reuse fixture — outstanding", { exact: false })
@@ -3616,7 +3619,7 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
         { notice: "synthetic-b", version: 2, sessions: "outstanding",
           inbox: { read: true, dismissed: true, reminderOn: null, updated: false } },
       ]);
-      await first.getByRole("button", { name: "Start guided website change" }).click();
+      await guidedIncident.getByRole("button", { name: "Start guided website change" }).click();
       await first.getByRole("button", { name: "I submitted and confirmed the new password works" }).click();
       await first.getByRole("button", { name: "Open saved login to update" }).click();
       await button(page, "Edit").click();
