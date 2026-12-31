@@ -44,6 +44,7 @@ let lastSecurityOverview;
 let lastHealthCandidate;
 let healthScanRevision = 0;
 let findingModel;
+let healthDetailSelection;
 const sharedReviews = new Map();
 let sharedChoices = [];
 let sharedReviewTimer;
@@ -767,7 +768,22 @@ async function reload(active) {
   renderList();
 }
 
+function closeHealthDetail(restoreFocus = false) {
+  const caller = healthDetailSelection?.caller;
+  healthDetailSelection = undefined;
+  byId("health-detail").hidden = true;
+  byId("health-detail-facts").replaceChildren();
+  byId("health-detail-reasons").replaceChildren();
+  byId("health-detail-next").textContent = "";
+  if (restoreFocus) {
+    const fallback = byId("health-scope").disabled
+      ? byId("health-form").querySelector('button[type="submit"]') : byId("health-scope");
+    (caller?.isConnected && !caller.disabled ? caller : fallback)?.focus();
+  }
+}
+
 function clearHealthReport() {
+  closeHealthDetail();
   lastHealthCheckAt = undefined;
   lastSecurityOverview = undefined;
   lastHealthCandidate = undefined;
@@ -969,6 +985,7 @@ function healthCheckTime(date) {
 }
 
 function holdEarlierHealthFindings() {
+  closeHealthDetail();
   byId("health-scope").disabled = true;
   const findings = byId("health-findings");
   findings.setAttribute("aria-label", lastHealthCheckAt ? "Earlier credential findings" : "Credential findings");
@@ -1005,6 +1022,109 @@ function healthSummary(found, eligible, catalogChecked, includesAnother = false,
     (eligible === 1 ? " active login. " : " active logins. ") + incomplete;
 }
 
+async function currentHealthFinding(candidate, row, active) {
+  if (!key || !active() || lastHealthCandidate !== candidate ||
+      !lastSecurityOverview?.rows.some(item => item.vaultId === row.vaultId && item.id === row.id)) return null;
+  const snapshots = candidate.eligible.filter(entry => entry.vaultId === row.vaultId && entry.id === row.id &&
+    entry.summary?.type === "login");
+  if (snapshots.length !== 1) return null;
+  const snapshot = snapshots[0];
+  if (row.vaultId === "personal") {
+    const current = (await api(itemPath())).find(entry => entry.id === row.id);
+    if (!active() || lastHealthCandidate !== candidate) return null;
+    if (!itemReviewRevision(current) || itemReviewRevision(current) !== itemReviewRevision(snapshot)) {
+      clearHealthReport();
+      healthCheckIncomplete("the selected login changed after the scan");
+      return null;
+    }
+  } else {
+    const employee = [...employeeReviews.values()].find(review => review.sourceId === row.vaultId);
+    if (employee) {
+      if (!await verifyEmployeeReview(employee)) {
+        retireEmployeeReview(employee);
+        return null;
+      }
+    } else {
+      const shared = sharedReviews.get(row.vaultId);
+      if (!shared || !await verifySharedReview(shared)) {
+        if (shared) retireSharedReview(shared);
+        return null;
+      }
+      let current;
+      try {
+        current = (await api(shared.path + "/items")).find(entry => entry.id === row.id);
+      } catch (error) {
+        if (error instanceof RequestError && [403, 404].includes(error.statusCode)) {
+          retireSharedReview(shared);
+          return null;
+        }
+        throw error;
+      }
+      if (!active() || lastHealthCandidate !== candidate) return null;
+      if (!itemReviewRevision(current) || itemReviewRevision(current) !== itemReviewRevision(snapshot)) {
+        clearHealthReport();
+        healthCheckIncomplete("the selected login changed after the scan");
+        return null;
+      }
+    }
+    if (!active() || lastHealthCandidate !== candidate) return null;
+  }
+  return snapshot;
+}
+
+async function checkedHealthFinding(candidate, row, active) {
+  try {
+    return await currentHealthFinding(candidate, row, active);
+  } catch (error) {
+    if (active()) healthCheckIncomplete("the selected source could not be checked");
+    throw error;
+  }
+}
+function showHealthDetail(candidate, row, snapshot, caller) {
+  closeHealthDetail();
+  const source = candidate.vaults.find(vaultRow => vaultRow.id === row.vaultId);
+  byId("health-detail-facts").replaceChildren(...describe([
+    ["Saved login", snapshot.summary.title],
+    ["Service or website", snapshot.summary.website || "Not supplied"],
+    ["Account", snapshot.summary.username || "Not supplied"],
+    ["Source vault", source?.label ?? "Other vault"],
+  ]));
+  const reasons = row.flags.map(flag => {
+    const item = document.createElement("li");
+    item.textContent = flag === "weak" && row.weakReason
+      ? "Weak password. " + row.weakReason + " Replace it with a longer, unique password."
+      : healthMessages[flag];
+    return item;
+  });
+  byId("health-detail-reasons").replaceChildren(...reasons);
+  byId("health-detail-next").textContent = "Review this saved login and verify any change at its website. " +
+    "Viewing or editing the vault item alone does not prove the website accepted a change.";
+  byId("health-detail-open").textContent = row.vaultId === "personal"
+    ? "Open saved login" : "Open source vault";
+  healthDetailSelection = { candidate, row, snapshot, caller };
+  byId("health-detail").hidden = false;
+  byId("health-detail-heading").focus();
+}
+
+byId("health-detail-close").onclick = () => closeHealthDetail(true);
+byId("health-detail-open").onclick = run(async active => {
+  const current = healthDetailSelection;
+  if (!current || !await checkedHealthFinding(current.candidate, current.row, active)) return;
+  const { row, snapshot } = current;
+  if (row.vaultId === "personal") {
+    const entry = entries.find(item => item.id === row.id &&
+      itemReviewRevision(item) === itemReviewRevision(snapshot));
+    if (!entry) return;
+    closeHealthDetail();
+    select(entry, { focus: true });
+    return;
+  }
+  const employee = [...employeeReviews.values()].find(review => review.sourceId === row.vaultId);
+  closeHealthDetail();
+  if (employee) location.assign("/employee/#company=" + encodeURIComponent(employee.id));
+  else location.assign("/shared/#vault=" + encodeURIComponent(row.vaultId));
+}, "Could not open the selected login.");
+
 function healthResult({ id, vaultId, title, flags, weakReason }) {
   const row = document.createElement("li");
   const item = document.createElement("button");
@@ -1015,30 +1135,13 @@ function healthResult({ id, vaultId, title, flags, weakReason }) {
     (employeeSource?.label ?? sharedSource?.label ?? "Other vault") + " · " + title;
   item.dataset.entryId = id;
   item.dataset.vaultId = vaultId;
-  item.onclick = () => {
-    if (vaultId !== "personal") {
-      if (employeeSource) {
-        const current = employeeSource;
-        if (!key || busy || !autoLock.check()) return;
-        void verifyEmployeeReview(current).then(available => {
-          if (available && employeeReviews.get(current.id) === current) {
-            location.assign("/employee/#company=" + encodeURIComponent(current.id));
-          } else retireEmployeeReview(current);
-        }).catch(() => retireEmployeeReview(current));
-        return;
-      }
-      const current = sharedSource;
-      if (!current || !key || busy || !autoLock.check()) return;
-      void verifySharedReview(current).then(available => {
-        if (available && sharedReviews.get(current.id) === current) {
-          location.assign("/shared/#vault=" + encodeURIComponent(current.id));
-        } else retireSharedReview(current);
-      }).catch(() => retireSharedReview(current));
-      return;
-    }
-    const current = entries.find(entry => entry.id === id);
-    if (key && !busy && current && autoLock.check()) select(current, { focus: true });
-  };
+  item.onclick = run(async active => {
+    const candidate = lastHealthCandidate;
+    const row = lastSecurityOverview?.rows.find(finding => finding.id === id && finding.vaultId === vaultId);
+    if (!candidate || !row) return;
+    const snapshot = await checkedHealthFinding(candidate, row, active);
+    if (snapshot && active()) showHealthDetail(candidate, row, snapshot, item);
+  }, "Could not inspect the selected finding.");
   const list = document.createElement("ul");
   for (const flag of flags) {
     const finding = document.createElement("li");
@@ -1069,6 +1172,7 @@ function handleHealthScanError(error, active) {
 }
 
 function renderHealthScope(candidate, selectedVaultId) {
+  closeHealthDetail();
   const { vaults, eligible, findings, catalog } = candidate;
   const overview = securityOverview({ vaults,
     eligible: eligible.map(entry => ({ id: entry.id, vaultId: entry.vaultId, type: "login" })), findings,

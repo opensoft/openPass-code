@@ -368,6 +368,16 @@
         <div id="health-counts" aria-label="Security review" hidden></div>
         <p id="health-summary" role="status"></p>
         <ul id="health-findings" aria-label="Credential findings"></ul>
+        <section id="health-detail" aria-labelledby="health-detail-heading" hidden>
+          <h3 id="health-detail-heading" tabindex="-1">Finding details</h3>
+          <dl id="health-detail-facts"></dl>
+          <ul id="health-detail-reasons" aria-label="Reasons for this finding"></ul>
+          <p id="health-detail-next"></p>
+          <div id="health-detail-actions">
+            <button id="health-detail-open" type="button">Open saved login</button>
+            <button id="health-detail-close" type="button">Back to security review</button>
+          </div>
+        </section>
       </details>
 
       <details id="vault-key-settings" hidden>
