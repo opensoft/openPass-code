@@ -694,6 +694,23 @@ export function createVaultServer(options: VaultServerOptions) {
     return sendJson(response, 200, result);
   }
 
+  async function serveSecurityProgress(request: IncomingMessage, response: ServerResponse, vault: string,
+    access: AuthorizedSession, audit: RequestAudit) {
+    const { actor } = access.session;
+    if (request.method === "GET") {
+      audit.action = "read_security_progress";
+      return sendJson(response, 200, db.readSecurityProgress(actor, vault, audit.requestId));
+    }
+    if (request.method !== "PUT") throw new Problem(400);
+    audit.action = "write_security_progress";
+    const { expectedVersion, sealed } = await readWrite(request, access, ["expectedVersion", "sealed"], 196_608);
+    if (typeof expectedVersion !== "number" || !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0 || expectedVersion >= Number.MAX_SAFE_INTEGER) throw new Problem(400);
+    const result = db.writeSecurityProgress(actor, vault, expectedVersion,
+      envelope(sealed, 18, 131_072), audit.requestId);
+    return sendJson(response, 200, result);
+  }
+
   async function serveArchive(request: IncomingMessage, response: ServerResponse, vault: string, item: string,
     access: AuthorizedSession, audit: RequestAudit) {
     if (request.method !== "PUT") throw new Problem(400);
@@ -1189,6 +1206,8 @@ export function createVaultServer(options: VaultServerOptions) {
     if (rotation) return serveRotation(request, response, uuid(rotation[1]), access, audit);
     const scoped = /^\/v1\/vault\/([^/]+)\/collections$/.exec(path);
     if (scoped) return serveCollections(request, response, uuid(scoped[1]), access, audit);
+    const securityProgress = /^\/v1\/vault\/([^/]+)\/security-progress$/.exec(path);
+    if (securityProgress) return serveSecurityProgress(request, response, uuid(securityProgress[1]), access, audit);
     if (path === "/v1/offline-devices" || path.startsWith("/v1/offline-devices/")) {
       if (!browserOfflineAccess) {
         audit.action = "offline_access_disabled";

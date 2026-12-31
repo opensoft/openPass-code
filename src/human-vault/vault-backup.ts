@@ -33,6 +33,9 @@ function checkStandalone(db: DatabaseSync) {
   tables.delete("vault_restore_receipt");
   tables.delete("vault_trusted_devices");
   tables.delete("account_devices");
+  // Security progress was added after the original standalone backup format.
+  // Its absence in an older snapshot is valid; the vault initializes it on open.
+  tables.delete("vault_security_progress");
   // Older snapshots may lack an entire feature schema.
   const incomplete = [householdTables, familyTables, employeeTables, organizationTables, directoryTables, reportingTables,
     familyBenefitTables, familyPairTables, personalRegistrationTables,

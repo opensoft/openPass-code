@@ -22,6 +22,7 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
     rekeyItem(key: Key, next: Key, vault: string, item: string, version: number, envelope: ItemEnvelope): Promise<ItemEnvelope>;
     rekeyAttachment(key: Key, next: Key, vault: string, item: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyCollections(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
+    rekeySecurityProgress(key: Key, next: Key, vault: string, version: number, sealed: Envelope): Promise<Envelope>;
     rekeyMigrationReceipt(key: Key, next: Key, vault: string, item: string, sealed: Envelope): Promise<Envelope>;
   };
 
@@ -62,6 +63,16 @@ export async function rekeyIncidentVault(db: DatabaseSync, request: IncidentRest
     if (collections) {
       const sealed = await crypto.rekeyCollections(previous, replacement, vault, collections.version, JSON.parse(collections.sealed));
       db.prepare("UPDATE collections SET sealed = ? WHERE vault = ?").run(JSON.stringify(sealed), vault);
+    }
+
+    const progressTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+      .get("vault_security_progress");
+    const progress = progressTable ? db.prepare("SELECT version, sealed FROM vault_security_progress WHERE vault = ?")
+      .get(vault) as { version: number; sealed: string } | undefined : undefined;
+    if (progress) {
+      const sealed = await crypto.rekeySecurityProgress(previous, replacement, vault, progress.version,
+        JSON.parse(progress.sealed));
+      db.prepare("UPDATE vault_security_progress SET sealed = ? WHERE vault = ?").run(JSON.stringify(sealed), vault);
     }
 
     const receipts = db.prepare("SELECT item FROM migration_receipts WHERE vault = ?").all(vault) as Pick<VersionAddress, "item">[];
