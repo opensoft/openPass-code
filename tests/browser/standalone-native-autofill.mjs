@@ -528,7 +528,7 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     const key = action => exec("powershell.exe", [
       "-NoProfile", "-NonInteractive", "-STA", "-File", keyScript,
       "-BrowserProcessId", String(browser.id), "-Action", action,
-    ], { timeout: 8000, windowsHide: true });
+    ], { timeout: 20000, windowsHide: true });
     return { processId: browser.id, key };
   }
 
