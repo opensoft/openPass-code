@@ -22,7 +22,7 @@ test("T003 binds one finding record to the current scope and login revision", ()
   assert.equal(record.scanCompleteness, "complete");
   assert.equal(record.lastSuccessfulCheck, 500);
   assert.deepEqual(record.reasons, {
-    compromised: { status: "finding", current: true, incidentId: "incident-a" },
+    compromised: { status: "finding", current: true, incidentIds: ["incident-a"] },
     reused: { status: "finding", current: true },
     weak: { status: "finding", current: true },
     missingTwoFactor: { status: "finding", current: true },
@@ -40,7 +40,8 @@ test("T003 retains earlier findings during an incomplete scan, then accepts a co
   assert.equal(incomplete[0]?.scanCompleteness, "incomplete");
   assert.deepEqual(incomplete[0]?.reasons.weak, { status: "finding", current: false });
   assert.deepEqual(incomplete[0]?.reasons.reused, { status: "finding", current: false });
-  assert.deepEqual(incomplete[0]?.reasons.compromised, { status: "held", current: false });
+  assert.deepEqual(incomplete[0]?.reasons.compromised, { status: "held", current: false,
+    heldSourceIds: ["breach-a"] });
   assert.equal(incomplete[0]?.lastSuccessfulCheck, 500);
 
   const cleared = materializeFindings([{ ...base, scan: {
@@ -91,4 +92,14 @@ test("T003 keeps unsupported, external and unknown protection distinct", () => {
   } }])[0]!;
   assert.equal(unproven.reasons.recoveryReadiness.status, "unknown",
     "A disabled factor cannot have a confirmed recovery readiness finding");
+});
+
+test("T003 retains every current incident while counting the login only once", () => {
+  const record = materializeFindings([{ ...base, reports: [
+    base.reports[0]!,
+    { sourceId: "breach-b", sourceRevision: 2, incidentId: "incident-b", state: "confirmed" },
+    { sourceId: "breach-c", sourceRevision: 7, state: "held" },
+  ] }])[0]!;
+  assert.deepEqual(record.reasons.compromised, { status: "finding", current: true,
+    incidentIds: ["incident-a", "incident-b"], heldSourceIds: ["breach-c"] });
 });

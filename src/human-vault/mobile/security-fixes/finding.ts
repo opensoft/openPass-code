@@ -7,7 +7,8 @@ export type ReasonStatus = "finding" | "clear" | "unknown" | "held" | "unsupport
 export interface ReasonEvidence {
   status: ReasonStatus;
   current: boolean;
-  incidentId?: string;
+  incidentIds?: readonly string[];
+  heldSourceIds?: readonly string[];
 }
 
 export interface FindingRecord {
@@ -33,9 +34,13 @@ function scanReason(value: "finding" | "clear" | "unknown", complete: boolean,
 }
 
 function reportReason(reports: ScopedFindingInput["reports"]): ReasonEvidence {
-  const confirmed = reports.find(report => report.state === "confirmed" && report.incidentId);
-  if (confirmed) return { status: "finding", current: true, incidentId: confirmed.incidentId };
-  if (reports.some(report => report.state === "held")) return reason("held", false);
+  const incidentIds = [...new Set(reports.filter(report => report.state === "confirmed" && report.incidentId)
+    .map(report => report.incidentId!))];
+  const heldSourceIds = [...new Set(reports.filter(report => report.state === "held")
+    .map(report => report.sourceId))];
+  if (incidentIds.length) return { status: "finding", current: true, incidentIds,
+    ...(heldSourceIds.length ? { heldSourceIds } : {}) };
+  if (heldSourceIds.length) return { status: "held", current: false, heldSourceIds };
   if (reports.length && reports.every(report => report.state === "clear")) return reason("clear");
   return unknown();
 }
