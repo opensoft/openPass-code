@@ -8,7 +8,7 @@ import { createKey, openBreachMonitoring, openIncidentRecord, sealBreachMonitori
 import { employeeIncidentVault, openWorkIncident, sealWork, sealWorkIncident } from
   "../../src/human-vault/web/employee-crypto.mjs";
 import { inventoryHibpAuditScopes } from "../../src/human-vault/web/hibp-audit.mjs";
-import { reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
+import { incidentView, reconcileValidatedIncident } from "../../src/human-vault/web/incident-response.mjs";
 import { defaultBreachMonitoring, recordBreachAudit, setBreachMonitoringChoice } from
   "../../src/human-vault/web/breach-monitoring.mjs";
 
@@ -219,6 +219,111 @@ test("manual Family and shared checks render only the selected vault's incident 
     assert.deepEqual(await alice.request(shared.path + "/incidents"), []);
     await audit(shared);
     assert.deepEqual(requests, ["https://haveibeenpwned.com/api/v3/breaches"]);
+  });
+
+test("Family and Employee keep history without claiming an unmatched saved login in " + engine,
+  { timeout: 120_000 }, async t => {
+    const fixture = await employeeFixture(t, true, undefined, true);
+    const alice = await fixture.signIn("alice", "studio");
+    const family = await createSharedLogin(alice, true);
+    const shared = await createSharedLogin(alice, false);
+    const access = await alice.act("unlock");
+    const workItem = randomUUID();
+    await alice.act("save", { item: workItem, generation: 0,
+      sealed: await sealWork(access, workItem, 1, { title: "Synthetic work login",
+        website: "https://example.test/login", username: "synthetic@example.test",
+        password: "synthetic-secret", attachment: null }) });
+    const firstWork = (await alice.act("list")).items.find(item => item.id === workItem);
+    assert.ok(firstWork);
+
+    const browser = await (engine === "firefox" ? firefox.launch() :
+      chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    await context.route("https://haveibeenpwned.com/api/v3/breaches", route =>
+      route.fulfill({ status: 200, contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" }, body: JSON.stringify([eligibleNotice]) }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+
+    async function auditShared(vault) {
+      await page.goto(fixture.origin + "/shared/");
+      await page.selectOption("#vault", vault.id);
+      await page.fill("#unlock-code", vault.code);
+      await page.click("#open");
+      await page.locator("#unlocked").waitFor();
+      await page.click("#incidents summary");
+      await page.click("#audit-incidents");
+      await page.getByText("Full audit complete.", { exact: false }).waitFor({ timeout: 20_000 });
+      await page.click("#load-incidents");
+      const history = page.locator("#incident-history");
+      await history.getByText("example.test").waitFor();
+      return history;
+    }
+    async function auditEmployee() {
+      await page.goto(fixture.origin + "/employee/#company=studio");
+      await page.click("#unlock");
+      await page.locator("#work").waitFor();
+      await page.click("#incidents summary");
+      await page.click("#audit-incidents");
+      await page.getByText("Full audit complete.", { exact: false }).waitFor({ timeout: 20_000 });
+      await page.click("#load-incidents");
+      const history = page.locator("#incident-history");
+      await history.getByText("example.test").waitFor();
+      return history;
+    }
+
+    const familyBefore = await auditShared(family);
+    await familyBefore.getByText("Potentially affected saved login", { exact: false }).waitFor();
+    const sharedBefore = await auditShared(shared);
+    await sharedBefore.getByText("Potentially affected saved login", { exact: false }).waitFor();
+    const employeeBefore = await auditEmployee();
+    await employeeBefore.getByText("Potentially affected saved login", { exact: false }).waitFor();
+    const unchangedShared = (await alice.request(shared.path + "/incidents"))[0];
+
+    const familyCurrent = await alice.request(family.path);
+    await alice.request(family.path + "/items/" + family.item, 201, "PUT", {
+      expectedVersion: 1, keyGeneration: familyCurrent.keyGeneration,
+      audienceVersion: familyCurrent.audience.version,
+      envelope: await sealLogin(family.key, family.id, family.item, 2,
+        { title: "Unrelated saved login", website: "https://unrelated.test/login",
+          username: "synthetic@example.test", password: "synthetic-replacement", attachment: null }),
+    });
+    const changedWork = await alice.act("save", { item: workItem, generation: firstWork.generation,
+      sealed: await sealWork(access, workItem, 2, { title: "Unrelated work login",
+        website: "https://unrelated.test/login", username: "synthetic@example.test",
+        password: "synthetic-replacement", attachment: null }) });
+    assert.equal(changedWork.revision, 2);
+
+    const familyAfter = await auditShared(family);
+    await familyAfter.getByText("No saved login currently matches this report", { exact: false }).waitFor();
+    assert.equal((await familyAfter.innerText()).includes("Potentially affected saved login"), false);
+    const [familyCase] = await alice.request(family.path + "/incidents");
+    const familyRecord = await openIncidentRecord(family.key, family.id, familyCase.id,
+      familyCase.version, familyCase.sealed);
+    assert.equal(incidentView(familyRecord, family.id, true).status, "no-current-match");
+    assert.equal(incidentView(familyRecord, family.id, true).actions.length, 0);
+
+    const employeeAfter = await auditEmployee();
+    await employeeAfter.getByText("No saved login currently matches this report", { exact: false }).waitFor();
+    assert.equal((await employeeAfter.innerText()).includes("Potentially affected saved login"), false);
+    const [employeeCase] = (await alice.act("incidentlist")).cases;
+    const employeeRecord = await openWorkIncident(access.scope, workItem, employeeCase.id,
+      employeeCase.version, employeeCase.sealed, employeeCase.key);
+    assert.equal(incidentView(employeeRecord, employeeIncidentVault(access.scope, workItem), true)
+      .status, "no-current-match");
+    assert.equal(incidentView(employeeRecord, employeeIncidentVault(access.scope, workItem), true)
+      .actions.length, 0);
+
+    const sharedAfter = await auditShared(shared);
+    await sharedAfter.getByText("Potentially affected saved login", { exact: false }).waitFor();
+    const [stillShared] = await alice.request(shared.path + "/incidents");
+    assert.equal(stillShared.id, unchangedShared.id);
+    assert.equal(stillShared.version, unchangedShared.version,
+      "scope loss in Family or Employee cannot revise an independent shared case");
   });
 
 test("a custodian chooses generic notices separately for each unlocked vault in " + engine,

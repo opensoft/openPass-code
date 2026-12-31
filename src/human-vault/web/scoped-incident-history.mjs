@@ -163,7 +163,9 @@ export function paintScopedIncidentHistory(container, history, loadTimeline, dec
     title.textContent = entry.view.report.host;
     const detail = document.createElement("span");
     detail.textContent = " · Reported " + entry.view.report.reportedOn + " · " + entry.view.status +
-      " · Potentially affected saved login" +
+      (entry.view.status === "no-current-match" ?
+        " · No saved login currently matches this report; earlier response work remains in this vault" :
+        " · Potentially affected saved login") +
       (entry.view.sourceHold ? " · Source needs review" : "");
     item.append(title, detail);
     if (loadTimeline) {
