@@ -53,13 +53,20 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
     { vaultId: "personal", id: "trashed", title: "Trashed login", flags: ["weak"] },
     { vaultId: "family", id: "restricted", title: "Restricted login", flags: ["weak"] },
   ];
-  const input = { vaults, eligible, findings, checkedAt };
+  const input = { vaults, eligible, findings, checkedAt,
+    checkedCategories: ["compromised", "reused", "weak", "missingTwoFactor", "recoveryReadiness"] };
   const all = securityOverview(input);
   assert.equal(all.state, "findings");
   assert.equal(all.eligible, 3);
   assert.equal(all.affected, 3);
   assert.deepEqual(all.counts, { compromised: 0, reused: 2, weak: 1,
     missingTwoFactor: 1, recoveryReadiness: 1 });
+  const localOnly = securityOverview({ vaults, eligible, findings, checkedAt });
+  assert.equal(localOnly.counts.compromised, null);
+  assert.equal(localOnly.counts.missingTwoFactor, null);
+  assert.equal(localOnly.counts.recoveryReadiness, null);
+  assert.equal(localOnly.coverage.compromised, "not-checked");
+  assert.equal(localOnly.affected, 2, "Unknown categories cannot contribute to a confirmed total");
   assert.equal(all.rows.length, 3, "Overlapping evidence and identical IDs in different vaults stay distinct");
   assert.deepEqual(all.rows.find(row => row.vaultId === "personal" && row.id === "same").flags,
     ["weak", "reused", "breach"]);

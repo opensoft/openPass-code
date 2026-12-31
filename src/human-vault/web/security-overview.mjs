@@ -7,7 +7,6 @@ const categories = {
 };
 
 const identity = ({ vaultId, id }) => JSON.stringify([vaultId, id]);
-const categoryFlags = Object.values(categories);
 
 function scopedRows(findings, scope, eligibleIds) {
   const rows = new Map();
@@ -27,7 +26,8 @@ function scopedRows(findings, scope, eligibleIds) {
 
 // Only the caller's currently unlocked, permitted vaults can contribute. A
 // narrowed selection never silently expands after that vault loses access.
-export function securityOverview({ vaults, eligible, findings, selectedVaultId = null, checkedAt }) {
+export function securityOverview({ vaults, eligible, findings, selectedVaultId = null, checkedAt,
+  checkedCategories = ["weak", "reused"] }) {
   const available = vaults.filter(vault => vault.unlocked && vault.permitted);
   if (!available.length) return { state: vaults.some(vault => vault.unlocked)
     ? "no-authorized-vaults" : "all-locked" };
@@ -40,9 +40,11 @@ export function securityOverview({ vaults, eligible, findings, selectedVaultId =
   const eligibleIds = new Set(eligible.filter(row => scope.has(row.vaultId) && row.type === "login" &&
     !row.archived && !row.trashed && !row.restricted).map(identity));
   const rows = scopedRows(findings, scope, eligibleIds);
+  const checked = new Set(checkedCategories);
   const counts = Object.fromEntries(Object.entries(categories).map(([category, flag]) =>
-    [category, rows.filter(row => row.flags.includes(flag)).length]));
-  const affected = rows.filter(row => categoryFlags.some(flag => row.flags.includes(flag))).length;
+    [category, checked.has(category) ? rows.filter(row => row.flags.includes(flag)).length : null]));
+  const checkedFlags = Object.entries(categories).filter(([category]) => checked.has(category)).map(([, flag]) => flag);
+  const affected = rows.filter(row => checkedFlags.some(flag => row.flags.includes(flag))).length;
   return {
     state: eligibleIds.size ? affected ? "findings" : "checked-categories-clear" : "empty",
     scope: selected.map(vault => vault.label),
@@ -50,6 +52,8 @@ export function securityOverview({ vaults, eligible, findings, selectedVaultId =
     eligible: eligibleIds.size,
     affected,
     counts,
+    coverage: Object.fromEntries(Object.keys(categories).map(category =>
+      [category, checked.has(category) ? "checked" : "not-checked"])),
     rows,
   };
 }
