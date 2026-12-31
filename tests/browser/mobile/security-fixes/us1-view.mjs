@@ -4,7 +4,9 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 
 test("P21 review renders distinct accounts, coverage and safe actions", async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.OPENPASS_TEST_BRAVE_PATH
+    ? { executablePath: process.env.OPENPASS_TEST_BRAVE_PATH }
+    : { channel: "chromium" });
   try {
     const page = await browser.newPage();
     await page.route("https://review.openpass.test/**", async route => {
