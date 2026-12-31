@@ -342,10 +342,20 @@
         <p id="health-help">Scan active logins in this browser for weak, reused, and expiring passwords. Add a site catalog to check for reported breaches and stronger sign-in options.</p>
         <form id="health-form" aria-describedby="health-help">
           <label>Site catalog (optional)<input id="health-catalog" type="file" accept=".json,application/json"></label>
+          <details id="health-shared">
+            <summary>Include one shared vault in this review</summary>
+            <p>Unlock the selected vault for this review. Its code is cleared after use, and the shared vault locks when Personal locks or this section closes.</p>
+            <button id="health-load-shared" type="button">Find my shared vaults</button>
+            <label for="health-shared-vault">Shared vault</label>
+            <select id="health-shared-vault"><option value="">Choose a shared vault</option></select>
+            <label for="health-shared-code">Shared vault unlock code</label>
+            <input id="health-shared-code" type="password" autocomplete="off">
+            <p id="health-shared-status" role="status"></p>
+          </details>
           <button type="submit">Scan logins</button>
         </form>
         <p id="health-coverage" hidden></p>
-        <div id="health-counts" aria-label="Personal security review" hidden></div>
+        <div id="health-counts" aria-label="Security review" hidden></div>
         <p id="health-summary" role="status"></p>
         <ul id="health-findings" aria-label="Credential findings"></ul>
       </details>

@@ -2217,6 +2217,42 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.ok((await openItemSecret(newKey, shared.id, item.id, updated, "login")).password === sharedPassword);
     assert.equal((await request(guest, sharedPath + "/items")).status, 403);
 
+    const reviewer = await editor.context().newPage();
+    await reviewer.goto(origin);
+    await unlock(reviewer, true);
+    await activate(reviewer, reviewer.getByRole("button", { name: "New item", exact: true }));
+    await enterText(reviewer, reviewer.locator("#title"), "Personal reuse fixture");
+    await enterText(reviewer, reviewer.locator("#item-field-password"), sharedPassword);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Save item", exact: true }));
+    await reviewer.getByRole("heading", { name: "Personal reuse fixture", exact: true }).waitFor();
+    await activate(reviewer, reviewer.getByText("Credential health", { exact: true }));
+    await activate(reviewer, reviewer.getByText("Include one shared vault in this review", { exact: true }));
+    await activate(reviewer, reviewer.getByRole("button", { name: "Find my shared vaults" }));
+    await reviewer.getByLabel("Shared vault", { exact: true }).selectOption(shared.id);
+    await reviewer.getByLabel("Shared vault unlock code", { exact: true }).fill(replacement);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    const review = reviewer.locator("#health-counts");
+    await review.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
+    await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
+    await reviewer.getByRole("button", { name: /Shared vault.*Shared login edited after rotation/ }).waitFor();
+    assert.equal(await reviewer.getByLabel("Shared vault unlock code", { exact: true }).inputValue(), "");
+    await reviewer.bringToFront();
+    assert.equal((await request(owner, sharedPath + "/members", "PUT",
+      { subject: "shared-editor", role: null })).status, 200);
+    try {
+      await review.getByText(/1 vault is unavailable.*Changing access does not count as a fix/)
+        .waitFor({ timeout: 12_000 });
+    } catch {
+      throw new Error("Review after withdrawal: " + JSON.stringify({
+        locked: await reviewer.locator("#locked").isVisible(),
+        counts: await review.innerText(),
+        summary: await reviewer.locator("#health-summary").innerText(),
+      }));
+    }
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    assert.equal(await reviewer.locator("#health-findings").getByText(postRotationTitle).count(), 0);
+    assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
+
     const personal = await owner.context().newPage();
     await personal.goto(origin);
     await unlock(personal, true);
