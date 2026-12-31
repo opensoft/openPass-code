@@ -86,12 +86,12 @@ test("P21 priority action follows the selected authorized vault scope", async ()
         securityOverview({ ...input, selectedVaultId }), { onReview: row => window.selected.push(row.id) });
       window.showScope(null);
     });
-    await page.getByRole("button", { name: "Review Work login", exact: true }).click();
+    await page.getByRole("button", { name: "Review Work login in Employee · studio for account not supplied", exact: true }).click();
     assert.deepEqual(await page.evaluate(() => window.selected), ["work-login"]);
     await page.evaluate(() => window.showScope("personal"));
-    await page.getByRole("button", { name: "Review Personal login", exact: true }).click();
+    await page.getByRole("button", { name: "Review Personal login in Personal for account not supplied", exact: true }).click();
     assert.deepEqual(await page.evaluate(() => window.selected), ["work-login", "personal-login"]);
-    assert.equal(await page.getByRole("button", { name: "Review Work login", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Review Work login in Employee · studio for account not supplied", exact: true }).count(), 0);
   } finally {
     await browser.close();
   }

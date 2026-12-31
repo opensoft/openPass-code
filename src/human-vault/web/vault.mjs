@@ -770,14 +770,19 @@ async function reload(active) {
   renderList();
 }
 
-function closeHealthDetail(restoreFocus = false) {
+function closeHealthDetail(restoreFocus = false, retiring = false) {
+  const detail = byId("health-detail");
+  const focusedInside = detail.contains(document.activeElement);
   const caller = healthDetailSelection?.caller;
   healthDetailSelection = undefined;
-  byId("health-detail").hidden = true;
+  detail.hidden = true;
   byId("health-detail-facts").replaceChildren();
   byId("health-detail-reasons").replaceChildren();
   byId("health-detail-next").textContent = "";
-  if (restoreFocus) {
+  if (retiring && focusedInside) {
+    const fallback = byId("credential-health").querySelector("summary");
+    if (fallback?.getClientRects().length) fallback.focus();
+  } else if (restoreFocus) {
     const fallback = byId("health-scope").disabled
       ? byId("health-form").querySelector('button[type="submit"]') : byId("health-scope");
     (caller?.isConnected && !caller.disabled ? caller : fallback)?.focus();
@@ -785,7 +790,7 @@ function closeHealthDetail(restoreFocus = false) {
 }
 
 function clearHealthReport() {
-  closeHealthDetail();
+  closeHealthDetail(false, true);
   byId("health-review-available").hidden = !healthScopeSelectionRequired;
   byId("health-form").querySelector('button[type="submit"]').disabled = healthScopeSelectionRequired;
   lastHealthCheckAt = undefined;
@@ -1029,7 +1034,7 @@ function healthCheckTime(date) {
 }
 
 function holdEarlierHealthFindings() {
-  closeHealthDetail();
+  closeHealthDetail(false, true);
   byId("health-scope").disabled = true;
   const findings = byId("health-findings");
   findings.setAttribute("aria-label", lastHealthCheckAt ? "Earlier credential findings" : "Credential findings");
@@ -1169,14 +1174,14 @@ byId("health-detail-open").onclick = run(async active => {
   else location.assign("/shared/#vault=" + encodeURIComponent(row.vaultId));
 }, "Could not open the selected login.");
 
-function healthResult({ id, vaultId, title, flags, weakReason }) {
+function healthResult({ id, vaultId, title, service, username, vaultLabel, flags, weakReason }) {
   const row = document.createElement("li");
   const item = document.createElement("button");
   item.type = "button";
-  const employeeSource = [...employeeReviews.values()].find(review => review.sourceId === vaultId);
-  const sharedSource = sharedReviews.get(vaultId);
-  item.textContent = vaultId === "personal" ? title :
-    (employeeSource?.label ?? sharedSource?.label ?? "Other vault") + " · " + title;
+  const serviceLabel = service || title;
+  item.textContent = "Vault: " + vaultLabel + " · Service: " + serviceLabel +
+    " · Account: " + (username || "Not supplied") +
+    (serviceLabel === title ? "" : " · Saved login: " + title);
   item.dataset.entryId = id;
   item.dataset.vaultId = vaultId;
   item.onclick = run(async active => {
@@ -1216,7 +1221,7 @@ function handleHealthScanError(error, active) {
 }
 
 function renderHealthScope(candidate, selectedVaultId) {
-  closeHealthDetail();
+  closeHealthDetail(false, true);
   const { vaults, eligible, findings, catalog } = candidate;
   const overview = securityOverview({ vaults,
     eligible: eligible.map(entry => ({ id: entry.id, vaultId: entry.vaultId, type: "login" })), findings,
@@ -1238,7 +1243,9 @@ function renderHealthScope(candidate, selectedVaultId) {
     .map(row => row.id));
   const reused = new Set(overview.rows.filter(row => row.flags.includes("reused"))
     .map(row => JSON.stringify([row.vaultId, row.id])));
+  const labels = new Map(vaults.map(row => [row.id, row.label]));
   const visible = findings.filter(row => scope.has(row.vaultId)).map(row => ({ ...row,
+    vaultLabel: labels.get(row.vaultId) ?? "Other vault",
     flags: row.flags.filter(flag => flag !== "reused" || reused.has(JSON.stringify([row.vaultId, row.id]))) }))
     .filter(row => row.flags.length);
   byId("health-findings").replaceChildren(...visible.map(healthResult));

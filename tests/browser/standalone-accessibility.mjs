@@ -1774,6 +1774,12 @@ async function verifyCredentialHealth(issuer, now) {
   const fixturePassword = "password123!";
   const firstTitle = "Health fixture expired";
   const secondTitle = "Health fixture expiring";
+  const firstAccount = "first-health@example.test";
+  const secondAccount = "second-health@example.test";
+  const firstLabel = "Vault: Personal · Service: health.example.test · Account: " + firstAccount +
+    " · Saved login: " + firstTitle;
+  const secondLabel = "Vault: Personal · Service: other.example.test · Account: " + secondAccount +
+    " · Saved login: " + secondTitle;
   const cleanTitle = "Health fixture unrelated site";
   const archivedTitle = "Health fixture archived";
   const catalog = {
@@ -1812,10 +1818,11 @@ async function verifyCredentialHealth(issuer, now) {
       date.setDate(date.getDate() + 10);
       return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
     });
-    async function createLogin(title, website, password, expiresOn = "") {
+    async function createLogin(title, website, password, expiresOn = "", username = "") {
       await activate(page, page.getByRole("button", { name: "New item" }));
       await enterText(page, page.locator("#title"), title);
       await enterText(page, page.getByLabel("Website", { exact: true }), website);
+      if (username) await enterText(page, page.locator("#item-field-username"), username);
       if (expiresOn) await page.getByLabel("Password expires on (optional)").fill(expiresOn);
       await enterText(page, page.locator("#item-field-password"), password);
       await activate(page, page.getByRole("button", { name: "Save item" }));
@@ -1830,8 +1837,8 @@ async function verifyCredentialHealth(issuer, now) {
       { exact: true },
     ).waitFor();
     await activate(page, healthPanel);
-    await createLogin(firstTitle, "https://health.example.test/profile", fixturePassword, "2025-01-01");
-    await createLogin(secondTitle, "https://other.example.test", fixturePassword, nearDate);
+    await createLogin(firstTitle, "https://health.example.test/profile", fixturePassword, "2025-01-01", firstAccount);
+    await createLogin(secondTitle, "https://other.example.test", fixturePassword, nearDate, secondAccount);
     await createLogin(archivedTitle, "https://health.example.test", fixturePassword);
     await activate(page, page.getByRole("button", { name: "Archive item" }));
     await page.getByText("Item archived.", { exact: true }).waitFor();
@@ -1840,7 +1847,10 @@ async function verifyCredentialHealth(issuer, now) {
     const report = page.getByRole("list", { name: "Credential findings" });
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    await page.locator("#health-counts").getByText("Scope: Personal", { exact: true }).waitFor();
     await page.locator("#health-counts").getByText("2 affected of 3 eligible logins in completed categories.").waitFor();
+    assert.equal(await page.locator("#health-summary").getAttribute("role"), "status");
+    assert.equal((await page.locator("#health-summary").innerText()).includes(firstAccount), false);
     await page.locator("#health-counts").getByText("Compromised passwords: Not checked").waitFor();
     await page.locator("#health-summary").getByText(/Site breaches, account 2FA and recovery readiness were not checked/).waitFor();
     assert.equal(await report.getByText(/Site breach reported/).count(), 0);
@@ -1876,15 +1886,30 @@ async function verifyCredentialHealth(issuer, now) {
       (/\/v1\/vault\/[\w-]+\/items$/.test(url) ||
         ["/v1/travel", "/v1/vault"].includes(new URL(url).pathname))));
 
-    const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstTitle, exact: true }) });
-    const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondTitle, exact: true }) });
+    const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstLabel, exact: true }) });
+    const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondLabel, exact: true }) });
     for (const text of [/Weak password/, /Reused password/, /expiry date has passed/, /Site breach reported/,
       /MFA support/, /passkey support/]) await first.getByText(text).waitFor();
     await first.getByText(/Too short \(fewer than 15 characters\)/).waitFor();
     for (const text of [/Weak password/, /Reused password/, /expires within 30 days/]) await second.getByText(text).waitFor();
-    assert.equal(await report.getByRole("button", { name: cleanTitle, exact: true }).count(), 0);
-    assert.equal(await report.getByRole("button", { name: archivedTitle, exact: true }).count(), 0);
+    assert.equal(await report.locator(":scope > li").filter({ hasText: cleanTitle }).count(), 0);
+    assert.equal(await report.locator(":scope > li").filter({ hasText: archivedTitle }).count(), 0);
     assert.ok(!(await report.innerText()).includes(fixturePassword));
+    const reviewActions = await page.locator("#health-counts button").allTextContents();
+    assert.equal(reviewActions.some(name => name.includes(" in Personal for ")), true,
+      JSON.stringify(reviewActions));
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+    try {
+      const layout = await page.locator("#credential-health").evaluate(node =>
+        ({ width: node.clientWidth, scroll: node.scrollWidth }));
+      assert.equal(layout.scroll <= layout.width + 1, true, JSON.stringify(layout));
+      assert.equal(await first.getByRole("button", { name: firstLabel, exact: true }).isVisible(), true);
+    } finally {
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+      await page.setViewportSize(originalViewport);
+    }
     const catalogCoverage = await page.locator("#health-coverage").innerText();
     const failScan = route => route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
     await page.route(itemList, failScan);
@@ -1902,9 +1927,30 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(await report.getAttribute("aria-label"), "Credential findings");
     await scan(page, "credential health report");
 
-    await activate(page, report.getByRole("button", { name: firstTitle, exact: true }));
+    const firstButton = report.getByRole("button", { name: firstLabel, exact: true });
+    await activate(page, firstButton);
     await page.getByRole("heading", { name: "Finding details" }).waitFor();
     await page.locator("#health-detail").getByText(firstTitle, { exact: true }).waitFor();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "health-detail-open");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "health-detail-close");
+    await page.keyboard.press("Enter");
+    await page.locator("#health-detail").waitFor({ state: "hidden" });
+    assert.equal(await firstButton.evaluate(node => document.activeElement === node), true);
+    await activate(page, firstButton);
+    await page.getByRole("heading", { name: "Finding details" }).waitFor();
+    await page.waitForTimeout(100);
+    const retirementScan = page.waitForRequest(request =>
+      /\/v1\/vault\/[\w-]+\/items$/.test(request.url()));
+    await page.evaluate(() => document.getElementById("health-form").requestSubmit());
+    await retirementScan;
+    await page.locator("#health-detail").waitFor({ state: "hidden" });
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement ===
+      document.querySelector("#credential-health > summary")), true);
+    await activate(page, firstButton);
+    await page.getByRole("heading", { name: "Finding details" }).waitFor();
     assert.equal((await page.locator("#health-detail").innerText()).includes(fixturePassword), false);
     await activate(page, page.locator("#health-detail").getByRole("button", { name: "Open saved login" }));
     await page.getByRole("heading", { name: firstTitle, exact: true }).waitFor();

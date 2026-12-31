@@ -101,7 +101,10 @@ export function renderSecurityReview(root, overview, { onReview, onCategory, onR
   const priority = ["compromised", "reused", "weak", "missing2fa", "recovery"]
     .map(flag => overview.rows?.find(row => row.flags?.includes(flag))).find(Boolean);
   if (priority && !incomplete && onReview) {
-    root.append(reviewAction("Review " + priority.title, () => onReview(priority)));
+    const service = priority.service && priority.service !== priority.title
+      ? " at " + priority.service : "";
+    root.append(reviewAction("Review " + priority.title + service + " in " + priority.vaultLabel +
+      " for " + (priority.username || "account not supplied"), () => onReview(priority)));
   }
   if (incomplete && onRetry) root.append(reviewAction("Retry security check", onRetry));
 }
@@ -205,7 +208,8 @@ export async function inspectCredentialHealth(entries, catalog, openSecret, acti
     if (site?.passkeys) flags.push("passkey");
 
     const finding = { id: entry.id, vaultId: entry.vaultId ?? "personal", title: entry.summary.title,
-      flags, weakReason };
+      service: websiteHost(entry.summary.website) ?? entry.summary.title,
+      username: entry.summary.username ?? "", flags, weakReason };
     const group = byPassword.get(fingerprint) ?? [];
     group.push(finding);
     byPassword.set(fingerprint, group);
