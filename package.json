@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "test:a11y": "node --test --test-concurrency=1 tests/browser/standalone-accessibility.mjs tests/browser/standalone-qa-session.mjs tests/browser/family-benefit-pairing.mjs tests/browser/mobile/security-fixes/us1-view.mjs tests/browser/mobile/security-fixes/us1-flow.mjs",
     "test:chromium-native": "node --test tests/browser/standalone-native-autofill.mjs",
-    "test": "node --test --test-concurrency=2 \"tests/**/*.test.ts\""
+    "test": "node --test --test-concurrency=2 \"tests/**/*.test.ts\" tests/acceptance/mobile/security-fixes/progress-client.test.mjs"
   },
   "dependencies": {
     "@azure/identity": "4.14.1",

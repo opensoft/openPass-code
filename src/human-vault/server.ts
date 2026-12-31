@@ -162,6 +162,7 @@ const assetTypes = {
   "/assets/security-overview.mjs": ["security-overview.mjs", "text/javascript"],
   "/assets/security-review-sources.mjs": ["security-review-sources.mjs", "text/javascript"],
   "/assets/security-finding-model.mjs": ["security-finding-model.mjs", "text/javascript"],
+  "/assets/security-progress-client.mjs": ["security-progress-client.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/item-controls.mjs": ["item-controls.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
@@ -175,7 +176,7 @@ const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => 
   path, { type, body: readFileSync(new URL("./web/" + file, import.meta.url)) },
 ]));
 for (const [name, asset] of [["finding-scope", "finding-scope"], ["finding", "finding"],
-  ["security-summary", "finding-summary"]]) {
+  ["security-summary", "finding-summary"], ["progress", "progress"]]) {
   const source = readFileSync(new URL("./mobile/security-fixes/" + name + ".ts", import.meta.url), "utf8");
   assets.set("/assets/security-" + asset + ".mjs", {
     type: "text/javascript", body: Buffer.from(stripTypeScriptTypes(source, { mode: "strip" })),

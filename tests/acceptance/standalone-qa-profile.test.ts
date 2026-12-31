@@ -257,7 +257,8 @@ test("the packaged vault requires the separate QA profile before listening", { t
         sha256_cert_fingerprints: [androidCertificate] },
     }]);
     assert.equal((await get(local + association, { headers: { host: "127.0.0.2" } })).status, 400);
-    for (const path of ["/auth/android/finish", "/auth/android/return", "/assets/device-controls.mjs", "/assets/android-return.mjs"]) {
+    for (const path of ["/auth/android/finish", "/auth/android/return", "/assets/device-controls.mjs",
+      "/assets/android-return.mjs", "/assets/security-progress-client.mjs", "/assets/security-progress.mjs"]) {
       const response = await get(local + path, { headers, redirect: "error" });
       assert.equal(response.status, 200, path);
       assert.equal(response.headers.get("set-cookie"), null);
