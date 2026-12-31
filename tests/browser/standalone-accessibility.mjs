@@ -48,7 +48,8 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
     { vaultId: "personal", id: "same", title: "Private login", flags: ["weak", "reused"], reuseMembers },
     { vaultId: "family", id: "same", title: "Family login", flags: ["reused", "recovery"], reuseMembers },
     { vaultId: "personal", id: "other", title: "Another login", flags: ["missing2fa"] },
-    { vaultId: "personal", id: "same", title: "Private login", flags: ["breach"] },
+    { vaultId: "personal", id: "same", title: "Private login", flags: ["compromised", "breach"],
+      internalComparison: "must-not-leave-model" },
     { vaultId: "family", id: "archived", title: "Archived login", flags: ["weak"] },
     { vaultId: "personal", id: "trashed", title: "Trashed login", flags: ["weak"] },
     { vaultId: "family", id: "restricted", title: "Restricted login", flags: ["weak"] },
@@ -59,7 +60,7 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
   assert.equal(all.state, "findings");
   assert.equal(all.eligible, 3);
   assert.equal(all.affected, 3);
-  assert.deepEqual(all.counts, { compromised: 0, reused: 2, weak: 1,
+  assert.deepEqual(all.counts, { compromised: 1, reused: 2, weak: 1,
     missingTwoFactor: 1, recoveryReadiness: 1 });
   const localOnly = securityOverview({ vaults, eligible, findings, checkedAt });
   assert.equal(localOnly.counts.compromised, null);
@@ -67,15 +68,21 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
   assert.equal(localOnly.counts.recoveryReadiness, null);
   assert.equal(localOnly.coverage.compromised, "not-checked");
   assert.equal(localOnly.affected, 2, "Unknown categories cannot contribute to a confirmed total");
+  assert.equal(localOnly.rows.length, 2, "Unchecked-only findings are omitted");
+  assert.equal(localOnly.rows.some(row => row.flags.some(flag =>
+    ["compromised", "missing2fa", "recovery", "breach"].includes(flag))), false);
   assert.equal(all.rows.length, 3, "Overlapping evidence and identical IDs in different vaults stay distinct");
   assert.deepEqual(all.rows.find(row => row.vaultId === "personal" && row.id === "same").flags,
-    ["weak", "reused", "breach"]);
+    ["weak", "reused", "compromised"]);
+  assert.equal(JSON.stringify(all.rows).includes("must-not-leave-model"), false);
 
   const personal = securityOverview({ ...input, selectedVaultId: "personal" });
   assert.equal(personal.eligible, 2);
   assert.equal(personal.affected, 2);
   assert.equal(personal.counts.reused, 0, "A narrowed scope cannot reveal a match in Family");
   assert.equal(personal.rows.some(row => row.vaultId === "family"), false);
+  assert.equal(JSON.stringify(personal.rows).includes('"vaultId":"family"'), false,
+    "A surviving weak finding cannot carry an out-of-scope reuse member");
 
   const familyLocked = vaults.map(vault => ({ ...vault, unlocked: vault.id !== "family" }));
   const remaining = securityOverview({ ...input, vaults: familyLocked });
@@ -100,6 +107,8 @@ test("Security overview scopes distinct logins and drops locked vault relationsh
   assert.equal(noPair.state, "checked-categories-clear");
   assert.equal(noPair.rows.length, 0, "A duplicate identity is not a reuse pair");
   assert.equal(securityOverview({ ...input, checkedAt: undefined }).state, "unknown");
+  assert.equal(securityOverview({ ...input, checkedCategories: [] }).state, "unknown",
+    "No checked categories cannot produce an all-clear");
   assert.equal(securityOverview({ ...input, eligible: [], findings: [] }).state, "empty");
   assert.equal(securityOverview({ ...input, findings: [] }).state, "checked-categories-clear");
 });
