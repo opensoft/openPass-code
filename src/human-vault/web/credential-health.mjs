@@ -98,8 +98,8 @@ export function renderSecurityReview(root, overview, { onReview, onCategory, onR
   }
   root.append(categories);
 
-  const priority = overview.rows?.find(row => row.flags?.some(flag =>
-    ["compromised", "reused", "weak", "missing2fa", "recovery"].includes(flag)));
+  const priority = ["compromised", "reused", "weak", "missing2fa", "recovery"]
+    .map(flag => overview.rows?.find(row => row.flags?.includes(flag))).find(Boolean);
   if (priority && !incomplete && onReview) {
     root.append(reviewAction("Review " + priority.title, () => onReview(priority)));
   }

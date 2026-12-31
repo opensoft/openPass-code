@@ -64,6 +64,39 @@ test("P21 partial source and grant withdrawal never earn a fix", async () => {
   }
 });
 
+test("P21 priority action follows the selected authorized vault scope", async () => {
+  const { browser, page } = await openReviewPage();
+  try {
+    await page.evaluate(async () => {
+      const asset = name => new URL(name + ".mjs", location.href).href;
+      const [{ securityOverview }, { renderSecurityReview }] = await Promise.all([
+        import(asset("security-overview")), import(asset("credential-health")),
+      ]);
+      const input = {
+        vaults: [{ id: "personal", label: "Personal", unlocked: true, permitted: true },
+          { id: "employee:studio", label: "Employee · studio", unlocked: true, permitted: true }],
+        eligible: [{ vaultId: "personal", id: "personal-login", type: "login" },
+          { vaultId: "employee:studio", id: "work-login", type: "login" }],
+        findings: [{ vaultId: "personal", id: "personal-login", title: "Personal login", flags: ["weak"] },
+          { vaultId: "employee:studio", id: "work-login", title: "Work login", flags: ["compromised"] }],
+        checkedAt: new Date("2026-12-30T12:00:00Z"), checkedCategories: ["compromised", "weak"],
+      };
+      window.selected = [];
+      window.showScope = selectedVaultId => renderSecurityReview(document.getElementById("review"),
+        securityOverview({ ...input, selectedVaultId }), { onReview: row => window.selected.push(row.id) });
+      window.showScope(null);
+    });
+    await page.getByRole("button", { name: "Review Work login", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.selected), ["work-login"]);
+    await page.evaluate(() => window.showScope("personal"));
+    await page.getByRole("button", { name: "Review Personal login", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.selected), ["work-login", "personal-login"]);
+    assert.equal(await page.getByRole("button", { name: "Review Work login", exact: true }).count(), 0);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("P21 combined scan discards a grant withdrawn during decryption", async () => {
   const { browser, page } = await openReviewPage();
   try {
