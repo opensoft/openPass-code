@@ -518,9 +518,55 @@ export function bindIncidentPasswordChange(record, vaultId, id, entry) {
       !account.trim() || account.length > 512 || /[\u0000-\u001f\u007f]/u.test(account)) {
     throw new TypeError("Saved login site or account is not bound");
   }
-  return Object.freeze({ incident: record.identity, stepId: id, vaultId,
+  return Object.freeze({ incident: record.identity, reportRevision: record.report.revision, stepId: id, vaultId,
     itemId: step.itemId, itemVersion: step.itemVersion,
     origin: step.origin, account });
+}
+// Only the qualified upgrade executor may supply an "updated" outcome. A
+// pending or uncertain site result never reaches this reducer. Reconcile just
+// the changed login revision before crediting its own password step; a
+// reuse-linked login keeps its separate action.
+export function confirmIncidentPasswordOutcome(record, binding, outcome, entry) {
+  checkIncidentRecord(record, binding?.vaultId);
+  const step = record.actions.find(candidate => candidate.id === binding?.stepId &&
+    candidate.applicable && candidate.kind === "change-password");
+  const match = record.matches.find(candidate => candidate.itemId === binding?.itemId);
+  if (!step || !match || record.sourceHold || record.report.state !== "active" ||
+      record.identity !== binding.incident || record.report.revision !== binding.reportRevision ||
+      step.itemId !== binding.itemId || step.itemVersion !== binding.itemVersion ||
+      step.origin !== binding.origin || match.itemVersion !== binding.itemVersion ||
+      match.origin !== binding.origin || !["outstanding", "pending"].includes(step.state) ||
+      outcome?.status !== "updated" || outcome.item !== binding.itemId ||
+      outcome.previousVersion !== binding.itemVersion ||
+      outcome.version !== binding.itemVersion + 1 ||
+      outcome.vaultId !== binding.vaultId || outcome.origin !== binding.origin ||
+      outcome.account !== binding.account ||
+      entry?.id !== binding.itemId || entry.version !== outcome.version ||
+      entry.archived || entry.summary?.type !== "login" ||
+      entry.summary.username !== binding.account) {
+    throw new TypeError("Verified site outcome or saved login changed scope");
+  }
+  let site;
+  try { site = new URL(entry.summary.website); }
+  catch { throw new TypeError("Saved login site changed after upgrade"); }
+  if (site.protocol !== "https:" || site.origin !== binding.origin ||
+      site.username || site.password) {
+    throw new TypeError("Saved login site changed after upgrade");
+  }
+  const matches = record.matches.map(candidate => candidate.itemId === binding.itemId
+    ? { ...candidate, itemVersion: outcome.version } : candidate);
+  const next = reconcileValidatedIncident(record, binding.vaultId, record.report, matches).record;
+  const prior = new Map(record.actions.filter(candidate => candidate.itemId === binding.itemId &&
+    candidate.kind !== "change-password").map(candidate => [candidate.id, candidate]));
+  const actions = next.actions.map(candidate => {
+    const independent = prior.get(candidate.id);
+    return independent?.itemVersion === binding.itemVersion &&
+      independent.origin === binding.origin && candidate.origin === binding.origin
+      ? { ...candidate, state: independent.state, evidence: independent.evidence,
+        reason: independent.reason } : candidate;
+  });
+  return changeIncidentAction({ ...next, actions }, binding.stepId,
+    { state: "verified", evidence: "site-and-vault-confirmed", itemVersion: outcome.version });
 }
 // The caller must verify a site outcome and the saved item revision before
 // recording a verified password action. This reducer does not contact a site.

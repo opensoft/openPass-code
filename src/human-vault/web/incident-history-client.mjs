@@ -1,5 +1,5 @@
 import { openIncidentRecord, sealIncidentRecord } from "./crypto.mjs";
-import { changeIncidentAction, changeIncidentInbox, claimExternalAlertDelivery, incidentView,
+import { changeIncidentAction, changeIncidentInbox, claimExternalAlertDelivery, confirmIncidentPasswordOutcome, incidentView,
   recordExternalAlertDelivery } from
   "./incident-response.mjs";
 
@@ -133,6 +133,30 @@ export async function decideOwnerIncidentAction(api, key, vaultId, current, id, 
   return { ...current, version, record, view: incidentView(record, vaultId, true) };
 }
 
+// Accept only a qualified upgrade result after the new saved login is read
+// from the same unlocked vault. A lost CAS reply needs a fresh history read;
+// this function never retries site submission or promotes a saved password.
+export async function saveVerifiedIncidentPasswordOutcome(api, key, vaultId, current,
+  binding, outcome, readScope, active) {
+  if (!active() || !current || current.record.vaultId !== vaultId) return;
+  if (typeof readScope !== "function") throw new TypeError("Saved login read is required");
+  const entries = await readScope(active);
+  if (!active()) return;
+  if (!Array.isArray(entries)) throw new TypeError("Saved login scope is unavailable");
+  const matching = entries.filter(candidate => candidate.id === binding?.itemId);
+  if (matching.length !== 1) throw new TypeError("Saved login scope is ambiguous");
+  const entry = matching[0];
+  const record = confirmIncidentPasswordOutcome(current.record, binding, outcome, entry);
+  const version = current.version + 1;
+  const sealed = await sealIncidentRecord(key, vaultId, current.id, version, record);
+  if (!active()) return;
+  const result = await api(path(vaultId) + "/" + current.id, {
+    method: "PUT", payload: { expectedVersion: current.version, sealed },
+  });
+  if (!active()) return;
+  if (result?.version !== version) throw new TypeError("Incident password result version changed");
+  return { ...current, version, record, view: incidentView(record, vaultId, true) };
+}
 // A versioned encrypted claim must be acknowledged before a platform send.
 // Losing the claim reply requires rereading history; it never authorizes send.
 export async function claimOwnerExternalDelivery(api, key, vaultId, current, delivery, active) {

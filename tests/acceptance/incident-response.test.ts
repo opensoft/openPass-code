@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 
-const { bindIncidentPasswordChange, changeIncidentAction, changeIncidentInbox, checkIncidentRecord,
+const { bindIncidentPasswordChange, changeIncidentAction, changeIncidentInbox, checkIncidentRecord, confirmIncidentPasswordOutcome,
   claimExternalAlertDelivery, genericIncidentAlert, hasUnqueuedExternalAlerts,
   holdIncidentSource, incidentView,
   matchActiveIncidentLogins, pendingExternalAlerts, retryableExternalAlerts,
@@ -72,7 +72,7 @@ test("each incident password handoff binds one current vault, site, account and 
     actionId("change-password", affected.itemId), entry(affected, "owner@example.test"));
   const second = bindIncidentPasswordChange(record, "personal-1",
     actionId("change-password", reused.itemId), entry(reused, "other@example.test"));
-  assert.deepEqual(first, { incident: record.identity, stepId: actionId("change-password", affected.itemId),
+  assert.deepEqual(first, { incident: record.identity, reportRevision: 1, stepId: actionId("change-password", affected.itemId),
     vaultId: "personal-1", itemId: affected.itemId, itemVersion: 1,
     origin: affected.origin, account: "owner@example.test" });
   assert.equal(second.itemId, reused.itemId);
@@ -94,6 +94,95 @@ test("each incident password handoff binds one current vault, site, account and 
   const held = holdIncidentSource(record, "retired", "2026-12-29T12:00:00.000Z", 2);
   assert.throws(() => bindIncidentPasswordChange(held, "personal-1",
     first.stepId, entry(affected, first.account)), /changed/);
+});
+test("one verified upgrade credits only its matching incident password step", () => {
+  const vault = "personal-1";
+  const { record } = reconcileValidatedIncident(null, vault, report, [affected, reused]);
+  const oldEntry = { id: affected.itemId, version: 1,
+    summary: { type: "login", website: affected.origin + "/login", username: "owner@example.test" } };
+  const binding = bindIncidentPasswordChange(record, vault,
+    actionId("change-password", affected.itemId), oldEntry);
+  const outcome = { status: "updated", item: affected.itemId, previousVersion: 1,
+    version: 2, vaultId: vault, origin: affected.origin, account: "owner@example.test" };
+  const savedEntry = { ...oldEntry, version: 2 };
+  for (const wrong of [
+    { ...outcome, status: "pending-verification" },
+    { ...outcome, item: reused.itemId },
+    { ...outcome, previousVersion: 2 },
+    { ...outcome, version: 3 },
+    { ...outcome, vaultId: "other-vault" },
+    { ...outcome, origin: reused.origin },
+    { ...outcome, account: "someone-else@example.test" },
+  ]) assert.throws(() =>
+    confirmIncidentPasswordOutcome(record, binding, wrong, savedEntry), /changed scope/);
+  assert.throws(() => confirmIncidentPasswordOutcome(record, binding, outcome,
+    { ...savedEntry, version: 3 }), /changed scope/);
+  assert.throws(() => confirmIncidentPasswordOutcome(record, binding, outcome,
+    { ...savedEntry, summary: { ...savedEntry.summary, website: reused.origin } }), /site changed/);
+  const done = confirmIncidentPasswordOutcome(record, binding, outcome, savedEntry);
+  checkIncidentRecord(done, vault);
+  assert.equal(done.matches.find((match: { itemId: string }) =>
+    match.itemId === affected.itemId).itemVersion, 2);
+  assert.equal(done.actions.find((step: { id: string }) => step.id === binding.stepId).state, "verified");
+  assert.equal(done.actions.find((step: { id: string }) =>
+    step.id === actionId("change-password", reused.itemId)).state, "outstanding");
+  assert.ok(done.history.some((step: { id: string; itemVersion: number }) =>
+    step.id === binding.stepId && step.itemVersion === 1));
+  assert.equal(reconcileValidatedIncident(done, vault, report,
+    [{ ...affected, itemVersion: 2 }, reused]).record, done);
+  const activity = actionId("review-activity", affected.itemId);
+  const reviewed = changeIncidentAction(record, activity,
+    { state: "owner-reported", evidence: "owner-confirmed" });
+  const reviewedDone = confirmIncidentPasswordOutcome(reviewed, binding, outcome, savedEntry);
+  assert.equal(reviewedDone.actions.find((step: { id: string }) => step.id === activity).state,
+    "owner-reported", "the password revision cannot reopen independently completed activity work");
+  assert.throws(() => confirmIncidentPasswordOutcome(done, binding, outcome, savedEntry),
+    /changed scope/, "a repeated result cannot credit the step again");
+  const held = holdIncidentSource(record, "retired", "2026-12-29T12:00:00.000Z", 2);
+  assert.throws(() => confirmIncidentPasswordOutcome(held, binding, outcome, savedEntry),
+    /changed scope/);
+  assert.equal(record.matches[0].itemVersion, 1, "failed or completed review cannot mutate its source");
+});
+
+test("verified incident completion seals one CAS update after the saved revision is read", async () => {
+  const { importVaultKey, openIncidentRecord } =
+    await import(new URL("../../src/human-vault/web/crypto.mjs", import.meta.url).href);
+  const { saveVerifiedIncidentPasswordOutcome } =
+    await import(new URL("../../src/human-vault/web/incident-history-client.mjs", import.meta.url).href);
+  const vault = randomUUID();
+  const id = randomUUID();
+  const key = await importVaultKey(randomBytes(32));
+  const { record } = reconcileValidatedIncident(null, vault, report, [affected, reused]);
+  const oldEntry = { id: affected.itemId, version: 1,
+    summary: { type: "login", website: affected.origin, username: "owner@example.test" } };
+  const binding = bindIncidentPasswordChange(record, vault,
+    actionId("change-password", affected.itemId), oldEntry);
+  const outcome = { status: "updated", item: affected.itemId, previousVersion: 1,
+    version: 2, vaultId: vault, origin: affected.origin, account: "owner@example.test" };
+  const current = { id, version: 1, record, view: incidentView(record, vault, true) };
+  const readScope = async () => [{ ...oldEntry, version: 2 }];
+  let saved: { expectedVersion: number; sealed: unknown } | undefined;
+  let writeCount = 0;
+  const api = async (_path: string, options: { payload: { expectedVersion: number; sealed: unknown } }) => {
+    writeCount++;
+    saved = options.payload;
+    return { version: 2 };
+  };
+  await assert.rejects(saveVerifiedIncidentPasswordOutcome(api, key, vault, current,
+    binding, { ...outcome, status: "pending-verification" }, readScope, () => true), /changed scope/);
+  assert.equal(writeCount, 0);
+  const result = await saveVerifiedIncidentPasswordOutcome(api, key, vault, current,
+    binding, outcome, readScope, () => true);
+  assert.equal(saved?.expectedVersion, 1);
+  assert.equal(result.version, 2);
+  assert.equal(JSON.stringify(saved?.sealed).includes("owner@example.test"), false);
+  assert.deepEqual(await openIncidentRecord(key, vault, id, 2, saved?.sealed), result.record);
+  await assert.rejects(saveVerifiedIncidentPasswordOutcome(api, key, vault, current,
+    binding, outcome, async () => [{ ...oldEntry, version: 3 }], () => true), /changed scope/);
+  await assert.rejects(saveVerifiedIncidentPasswordOutcome(api, key, vault, current,
+    binding, outcome, async () => [{ ...oldEntry, version: 2 }, { ...oldEntry, version: 2 }],
+    () => true), /ambiguous/);
+  assert.equal(writeCount, 1, "stale or ambiguous saved scope cannot write incident history");
 });
 test("unchanged or older revisions cannot alert again or rewrite owner progress", () => {
   const newer = { ...report, revision: 2 };
