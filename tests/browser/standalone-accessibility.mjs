@@ -1869,9 +1869,12 @@ async function verifyCredentialHealth(issuer, now) {
     ).waitFor();
     page.off("request", observe);
     assert.equal(requests.some(({ url }) => /\/v1\/vault\/[\w-]+\/items$/.test(url)), true);
+    assert.equal(requests.filter(({ url }) => new URL(url).pathname === "/v1/vault").length, 2,
+      "The scan rechecks Personal authority before and after decrypting logins");
     assert.ok(requests.every(({ url, method, body }) => new URL(url).origin === origin &&
       !new URL(url).search && method === "GET" && body === null &&
-      (/\/v1\/vault\/[\w-]+\/items$/.test(url) || new URL(url).pathname === "/v1/travel")));
+      (/\/v1\/vault\/[\w-]+\/items$/.test(url) ||
+        ["/v1/travel", "/v1/vault"].includes(new URL(url).pathname))));
 
     const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstTitle, exact: true }) });
     const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondTitle, exact: true }) });
