@@ -6,8 +6,9 @@ test("P21 partial source and grant withdrawal never earn a fix", async () => {
   const { browser, page } = await openReviewPage();
   try {
     await page.evaluate(async () => {
+      const asset = name => new URL(name + ".mjs", location.href).href;
       const [{ securityOverview }, { renderSecurityReview }] = await Promise.all([
-        import("/security-overview.mjs"), import("/credential-health.mjs"),
+        import(asset("security-overview")), import(asset("credential-health")),
       ]);
       const root = document.getElementById("review");
       const vaults = [

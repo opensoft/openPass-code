@@ -44,6 +44,17 @@ const protectedReviewStates = {
   "selected-unavailable": "The selected vault is no longer available. Choose a permitted vault.",
 };
 
+function reviewSummary(overview, incomplete) {
+  if (incomplete) return "Check incomplete. Earlier findings may be outdated; no all-clear is available.";
+  if (overview.state === "empty") return "No eligible logins in this scope.";
+  if (overview.state === "checked-categories-clear") {
+    return overview.unavailableVaults
+      ? "No findings in available vaults. Other vaults are unavailable, so this is not an all-clear."
+      : "No findings in completed categories. Other categories may not have been checked.";
+  }
+  return `${overview.affected} affected of ${overview.eligible} eligible logins in completed categories.`;
+}
+
 // Render only a current, authorized overview supplied by the caller. The
 // renderer never broadens scope, turns unchecked categories into zero or keeps
 // protected rows after the caller supplies a locked or withdrawn state.
@@ -70,15 +81,7 @@ export function renderSecurityReview(root, overview, { onReview, onCategory, onR
     ? "Last completed check before the scope changed: " : "Last completed check: ") + checked + "."));
 
   const incomplete = Boolean(incompleteReason) || overview.state === "unknown";
-  const summary = incomplete
-    ? "Check incomplete. Earlier findings may be outdated; no all-clear is available."
-    : overview.state === "empty" ? "No eligible logins in this scope."
-      : overview.state === "checked-categories-clear" && overview.unavailableVaults
-        ? "No findings in available vaults. Other vaults are unavailable, so this is not an all-clear."
-      : overview.state === "checked-categories-clear"
-        ? "No findings in completed categories. Other categories may not have been checked."
-        : `${overview.affected} affected of ${overview.eligible} eligible logins in completed categories.`;
-  root.append(reviewText("p", summary));
+  root.append(reviewText("p", reviewSummary(overview, incomplete)));
   if (incompleteReason) root.append(reviewText("p", "Reason: " + incompleteReason + "."));
 
   const categories = document.createElement("ul");
