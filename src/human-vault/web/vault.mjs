@@ -46,10 +46,10 @@ let sharedReview;
 let sharedChoices = [];
 let sharedReviewTimer;
 let unavailableSharedReview = false;
-let employeeReview;
+const employeeReviews = new Map();
 let employeeChoices = [];
 let employeeReviewTimer;
-let unavailableEmployeeReview = false;
+const unavailableEmployeeReviews = new Set();
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -369,7 +369,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("health-shared-vault").replaceChildren(new Option("Choose a shared vault", ""));
   byId("health-shared-status").textContent = "";
   forgetEmployeeReview();
-  unavailableEmployeeReview = false;
+  unavailableEmployeeReviews.clear();
   employeeChoices = [];
   byId("health-employee").open = false;
   byId("health-employee-vault").replaceChildren(new Option("Choose a company", ""));
@@ -872,21 +872,24 @@ function employeeCall(action, company, handle, details = {}) {
   return api("/v1/employee/" + action, { method: "POST", payload: { company, handle, details } });
 }
 
-function forgetEmployeeReview() {
-  clearInterval(employeeReviewTimer);
-  employeeReviewTimer = undefined;
-  const previous = employeeReview;
-  employeeReview = undefined;
-  if (previous?.handle && csrf) {
-    void employeeCall("lock", previous.id, previous.handle).catch(() => {});
+function forgetEmployeeReview(companyId) {
+  const previous = companyId ? [employeeReviews.get(companyId)] : [...employeeReviews.values()];
+  if (companyId) employeeReviews.delete(companyId);
+  else employeeReviews.clear();
+  if (!employeeReviews.size) {
+    clearInterval(employeeReviewTimer);
+    employeeReviewTimer = undefined;
+  }
+  for (const review of previous) {
+    if (review?.handle && csrf) void employeeCall("lock", review.id, review.handle).catch(() => {});
   }
 }
 
 async function verifyEmployeeReview(current) {
-  if (employeeReview !== current || Date.now() >= current.until) return false;
+  if (employeeReviews.get(current.id) !== current || Date.now() >= current.until) return false;
   try {
     const { items } = await employeeCall("list", current.id, current.handle);
-    if (!Array.isArray(items) || employeeReview !== current) return false;
+    if (!Array.isArray(items) || employeeReviews.get(current.id) !== current) return false;
     const listing = JSON.stringify(items.map(({ id, generation, revision, role, audience }) =>
       [id, generation, revision, role, audience]));
     if (current.listing === undefined) current.listing = listing;
@@ -899,11 +902,10 @@ async function verifyEmployeeReview(current) {
 }
 
 function retireEmployeeReview(current) {
-  if (employeeReview !== current) return;
-  forgetEmployeeReview();
-  unavailableEmployeeReview = true;
-  byId("health-employee").open = false;
-  byId("health-employee-vault").value = "";
+  if (employeeReviews.get(current.id) !== current) return;
+  forgetEmployeeReview(current.id);
+  unavailableEmployeeReviews.add(current.id);
+  if (byId("health-employee-vault").value === current.id) byId("health-employee-vault").value = "";
   clearHealthReport();
   byId("health-summary").textContent = "Employee access changed. Its findings were removed; checking available vaults again.";
   setTimeout(() => {
@@ -912,16 +914,18 @@ function retireEmployeeReview(current) {
 }
 
 function monitorEmployeeReview() {
-  const current = employeeReview;
-  if (!current || current.checking || busy || !key || !autoLock.check()) return;
-  current.checking = true;
-  void verifyEmployeeReview(current).then(available => {
-    if (!available) retireEmployeeReview(current);
-  }).catch(error => {
-    if (employeeReview !== current) return;
-    if (error instanceof RequestError && error.statusCode === 401) sessionEnded(false);
-    else retireEmployeeReview(current);
-  }).finally(() => { current.checking = false; });
+  if (busy || !key || !autoLock.check()) return;
+  for (const current of employeeReviews.values()) {
+    if (current.checking) continue;
+    current.checking = true;
+    void verifyEmployeeReview(current).then(available => {
+      if (!available) retireEmployeeReview(current);
+    }).catch(error => {
+      if (employeeReviews.get(current.id) !== current) return;
+      if (error instanceof RequestError && error.statusCode === 401) sessionEnded(false);
+      else retireEmployeeReview(current);
+    }).finally(() => { current.checking = false; });
+  }
 }
 
 byId("health-load-employee").onclick = run(async active => {
@@ -935,22 +939,21 @@ byId("health-load-employee").onclick = run(async active => {
   selector.replaceChildren(new Option("Choose a company", ""), ...employeeChoices.map(choice =>
     new Option(choice.label, choice.id)));
   if (employeeChoices.some(choice => choice.id === selected)) selector.value = selected;
-  if (employeeReview && !employeeChoices.some(choice => choice.id === employeeReview.id)) {
-    retireEmployeeReview(employeeReview);
+  for (const review of employeeReviews.values()) {
+    if (!employeeChoices.some(choice => choice.id === review.id)) retireEmployeeReview(review);
   }
   byId("health-employee-status").textContent = employeeChoices.length
-    ? "Choose one company before scanning. Its existing sign-in deadline still applies."
+    ? "Choose a company and scan to add it. Included companies keep their original sign-in deadline."
     : "No Employee vault is currently assigned to this account.";
 }, "Could not load Employee vaults.");
 
 byId("health-employee-vault").onchange = () => {
-  forgetEmployeeReview();
-  unavailableEmployeeReview = false;
   clearHealthReport();
 };
 byId("health-employee").addEventListener("toggle", () => {
-  if (byId("health-employee").open || !employeeReview) return;
+  if (byId("health-employee").open || !employeeReviews.size && !unavailableEmployeeReviews.size) return;
   forgetEmployeeReview();
+  unavailableEmployeeReviews.clear();
   clearHealthReport();
   if (key && !busy && autoLock.check()) byId("health-form").requestSubmit();
 });
@@ -1000,17 +1003,18 @@ function healthResult({ id, vaultId, title, flags, weakReason }) {
   const row = document.createElement("li");
   const item = document.createElement("button");
   item.type = "button";
+  const employeeSource = [...employeeReviews.values()].find(review => review.sourceId === vaultId);
   item.textContent = vaultId === "personal" ? title :
-    ((vaultId === employeeReview?.sourceId ? employeeReview.label : sharedReview?.label) ?? "Other vault") + " · " + title;
+    (employeeSource?.label ?? sharedReview?.label ?? "Other vault") + " · " + title;
   item.dataset.entryId = id;
   item.dataset.vaultId = vaultId;
   item.onclick = () => {
     if (vaultId !== "personal") {
-      if (vaultId === employeeReview?.sourceId) {
-        const current = employeeReview;
+      if (employeeSource) {
+        const current = employeeSource;
         if (!key || busy || !autoLock.check()) return;
         void verifyEmployeeReview(current).then(available => {
-          if (available && employeeReview === current) {
+          if (available && employeeReviews.get(current.id) === current) {
             location.assign("/employee/#company=" + encodeURIComponent(current.id));
           } else retireEmployeeReview(current);
         }).catch(() => retireEmployeeReview(current));
@@ -1089,7 +1093,7 @@ function renderHealthScope(candidate, selectedVaultId) {
     Boolean(catalog), [...scope].some(id => id !== "personal"), overview.unavailableVaults);
 }
 
-function publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployee) {
+function publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployees) {
   const previousScope = byId("health-scope").value;
   entries = snapshots.filter(entry => entry.vaultId === "personal");
   clearHealthReport();
@@ -1108,11 +1112,13 @@ function publishHealthScan(snapshots, findings, catalog, includedShared, include
     unlocked: true, permitted: true });
   else if (unavailableSharedReview) vaults.push({ id: "unavailable-shared", label: "Shared unavailable",
     unlocked: false, permitted: false });
-  if (includedEmployee) vaults.push({ id: includedEmployee.sourceId, label: includedEmployee.label,
+  for (const review of includedEmployees) vaults.push({ id: review.sourceId, label: review.label,
     unlocked: true, permitted: true });
-  else if (unavailableEmployeeReview) vaults.push({ id: "unavailable-employee", label: "Employee unavailable",
-    unlocked: false, permitted: false });
-  const candidate = { vaults, eligible, findings, catalog, includedShared, includedEmployee };
+  for (let index = 0; index < unavailableEmployeeReviews.size; index++) {
+    vaults.push({ id: "unavailable-employee-" + index, label: "Employee unavailable",
+      unlocked: false, permitted: false });
+  }
+  const candidate = { vaults, eligible, findings, catalog, includedShared, includedEmployees };
   lastHealthCandidate = candidate;
   const selector = byId("health-scope");
   selector.replaceChildren(new Option("All unlocked vaults in this review", ""),
@@ -1147,9 +1153,8 @@ byId("health-scope").onchange = async () => {
       verifySharedReview, retireSharedReview)) {
       return;
     }
-    if (candidate.includedEmployee && !await sourceCurrent(candidate.includedEmployee,
-      verifyEmployeeReview, retireEmployeeReview)) {
-      return;
+    for (const review of candidate.includedEmployees) {
+      if (!await sourceCurrent(review, verifyEmployeeReview, retireEmployeeReview)) return;
     }
     if (lastHealthCandidate !== candidate || !key || !autoLock.check()) return;
     renderHealthScope(candidate, selected);
@@ -1198,7 +1203,7 @@ byId("health-form").onsubmit = run(async active => {
   let snapshots;
   let findings;
   let includedShared;
-  let includedEmployee;
+  let includedEmployees = [];
   try {
     const sourceVault = vault;
     const sources = [{
@@ -1279,12 +1284,11 @@ byId("health-form").onsubmit = run(async active => {
       });
     }
     const selectedEmployee = byId("health-employee").open ? byId("health-employee-vault").value : "";
-    if (!selectedEmployee && employeeReview) forgetEmployeeReview();
+    if (!byId("health-employee").open && employeeReviews.size) forgetEmployeeReview();
     if (selectedEmployee) {
       const choice = employeeChoices.find(row => row.id === selectedEmployee);
       if (!choice) throw new ReviewSourceChanged();
-      if (employeeReview?.id !== choice.id) {
-        forgetEmployeeReview();
+      if (!employeeReviews.has(choice.id)) {
         let descriptor;
         try {
           descriptor = await employeeCall("unlock", choice.id);
@@ -1303,13 +1307,18 @@ byId("health-form").onsubmit = run(async active => {
           byId("health-employee-status").textContent = "Employee access is unavailable. Check company access and sign in again.";
           return;
         }
-        employeeReview = { id: choice.id, sourceId: "employee:" + choice.id,
-          label: choice.label, handle: descriptor.handle, scope: descriptor.scope, until: descriptor.until };
+        employeeReviews.set(choice.id, { id: choice.id, sourceId: "employee:" + choice.id,
+          label: choice.label, handle: descriptor.handle, scope: descriptor.scope, until: descriptor.until });
       }
-      includedEmployee = employeeReview;
-      unavailableEmployeeReview = false;
-      byId("health-employee-status").textContent = "Employee access confirmed for this review until " +
-        healthCheckTime(new Date(includedEmployee.until)) + ".";
+      unavailableEmployeeReviews.delete(choice.id);
+    }
+    includedEmployees = byId("health-employee").open ? [...employeeReviews.values()] : [];
+    if (includedEmployees.length) {
+      byId("health-employee-status").textContent = includedEmployees.length + " Employee " +
+        (includedEmployees.length === 1 ? "vault" : "vaults") + " included in this review. " +
+        "Each uses its original sign-in deadline.";
+    }
+    for (const includedEmployee of includedEmployees) {
       const secrets = new WeakMap();
       sources.push({
         id: includedEmployee.sourceId,
@@ -1317,7 +1326,8 @@ byId("health-form").onsubmit = run(async active => {
         read: async () => {
           const rows = [];
           for (const row of includedEmployee.items ?? []) {
-            if (!active() || employeeReview !== includedEmployee || Date.now() >= includedEmployee.until) {
+            if (!active() || employeeReviews.get(includedEmployee.id) !== includedEmployee ||
+                Date.now() >= includedEmployee.until) {
               throw new ReviewSourceChanged();
             }
             let released;
@@ -1330,7 +1340,9 @@ byId("health-form").onsubmit = run(async active => {
               }
               throw error;
             }
-            if (!active() || employeeReview !== includedEmployee) throw new ReviewSourceChanged();
+            if (!active() || employeeReviews.get(includedEmployee.id) !== includedEmployee) {
+              throw new ReviewSourceChanged();
+            }
             const value = await openWork(includedEmployee.scope, row.id, row.revision,
               released.sealed, released.key);
             if (typeof value?.title !== "string" || typeof value.password !== "string") {
@@ -1357,7 +1369,9 @@ byId("health-form").onsubmit = run(async active => {
         },
         revisionOf: employeeReviewRevision,
         open: entry => {
-          if (employeeReview !== includedEmployee || !secrets.has(entry)) throw new ReviewSourceChanged();
+          if (employeeReviews.get(includedEmployee.id) !== includedEmployee || !secrets.has(entry)) {
+            throw new ReviewSourceChanged();
+          }
           const password = secrets.get(entry);
           secrets.delete(entry);
           return { password };
@@ -1367,19 +1381,25 @@ byId("health-form").onsubmit = run(async active => {
     const sourceActive = () => active() &&
       (!includedShared || sharedReview === includedShared && byId("health-shared").open &&
         byId("health-shared-vault").value === includedShared.id) &&
-      (!includedEmployee || employeeReview === includedEmployee && byId("health-employee").open &&
-        byId("health-employee-vault").value === includedEmployee.id && Date.now() < includedEmployee.until);
+      includedEmployees.every(review => employeeReviews.get(review.id) === review &&
+        byId("health-employee").open && Date.now() < review.until);
     ({ entries: snapshots, findings } = await inspectReviewSources(sources, catalog, sourceActive));
   } catch (error) {
-    if (error instanceof ReviewSourceChanged && includedShared) retireSharedReview(includedShared);
-    if (error instanceof ReviewSourceChanged && includedEmployee) retireEmployeeReview(includedEmployee);
+    if (error instanceof ReviewSourceChanged) {
+      if (includedShared && !await verifySharedReview(includedShared).catch(() => false)) {
+        retireSharedReview(includedShared);
+      }
+      for (const review of includedEmployees) {
+        if (!await verifyEmployeeReview(review).catch(() => false)) retireEmployeeReview(review);
+      }
+    }
     handleHealthScanError(error, active);
     return;
   }
   if (!active()) return;
-  publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployee);
+  publishHealthScan(snapshots, findings, catalog, includedShared, includedEmployees);
   if (includedShared && !sharedReviewTimer) sharedReviewTimer = setInterval(monitorSharedReview, 3000);
-  if (includedEmployee && !employeeReviewTimer) employeeReviewTimer = setInterval(monitorEmployeeReview, 3000);
+  if (includedEmployees.length && !employeeReviewTimer) employeeReviewTimer = setInterval(monitorEmployeeReview, 3000);
 }, "Could not scan these logins.");
 
 function describe(fields) {
