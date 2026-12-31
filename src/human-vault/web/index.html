@@ -342,12 +342,43 @@
         <p id="health-help">Scan active logins in this browser for weak, reused, and expiring passwords. Add a site catalog to check for reported breaches and stronger sign-in options.</p>
         <form id="health-form" aria-describedby="health-help">
           <label>Site catalog (optional)<input id="health-catalog" type="file" accept=".json,application/json"></label>
+          <details id="health-shared">
+            <summary>Include shared vaults in this review</summary>
+            <p>Choose a vault and scan to add it. Repeat with another vault and its unlock code. Codes are cleared after use, and included shared vaults leave the review when Personal locks or this section closes.</p>
+            <button id="health-load-shared" type="button">Find my shared vaults</button>
+            <label for="health-shared-vault">Shared vault</label>
+            <select id="health-shared-vault"><option value="">Choose a shared vault</option></select>
+            <label for="health-shared-code">Shared vault unlock code</label>
+            <input id="health-shared-code" type="password" autocomplete="off">
+            <p id="health-shared-status" role="status"></p>
+          </details>
+          <details id="health-employee">
+            <summary>Include Employee vaults in this review</summary>
+            <p>Choose a company and scan to add it. Repeat for another company. Included Employee access stays separate and ends at each original sign-in deadline or when you close this section.</p>
+            <button id="health-load-employee" type="button">Find my Employee vaults</button>
+            <label for="health-employee-vault">Company</label>
+            <select id="health-employee-vault"><option value="">Choose a company</option></select>
+            <p id="health-employee-status" role="status"></p>
+          </details>
           <button type="submit">Scan logins</button>
         </form>
+        <label for="health-scope">Review scope</label>
+        <select id="health-scope" disabled><option value="">All unlocked vaults in this review</option></select>
         <p id="health-coverage" hidden></p>
-        <div id="health-counts" aria-label="Personal security review" hidden></div>
+        <div id="health-counts" aria-label="Security review" hidden></div>
         <p id="health-summary" role="status"></p>
+        <button id="health-review-available" type="button" hidden>Review all available vaults</button>
         <ul id="health-findings" aria-label="Credential findings"></ul>
+        <section id="health-detail" aria-labelledby="health-detail-heading" hidden>
+          <h3 id="health-detail-heading" tabindex="-1">Finding details</h3>
+          <dl id="health-detail-facts"></dl>
+          <ul id="health-detail-reasons" aria-label="Reasons for this finding"></ul>
+          <p id="health-detail-next"></p>
+          <div id="health-detail-actions">
+            <button id="health-detail-open" type="button">Open saved login</button>
+            <button id="health-detail-close" type="button">Back to security review</button>
+          </div>
+        </section>
       </details>
 
       <details id="vault-key-settings" hidden>

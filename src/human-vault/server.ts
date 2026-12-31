@@ -1,6 +1,7 @@
 import { boundAccount } from "./account-devices.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { ServerOptions } from "node:https";
@@ -69,7 +70,7 @@ interface Session {
   binding: string;
   providerId: string;
   assuranceUntil: number;
-  employee?: { company: string; handle: string };
+  employees?: Map<string, string>;
   device?: string;
   actor: Actor;
   renewal?: Renewal;
@@ -159,6 +160,9 @@ const assetTypes = {
   "/assets/migration-controls.mjs": ["migration-controls.mjs", "text/javascript"],
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
   "/assets/security-overview.mjs": ["security-overview.mjs", "text/javascript"],
+  "/assets/security-review-sources.mjs": ["security-review-sources.mjs", "text/javascript"],
+  "/assets/security-finding-model.mjs": ["security-finding-model.mjs", "text/javascript"],
+  "/assets/security-progress-client.mjs": ["security-progress-client.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/item-controls.mjs": ["item-controls.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
@@ -171,6 +175,13 @@ const assetTypes = {
 const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => [
   path, { type, body: readFileSync(new URL("./web/" + file, import.meta.url)) },
 ]));
+for (const [name, asset] of [["finding-scope", "finding-scope"], ["finding", "finding"],
+  ["security-summary", "finding-summary"], ["progress", "progress"]]) {
+  const source = readFileSync(new URL("./mobile/security-fixes/" + name + ".ts", import.meta.url), "utf8");
+  assets.set("/assets/security-" + asset + ".mjs", {
+    type: "text/javascript", body: Buffer.from(stripTypeScriptTypes(source, { mode: "strip" })),
+  });
+}
 
 function eventPage(path: string, target: string) {
   const params = new URLSearchParams(target.slice(path.length + 1));
@@ -1128,13 +1139,14 @@ export function createVaultServer(options: VaultServerOptions) {
     const { actor, assuranceUntil } = session;
     const company = employeePolicy(actor, id);
     if (!company) throw new Problem(403);
-    if (action !== "unlock" && (session.employee?.company !== id || session.employee.handle !== handle)) throw new Problem(403);
+    const currentHandle = session.employees?.get(id);
+    if (action !== "unlock" && (!currentHandle || currentHandle !== handle)) throw new Problem(403);
     if (action === "lock") {
-      delete session.employee;
+      session.employees?.delete(id);
       return sendJson(response, 200, {});
     }
     const result = db.employees.request({
-      actor, company, assuranceUntil, handle: session.employee?.handle ?? "",
+      actor, company, assuranceUntil, handle: currentHandle ?? "",
       current() {
         requireCurrentAccess(access);
         requireTravelAccess(actor);
@@ -1142,8 +1154,10 @@ export function createVaultServer(options: VaultServerOptions) {
       eligible: subject => Boolean(employeePolicy({ ...actor, subject }, id)),
     }, action, details as Record<string, unknown>);
     if (action === "unlock") {
-      session.employee = { company: id, handle: randomUUID() };
-      return sendJson(response, 200, { ...result, handle: session.employee.handle, until: Math.min(assuranceUntil, session.expires) });
+      const nextHandle = randomUUID();
+      session.employees ??= new Map();
+      session.employees.set(id, nextHandle);
+      return sendJson(response, 200, { ...result, handle: nextHandle, until: Math.min(assuranceUntil, session.expires) });
     }
     return sendJson(response, 200, result);
   }

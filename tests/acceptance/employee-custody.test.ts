@@ -33,6 +33,37 @@ test("Employee activity and repeated unlock cannot restart the original sign-in 
   assert.equal((await renewed.act("unlock")).until - start.until, 300_000);
 });
 
+test("Employee handles remain company-specific in one signed-in session", async t => {
+  const { signIn, advance } = await employeeFixture(t);
+  const alice = await signIn("alice");
+  const studio = await alice.act("unlock");
+  const other = await alice.request("/v1/employee/unlock", 200, "POST",
+    { company: "other", details: {} });
+  assert.notEqual(studio.handle, other.handle);
+  await alice.act("list");
+  await alice.request("/v1/employee/list", 200, "POST",
+    { company: "other", handle: other.handle, details: {} });
+  await alice.request("/v1/employee/list", 403, "POST",
+    { company: "other", handle: studio.handle, details: {} });
+  await alice.request("/v1/employee/lock", 200, "POST",
+    { company: "other", handle: other.handle, details: {} });
+  await alice.request("/v1/employee/list", 403, "POST",
+    { company: "other", handle: other.handle, details: {} });
+  await alice.act("list");
+  const reopened = await alice.request("/v1/employee/unlock", 200, "POST",
+    { company: "other", details: {} });
+  assert.notEqual(reopened.handle, other.handle);
+  await alice.request("/v1/employee/list", 403, "POST",
+    { company: "other", handle: other.handle, details: {} });
+  await alice.request("/v1/employee/list", 200, "POST",
+    { company: "other", handle: reopened.handle, details: {} });
+  assert.equal(reopened.until, studio.until, "A second company cannot renew sign-in assurance");
+  advance(300_000);
+  await alice.act("list", {}, 403);
+  await alice.request("/v1/employee/list", 403, "POST",
+    { company: "other", handle: reopened.handle, details: {} });
+});
+
 test("company recovery binds each sealed revision to one tenant, company, item and current key", async t => {
   const key = await keyFile(t);
   const config = { id: "studio", tenant: "test", superAdmins: ["custodian"], keys: [key] };

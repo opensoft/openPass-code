@@ -1774,6 +1774,12 @@ async function verifyCredentialHealth(issuer, now) {
   const fixturePassword = "password123!";
   const firstTitle = "Health fixture expired";
   const secondTitle = "Health fixture expiring";
+  const firstAccount = "first-health@example.test";
+  const secondAccount = "second-health@example.test";
+  const firstLabel = "Vault: Personal · Service: health.example.test · Account: " + firstAccount +
+    " · Saved login: " + firstTitle;
+  const secondLabel = "Vault: Personal · Service: other.example.test · Account: " + secondAccount +
+    " · Saved login: " + secondTitle;
   const cleanTitle = "Health fixture unrelated site";
   const archivedTitle = "Health fixture archived";
   const catalog = {
@@ -1812,10 +1818,11 @@ async function verifyCredentialHealth(issuer, now) {
       date.setDate(date.getDate() + 10);
       return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
     });
-    async function createLogin(title, website, password, expiresOn = "") {
+    async function createLogin(title, website, password, expiresOn = "", username = "") {
       await activate(page, page.getByRole("button", { name: "New item" }));
       await enterText(page, page.locator("#title"), title);
       await enterText(page, page.getByLabel("Website", { exact: true }), website);
+      if (username) await enterText(page, page.locator("#item-field-username"), username);
       if (expiresOn) await page.getByLabel("Password expires on (optional)").fill(expiresOn);
       await enterText(page, page.locator("#item-field-password"), password);
       await activate(page, page.getByRole("button", { name: "Save item" }));
@@ -1830,8 +1837,8 @@ async function verifyCredentialHealth(issuer, now) {
       { exact: true },
     ).waitFor();
     await activate(page, healthPanel);
-    await createLogin(firstTitle, "https://health.example.test/profile", fixturePassword, "2025-01-01");
-    await createLogin(secondTitle, "https://other.example.test", fixturePassword, nearDate);
+    await createLogin(firstTitle, "https://health.example.test/profile", fixturePassword, "2025-01-01", firstAccount);
+    await createLogin(secondTitle, "https://other.example.test", fixturePassword, nearDate, secondAccount);
     await createLogin(archivedTitle, "https://health.example.test", fixturePassword);
     await activate(page, page.getByRole("button", { name: "Archive item" }));
     await page.getByText("Item archived.", { exact: true }).waitFor();
@@ -1840,7 +1847,10 @@ async function verifyCredentialHealth(issuer, now) {
     const report = page.getByRole("list", { name: "Credential findings" });
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    await page.locator("#health-counts").getByText("Scope: Personal", { exact: true }).waitFor();
     await page.locator("#health-counts").getByText("2 affected of 3 eligible logins in completed categories.").waitFor();
+    assert.equal(await page.locator("#health-summary").getAttribute("role"), "status");
+    assert.equal((await page.locator("#health-summary").innerText()).includes(firstAccount), false);
     await page.locator("#health-counts").getByText("Compromised passwords: Not checked").waitFor();
     await page.locator("#health-summary").getByText(/Site breaches, account 2FA and recovery readiness were not checked/).waitFor();
     assert.equal(await report.getByText(/Site breach reported/).count(), 0);
@@ -1869,19 +1879,37 @@ async function verifyCredentialHealth(issuer, now) {
     ).waitFor();
     page.off("request", observe);
     assert.equal(requests.some(({ url }) => /\/v1\/vault\/[\w-]+\/items$/.test(url)), true);
+    assert.equal(requests.filter(({ url }) => new URL(url).pathname === "/v1/vault").length, 2,
+      "The scan rechecks Personal authority before and after decrypting logins");
     assert.ok(requests.every(({ url, method, body }) => new URL(url).origin === origin &&
       !new URL(url).search && method === "GET" && body === null &&
-      (/\/v1\/vault\/[\w-]+\/items$/.test(url) || new URL(url).pathname === "/v1/travel")));
+      (/\/v1\/vault\/[\w-]+\/items$/.test(url) ||
+        ["/v1/travel", "/v1/vault"].includes(new URL(url).pathname))));
 
-    const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstTitle, exact: true }) });
-    const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondTitle, exact: true }) });
+    const first = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: firstLabel, exact: true }) });
+    const second = report.locator(":scope > li").filter({ has: page.getByRole("button", { name: secondLabel, exact: true }) });
     for (const text of [/Weak password/, /Reused password/, /expiry date has passed/, /Site breach reported/,
       /MFA support/, /passkey support/]) await first.getByText(text).waitFor();
     await first.getByText(/Too short \(fewer than 15 characters\)/).waitFor();
     for (const text of [/Weak password/, /Reused password/, /expires within 30 days/]) await second.getByText(text).waitFor();
-    assert.equal(await report.getByRole("button", { name: cleanTitle, exact: true }).count(), 0);
-    assert.equal(await report.getByRole("button", { name: archivedTitle, exact: true }).count(), 0);
+    assert.equal(await report.locator(":scope > li").filter({ hasText: cleanTitle }).count(), 0);
+    assert.equal(await report.locator(":scope > li").filter({ hasText: archivedTitle }).count(), 0);
     assert.ok(!(await report.innerText()).includes(fixturePassword));
+    const reviewActions = await page.locator("#health-counts button").allTextContents();
+    assert.equal(reviewActions.some(name => name.includes(" in Personal for ")), true,
+      JSON.stringify(reviewActions));
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+    try {
+      const layout = await page.locator("#credential-health").evaluate(node =>
+        ({ width: node.clientWidth, scroll: node.scrollWidth }));
+      assert.equal(layout.scroll <= layout.width + 1, true, JSON.stringify(layout));
+      assert.equal(await first.getByRole("button", { name: firstLabel, exact: true }).isVisible(), true);
+    } finally {
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+      await page.setViewportSize(originalViewport);
+    }
     const catalogCoverage = await page.locator("#health-coverage").innerText();
     const failScan = route => route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
     await page.route(itemList, failScan);
@@ -1899,7 +1927,32 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(await report.getAttribute("aria-label"), "Credential findings");
     await scan(page, "credential health report");
 
-    await activate(page, report.getByRole("button", { name: firstTitle, exact: true }));
+    const firstButton = report.getByRole("button", { name: firstLabel, exact: true });
+    await activate(page, firstButton);
+    await page.getByRole("heading", { name: "Finding details" }).waitFor();
+    await page.locator("#health-detail").getByText(firstTitle, { exact: true }).waitFor();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "health-detail-open");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "health-detail-close");
+    await page.keyboard.press("Enter");
+    await page.locator("#health-detail").waitFor({ state: "hidden" });
+    assert.equal(await firstButton.evaluate(node => document.activeElement === node), true);
+    await activate(page, firstButton);
+    await page.getByRole("heading", { name: "Finding details" }).waitFor();
+    await page.waitForTimeout(100);
+    const retirementScan = page.waitForRequest(request =>
+      /\/v1\/vault\/[\w-]+\/items$/.test(request.url()));
+    await page.evaluate(() => document.getElementById("health-form").requestSubmit());
+    await retirementScan;
+    await page.locator("#health-detail").waitFor({ state: "hidden" });
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement ===
+      document.querySelector("#credential-health > summary")), true);
+    await activate(page, firstButton);
+    await page.getByRole("heading", { name: "Finding details" }).waitFor();
+    assert.equal((await page.locator("#health-detail").innerText()).includes(fixturePassword), false);
+    await activate(page, page.locator("#health-detail").getByRole("button", { name: "Open saved login" }));
     await page.getByRole("heading", { name: firstTitle, exact: true }).waitFor();
     assert.equal(await page.locator("#protected-fields").isVisible(), false);
     await activate(page, page.getByRole("button", { name: "Edit", exact: true }));
@@ -1941,6 +1994,25 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(await report.getByRole("button", { includeHidden: true }).count(), 0);
     assert.equal(await page.locator("#health-summary").textContent(), "");
     assert.equal(await page.locator("#health-coverage").isHidden(), true);
+    await page.unroute(itemList);
+    await unlock(page);
+    await activate(page, healthPanel);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+
+    const latePersonal = await holdBrowserReply(page, itemList, () => activate(page, scanButton));
+    assert.equal(latePersonal.reply.status(), 200);
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Sign out", exact: true }));
+    await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    const delivered = page.waitForResponse(response => /\/v1\/vault\/[\w-]+\/items$/.test(response.url()));
+    await latePersonal.route.fulfill({ response: latePersonal.reply });
+    await delivered;
+    await page.waitForTimeout(100);
+    assert.equal(await report.getByRole("button", { includeHidden: true }).count(), 0);
+    assert.equal(await page.locator("#health-summary").textContent(), "");
+    assert.equal(await page.locator("#health-coverage").isHidden(), true);
+    assert.equal(await page.locator("#health-detail").isHidden(), true);
   } finally {
     await browser.close();
   }
@@ -1978,7 +2050,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
   const browser = await chromium.launch({ ...browserSource, headless: true, args: ["--ignore-certificate-errors"] });
   const firstTitle = "Shared login fixture";
   const editedTitle = "Shared login edited";
-  const sharedPassword = randomBytes(24).toString("base64url");
+  const sharedPassword = randomBytes(2).toString("hex").repeat(8);
   const route = "/v1/shared-vaults";
   async function signIn(subject, guest = false) {
     issuer.setClaims({ sub: subject, acr: providerAcr, auth_time: now, exp: now + 1200 });
@@ -2213,6 +2285,172 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal((await openItemSummary(newKey, shared.id, item.id, updated)).title, postRotationTitle);
     assert.ok((await openItemSecret(newKey, shared.id, item.id, updated, "login")).password === sharedPassword);
     assert.equal((await request(guest, sharedPath + "/items")).status, 403);
+
+    await activate(owner, owner.getByRole("button", { name: "Lock shared vault", exact: true }));
+    await openSharedVault(owner, unrelated);
+    await activate(owner, owner.getByText("Manage members", { exact: true }));
+    await grantSharedVault(owner, "shared-editor", "editor");
+    await activate(owner, owner.getByRole("button", { name: "New shared login" }));
+    await enterText(owner, owner.getByLabel("Title", { exact: true }), "Other shared reuse fixture");
+    await enterText(owner, owner.getByLabel("Password", { exact: true }), sharedPassword);
+    await activate(owner, owner.getByRole("button", { name: "Save shared login" }));
+    await owner.getByText("Shared login saved.").waitFor();
+
+    const unavailableModel = await editor.context().newPage();
+    await unavailableModel.route("**/assets/security-finding-model.mjs", route => route.abort("failed"));
+    await unavailableModel.goto(origin);
+    await unlock(unavailableModel, true);
+    await activate(unavailableModel, unavailableModel.getByText("Credential health", { exact: true }));
+    await activate(unavailableModel, unavailableModel.getByRole("button", { name: "Scan logins" }));
+    await unavailableModel.locator("#health-summary").getByText(
+      /Check incomplete: the security review model is unavailable/).waitFor();
+    assert.equal(await unavailableModel.locator("#unlocked").isVisible(), true,
+      "An unavailable review module must not prevent ordinary vault access");
+    await unavailableModel.close();
+
+    const reviewer = await editor.context().newPage();
+    await reviewer.goto(origin);
+    await unlock(reviewer);
+    await activate(reviewer, reviewer.getByRole("button", { name: "New item", exact: true }));
+    await enterText(reviewer, reviewer.locator("#title"), "Personal reuse fixture");
+    await enterText(reviewer, reviewer.locator("#item-field-username"), "personal-qa@example.test");
+    await enterText(reviewer, reviewer.locator("#item-field-website"), "https://example.test/login");
+    await enterText(reviewer, reviewer.locator("#item-field-password"), sharedPassword);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Save item", exact: true }));
+    await reviewer.getByRole("heading", { name: "Personal reuse fixture", exact: true }).waitFor();
+    await activate(reviewer, reviewer.getByText("Credential health", { exact: true }));
+    await activate(reviewer, reviewer.getByText("Include shared vaults in this review", { exact: true }));
+    await activate(reviewer, reviewer.getByRole("button", { name: "Find my shared vaults" }));
+    await reviewer.getByLabel("Shared vault", { exact: true }).selectOption(shared.id);
+    await reviewer.getByLabel("Shared vault unlock code", { exact: true }).fill(replacement);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    const review = reviewer.locator("#health-counts");
+    await review.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
+    await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
+    await review.getByText("Weak passwords: 2", { exact: true }).waitFor();
+    await reviewer.getByRole("button", { name: /Shared vault.*Shared login edited after rotation/ }).waitFor();
+    assert.equal(await reviewer.getByLabel("Shared vault unlock code", { exact: true }).inputValue(), "");
+    await activate(reviewer, reviewer.locator("#health-findings").getByRole("button",
+      { name: "Personal reuse fixture" }));
+    const detail = reviewer.locator("#health-detail");
+    await detail.getByText("personal-qa@example.test", { exact: true }).waitFor();
+    await detail.getByText("https://example.test/login", { exact: true }).waitFor();
+    await detail.getByText("Personal", { exact: true }).waitFor();
+    assert.match(await detail.innerText(), /Weak password|Reused password/);
+    assert.equal((await detail.innerText()).includes(sharedPassword), false);
+    await activate(reviewer, detail.getByRole("button", { name: "Back to security review" }));
+    assert.equal(await detail.isVisible(), false);
+    assert.equal(await reviewer.locator("#health-findings").getByRole("button",
+      { name: "Personal reuse fixture" }).evaluate(node => document.activeElement === node), true);
+    await review.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption("personal");
+    await review.getByText("1 affected of 1 eligible logins in completed categories.").waitFor();
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    await review.getByText("Weak passwords: 1", { exact: true }).waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").count(), 1);
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption(shared.id);
+    await review.getByText("1 affected of 1 eligible logins in completed categories.").waitFor();
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    await review.getByText("Weak passwords: 1", { exact: true }).waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").count(), 1);
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption("");
+    await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
+    await reviewer.getByLabel("Shared vault", { exact: true }).selectOption(unrelated.id);
+    await reviewer.getByLabel("Shared vault unlock code", { exact: true }).fill(unrelated.code);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    await review.getByText("3 affected of 3 eligible logins in completed categories.").waitFor();
+    await review.getByText("Reused passwords: 3", { exact: true }).waitFor();
+    await review.getByText("Weak passwords: 3", { exact: true }).waitFor();
+    await reviewer.getByRole("button", { name: /Shared vault.*Other shared reuse fixture/ }).waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption(unrelated.id);
+    await review.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    await review.getByText("Weak passwords: 1", { exact: true }).waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption("");
+    await review.getByText("Reused passwords: 3", { exact: true }).waitFor();
+    await reviewer.getByLabel("Shared vault unlock code", { exact: true }).fill("unused-disposable-code");
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    await review.getByText("Reused passwords: 3", { exact: true }).waitFor();
+    assert.equal(await reviewer.getByLabel("Shared vault unlock code", { exact: true }).inputValue(), "");
+    const interruptedPath = sharedPath + "/items";
+    const interruptSharedRead = route => route.request().method() === "GET"
+      ? route.abort("failed") : route.continue();
+    await reviewer.route("**" + interruptedPath, interruptSharedRead);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    await reviewer.locator("#health-summary").getByText(/Check incomplete: the latest scan did not finish/)
+      .waitFor();
+    await review.getByText("Weak passwords: Earlier 3", { exact: true }).waitFor();
+    await review.getByText("Reused passwords: Earlier 3", { exact: true }).waitFor();
+    assert.equal(await reviewer.locator("#health-findings button:enabled").count(), 0);
+    await reviewer.unroute("**" + interruptedPath, interruptSharedRead);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    await review.getByText("3 affected of 3 eligible logins in completed categories.").waitFor();
+    await review.getByText("Weak passwords: 3", { exact: true }).waitFor();
+    await review.getByText("Reused passwords: 3", { exact: true }).waitFor();
+    await activate(reviewer, reviewer.getByRole("button",
+      { name: /Shared vault.*Shared login edited after rotation/ }));
+    await detail.getByText(postRotationTitle, { exact: true }).waitFor();
+    await reviewer.route("**" + interruptedPath, interruptSharedRead);
+    await activate(reviewer, detail.getByRole("button", { name: "Open source vault" }));
+    await reviewer.locator("#health-summary").getByText(/Check incomplete: the selected source could not be checked/)
+      .waitFor();
+    assert.equal(await detail.isVisible(), false);
+    assert.equal(await reviewer.locator("#health-findings button:enabled").count(), 0);
+    await reviewer.unroute("**" + interruptedPath, interruptSharedRead);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
+    await review.getByText("3 affected of 3 eligible logins in completed categories.").waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption(shared.id);
+    await review.getByText("1 affected of 1 eligible logins in completed categories.").waitFor();
+    await activate(reviewer, reviewer.getByRole("button",
+      { name: /Shared vault.*Shared login edited after rotation/ }));
+    await detail.getByText(postRotationTitle, { exact: true }).waitFor();
+    await reviewer.bringToFront();
+    assert.equal((await request(owner, sharedPath + "/members", "PUT",
+      { subject: "shared-editor", role: null })).status, 200);
+    await reviewer.locator("#health-summary").getByText(/selected vault is no longer available/i)
+      .waitFor({ timeout: 12_000 });
+    assert.equal(await detail.isVisible(), false);
+    assert.equal(await reviewer.locator("#health-findings button").count(), 0);
+    assert.equal(await reviewer.getByRole("button", { name: "Scan logins" }).isEnabled(), false);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Personal reuse fixture", exact: true }));
+    await activate(reviewer, reviewer.getByRole("button", { name: "Edit", exact: true }));
+    await activate(reviewer, reviewer.getByRole("button", { name: "Save item", exact: true }));
+    await reviewer.getByText("Vault updated.").waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").count(), 0);
+    assert.equal(await reviewer.getByRole("button", { name: "Scan logins" }).isEnabled(), false);
+    assert.equal(await reviewer.getByRole("button", { name: "Review all available vaults" }).isVisible(), true);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Review all available vaults" }));
+    try {
+      await review.getByText(/1 vault is unavailable.*Changing access does not count as a fix/)
+        .waitFor({ timeout: 12_000 });
+    } catch {
+      throw new Error("Review after withdrawal: " + JSON.stringify({
+        locked: await reviewer.locator("#locked").isVisible(),
+        counts: await review.innerText(),
+        summary: await reviewer.locator("#health-summary").innerText(),
+      }));
+    }
+    await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
+    await review.getByText("Weak passwords: 2", { exact: true }).waitFor();
+    await review.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").filter({ hasText: postRotationTitle }).count(), 0);
+    assert.equal(await detail.isVisible(), false);
+    assert.equal((await detail.textContent()).includes(postRotationTitle), false);
+    await reviewer.getByRole("button", { name: /Shared vault.*Other shared reuse fixture/ }).waitFor();
+    assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
+
+    const lateShared = await holdBrowserReply(reviewer, origin + unrelatedPath + "/items",
+      () => activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" })));
+    assert.equal(lateShared.reply.status(), 200);
+    assert.equal(await reviewer.locator("#health-findings button:enabled").count(), 0);
+    assert.equal((await reviewer.locator("#health-findings").innerText()).includes("Other shared reuse fixture"), true);
+    assert.equal((await request(owner, unrelatedPath + "/members", "PUT",
+      { subject: "shared-editor", role: null })).status, 200);
+    await lateShared.route.fulfill({ response: lateShared.reply });
+    await review.getByText("1 affected of 1 eligible logins in completed categories.")
+      .waitFor({ timeout: 15_000 });
+    assert.equal(await reviewer.locator("#health-findings button").filter({ hasText: "Other shared reuse fixture" }).count(), 0);
+    assert.equal(await reviewer.locator("#health-findings button").count(), 1);
+    assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
 
     const personal = await owner.context().newPage();
     await personal.goto(origin);

@@ -26,7 +26,8 @@ function scopedRows(findings, scope, eligibleIds, checkedFlags) {
       if (flags.includes("weak") && row.weakReason) current.weakReason = row.weakReason;
       if (flags.includes("reused")) current.reuseMembers = distinctMembers;
     } else {
-      rows.set(id, { vaultId: row.vaultId, id: row.id, title: row.title, flags,
+      rows.set(id, { vaultId: row.vaultId, id: row.id, title: row.title,
+        service: row.service ?? row.title, username: row.username ?? "", flags,
         ...(flags.includes("weak") && row.weakReason ? { weakReason: row.weakReason } : {}),
         ...(flags.includes("reused") ? { reuseMembers: distinctMembers } : {}) });
     }
@@ -57,7 +58,9 @@ export function securityOverview({ vaults, eligible, findings, selectedVaultId =
   const checkedFlags = new Set(Object.entries(categories).filter(([category]) => checked.has(category))
     .map(([, flag]) => flag));
   if (!checkedFlags.size) return { state: "unknown", scope: selected.map(vault => vault.label), unavailableVaults };
-  const rows = scopedRows(findings, scope, eligibleIds, checkedFlags);
+  const labels = new Map(selected.map(vault => [vault.id, vault.label]));
+  const rows = scopedRows(findings, scope, eligibleIds, checkedFlags)
+    .map(row => ({ ...row, vaultLabel: labels.get(row.vaultId) ?? "Other vault" }));
   const counts = Object.fromEntries(Object.entries(categories).map(([category, flag]) =>
     [category, checked.has(category) ? rows.filter(row => row.flags.includes(flag)).length : null]));
   const affected = rows.length;

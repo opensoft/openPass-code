@@ -238,8 +238,11 @@ test("the packaged vault requires the separate QA profile before listening", { t
   await writeFile(file, JSON.stringify(settings));
   const app = launch(true);
   try {
-    const [line] = await Promise.race([once(app.stdout, "data"), once(app.stderr, "data")]);
-    assert.equal(String(line).trim(), "Standalone vault listening at " + origin);
+    const ready = await Promise.race([
+      once(app.stdout, "data").then(([line]) => String(line).trim()),
+      once(app, "close").then(([code]) => `Vault exited before listening (${code})`),
+    ]);
+    assert.equal(ready, "Standalone vault listening at " + origin);
     const local = "https://127.0.0.1:" + port;
     const get = trustedLoopbackFetch(tls.cert, [local]);
     const headers = { host: new URL(origin).host };
@@ -254,7 +257,8 @@ test("the packaged vault requires the separate QA profile before listening", { t
         sha256_cert_fingerprints: [androidCertificate] },
     }]);
     assert.equal((await get(local + association, { headers: { host: "127.0.0.2" } })).status, 400);
-    for (const path of ["/auth/android/finish", "/auth/android/return", "/assets/device-controls.mjs", "/assets/android-return.mjs"]) {
+    for (const path of ["/auth/android/finish", "/auth/android/return", "/assets/device-controls.mjs",
+      "/assets/android-return.mjs", "/assets/security-progress-client.mjs", "/assets/security-progress.mjs"]) {
       const response = await get(local + path, { headers, redirect: "error" });
       assert.equal(response.status, 200, path);
       assert.equal(response.headers.get("set-cookie"), null);

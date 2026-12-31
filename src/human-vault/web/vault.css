@@ -385,4 +385,7 @@ textarea { resize: vertical; }
 #health-counts h3 { margin-block: 0 .5rem; }
 #health-counts ul { list-style: none; padding: 0; }
 #health-counts li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; padding-block: .45rem; border-block-end: 1px solid #dae6e1; }
-#health-counts button { min-height: 44px; }
+#health-counts button { min-height: 44px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+#health-detail { margin-block: 1rem; padding: 1rem; border: 1px solid #b9cec8; border-radius: .7rem; }
+#health-detail h3 { margin-top: 0; }
+#health-detail-actions { display: flex; flex-wrap: wrap; gap: .6rem; }

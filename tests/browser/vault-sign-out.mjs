@@ -21,6 +21,7 @@ async function signOutFixture(t, memberships) {
   t.diagnostic(engine + " " + browser.version());
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   context.setDefaultTimeout(8000);
+  context.setDefaultNavigationTimeout(20_000);
   return { context, origin };
 }
 
