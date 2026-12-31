@@ -3623,7 +3623,7 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       await first.getByRole("button", { name: "I submitted and confirmed the new password works" }).click();
       await first.getByRole("button", { name: "Open saved login to update" }).click();
       await page.getByRole("button", { name: "Edit", exact: true }).click();
-      await page.locator("#item-field-password").fill(synthetic());
+      await page.locator("#item-field-password").fill(password + "-updated");
       await page.getByRole("button", { name: "Save item", exact: true }).click();
       await first.getByRole("button", { name: "I checked the saved password at the site" }).click();
       await first.getByText("Change the password for Incident fixture — owner-reported",
