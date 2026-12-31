@@ -45,6 +45,7 @@ let lastHealthCandidate;
 let healthScanRevision = 0;
 let findingModel;
 let healthDetailSelection;
+let healthScopeSelectionRequired = false;
 const sharedReviews = new Map();
 let sharedChoices = [];
 let sharedReviewTimer;
@@ -378,6 +379,7 @@ function lock({ deviceFailure, keepVerification = false, leaving = false } = {})
   byId("health-employee-vault").replaceChildren(new Option("Choose a company", ""));
   byId("health-employee-status").textContent = "";
   byId("items").replaceChildren();
+  healthScopeSelectionRequired = false;
   clearHealthReport();
   migrationControls.reset();
   byId("health-form").reset();
@@ -784,6 +786,8 @@ function closeHealthDetail(restoreFocus = false) {
 
 function clearHealthReport() {
   closeHealthDetail();
+  byId("health-review-available").hidden = !healthScopeSelectionRequired;
+  byId("health-form").querySelector('button[type="submit"]').disabled = healthScopeSelectionRequired;
   lastHealthCheckAt = undefined;
   lastSecurityOverview = undefined;
   lastHealthCandidate = undefined;
@@ -796,11 +800,27 @@ function clearHealthReport() {
   const counts = byId("health-counts");
   counts.textContent = "";
   counts.hidden = true;
-  byId("health-summary").textContent = "";
+  byId("health-summary").textContent = healthScopeSelectionRequired ?
+    "The selected vault is no longer available. Its protected review was removed. " +
+    "Choose Review all available vaults to start a new review." : "";
   const findings = byId("health-findings");
   findings.setAttribute("aria-label", "Credential findings");
   findings.replaceChildren();
 }
+
+function requireHealthScopeSelection() {
+  healthScopeSelectionRequired = true;
+  clearHealthReport();
+  byId("health-review-available").focus();
+}
+
+byId("health-review-available").onclick = () => {
+  if (!healthScopeSelectionRequired || !key || busy || !autoLock.check()) return;
+  healthScopeSelectionRequired = false;
+  byId("health-review-available").hidden = true;
+  byId("health-form").querySelector('button[type="submit"]').disabled = false;
+  byId("health-form").requestSubmit();
+};
 
 function forgetSharedReview(vaultId) {
   if (vaultId) sharedReviews.delete(vaultId);
@@ -830,13 +850,18 @@ async function verifySharedReview(current) {
 
 function retireSharedReview(current) {
   if (sharedReviews.get(current.id) !== current) return;
+  const narrowed = healthScopeSelectionRequired || byId("health-scope").value === current.id;
   forgetSharedReview(current.id);
   unavailableSharedReviews.add(current.id);
   if (byId("health-shared-vault").value === current.id) byId("health-shared-vault").value = "";
+  if (narrowed) {
+    requireHealthScopeSelection();
+    return;
+  }
   clearHealthReport();
-  byId("health-summary").textContent = "Shared vault access changed. Its findings were removed; checking Personal again.";
+  byId("health-summary").textContent = "Shared vault access changed. Its findings were removed; checking available vaults again.";
   setTimeout(() => {
-    if (key && !busy && autoLock.check()) byId("health-form").requestSubmit();
+    if (key && !busy && !healthScopeSelectionRequired && autoLock.check()) byId("health-form").requestSubmit();
   }, 0);
 }
 
@@ -880,14 +905,21 @@ byId("health-load-shared").onclick = run(async active => {
 
 byId("health-shared-vault").onchange = () => {
   byId("health-shared-code").value = "";
-  clearHealthReport();
+  if (healthScopeSelectionRequired) requireHealthScopeSelection();
+  else clearHealthReport();
 };
 byId("health-shared").addEventListener("toggle", () => {
   if (byId("health-shared").open || !sharedReviews.size && !unavailableSharedReviews.size) return;
+  const narrowed = healthScopeSelectionRequired ||
+    [...sharedReviews.values()].some(review => byId("health-scope").value === review.id);
   forgetSharedReview();
   unavailableSharedReviews.clear();
+  if (narrowed) {
+    requireHealthScopeSelection();
+    return;
+  }
   clearHealthReport();
-  if (key && !busy && autoLock.check()) byId("health-form").requestSubmit();
+  if (key && !busy && !healthScopeSelectionRequired && autoLock.check()) byId("health-form").requestSubmit();
 });
 
 function employeeCall(action, company, handle, details = {}) {
@@ -925,13 +957,18 @@ async function verifyEmployeeReview(current) {
 
 function retireEmployeeReview(current) {
   if (employeeReviews.get(current.id) !== current) return;
+  const narrowed = healthScopeSelectionRequired || byId("health-scope").value === current.sourceId;
   forgetEmployeeReview(current.id);
   unavailableEmployeeReviews.add(current.id);
   if (byId("health-employee-vault").value === current.id) byId("health-employee-vault").value = "";
+  if (narrowed) {
+    requireHealthScopeSelection();
+    return;
+  }
   clearHealthReport();
   byId("health-summary").textContent = "Employee access changed. Its findings were removed; checking available vaults again.";
   setTimeout(() => {
-    if (key && !busy && autoLock.check()) byId("health-form").requestSubmit();
+    if (key && !busy && !healthScopeSelectionRequired && autoLock.check()) byId("health-form").requestSubmit();
   }, 0);
 }
 
@@ -970,14 +1007,21 @@ byId("health-load-employee").onclick = run(async active => {
 }, "Could not load Employee vaults.");
 
 byId("health-employee-vault").onchange = () => {
-  clearHealthReport();
+  if (healthScopeSelectionRequired) requireHealthScopeSelection();
+  else clearHealthReport();
 };
 byId("health-employee").addEventListener("toggle", () => {
   if (byId("health-employee").open || !employeeReviews.size && !unavailableEmployeeReviews.size) return;
+  const narrowed = healthScopeSelectionRequired ||
+    [...employeeReviews.values()].some(review => byId("health-scope").value === review.sourceId);
   forgetEmployeeReview();
   unavailableEmployeeReviews.clear();
+  if (narrowed) {
+    requireHealthScopeSelection();
+    return;
+  }
   clearHealthReport();
-  if (key && !busy && autoLock.check()) byId("health-form").requestSubmit();
+  if (key && !busy && !healthScopeSelectionRequired && autoLock.check()) byId("health-form").requestSubmit();
 });
 
 function healthCheckTime(date) {
@@ -1313,7 +1357,7 @@ function employeeReviewRevision(row) {
 }
 
 byId("health-form").onsubmit = run(async active => {
-  if (!key) return;
+  if (!key || healthScopeSelectionRequired) return;
   holdEarlierHealthFindings();
   byId("health-summary").textContent = lastHealthCheckAt
     ? "Checking logins. Earlier scan results may be outdated until this finishes."

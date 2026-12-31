@@ -263,9 +263,16 @@ test("Employee findings join Personal across two companies and retire only withd
     await page.getByRole("button", { name: "Scan logins" }).click();
     await counts.getByText("Reused passwords: 3", { exact: true }).waitFor();
 
+    await page.getByLabel("Review scope", { exact: true }).selectOption("employee:studio");
+    await counts.getByText("Scope: Employee · studio", { exact: true }).waitFor();
     const administrator = await fixture.signIn("super");
     await administrator.act("unlock");
     await administrator.act("depart", { reason: "departure", subject: "alice" });
+    await page.locator("#health-summary").getByText(/selected vault is no longer available/i)
+      .waitFor({ timeout: 15_000 });
+    assert.equal(await page.locator("#health-findings button").count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Scan logins" }).isEnabled(), false);
+    await page.getByRole("button", { name: "Review all available vaults" }).click();
     await counts.getByText(/1 vault is unavailable.*Changing access does not count as a fix/)
       .waitFor({ timeout: 15_000 });
     await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();

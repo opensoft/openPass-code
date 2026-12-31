@@ -2333,12 +2333,27 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await reviewer.unroute("**" + interruptedPath, interruptSharedRead);
     await activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" }));
     await review.getByText("3 affected of 3 eligible logins in completed categories.").waitFor();
+    await reviewer.getByLabel("Review scope", { exact: true }).selectOption(shared.id);
+    await review.getByText("1 affected of 1 eligible logins in completed categories.").waitFor();
     await activate(reviewer, reviewer.getByRole("button",
       { name: /Shared vault.*Shared login edited after rotation/ }));
     await detail.getByText(postRotationTitle, { exact: true }).waitFor();
     await reviewer.bringToFront();
     assert.equal((await request(owner, sharedPath + "/members", "PUT",
       { subject: "shared-editor", role: null })).status, 200);
+    await reviewer.locator("#health-summary").getByText(/selected vault is no longer available/i)
+      .waitFor({ timeout: 12_000 });
+    assert.equal(await detail.isVisible(), false);
+    assert.equal(await reviewer.locator("#health-findings button").count(), 0);
+    assert.equal(await reviewer.getByRole("button", { name: "Scan logins" }).isEnabled(), false);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Personal reuse fixture", exact: true }));
+    await activate(reviewer, reviewer.getByRole("button", { name: "Edit", exact: true }));
+    await activate(reviewer, reviewer.getByRole("button", { name: "Save item", exact: true }));
+    await reviewer.getByText("Vault updated.").waitFor();
+    assert.equal(await reviewer.locator("#health-findings button").count(), 0);
+    assert.equal(await reviewer.getByRole("button", { name: "Scan logins" }).isEnabled(), false);
+    assert.equal(await reviewer.getByRole("button", { name: "Review all available vaults" }).isVisible(), true);
+    await activate(reviewer, reviewer.getByRole("button", { name: "Review all available vaults" }));
     try {
       await review.getByText(/1 vault is unavailable.*Changing access does not count as a fix/)
         .waitFor({ timeout: 12_000 });
