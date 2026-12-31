@@ -408,6 +408,10 @@ export function rekeyCollections(key, replacement, vault, version, sealed) {
   return reencrypt(key, replacement, sealed, associatedData(vault, version, "collections"));
 }
 
+export function rekeySecurityProgress(key, replacement, vault, version, sealed) {
+  return reencrypt(key, replacement, sealed, associatedData(vault, version, "security-progress"));
+}
+
 export function rekeyMigrationReceipt(key, replacement, vault, item, sealed) {
   return reencrypt(key, replacement, sealed, associatedData(vault, item, "migration-receipt"));
 }
@@ -466,6 +470,43 @@ export async function openCollections(key, vault, { version, sealed }) {
   const collections = await unseal(key, sealed, associatedData(vault, version, "collections"));
   checkCollections(collections);
   return collections;
+}
+
+function checkSecurityProgress(ledger, vault) {
+  const fail = () => { throw new TypeError("Invalid security progress ledger"); };
+  const fields = (value, allowed, required = allowed) => value && typeof value === "object" &&
+    !Array.isArray(value) && Object.keys(value).every(field => allowed.includes(field)) &&
+    required.every(field => Object.hasOwn(value, field));
+  const id = value => typeof value === "string" && value.length > 0 && value.length <= 128;
+  const revision = value => Number.isSafeInteger(value) && value > 0;
+  const stage = (value, states) => fields(value, ["state", "receiptId", "revision"], ["state"]) &&
+    states.includes(value.state) && (value.receiptId === undefined || id(value.receiptId)) &&
+    (value.revision === undefined || revision(value.revision));
+  if (!fields(ledger, ["operations", "retiredScopes"]) ||
+      !Array.isArray(ledger.operations) || ledger.operations.length > 1024 ||
+      !Array.isArray(ledger.retiredScopes) || ledger.retiredScopes.length > 256 ||
+      !ledger.retiredScopes.every(revision)) fail();
+  for (const operation of ledger.operations) {
+    if (!fields(operation, ["operationId", "login", "scopeRevision", "site", "save", "reassessment",
+      "needsReconciliation"]) || !id(operation.operationId) || !revision(operation.scopeRevision) ||
+      !fields(operation.login, ["vaultId", "id", "revision"]) ||
+      operation.login.vaultId !== vault || !id(operation.login.id) || !revision(operation.login.revision) ||
+      !stage(operation.site, ["unknown", "accepted", "rejected"]) ||
+      !stage(operation.save, ["unknown", "saved", "rejected"]) ||
+      !stage(operation.reassessment, ["unknown", "clear", "affected"]) ||
+      typeof operation.needsReconciliation !== "boolean") fail();
+  }
+}
+
+export function sealSecurityProgress(key, vault, version, ledger) {
+  checkSecurityProgress(ledger, vault);
+  return seal(key, ledger, associatedData(vault, version, "security-progress"));
+}
+
+export async function openSecurityProgress(key, vault, { version, sealed }) {
+  const ledger = await unseal(key, sealed, associatedData(vault, version, "security-progress"));
+  checkSecurityProgress(ledger, vault);
+  return ledger;
 }
 
 export const attachmentFileLimit = 1024 * 1024;

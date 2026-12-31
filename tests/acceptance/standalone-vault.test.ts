@@ -34,7 +34,8 @@ type VaultClient = {
 const cryptoModule = new URL("../../src/human-vault/web/crypto.mjs", import.meta.url);
 const { createKey, unlockKey, sealLogin, openSummary, openPassword,
   sealItem, openItemSummary, openItemSecret, attachmentFileLimit, sealAttachment, openAttachment,
-  sealCollections, openCollections, enrollVaultRotation, prepareVaultRotation,
+  sealCollections, openCollections, sealSecurityProgress, openSecurityProgress,
+  enrollVaultRotation, prepareVaultRotation,
   prepareRecoveryKit, prepareRecoveryKitRetirement, prepareVaultRecovery } =
   await import(cryptoModule.href) as {
 
@@ -47,6 +48,8 @@ const { createKey, unlockKey, sealLogin, openSummary, openPassword,
     Omit<Rotation, "signature"> & { vault: string; kitSignature: string; vaultSignature: string; approval?: string }>;
   sealCollections: (key: webcrypto.CryptoKey, vault: string, version: number, saved: Collection[]) => Promise<Envelope>;
   openCollections: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<Collection[]>;
+  sealSecurityProgress: (key: webcrypto.CryptoKey, vault: string, version: number, ledger: object) => Promise<Envelope>;
+  openSecurityProgress: (key: webcrypto.CryptoKey, vault: string, stored: SealedCollections) => Promise<object>;
   sealAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
     file: { name: string; data: Uint8Array }) => Promise<Envelope>;
   openAttachment: (key: webcrypto.CryptoKey, vault: string, item: string, version: number,
@@ -492,6 +495,25 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     ...stored, sealed: { ...stored.sealed, data: changedCollection.toString("base64url") },
   }));
 
+  const progressPath = "/v1/vault/" + vault + "/security-progress";
+  const progress = { operations: [], retiredScopes: [] };
+  assert.equal((await send(progressPath)).status, 401);
+  assert.equal(await (await signedIn.get(progressPath)).json(), null);
+  const sealedProgress = await sealSecurityProgress(reopened, vault, 1, progress);
+  assert.equal((await signedIn.write(progressPath, "PUT",
+    { expectedVersion: 0, sealed: sealedProgress }, "https://wrong.invalid")).status, 403);
+  const progressWrites = await Promise.all([
+    signedIn.write(progressPath, "PUT", { expectedVersion: 0, sealed: sealedProgress }),
+    signedIn.write(progressPath, "PUT", { expectedVersion: 0, sealed: sealedProgress }),
+  ]);
+  assert.deepEqual(progressWrites.map(response => response.status).sort(), [200, 409]);
+  const progressRead = await signedIn.get(progressPath);
+  assert.equal(progressRead.headers.get("Cache-Control"), "no-store");
+  const storedProgress = await progressRead.json() as SealedCollections;
+  assert.equal(storedProgress.version, 1);
+  assert.deepEqual(await openSecurityProgress(reopened, vault, storedProgress), progress);
+  await assert.rejects(openSecurityProgress(reopened, randomUUID(), storedProgress));
+
   const archivePath = itemPath + "/archive";
   assert.equal((await send(archivePath, { method: "PUT" })).status, 401);
   assert.equal((await signedIn.write(archivePath, "PUT", { expectedVersion: 5, archived: true },
@@ -512,6 +534,8 @@ test("standalone personal vault works over HTTPS with no wallet and protects ver
     assert.equal((await other.write(archivePath, "PUT", { expectedVersion: 5, archived: true })).status, 403);
     assert.equal((await other.get(collectionsPath)).status, 403);
     assert.equal((await other.write(collectionsPath, "PUT", { expectedVersion: 1, sealed })).status, 403);
+    assert.equal((await other.get(progressPath)).status, 403);
+    assert.equal((await other.write(progressPath, "PUT", { expectedVersion: 1, sealed: sealedProgress })).status, 403);
     assert.equal((await other.get("/v1/vault/" + vault + "/items")).status, 403);
     assert.equal((await other.write(itemPath, "PUT", { expectedVersion: 4, envelope: first })).status, 403);
   }
