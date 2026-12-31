@@ -1948,6 +1948,25 @@ async function verifyCredentialHealth(issuer, now) {
     assert.equal(await report.getByRole("button", { includeHidden: true }).count(), 0);
     assert.equal(await page.locator("#health-summary").textContent(), "");
     assert.equal(await page.locator("#health-coverage").isHidden(), true);
+    await page.unroute(itemList);
+    await unlock(page);
+    await activate(page, healthPanel);
+    await activate(page, scanButton);
+    await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
+
+    const latePersonal = await holdBrowserReply(page, itemList, () => activate(page, scanButton));
+    assert.equal(latePersonal.reply.status(), 200);
+    await activate(page, page.getByRole("button", { name: "Account menu", exact: true }));
+    await activate(page, page.getByRole("button", { name: "Sign out", exact: true }));
+    await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    const delivered = page.waitForResponse(response => /\/v1\/vault\/[\w-]+\/items$/.test(response.url()));
+    await latePersonal.route.fulfill({ response: latePersonal.reply });
+    await delivered;
+    await page.waitForTimeout(100);
+    assert.equal(await report.getByRole("button", { includeHidden: true }).count(), 0);
+    assert.equal(await page.locator("#health-summary").textContent(), "");
+    assert.equal(await page.locator("#health-coverage").isHidden(), true);
+    assert.equal(await page.locator("#health-detail").isHidden(), true);
   } finally {
     await browser.close();
   }
@@ -2371,6 +2390,20 @@ async function verifySharedVaults(issuer, now, dbPath) {
     assert.equal(await detail.isVisible(), false);
     assert.equal((await detail.textContent()).includes(postRotationTitle), false);
     await reviewer.getByRole("button", { name: /Shared vault.*Other shared reuse fixture/ }).waitFor();
+    assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
+
+    const lateShared = await holdBrowserReply(reviewer, origin + unrelatedPath + "/items",
+      () => activate(reviewer, reviewer.getByRole("button", { name: "Scan logins" })));
+    assert.equal(lateShared.reply.status(), 200);
+    assert.equal(await reviewer.locator("#health-findings button:enabled").count(), 0);
+    assert.equal((await reviewer.locator("#health-findings").innerText()).includes("Other shared reuse fixture"), true);
+    assert.equal((await request(owner, unrelatedPath + "/members", "PUT",
+      { subject: "shared-editor", role: null })).status, 200);
+    await lateShared.route.fulfill({ response: lateShared.reply });
+    await review.getByText("1 affected of 1 eligible logins in completed categories.")
+      .waitFor({ timeout: 15_000 });
+    assert.equal(await reviewer.locator("#health-findings").getByText("Other shared reuse fixture").count(), 0);
+    assert.equal(await reviewer.locator("#health-findings button").count(), 1);
     assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
 
     const personal = await owner.context().newPage();
