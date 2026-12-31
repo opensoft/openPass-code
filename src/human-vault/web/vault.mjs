@@ -42,6 +42,8 @@ let entries = [];
 let lastHealthCheckAt;
 let lastSecurityOverview;
 let lastHealthCandidate;
+let healthScanRevision = 0;
+let findingModel;
 const sharedReviews = new Map();
 let sharedChoices = [];
 let sharedReviewTimer;
@@ -1071,6 +1073,18 @@ function renderHealthScope(candidate, selectedVaultId) {
   const overview = securityOverview({ vaults,
     eligible: eligible.map(entry => ({ id: entry.id, vaultId: entry.vaultId, type: "login" })), findings,
     selectedVaultId, checkedAt: lastHealthCheckAt });
+  if (["findings", "checked-categories-clear", "empty"].includes(overview.state)) {
+    const model = findingModel.reviewFindingSummary({ vaults, eligible, findings, selectedVaultId,
+      checkedAt: lastHealthCheckAt, scopeRevision: candidate.revision });
+    if (model.eligible !== overview.eligible || model.affected !== overview.affected ||
+        model.counts.weak !== overview.counts.weak || model.counts.reused !== overview.counts.reused) {
+      throw new ReviewSourceChanged();
+    }
+    overview.eligible = model.eligible;
+    overview.affected = model.affected;
+    overview.counts.weak = model.counts.weak;
+    overview.counts.reused = model.counts.reused;
+  }
   lastSecurityOverview = overview;
   const scope = new Set(selectedVaultId ? [selectedVaultId] : vaults.filter(row => row.unlocked && row.permitted)
     .map(row => row.id));
@@ -1125,7 +1139,8 @@ function publishHealthScan(snapshots, findings, catalog, includedSharedReviews, 
     vaults.push({ id: "unavailable-employee-" + index, label: "Employee unavailable",
       unlocked: false, permitted: false });
   }
-  const candidate = { vaults, eligible, findings, catalog, includedSharedReviews, includedEmployees };
+  const candidate = { vaults, eligible, findings, catalog, includedSharedReviews, includedEmployees,
+    revision: ++healthScanRevision };
   lastHealthCandidate = candidate;
   const selector = byId("health-scope");
   selector.replaceChildren(new Option("All unlocked vaults in this review", ""),
@@ -1133,7 +1148,14 @@ function publishHealthScan(snapshots, findings, catalog, includedSharedReviews, 
       .map(row => new Option(row.label + " only", row.id)));
   if ([...selector.options].some(option => option.value === previousScope)) selector.value = previousScope;
   selector.disabled = false;
-  renderHealthScope(candidate, selector.value || null);
+  try {
+    renderHealthScope(candidate, selector.value || null);
+  } catch {
+    clearHealthReport();
+    healthCheckIncomplete("the current finding model could not reconcile this review");
+    return false;
+  }
+  return true;
 }
 
 byId("health-scope").onchange = async () => {
@@ -1192,6 +1214,13 @@ byId("health-form").onsubmit = run(async active => {
   byId("health-summary").textContent = lastHealthCheckAt
     ? "Checking logins. Earlier scan results may be outdated until this finishes."
     : "Checking logins.";
+  try {
+    findingModel ??= await import("./security-finding-model.mjs");
+  } catch {
+    if (active()) healthCheckIncomplete("the security review model is unavailable");
+    return;
+  }
+  if (!active()) return;
   const file = byId("health-catalog").files[0];
   let catalog;
   if (file) {
@@ -1412,7 +1441,7 @@ byId("health-form").onsubmit = run(async active => {
     return;
   }
   if (!active()) return;
-  publishHealthScan(snapshots, findings, catalog, includedSharedReviews, includedEmployees);
+  if (!publishHealthScan(snapshots, findings, catalog, includedSharedReviews, includedEmployees)) return;
   if (includedSharedReviews.length && !sharedReviewTimer) sharedReviewTimer = setInterval(monitorSharedReview, 3000);
   if (includedEmployees.length && !employeeReviewTimer) employeeReviewTimer = setInterval(monitorEmployeeReview, 3000);
 }, "Could not scan these logins.");

@@ -2227,9 +2227,21 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await activate(owner, owner.getByRole("button", { name: "Save shared login" }));
     await owner.getByText("Shared login saved.").waitFor();
 
+    const unavailableModel = await editor.context().newPage();
+    await unavailableModel.route("**/assets/security-finding-model.mjs", route => route.abort("failed"));
+    await unavailableModel.goto(origin);
+    await unlock(unavailableModel, true);
+    await activate(unavailableModel, unavailableModel.getByText("Credential health", { exact: true }));
+    await activate(unavailableModel, unavailableModel.getByRole("button", { name: "Scan logins" }));
+    await unavailableModel.locator("#health-summary").getByText(
+      /Check incomplete: the security review model is unavailable/).waitFor();
+    assert.equal(await unavailableModel.locator("#unlocked").isVisible(), true,
+      "An unavailable review module must not prevent ordinary vault access");
+    await unavailableModel.close();
+
     const reviewer = await editor.context().newPage();
     await reviewer.goto(origin);
-    await unlock(reviewer, true);
+    await unlock(reviewer);
     await activate(reviewer, reviewer.getByRole("button", { name: "New item", exact: true }));
     await enterText(reviewer, reviewer.locator("#title"), "Personal reuse fixture");
     await enterText(reviewer, reviewer.locator("#item-field-password"), sharedPassword);

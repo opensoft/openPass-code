@@ -1,6 +1,7 @@
 import { boundAccount } from "./account-devices.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { ServerOptions } from "node:https";
@@ -160,6 +161,7 @@ const assetTypes = {
   "/assets/credential-health.mjs": ["credential-health.mjs", "text/javascript"],
   "/assets/security-overview.mjs": ["security-overview.mjs", "text/javascript"],
   "/assets/security-review-sources.mjs": ["security-review-sources.mjs", "text/javascript"],
+  "/assets/security-finding-model.mjs": ["security-finding-model.mjs", "text/javascript"],
   "/assets/item-types.mjs": ["item-types.mjs", "text/javascript"],
   "/assets/item-controls.mjs": ["item-controls.mjs", "text/javascript"],
   "/assets/organization.mjs": ["organization.mjs", "text/javascript"],
@@ -172,6 +174,13 @@ const assetTypes = {
 const assets = new Map(Object.entries(assetTypes).map(([path, [file, type]]) => [
   path, { type, body: readFileSync(new URL("./web/" + file, import.meta.url)) },
 ]));
+for (const [name, asset] of [["finding-scope", "finding-scope"], ["finding", "finding"],
+  ["security-summary", "finding-summary"]]) {
+  const source = readFileSync(new URL("./mobile/security-fixes/" + name + ".ts", import.meta.url), "utf8");
+  assets.set("/assets/security-" + asset + ".mjs", {
+    type: "text/javascript", body: Buffer.from(stripTypeScriptTypes(source, { mode: "strip" })),
+  });
+}
 
 function eventPage(path: string, target: string) {
   const params = new URLSearchParams(target.slice(path.length + 1));
