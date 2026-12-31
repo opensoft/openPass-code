@@ -163,3 +163,74 @@ test("Employee selection, private save, recovery and transfer to a separate sign
   assert.equal(fixture.db.prepare("SELECT COUNT(*) AS n FROM vault_wallet_passkeys").get().n, 0);
   assert.deepEqual(errors, []);
 });
+
+test("Employee findings join an authorized Personal review and leave it when access ends in " + engine,
+  { timeout: 90_000 }, async t => {
+    const fixture = await employeeFixture(t);
+    const browser = await (engine === "firefox" ? firefox.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    fixture.claims("alice");
+    await page.goto(fixture.origin + "/auth/login");
+    await page.locator("#account-button").waitFor();
+    await page.click("#account-button");
+    await page.click("#vaults-button");
+    const studio = page.locator("#vault-directory section").filter({ hasText: "Employee · studio" });
+    await studio.getByRole("button", { name: /Employee/ }).click();
+    await page.waitForURL(fixture.origin + "/employee/#company=studio");
+    await page.click("#unlock");
+    await page.locator("#work").waitFor();
+    const password = randomUUID() + randomUUID();
+    await page.click("#new");
+    await page.fill("#title", "Employee reuse fixture");
+    await page.fill("#password", password);
+    await page.click("#save");
+    await page.click("#accept");
+    await page.locator("#records button").first().waitFor();
+
+    await page.goto(fixture.origin);
+    await page.locator("#empty-personal").waitFor();
+    await page.click("#create-personal");
+    const passphrase = randomUUID() + randomUUID();
+    await page.fill("#passphrase", passphrase);
+    await page.fill("#confirmation", passphrase);
+    await page.click("#unlock");
+    await page.locator("#unlocked").waitFor();
+    await page.getByRole("button", { name: "New item", exact: true }).click();
+    await page.fill("#title", "Personal reuse fixture");
+    await page.fill("#item-field-password", password);
+    await page.getByRole("button", { name: "Save item", exact: true }).click();
+    await page.getByRole("heading", { name: "Personal reuse fixture", exact: true }).waitFor();
+
+    await page.getByText("Credential health", { exact: true }).click();
+    await page.getByText("Include one Employee vault in this review", { exact: true }).click();
+    await page.getByRole("button", { name: "Find my Employee vaults" }).click();
+    await page.getByLabel("Company", { exact: true }).selectOption("studio");
+    await page.getByRole("button", { name: "Scan logins" }).click();
+    const counts = page.locator("#health-counts");
+    await counts.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
+    await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
+    await page.getByRole("button", { name: /Employee · studio · Employee reuse fixture/ }).waitFor();
+
+    await page.getByText("Include one Employee vault in this review", { exact: true }).click();
+    await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    assert.equal(await page.locator("#health-findings").getByText("Employee reuse fixture").count(), 0);
+    await page.getByText("Include one Employee vault in this review", { exact: true }).click();
+    await page.getByRole("button", { name: "Scan logins" }).click();
+    await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
+
+    const administrator = await fixture.signIn("super");
+    await administrator.act("unlock");
+    await administrator.act("depart", { reason: "departure", subject: "alice" });
+    await counts.getByText(/1 vault is unavailable.*Changing access does not count as a fix/)
+      .waitFor({ timeout: 15_000 });
+    await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
+    assert.equal(await page.locator("#health-findings").getByText("Employee reuse fixture").count(), 0);
+    assert.match(await page.locator("#health-summary").innerText(), /not an all-clear/);
+    assert.equal(await page.locator("#locked").isVisible(), false);
+    assert.deepEqual(errors, []);
+  });

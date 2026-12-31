@@ -352,6 +352,14 @@
             <input id="health-shared-code" type="password" autocomplete="off">
             <p id="health-shared-status" role="status"></p>
           </details>
+          <details id="health-employee">
+            <summary>Include one Employee vault in this review</summary>
+            <p>Choose a company to review your currently permitted work logins. Employee access stays separate and ends at its existing sign-in deadline or when you close this section.</p>
+            <button id="health-load-employee" type="button">Find my Employee vaults</button>
+            <label for="health-employee-vault">Company</label>
+            <select id="health-employee-vault"><option value="">Choose a company</option></select>
+            <p id="health-employee-status" role="status"></p>
+          </details>
           <button type="submit">Scan logins</button>
         </form>
         <p id="health-coverage" hidden></p>
