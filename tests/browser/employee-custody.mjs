@@ -227,7 +227,7 @@ test("Employee findings join Personal across two companies and retire only withd
     const counts = page.locator("#health-counts");
     await counts.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
     await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
-    await page.getByRole("button", { name: /Employee · studio · Employee reuse fixture/ }).waitFor();
+    await page.getByRole("button", { name: /Vault: Employee · studio · Service: Employee reuse fixture · Account:/ }).waitFor();
     await page.getByLabel("Review scope", { exact: true }).selectOption("personal");
     await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
     assert.equal(await page.locator("#health-findings button").count(), 0);
@@ -244,7 +244,7 @@ test("Employee findings join Personal across two companies and retire only withd
     await page.getByRole("button", { name: "Scan logins" }).click();
     await counts.getByText("3 affected of 3 eligible logins in completed categories.").waitFor();
     await counts.getByText("Reused passwords: 3", { exact: true }).waitFor();
-    await page.getByRole("button", { name: /Employee · other · Other reuse fixture/ }).waitFor();
+    await page.getByRole("button", { name: /Vault: Employee · other · Service: Other reuse fixture · Account:/ }).waitFor();
     await page.getByLabel("Review scope", { exact: true }).selectOption("employee:other");
     await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
     await page.getByLabel("Review scope", { exact: true }).selectOption("");
@@ -252,7 +252,7 @@ test("Employee findings join Personal across two companies and retire only withd
 
     await page.getByText("Include Employee vaults in this review", { exact: true }).click();
     await counts.getByText("Reused passwords: 0", { exact: true }).waitFor();
-    assert.equal(await page.locator("#health-findings").getByText("Employee reuse fixture").count(), 0);
+    assert.equal(await page.locator("#health-findings button").filter({ hasText: "Employee reuse fixture" }).count(), 0);
     await page.getByText("Include Employee vaults in this review", { exact: true }).click();
     await page.getByRole("button", { name: "Scan logins" }).click();
     await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
@@ -276,8 +276,8 @@ test("Employee findings join Personal across two companies and retire only withd
     await counts.getByText(/1 vault is unavailable.*Changing access does not count as a fix/)
       .waitFor({ timeout: 15_000 });
     await counts.getByText("Reused passwords: 2", { exact: true }).waitFor();
-    assert.equal(await page.locator("#health-findings").getByText("Employee reuse fixture").count(), 0);
-    await page.getByRole("button", { name: /Employee · other · Other reuse fixture/ }).waitFor();
+    assert.equal(await page.locator("#health-findings button").filter({ hasText: "Employee reuse fixture" }).count(), 0);
+    await page.getByRole("button", { name: /Vault: Employee · other · Service: Other reuse fixture · Account:/ }).waitFor();
     assert.match(await page.locator("#health-summary").innerText(), /not an all-clear/);
     assert.equal(await page.locator("#locked").isVisible(), false);
     assert.deepEqual(errors, []);

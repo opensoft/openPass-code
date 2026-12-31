@@ -2432,7 +2432,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await review.getByText("Reused passwords: 2", { exact: true }).waitFor();
     await review.getByText("Weak passwords: 2", { exact: true }).waitFor();
     await review.getByText("2 affected of 2 eligible logins in completed categories.").waitFor();
-    assert.equal(await reviewer.locator("#health-findings").getByText(postRotationTitle).count(), 0);
+    assert.equal(await reviewer.locator("#health-findings button").filter({ hasText: postRotationTitle }).count(), 0);
     assert.equal(await detail.isVisible(), false);
     assert.equal((await detail.textContent()).includes(postRotationTitle), false);
     await reviewer.getByRole("button", { name: /Shared vault.*Other shared reuse fixture/ }).waitFor();
@@ -2448,7 +2448,7 @@ async function verifySharedVaults(issuer, now, dbPath) {
     await lateShared.route.fulfill({ response: lateShared.reply });
     await review.getByText("1 affected of 1 eligible logins in completed categories.")
       .waitFor({ timeout: 15_000 });
-    assert.equal(await reviewer.locator("#health-findings").getByText("Other shared reuse fixture").count(), 0);
+    assert.equal(await reviewer.locator("#health-findings button").filter({ hasText: "Other shared reuse fixture" }).count(), 0);
     assert.equal(await reviewer.locator("#health-findings button").count(), 1);
     assert.match(await reviewer.locator("#health-summary").innerText(), /not an all-clear/);
 
