@@ -701,13 +701,27 @@ async function verifyPopup(context, vaultPage, loginOrigin, diagnostic) {
     assert.equal(writes, 0, "Cancelling a review must not attempt a vault write");
     await closePopup(cancelled);
 
-    await site.reload();
-    const save = await openCaptureReview(password, "Save login");
-    const first = await confirmCapture(save, 0);
-
-    await site.reload();
-    const update = await openCaptureReview(diagnostic.currentSecret, "Update login");
-    const second = await confirmCapture(update, 1);
+    async function completeCapture(secret, action, previousVersion) {
+      for (let attempt = 1; attempt <= (installedEdge ? 3 : 1); attempt++) {
+        await site.reload();
+        const popup = await openCaptureReview(secret, action);
+        try {
+          return await confirmCapture(popup, previousVersion);
+        } catch (error) {
+          const dismissedWithoutWrite = installedEdge && error.name === "TimeoutError" &&
+            !(await popupTarget()) && allowConfirmedWrite && writes === 0;
+          if (!dismissedWithoutWrite || attempt === 3) throw error;
+          // A native Edge popup can lose focus and close before the pointer
+          // confirmation reaches the extension. No write was attempted, so
+          // register a fresh offer and require a new explicit confirmation.
+          allowConfirmedWrite = false;
+          diagnostic.log("Edge dismissed an unconfirmed capture without a vault write; reopening a fresh review.");
+        }
+      }
+      assert.fail("Edge did not keep a capture popup open for confirmation");
+    }
+    const first = await completeCapture(password, "Save login", 0);
+    const second = await completeCapture(diagnostic.currentSecret, "Update login", 1);
     assert.equal(second, first, "Update must preserve the original vault item");
     const saved = vaultPage.getByRole("button", { name: new URL(loginOrigin).hostname, exact: true });
     await saved.waitFor();
