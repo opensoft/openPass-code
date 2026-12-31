@@ -80,6 +80,8 @@ test("P21 combined scan discards a grant withdrawn during decryption", async () 
         verify,
         read: async () => [{ id: "same-id", version: 1,
           summary: { type: "login", title, website: "https://example.test" } }],
+        revisions: async () => [{ id: "same-id", version: 1 }],
+        revisionOf: row => String(row.version),
         open: async () => ({ password }),
       });
       const personal = source("personal", "Personal login", async () => true);
@@ -129,6 +131,52 @@ test("P21 combined scan discards a grant withdrawn during decryption", async () 
     assert.equal(result.lateDiscarded, true);
     assert.deepEqual(result.after, { affected: 0, reused: 0, unavailable: 1, rows: [] },
       "Lost access removes cross-vault reuse without counting a fix");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("P21 combined scan discards changed items, audience and removed logins", async () => {
+  const { browser, page } = await openReviewPage();
+  try {
+    const result = await page.evaluate(async () => {
+      const { inspectReviewSources, ReviewSourceChanged } = await import(
+        new URL("security-review-sources.mjs", location.href).href);
+      let current = [{ id: "login", version: 1, audience: "group-a" }];
+      const source = {
+        id: "personal", verify: async () => true,
+        read: async () => [{ ...current[0], summary: { type: "login", title: "Changed login" } }],
+        revisions: async () => current,
+        revisionOf: row => JSON.stringify([row.version, row.audience]),
+        open: async () => {
+          current = [{ id: "login", version: 2, audience: "group-a" }];
+          return { password: "a-long-test-password" };
+        },
+      };
+      const discarded = async () => {
+        try {
+          await inspectReviewSources([source], null, () => true);
+          return false;
+        } catch (error) {
+          return error instanceof ReviewSourceChanged;
+        }
+      };
+      const revised = await discarded();
+      current = [{ id: "login", version: 1, audience: "group-a" }];
+      source.open = async () => {
+        current = [];
+        return { password: "a-long-test-password" };
+      };
+      const removed = await discarded();
+      current = [{ id: "login", version: 1, audience: "group-a" }];
+      source.open = async () => {
+        current = [{ id: "login", version: 1, audience: "group-b" }];
+        return { password: "a-long-test-password" };
+      };
+      const audienceChanged = await discarded();
+      return { revised, removed, audienceChanged };
+    });
+    assert.deepEqual(result, { revised: true, removed: true, audienceChanged: true });
   } finally {
     await browser.close();
   }

@@ -887,8 +887,8 @@ async function verifyEmployeeReview(current) {
   try {
     const { items } = await employeeCall("list", current.id, current.handle);
     if (!Array.isArray(items) || employeeReview !== current) return false;
-    const listing = JSON.stringify(items.map(({ id, generation, revision }) =>
-      [id, generation, revision]));
+    const listing = JSON.stringify(items.map(({ id, generation, revision, role, audience }) =>
+      [id, generation, revision, role, audience]));
     if (current.listing === undefined) current.listing = listing;
     current.items = items;
     return current.listing === listing;
@@ -1161,6 +1161,20 @@ byId("health-scope").onchange = async () => {
   }
 };
 
+function itemReviewRevision(row) {
+  if (!Number.isSafeInteger(row?.version) || row.version < 1) return "";
+  return JSON.stringify([row.version, Boolean(row.envelope), Boolean(row.archived),
+    Boolean(row.trashed), Boolean(row.restricted)]);
+}
+
+function employeeReviewRevision(row) {
+  if (!Number.isSafeInteger(row?.generation) || row.generation < 1 ||
+      !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+      typeof row.role !== "string" || !row.role ||
+      typeof row.audience !== "string" || !row.audience) return "";
+  return JSON.stringify([row.generation, row.revision, row.role, row.audience]);
+}
+
 byId("health-form").onsubmit = run(async active => {
   if (!key) return;
   holdEarlierHealthFindings();
@@ -1195,6 +1209,8 @@ byId("health-form").onsubmit = run(async active => {
           latest.key?.rotation?.generation === sourceVault.key?.rotation?.generation;
       },
       read: () => readEntries(active),
+      revisions: () => api(itemPath()),
+      revisionOf: itemReviewRevision,
       open: entry => openItemSecret(key, sourceVault.id, entry.id, entry, "login"),
     }];
     const selectedShared = byId("health-shared").open ? byId("health-shared-vault").value : "";
@@ -1248,6 +1264,17 @@ byId("health-form").onsubmit = run(async active => {
           return Promise.all(rows.map(async row => ({ ...row, summary: row.envelope
             ? await openItemSummary(includedShared.key, includedShared.id, row.id, row) : null })));
         },
+        revisions: async () => {
+          try {
+            return await api(includedShared.path + "/items");
+          } catch (error) {
+            if (error instanceof RequestError && [403, 404].includes(error.statusCode)) {
+              throw new ReviewSourceChanged();
+            }
+            throw error;
+          }
+        },
+        revisionOf: itemReviewRevision,
         open: entry => openItemSecret(includedShared.key, includedShared.id, entry.id, entry, "login"),
       });
     }
@@ -1316,6 +1343,17 @@ byId("health-form").onsubmit = run(async active => {
           }
           return rows;
         },
+        revisions: async () => {
+          try {
+            return (await employeeCall("list", includedEmployee.id, includedEmployee.handle)).items;
+          } catch (error) {
+            if (error instanceof RequestError && [403, 404, 409].includes(error.statusCode)) {
+              throw new ReviewSourceChanged();
+            }
+            throw error;
+          }
+        },
+        revisionOf: employeeReviewRevision,
         open: entry => {
           if (employeeReview !== includedEmployee || !secrets.has(entry)) throw new ReviewSourceChanged();
           const password = secrets.get(entry);
