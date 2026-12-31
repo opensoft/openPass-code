@@ -344,7 +344,7 @@ export async function executeApprovedUpgradeAttempt({ batch, id, entry, vaultId,
       if (result?.version !== target.version + 1) {
         throw new TypeError("Upgrade promotion was not confirmed");
       }
-      outcome = Object.freeze({ status: "updated", item: id, version: result.version });
+      outcome = Object.freeze({ status: "updated", item: id, version: result.version, previousVersion: target.version, vaultId, origin: target.origin, account: target.account });
     } });
   return outcome;
 }

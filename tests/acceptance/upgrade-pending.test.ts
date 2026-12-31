@@ -521,7 +521,7 @@ test("a linked code continues only its chosen synthetic account and still needs 
         const row = await readEntry(id);
         return id === item && row ? { ...row, summary: entry.summary } : row;
       } });
-    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.deepEqual(result, { status: "updated", item, version: 2, previousVersion: 1, vaultId: vault, origin, account });
     assert.equal(responseCalls, 1);
     assert.equal(codeReads, 3);
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
@@ -565,7 +565,7 @@ test("synthetic site accepts a change, independent sign-in verifies it, and vaul
   try {
     const result = await executeApprovedUpgradeAttempt({ ...operations, site });
     assert.deepEqual(steps, ["account", "submit", "verify"]);
-    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.deepEqual(result, { status: "updated", item, version: 2, previousVersion: 1, vaultId: vault, origin, account });
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
     assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]!), sitePassword);
     assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[1]!), oldPassword);
@@ -612,7 +612,7 @@ test("a qualified flow carries an attached file to the new encrypted item revisi
   };
   try {
     assert.deepEqual(await executeApprovedUpgradeAttempt({ ...operations, site }),
-      { status: "updated", item, version: 2 });
+      { status: "updated", item, version: 2, previousVersion: 1, vaultId: vault, origin, account });
     assert.deepEqual(await openAttachment(key, vault, item, 2,
       store.readAttachment(actor, vault, item, 2)), file);
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
@@ -695,7 +695,7 @@ test("a supplied current MFA code continues only the approved challenge before s
         return "123456";
       },
     });
-    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.deepEqual(result, { status: "updated", item, version: 2, previousVersion: 1, vaultId: vault, origin, account });
     assert.equal(codeCalls, 1);
     assert.equal(responseCalls, 1);
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
@@ -778,7 +778,7 @@ test("a verification-phase MFA code still requires a fresh successful site outco
           "challenge-pending");
         return "654321";
       },
-    }), { status: "updated", item, version: 2 });
+    }), { status: "updated", item, version: 2, previousVersion: 1, vaultId: vault, origin, account });
     assert.equal(verifyCalls, 2);
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
   } finally { store.close(); }

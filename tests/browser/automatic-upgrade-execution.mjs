@@ -138,7 +138,7 @@ test("reviewed synthetic HTTPS form changes one account and fresh sign-in proves
         { item: selected, expectedVersion, envelope: replacement }, randomUUID()),
       site });
     assert.deepEqual(siteRequests, ["/check", "/change", "/signin"]);
-    assert.deepEqual(result, { status: "updated", item, version: 2 });
+    assert.deepEqual(result, { status: "updated", item, version: 2, previousVersion: 1, vaultId: vault, origin, account });
     assert.equal(store.pendingUpgrade(actor, vault, randomUUID()), null);
     assert.equal(await openPassword(key, vault, item, store.history(actor, vault, item)[0]), sitePassword);
     assert.notEqual(sitePassword, oldPassword);
