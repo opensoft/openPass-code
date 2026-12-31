@@ -380,3 +380,9 @@ textarea { resize: vertical; }
 #others label { display: flex; align-items: center; }
 #others input { width: 1.2rem; flex: none; }
 #confirm #effect { white-space: pre-line; }
+
+#health-counts { margin-block: 1rem; padding: 1rem; border: 1px solid #b9cec8; border-radius: .7rem; }
+#health-counts h3 { margin-block: 0 .5rem; }
+#health-counts ul { list-style: none; padding: 0; }
+#health-counts li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; padding-block: .45rem; border-block-end: 1px solid #dae6e1; }
+#health-counts button { min-height: 44px; }

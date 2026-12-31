@@ -20,7 +20,7 @@ import { createVaultAutoLock } from "./vault-lock.mjs";
 import { installSignOut } from "./vault-sign-out.mjs";
 import { createRecoveryControls, hasRecoveryKit } from "./managed-recovery.mjs";
 import { createTravelControls } from "./travel-controls.mjs";
-import { healthMessages, inspectCredentialHealth, readSiteCatalog } from "./credential-health.mjs";
+import { healthMessages, inspectCredentialHealth, readSiteCatalog, renderSecurityReview } from "./credential-health.mjs";
 import { securityOverview } from "./security-overview.mjs";
 import { createWalletPasskeyControls } from "./wallet-passkey-controls.mjs";
 import { createItemLinkControls } from "./item-link-controls.mjs";
@@ -38,6 +38,7 @@ let vault;
 let key;
 let entries = [];
 let lastHealthCheckAt;
+let lastSecurityOverview;
 let collections = [];
 let collectionsVersion = 0;
 let selected;
@@ -743,6 +744,7 @@ async function reload(active) {
 
 function clearHealthReport() {
   lastHealthCheckAt = undefined;
+  lastSecurityOverview = undefined;
   const coverage = byId("health-coverage");
   coverage.textContent = "";
   coverage.hidden = true;
@@ -768,6 +770,8 @@ function holdEarlierHealthFindings() {
 
 function healthCheckIncomplete(reason) {
   holdEarlierHealthFindings();
+  if (lastSecurityOverview) renderSecurityReview(byId("health-counts"), lastSecurityOverview,
+    { incompleteReason: reason, onRetry: () => byId("health-form").requestSubmit() });
   const earlier = lastHealthCheckAt
     ? "Earlier scan results from " + healthCheckTime(lastHealthCheckAt) + " remain below and may be outdated."
     : "No completed scan is available.";
@@ -790,6 +794,7 @@ function healthResult({ id, title, flags, weakReason }) {
   const item = document.createElement("button");
   item.type = "button";
   item.textContent = title;
+  item.dataset.entryId = id;
   item.onclick = () => {
     const current = entries.find(entry => entry.id === id);
     if (key && !busy && current && autoLock.check()) select(current, { focus: true });
@@ -835,12 +840,19 @@ function publishHealthScan(snapshots, findings, catalog) {
   const overview = securityOverview({ vaults: [{ id: "personal", label: "Personal", unlocked: true, permitted: true }],
     eligible: eligible.map(entry => ({ id: entry.id, vaultId: "personal", type: "login" })), findings,
     selectedVaultId: "personal", checkedAt: lastHealthCheckAt });
-  const counts = byId("health-counts");
-  counts.textContent = "Personal completed checks: " + overview.eligible + " eligible logins; " +
-    overview.affected + " with confirmed weak or reused passwords. Weak: " + overview.counts.weak +
-    "; reused: " + overview.counts.reused +
-    ". Password compromise, missing 2FA and website recovery readiness were not checked.";
-  counts.hidden = false;
+  lastSecurityOverview = overview;
+  renderSecurityReview(byId("health-counts"), overview, {
+    onReview: row => {
+      const current = entries.find(entry => entry.id === row.id);
+      if (key && !busy && current && autoLock.check()) select(current, { focus: true });
+    },
+    onCategory: (_category, flag) => {
+      const row = overview.rows.find(item => !flag || item.flags.includes(flag));
+      const button = [...byId("health-findings").querySelectorAll("button")]
+        .find(item => item.dataset.entryId === row?.id);
+      button?.focus();
+    },
+  });
   byId("health-summary").textContent = healthSummary(findings.length, eligible.length, Boolean(catalog));
 }
 

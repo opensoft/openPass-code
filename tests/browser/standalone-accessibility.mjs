@@ -1840,7 +1840,8 @@ async function verifyCredentialHealth(issuer, now) {
     const report = page.getByRole("list", { name: "Credential findings" });
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText("Logins with findings: 2.").waitFor();
-    await page.locator("#health-counts").getByText(/Personal completed checks: 3 eligible logins; 2 with confirmed weak or reused passwords/).waitFor();
+    await page.locator("#health-counts").getByText("2 affected of 3 eligible logins in completed categories.").waitFor();
+    await page.locator("#health-counts").getByText("Compromised passwords: Not checked").waitFor();
     await page.locator("#health-summary").getByText(/Site breaches, account 2FA and recovery readiness were not checked/).waitFor();
     assert.equal(await report.getByText(/Site breach reported/).count(), 0);
     await page.getByText("Site checks require a catalog.").waitFor();
@@ -1886,7 +1887,8 @@ async function verifyCredentialHealth(issuer, now) {
     await page.route(itemList, failScan);
     await activate(page, scanButton);
     await page.locator("#health-summary").getByText(/Check incomplete: the latest scan did not finish/).waitFor();
-    assert.equal(await page.locator("#health-counts").isHidden(), true);
+    await page.locator("#health-counts").getByText(/Check incomplete.*no all-clear is available/).waitFor();
+    await page.locator("#health-counts").getByText("Reused passwords: Earlier 2").waitFor();
     assert.equal(await report.getByRole("button").count(), 2);
     assert.equal(await report.getByRole("button").first().isDisabled(), true);
     assert.equal(await page.locator("#health-coverage").innerText(), catalogCoverage);

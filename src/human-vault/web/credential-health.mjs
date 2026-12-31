@@ -15,6 +15,87 @@ export const healthMessages = {
   passkey: "Catalog lists passkey support. Check the account's sign-in settings and manage passkeys in openWallet.",
 };
 
+const reviewCategories = [
+  ["compromised", "Compromised passwords", "compromised"],
+  ["reused", "Reused passwords", "reused"],
+  ["weak", "Weak passwords", "weak"],
+  ["missingTwoFactor", "Missing two-factor protection", "missing2fa"],
+  ["recoveryReadiness", "Recovery readiness", "recovery"],
+];
+
+function reviewText(tag, value) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  return element;
+}
+
+function reviewAction(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = action;
+  return button;
+}
+
+const protectedReviewStates = {
+  "all-locked": "Unlock a permitted vault to review security findings.",
+  "no-authorized-vaults": "No permitted vault is available for this review.",
+  "selected-locked": "The selected vault is locked. Unlock it to review findings.",
+  "selected-unavailable": "The selected vault is no longer available. Choose a permitted vault.",
+};
+
+// Render only a current, authorized overview supplied by the caller. The
+// renderer never broadens scope, turns unchecked categories into zero or keeps
+// protected rows after the caller supplies a locked or withdrawn state.
+export function renderSecurityReview(root, overview, { onReview, onCategory, onRetry,
+  incompleteReason = "" } = {}) {
+  root.replaceChildren();
+  root.hidden = false;
+  if (!overview || protectedReviewStates[overview.state]) {
+    root.append(reviewText("p", protectedReviewStates[overview?.state] ?? "No security review is available."));
+    return;
+  }
+
+  root.append(reviewText("h3", "Security review"));
+  root.append(reviewText("p", "Scope: " + (overview.scope?.join(", ") || "No permitted vault")));
+  const time = overview.checkedAt instanceof Date ? overview.checkedAt : new Date(overview.checkedAt ?? NaN);
+  const checked = Number.isFinite(time.getTime())
+    ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(time)
+    : "none";
+  root.append(reviewText("p", "Last completed check: " + checked + "."));
+
+  const incomplete = Boolean(incompleteReason) || overview.state === "unknown";
+  const summary = incomplete
+    ? "Check incomplete. Earlier findings may be outdated; no all-clear is available."
+    : overview.state === "empty" ? "No eligible logins in this scope."
+      : overview.state === "checked-categories-clear"
+        ? "No findings in completed categories. Other categories may not have been checked."
+        : `${overview.affected} affected of ${overview.eligible} eligible logins in completed categories.`;
+  root.append(reviewText("p", summary));
+  if (incompleteReason) root.append(reviewText("p", "Reason: " + incompleteReason + "."));
+
+  const categories = document.createElement("ul");
+  categories.setAttribute("aria-label", "Security reason groups");
+  for (const [category, label, flag] of reviewCategories) {
+    const item = document.createElement("li");
+    const count = overview.counts?.[category];
+    item.append(reviewText("span", label + ": " + (count === null || count === undefined
+      ? "Not checked" : incomplete ? "Earlier " + count : String(count))));
+    if (count > 0 && !incomplete && onCategory) {
+      item.append(reviewAction("Review " + label.toLowerCase(), () => onCategory(category, flag)));
+    }
+    categories.append(item);
+  }
+  root.append(categories);
+
+  const priority = overview.rows?.find(row => row.flags?.some(flag =>
+    ["compromised", "reused", "weak", "missing2fa", "recovery"].includes(flag)));
+  if (priority && !incomplete && onReview) {
+    root.append(reviewAction("Review " + priority.title, () => onReview(priority)));
+  }
+  if (incomplete && onRetry) root.append(reviewAction("Retry security check", onRetry));
+}
+
 function canonicalHost(host) {
   return host.toLowerCase().replace(/\.$/, "");
 }
