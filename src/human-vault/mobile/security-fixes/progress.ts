@@ -47,7 +47,8 @@ export function beginProgress(ledger: ProgressLedger, scopeRevision: number,
   operationId: string, login: LoginRef): ProgressLedger {
   if (!validRevision(scopeRevision) || !validRevision(login.revision) || !login.vaultId || !login.id ||
     !operationId || ledger.retiredScopes.includes(scopeRevision) ||
-    ledger.operations.some(operation => operation.operationId === operationId)) return ledger;
+    ledger.operations.some(operation => operation.operationId === operationId ||
+      operation.scopeRevision === scopeRevision && loginKey(operation.login) === loginKey(login))) return ledger;
   return { ...ledger, operations: [...ledger.operations, { operationId,
     login: { vaultId: login.vaultId, id: login.id, revision: login.revision }, scopeRevision,
     site: emptyStage(), save: emptyStage(), reassessment: emptyStage(), needsReconciliation: false }] };

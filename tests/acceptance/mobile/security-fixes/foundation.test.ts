@@ -33,6 +33,8 @@ test("T002 counts only confirmed site, save and same-revision reassessment", () 
     "A confirmed save remains visible at its new vault revision");
   assert.equal(visibleProgress(complete, 7, [{ ...login, revision: 4 }]).completed, 0,
     "A later change requires a fresh review rather than inheriting the prior result");
+  assert.equal(beginProgress(complete, 7, "operation-c", { ...login, revision: 3 }), complete,
+    "One login cannot earn a second update in the same review scope");
   assert.deepEqual(visibleProgress(complete, 7, [login, { ...login, revision: 3 }]),
     { completed: 0, pending: 0, operations: [] }, "An ambiguous current listing fails closed");
   assert.equal(visibleProgress(complete, 7, [other]).completed, 0,
