@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { rekeyIncidentVault } from "../../../../src/human-vault/incident-rekey.ts";
+import { createVaultBackup, releaseVaultRestore, restoreVaultBackup } from "../../../../src/human-vault/vault-backup.ts";
 import { openHumanVault } from "../../../../src/human-vault/store.ts";
 import { beginProgress, emptyProgressLedger } from "../../../../src/human-vault/mobile/security-fixes/progress.ts";
 
@@ -40,6 +41,19 @@ test("T002 sealed progress survives restart and incident rekey, with owner and r
   await assert.rejects(cryptoClient.openSecurityProgress(key, randomUUID(), saved));
   await assert.rejects(cryptoClient.openSecurityProgress(key, vault, { ...saved, version: 2 }));
   reopened.close();
+
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+  const archive = join(directory, "vault.opb");
+  const restoredPath = join(directory, "restored.sqlite");
+  const { sha256 } = await createVaultBackup(path, archive, publicKey);
+  await restoreVaultBackup(archive, restoredPath, privateKey, sha256);
+  await releaseVaultRestore(restoredPath, sha256);
+  const restored = openHumanVault(restoredPath);
+  try {
+    const recovered = restored.readSecurityProgress(owner, vault, randomUUID());
+    assert.ok(recovered);
+    assert.deepEqual(await cryptoClient.openSecurityProgress(key, vault, recovered), progress);
+  } finally { restored.close(); }
 
   const raw = new DatabaseSync(path);
   try {
