@@ -912,6 +912,21 @@ function renderIncidentHistory() {
       ". Reported categories: " + (row.view.report.types.length ?
         row.view.report.types.join(", ") : "none in the current notice") + ".";
     li.append(reportDetails);
+    const relationships = document.createElement("ul");
+    relationships.setAttribute("aria-label", "Saved login relationships in Personal for " + row.view.report.host);
+    for (const match of row.view.matches) {
+      const current = entries.find(entry => entry.id === match.itemId &&
+        entry.version === match.itemVersion && !entry.archived && !entry.trashed &&
+        entry.summary?.type === "login");
+      const relationship = document.createElement("li");
+      const label = current ? current.summary.title + " (" +
+        (current.summary.username || "account not supplied") + ")" : "Saved login needs rechecking";
+      relationship.textContent = match.relationship === "affected"
+        ? label + ": saved service was matched to this report. This source has not confirmed account exposure."
+        : label + ": linked only by password reuse in this record; this login's service was not reported in this notice.";
+      relationships.append(relationship);
+    }
+    if (relationships.childElementCount) li.append(relationships);
     const timeline = document.createElement("details");
     const timelineSummary = document.createElement("summary");
     timelineSummary.textContent = "Source update history (open to load)";

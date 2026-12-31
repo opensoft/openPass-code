@@ -565,6 +565,7 @@ export function incidentView(record, vaultId, unlocked) {
   return { locked: false, status,
     report: { ...record.report, types: [...record.report.types],
       coveredHosts: [...record.report.coveredHosts] },
+    matches: record.matches.map(match => ({ ...match })),
     actions: current.map(step => ({ ...step })), outstanding, resolved,
     retiredActions: record.history.map(step => ({ ...step })),
     sourceHold: record.sourceHold ? { ...record.sourceHold } : null,

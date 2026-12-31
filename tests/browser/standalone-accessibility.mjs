@@ -3494,19 +3494,30 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       await page.getByRole("link", { name: "Sign in", exact: true }).click();
       await unlock(page, true);
       await seedPersonalItem(page, "Incident fixture", "https://example.test", "owner@example.test");
+      await page.evaluate(async () => {
+        const vault = await (await fetch("/v1/vault")).json();
+        const [item] = await (await fetch(`/v1/vault/${vault.id}/items`)).json();
+        window.affectedItemId = item.id;
+      });
+      await seedPersonalItem(page, "Reuse fixture", "https://other.test", "owner@other.test");
       await page.evaluate(async secret => {
         const { unlockKey, sealIncidentRecord } = await import("/assets/crypto.mjs");
         const { reconcileValidatedIncident } = await import("/assets/incident-response.mjs");
         const session = await (await fetch("/v1/session")).json();
         const vault = await (await fetch("/v1/vault")).json();
-        const [item] = await (await fetch(`/v1/vault/${vault.id}/items`)).json();
+        const items = await (await fetch(`/v1/vault/${vault.id}/items`)).json();
+        const item = items.find(entry => entry.id === window.affectedItemId);
+        const reusedItem = items.find(entry => entry.id !== window.affectedItemId);
+        if (!item || !reusedItem || items.length !== 2) throw new Error("Invalid incident fixture items");
         const key = await unlockKey(vault.id, vault.key, secret);
         const match = { itemId: item.id, itemVersion: item.version,
           origin: "https://example.test", relationship: "affected" };
         for (const notice of ["synthetic-a", "synthetic-b"]) {
           const report = { source: "Have I Been Pwned", notice, revision: 1,
             reportedOn: "2026-12-01", host: "example.test", state: "active", types: ["sessions"] };
-          const record = reconcileValidatedIncident(null, vault.id, report, [match]).record;
+          const reusedMatch = { itemId: reusedItem.id, itemVersion: reusedItem.version,
+            origin: "https://other.test", relationship: "reused" };
+          const record = reconcileValidatedIncident(null, vault.id, report, [match, reusedMatch]).record;
           const id = crypto.randomUUID();
           const sealed = await sealIncidentRecord(key, vault.id, id, 1, record);
           const response = await fetch(`/v1/vault/${vault.id}/incidents/${id}`, {
@@ -3523,6 +3534,24 @@ test(chromiumClient + " keeps same-site incident responses separate", { timeout:
       await first.getByText("Review sessions for Incident fixture — outstanding", { exact: false }).waitFor();
       await second.getByText("Review sessions for Incident fixture — outstanding", { exact: false }).waitFor();
       assert.equal(await rows.count(), 2);
+      await first.getByText(
+        "Incident fixture (owner@example.test): saved service was matched to this report. This source has not confirmed account exposure.",
+        { exact: true }).waitFor();
+      await first.getByText(
+        "Reuse fixture (owner@other.test): linked only by password reuse in this record; this login's service was not reported in this notice.",
+        { exact: true }).waitFor();
+      assert.match(await first.innerText(), /Reported 2026-12-01 by Have I Been Pwned/);
+      const opened = await page.evaluate(async () => {
+        const vault = await (await fetch("/v1/vault")).json();
+        const [items, incidents] = await Promise.all([
+          fetch(`/v1/vault/${vault.id}/items`).then(response => response.json()),
+          fetch(`/v1/vault/${vault.id}/incidents`).then(response => response.json()),
+        ]);
+        return { itemVersions: items.map(item => item.version),
+          incidentVersions: incidents.map(incident => incident.version).sort() };
+      });
+      assert.deepEqual(opened, { itemVersions: [1, 1], incidentVersions: [1, 1] },
+        "opening a response checklist does not write the saved login or either incident");
       await first.getByRole("button", {
         name: "Confirm completed: Review sessions for Incident fixture at example.test",
       }).click();

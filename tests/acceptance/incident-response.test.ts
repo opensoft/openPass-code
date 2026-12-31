@@ -51,6 +51,10 @@ test("a validated notice keeps affected and reused logins separate without chang
   assert.equal(view.status, "new");
   assert.equal(view.outstanding, 3);
   assert.equal(view.resolved, 0);
+  assert.deepEqual(view.matches, [affected, reused]);
+  view.matches[0].itemId = "changed-in-view";
+  assert.equal(record.matches[0].itemId, "login-1",
+    "reviewing protected matches cannot alter the encrypted incident record");
   assert.equal(record.actions.every((step: { state: string }) => step.state === "outstanding"), true);
   assert.equal(incidentView(record, "other-vault", true), null);
   assert.deepEqual(incidentView(record, "personal-1", false),
