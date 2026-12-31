@@ -1232,10 +1232,10 @@ byId("health-form").onsubmit = run(async active => {
       if (sharedReviews.has(choice.id) && sharedReviews.get(choice.id).path !== sharedPath(choice)) {
         forgetSharedReview(choice.id);
       }
+      const codeField = byId("health-shared-code");
+      const code = codeField.value.trim();
+      codeField.value = "";
       if (!sharedReviews.has(choice.id)) {
-        const codeField = byId("health-shared-code");
-        const code = codeField.value.trim();
-        codeField.value = "";
         if (!code) {
           healthCheckIncomplete("the selected shared vault needs its unlock code");
           byId("health-shared-status").textContent = "Enter the shared vault unlock code to include it.";
